@@ -212,7 +212,8 @@ test("#270: attach accepts only the pinned pane script, foreground on its own te
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const pane = path.join(dir, "pane.mjs");
   const other = path.join(dir, "other.mjs");
-  const source = 'import net from "node:net"; net.connect(process.argv[2]); setTimeout(() => {}, 30000);\n';
+  // TARGET lets one case connect to the relay while naming another socket in argv.
+  const source = 'import net from "node:net"; net.connect(process.env.TARGET ?? process.argv[2]); setTimeout(() => {}, 30000);\n';
   fs.writeFileSync(pane, source);
   fs.writeFileSync(other, source);
   const got = python(`
@@ -224,7 +225,7 @@ relay = Relay(root, identity(os.fstat(spare)), node, pane)
 sock = str(relay.path)
 children = []
 
-def spawn(setup, argv, on_slave=None):
+def spawn(setup, argv, on_slave=None, env=None):
     """Fork a child that arranges its terminal with setup(), then execs argv."""
     master, slave = os.openpty()
     if on_slave is not None:
@@ -233,7 +234,7 @@ def spawn(setup, argv, on_slave=None):
     if pid == 0:
         try:
             setup(slave)
-            os.execv(argv[0], argv)
+            os.execve(argv[0], argv, env if env is not None else {})
         finally:
             os._exit(127)
     os.close(slave)
@@ -264,8 +265,8 @@ def no_terminal(slave):
     null = os.open("/dev/null", os.O_RDWR)
     os.dup2(null, 0); os.dup2(null, 1)
 
-def attached(setup, argv, keep=False, on_slave=None):
-    spawn(setup, argv, on_slave)
+def attached(setup, argv, keep=False, on_slave=None, env=None):
+    spawn(setup, argv, on_slave, env)
     if not select.select([relay.listener], [], [], 10)[0]:
         return "no-connection"
     before = relay.pane
@@ -285,8 +286,14 @@ try:
     out["splitStdio"] = attached(split, PANE)
     out["noTerminal"] = attached(no_terminal, PANE)
     out["otherScript"] = attached(foreground, [node, other, sock])
-    out["notNode"] = attached(foreground, ["/usr/bin/python3", "-c",
-        "import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(30)", sock])
+    # A byte-identical copy of node is a different binary (inode) from the pinned one.
+    copy = str(root / "node-copy")
+    with open(node, "rb") as src, open(copy, "wb") as dst:
+        dst.write(src.read())
+    os.chmod(copy, 0o700)
+    out["notPinnedNode"] = attached(foreground, [copy, pane, sock])
+    out["nodeOptions"] = attached(foreground, PANE, env={"NODE_OPTIONS": "--no-warnings"})
+    out["otherSocket"] = attached(foreground, [node, pane, str(root / "elsewhere.sock")], env={"TARGET": sock})
     # The pane's own terminal is the operator's control terminal.
     def as_control(slave):
         relay.control_identity = identity(os.fstat(slave))
@@ -295,6 +302,16 @@ try:
     first = attached(foreground, PANE, keep=True)
     out["secondWhileAttached"] = [first, attached(foreground, PANE), relay.pane is not None]
 finally:
+    # The background case's pane is a grandchild in its own group: kill every
+    # process still running from this directory, not only the forked children.
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and int(entry) != os.getpid():
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as record:
+                    if os.fsencode(str(root)) in record.read():
+                        os.kill(int(entry), signal.SIGKILL)
+            except OSError:
+                pass
     for pid, master in children:
         try: os.kill(pid, signal.SIGKILL)
         except ProcessLookupError: pass
@@ -313,7 +330,9 @@ print(json.dumps(out))
     splitStdio: false,
     noTerminal: false,
     otherScript: false,
-    notNode: false,
+    notPinnedNode: false,
+    nodeOptions: false,
+    otherSocket: false,
     controlTerminal: false,
     secondWhileAttached: [true, false, true],
   });
