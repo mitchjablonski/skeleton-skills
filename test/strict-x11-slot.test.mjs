@@ -506,7 +506,7 @@ match = relay["pane_process_matches"]
 py = os.stat("/usr/bin/python3")
 def check(argv, script=pane, socket_path=sock, identity=ident, env=None):
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             env=env if env is not None else {"PATH": "/usr/bin:/bin"})
+                             env=env if env is not None else {})
     try:
         # Node can briefly show an empty cmdline while it sets up its args; a
         # real pane attaches long after that. Wait for the full argv first.

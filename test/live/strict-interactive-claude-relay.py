@@ -78,11 +78,12 @@ def pane_process_matches(pid, node_identity, script, sock):
         return False
     if (exe.st_dev, exe.st_ino) != node_identity or len(argv) > 8192 or not argv.endswith(b"\0"):
         return False
-    # NODE_OPTIONS (--require, --import, --inspect) would run other code in
-    # the pane without showing in its argv, and so would the dynamic loader's
-    # variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH and the rest of LD_*).
-    if len(environ) > 1024 * 1024 or any(entry.startswith(b"NODE_OPTIONS=") or entry.startswith(b"LD_")
-                                         for entry in environ.split(b"\0")):
+    # The pane is started with an empty environment (env -i) and reads none.
+    # Any variable is refused: NODE_OPTIONS, LD_*, OPENSSL_CONF and others
+    # load other code into Node without showing in its argv. This catches a
+    # stray export or a naive launch; it is not a forgery defence, since code
+    # already running in the process can rewrite its own environ and cmdline.
+    if environ:
         return False
     args = argv[:-1].split(b"\0")
     return (len(args) == 3 and args[1] == os.fsencode(script)

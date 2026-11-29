@@ -343,9 +343,11 @@ try:
         relay.node_identity = dev, inode
     out["nodeOptions"] = attached(foreground, PANE, env={"NODE_OPTIONS": "--no-warnings"})
     # Harmless values: the loader skips a missing preload or library path, so the pane still connects.
+    # Any environment at all is refused; the operator command starts the pane under env -i.
     out["ldPreload"] = attached(foreground, PANE, env={"LD_PRELOAD": str(root / "absent.so")})
     out["ldLibraryPath"] = attached(foreground, PANE, env={"LD_LIBRARY_PATH": str(root / "absent")})
-    out["harmlessEnv"] = attached(foreground, PANE, env={"LANG": "C.UTF-8", "OLD_LD_NOTE": "x"})
+    out["anyEnv"] = attached(foreground, PANE, env={"LANG": "C.UTF-8"})
+    out["opensslConf"] = attached(foreground, PANE, env={"OPENSSL_CONF": str(root / "absent.cnf")})
     # The printed operator command: env -i clears what the shell exports, then execs the pane.
     out["printedCommand"] = attached(foreground, ["/usr/bin/env", "-i", *PANE],
                                      env={"LD_PRELOAD": str(root / "absent.so"), "NODE_OPTIONS": "--no-warnings"})
@@ -381,7 +383,8 @@ print(json.dumps(out))
     nodeOptions: false,
     ldPreload: false,
     ldLibraryPath: false,
-    harmlessEnv: true,
+    anyEnv: false,
+    opensslConf: false,
     printedCommand: true,
     otherSocket: false,
     controlTerminal: false,
