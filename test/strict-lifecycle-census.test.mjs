@@ -23,6 +23,8 @@ def run(passes):
     def identity(pid, ns):
         assert ns in (NS, None)
         found = table().get(pid)
+        if found == "hidden":  # alive in the namespace, started after the scan
+            return (INIT, 9)
         if isinstance(found, list):  # ["outside", ppid, start]: alive in another namespace
             return tuple(found[1:]) if ns is None else None
         return None if found == "gone" else found
@@ -32,14 +34,14 @@ def run(passes):
             return "unreadable"
         if pid == 999 or isinstance(found, list):
             return "pid:[outside]"
-        return NS if found not in (None, "gone") else None
+        return NS if found not in (None, "gone") else None  # "hidden" is inside
     def rescan(ns, since):
         state["pass"] += 1
         state["rescans"] += 1
         return live()
     def live():
         # None: scanned, then gone before its parent is read. "gone": not scanned.
-        return sorted(pid for pid, found in table().items() if found != "gone" and not isinstance(found, list))
+        return sorted(pid for pid, found in table().items() if found not in ("gone", "hidden") and not isinstance(found, list))
     try:
         census(NS, 0, RECORDED, WORKER, live(), identity=identity, namespace=namespace, rescan=rescan, pause=0, passes=4)
         return {"ok": True, "rescans": state["rescans"]}
@@ -58,6 +60,9 @@ cases = {
     "reparented-after-owned": run([{20: (WORKER, 7), 30: (INIT, 7)}, {20: (INIT, 7)}]),
     "reused-pid-after-owned": run([{20: (WORKER, 7), 30: (INIT, 7)}, {20: (INIT, 9)}]),
     "parent-reused-outside": run([{20: (WORKER, 7), 30: (INIT, 7)}, {20: ["outside", 999, 9], 21: (20, 10)}]),
+    # 20 was owned; by the next pass its PID names a newer process the scan
+    # has not listed yet. 21 claims 20 as parent, but not the owned one.
+    "parent-reused-after-scan": run([{20: (WORKER, 7), 30: (INIT, 7)}, {20: "hidden", 21: (20, 10)}]),
     "parent-exited": run([{20: (WORKER, 7), 30: (INIT, 7)}, {21: (20, 10)}]),
     "parent-younger-than-child": run([{20: (WORKER, 7), 21: (20, 6)}]),
     "member-left": run([{12: "gone"}]),
@@ -104,15 +109,23 @@ with open("/proc/%d/comm" % named.pid, "rb") as source:
 named_identity = identity_of(named.pid, ns)
 named.kill()
 named.wait()
-# A live process that makes itself non-dumpable hides its namespace link: unreadable, not gone.
+# A live parent whose link can't be read (another user's, or non-dumpable
+# without CAP_SYS_PTRACE) is unreadable, not gone. The errors are injected,
+# so the result doesn't depend on the runner's privileges.
 parent_ns = probe["parent_namespace"]
-HIDDEN = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); print(flush=True); time.sleep(30)"
-hidden = subprocess.Popen(["/usr/bin/python3", "-c", HIDDEN], stdout=subprocess.PIPE)
-hidden.stdout.readline()
-hidden_ns = parent_ns(hidden.pid)
-hidden.kill()
-hidden.wait()
-gone_ns = parent_ns(hidden.pid)
+real_readlink = os.readlink
+def failing(error):
+    def readlink(*args, **kwargs):
+        raise error
+    return readlink
+outcomes = {}
+for name, error in (("eperm", PermissionError()), ("enoent", FileNotFoundError()), ("esrch", ProcessLookupError())):
+    os.readlink = failing(error)
+    try:
+        outcomes[name] = parent_ns(me)
+    finally:
+        os.readlink = real_readlink
+hidden_ns, gone_ns = outcomes["eperm"], (outcomes["enoent"], outcomes["esrch"])
 child.kill()
 os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
 zombie = identity_of(child.pid, ns)
@@ -126,7 +139,7 @@ live = {
     "non-utf8-name": renamed and named_identity is not None,
     "parent-ns-self": parent_ns(me) == ns,
     "parent-ns-hidden": hidden_ns == "unreadable",
-    "parent-ns-gone": gone_ns is None,
+    "parent-ns-gone": gone_ns == (None, None),
     "census-reads-parent-ns": census.__kwdefaults__["namespace"] is parent_ns,
     "reaped": identity_of(child.pid, ns) is None,
 }
@@ -160,6 +173,7 @@ test("the interactive census tolerates exits but refuses anything not descended 
   assert.equal(cases["unreadable-parent-transient"].rescans, 0);
   refused("foreign-grandchild", outside);
   refused("orphan-never-seen-owned", unaccounted);
+  refused("parent-reused-after-scan", unaccounted);
   assert.equal(cases["orphan-never-seen-owned"].rescans, 3, "every pass is used before refusing");
   refused("reused-pid-after-owned", unaccounted);
   refused("parent-reused-outside", outside);

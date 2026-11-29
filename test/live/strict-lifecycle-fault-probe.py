@@ -608,6 +608,11 @@ def interactive_census(pid_ns, since, recorded, worker, live, *, identity=namesp
                 parent = owned.get(ppid)
                 if parent is None or parent > start:
                     continue
+                # The parent PID must still name the process that was owned
+                # (or have exited); a reused PID confers nothing.
+                current = identity(ppid, pid_ns)
+                if current is not None and current[1] != parent:
+                    continue
                 owned[pid] = start
                 del pending[pid]
                 progress = True
