@@ -108,7 +108,7 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
   // unproven window teardown, then the original failure. run() and the Python
   // wrapper still report an interrupt, timeout or lost terminal as such. A
   // lost seat makes the window uninspectable, so it reports teardown-unproven
-  // and hides the first failure: check the window by hand.
+  // (inventory-unavailable) and hides the first failure: check the window by hand.
   let failed = false, failure = null;
   try {
     await listener.start();
@@ -170,23 +170,30 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
     const deadline = performance.now() + 4000;
     while (browser.exit === null && performance.now() < deadline) await sleep(50);
   }
-  const tornDown = await windowTeardownProven(browser, windows);
+  const unproven = await windowTeardownUnproven(browser, windows);
   if (failure?.label === "real-seat-cleanup-unproven") throw failure;
-  if (!tornDown) throw new Fail("wslg-window-teardown-unproven");
+  if (unproven) throw new Fail(`wslg-window-teardown-unproven-${unproven}`);
   if (failed) throw failure;
 }
 
-// With no browser launched there is no owned window to prove gone.
-async function windowTeardownProven(browser, windows) {
-  if (!browser) return true;
-  const deadline = performance.now() + 2000;
-  while (browser.exit !== null && performance.now() < deadline) {
+/**
+ * Null when the owned window is proven gone, otherwise which proof is missing
+ * (#79): the browser was still running, the window inventory couldn't be read,
+ * or a decision window stayed mapped until the deadline. The cause is a
+ * diagnostic only; every cause refuses the same way. With no browser launched
+ * there is no owned window to prove gone.
+ */
+export async function windowTeardownUnproven(browser, windows, { wait = sleep, now = () => performance.now(), timeout = 2000 } = {}) {
+  if (!browser) return null;
+  if (browser.exit === null) return "browser-running";
+  const deadline = now() + timeout;
+  for (;;) {
     const remaining = windows.decisionWindows();
-    if (remaining?.length === 0) return true;
-    if (!remaining) return false;
-    await sleep(50);
+    if (!remaining) return "inventory-unavailable";
+    if (remaining.length === 0) return null;
+    if (now() >= deadline) return "window-remained";
+    await wait(50);
   }
-  return false;
 }
 
 async function run(scratch, input, output, contained) {
