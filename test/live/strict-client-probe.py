@@ -55,10 +55,18 @@ SEARCH_TOOL_CHECKS = frozenset({
 
 def fixture_bytes_match(directory, name, expected):
     descriptor = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        entry = os.fstat(descriptor)
+    except OSError:
+        os.close(descriptor)
+        raise
+    if not stat.S_ISREG(entry.st_mode):
+        # fdopen would refuse a directory before taking ownership of the descriptor.
+        os.close(descriptor)
+        return False
     with os.fdopen(descriptor, "rb") as source:
-        entry = os.fstat(source.fileno())
-        return (stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
-                and entry.st_size == len(expected) and source.read(len(expected) + 1) == expected)
+        return (entry.st_nlink == 1 and entry.st_size == len(expected)
+                and source.read(len(expected) + 1) == expected)
 
 
 def search_directory_matches(parent, name, expected):
