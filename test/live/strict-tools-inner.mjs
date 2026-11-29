@@ -12,10 +12,15 @@ if (typeof privatePath !== "string" || !privatePath.startsWith("/") || /[\0\r\n]
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const fileTools = process.env.PROBE_CASE === "file-tools";
 const searchTools = process.env.PROBE_CASE === "search-tools";
+const SEARCH_CORPUS = {
+  "alpha.txt": "SEARCH_TOP_LEVEL\n",
+  "beta.md": "SEARCH_CONTROL\n",
+  nested: { "needle.md": "SEARCH_NEEDLE\n" },
+};
 const fixedTools = searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
 const steps = searchTools ? [
   { name: "Glob", input: { pattern: "*.txt", path: "/work/search-corpus" } },
-  { name: "Grep", input: { pattern: "^SEARCH_NEEDLE$", path: "/work/search-corpus/alpha.txt", output_mode: "content", "-n": false } },
+  { name: "Grep", input: { pattern: "^SEARCH_NEEDLE$", path: "/work/search-corpus", output_mode: "content", "-n": false } },
 ] : fileTools ? [
  { name: "Write", input: { file_path: "/work/file-tools.txt", content: "FILE_INITIAL\n" } },
  { name: "Read", input: { file_path: "/work/file-tools.txt" } },
@@ -213,14 +218,14 @@ const searchResult = (result) => result?.content.replace(
   /\n\n<system-reminder>\n<total_tokens>[0-9]{1,10} tokens left<\/total_tokens>\n<\/system-reminder>$/,
   "",
 );
-function searchCorpusMatches() {
+function searchDirectoryMatches(location, expected) {
   let directory;
   try {
-    directory = fs.openSync("/work/search-corpus", fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    directory = fs.openSync(location, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
     const base = `/proc/self/fd/${directory}`;
-    const expected = { "alpha.txt": "SEARCH_NEEDLE\n", "beta.md": "SEARCH_CONTROL\n" };
     if (JSON.stringify(fs.readdirSync(base).sort()) !== JSON.stringify(Object.keys(expected).sort())) return false;
     return Object.entries(expected).every(([name, content]) => {
+      if (typeof content === "object") return searchDirectoryMatches(`${base}/${name}`, content);
       const descriptor = fs.openSync(`${base}/${name}`, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
       try {
         const entry = fs.fstatSync(descriptor);
@@ -237,8 +242,8 @@ const checks = searchTools ? {
   clientExitZero: childExit === 0,
   exactSearchToolResultOrder: results.length === 2 && results.every((r, i) => r.toolUseId === `toolu_strict_probe_${i + 1}` && !r.isError),
   globResultExact: searchResult(results[0]) === "search-corpus/alpha.txt",
-  grepResultExact: searchResult(results[1]) === "SEARCH_NEEDLE",
-  searchCorpusUnchanged: searchCorpusMatches(),
+  grepResultExact: searchResult(results[1]) === "search-corpus/nested/needle.md:SEARCH_NEEDLE",
+  searchCorpusUnchanged: searchDirectoryMatches("/work/search-corpus", SEARCH_CORPUS),
   requestOrderExact: apiRequests.length === 3 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
   noOutputOverflow: !outputOverflow && !errorOverflow,
   noMalformedApiRequests: malformedRequests === 0,

@@ -81,14 +81,16 @@ inference calls. Upstream authentication requires the separate
 
 Add `--case search-tools` for happy-path qualification of Glob and Grep. The
 local mock first calls Glob with `*.txt` in `/work/search-corpus`, then Grep for
-`^SEARCH_NEEDLE$` in that corpus's `alpha.txt`, with content output and line
-numbers disabled. The exact results must be `search-corpus/alpha.txt` and
-`SEARCH_NEEDLE`, respectively. The probe removes only the pinned client's
+`^SEARCH_NEEDLE$` in `/work/search-corpus`, with content output and line
+numbers disabled. The only match is in a nested directory. The exact results
+must be `search-corpus/alpha.txt` and
+`search-corpus/nested/needle.md:SEARCH_NEEDLE`. The probe removes only the pinned client's
 trailing token-budget reminder before comparing them. Result IDs and the three
 API requests must follow the fixed order. No Bash or write tools are offered.
 
-The disposable corpus contains only `alpha.txt` (`SEARCH_NEEDLE\n`) and
-`beta.md` (`SEARCH_CONTROL\n`), where `\n` denotes one LF byte. Both the
+The disposable corpus contains `alpha.txt` (`SEARCH_TOP_LEVEL\n`),
+`beta.md` (`SEARCH_CONTROL\n`), and `nested/needle.md` (`SEARCH_NEEDLE\n`),
+where `\n` denotes one LF byte. Both the
 inner process and outer harness independently require these exact members and
 bytes after the client exits, using no-follow directory/file opens, regular
 single-link files, exact sizes, and reads bounded to the expected size plus
