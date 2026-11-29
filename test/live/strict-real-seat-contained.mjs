@@ -124,9 +124,11 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
       driverEnded.signal.throwIfAborted();
       if (client && (step === "1" || step === "2")) {
         // Absolute paths: the relay accepts only this exact pane command (#270).
+        // env -i: the relay refuses a pane with NODE_OPTIONS or LD_* set, and the
+        // pane reads no environment, so start it clean whatever the shell exports.
         const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
         const pane = fileURLToPath(new URL("./strict-real-seat-agent-pane.mjs", import.meta.url));
-        output.write(`In a separate WSL tab run: ${quote(process.execPath)} ${quote(pane)} ${quote(`${scratch}/agent.sock`)}\n`);
+        output.write(`In a separate WSL tab run: /usr/bin/env -i ${quote(process.execPath)} ${quote(pane)} ${quote(`${scratch}/agent.sock`)}\n`);
         const confirmed = await confirmAgent("Did the separate agent pane show its expected reply?", promptSignal);
         driverEnded.signal.throwIfAborted();
         if (!confirmed)

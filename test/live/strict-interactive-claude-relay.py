@@ -79,8 +79,10 @@ def pane_process_matches(pid, node_identity, script, sock):
     if (exe.st_dev, exe.st_ino) != node_identity or len(argv) > 8192 or not argv.endswith(b"\0"):
         return False
     # NODE_OPTIONS (--require, --import, --inspect) would run other code in
-    # the pane without showing in its argv.
-    if len(environ) > 1024 * 1024 or any(entry.startswith(b"NODE_OPTIONS=") for entry in environ.split(b"\0")):
+    # the pane without showing in its argv, and so would the dynamic loader's
+    # variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH and the rest of LD_*).
+    if len(environ) > 1024 * 1024 or any(entry.startswith(b"NODE_OPTIONS=") or entry.startswith(b"LD_")
+                                         for entry in environ.split(b"\0")):
         return False
     args = argv[:-1].split(b"\0")
     return (len(args) == 3 and args[1] == os.fsencode(script)
