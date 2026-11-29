@@ -25,6 +25,8 @@ def run(passes):
         found = table().get(pid)
         if found == "hidden":  # alive in the namespace, started after the scan
             return (INIT, 9)
+        if found == "racing":  # alive in another namespace, though its link read inside
+            return (999, 9) if ns is None else None
         if isinstance(found, list):  # ["outside", ppid, start]: alive in another namespace
             return tuple(found[1:]) if ns is None else None
         return None if found == "gone" else found
@@ -41,7 +43,7 @@ def run(passes):
         return live()
     def live():
         # None: scanned, then gone before its parent is read. "gone": not scanned.
-        return sorted(pid for pid, found in table().items() if found not in ("gone", "hidden") and not isinstance(found, list))
+        return sorted(pid for pid, found in table().items() if found not in ("gone", "hidden", "racing") and not isinstance(found, list))
     try:
         census(NS, 0, RECORDED, WORKER, live(), identity=identity, namespace=namespace, rescan=rescan, pause=0, passes=4)
         return {"ok": True, "rescans": state["rescans"]}
@@ -63,6 +65,9 @@ cases = {
     # 20 was owned; by the next pass its PID names a newer process the scan
     # has not listed yet. 21 claims 20 as parent, but not the owned one.
     "parent-reused-after-scan": run([{20: (WORKER, 7), 30: (INIT, 7)}, {20: "hidden", 21: (20, 10)}]),
+    # 20's PID now names a live process outside the namespace, though the
+    # namespace read raced and saw it inside: not an exit, so no ownership.
+    "parent-reused-racing": run([{20: (WORKER, 7), 30: (INIT, 7)}, {20: "racing", 21: (20, 10)}]),
     "parent-exited": run([{20: (WORKER, 7), 30: (INIT, 7)}, {21: (20, 10)}]),
     "parent-younger-than-child": run([{20: (WORKER, 7), 21: (20, 6)}]),
     "member-left": run([{12: "gone"}]),
@@ -174,6 +179,7 @@ test("the interactive census tolerates exits but refuses anything not descended 
   refused("foreign-grandchild", outside);
   refused("orphan-never-seen-owned", unaccounted);
   refused("parent-reused-after-scan", unaccounted);
+  refused("parent-reused-racing", unaccounted);
   assert.equal(cases["orphan-never-seen-owned"].rescans, 3, "every pass is used before refusing");
   refused("reused-pid-after-owned", unaccounted);
   refused("parent-reused-outside", outside);
