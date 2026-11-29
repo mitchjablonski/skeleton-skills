@@ -59,8 +59,8 @@ def ask(step, *, timeout=8, live=lambda: True, relay=None):
     return False
 
 
-def require_turn(relay):
-    if relay is not None and not relay.verified_turn():
+def require_reply(relay):
+    if relay is not None and not relay.witnessed_reply():
         raise RelayRefused(RelayRefused.TURN_MISSING)
 
 
@@ -117,7 +117,7 @@ def exercise(root, node, runtime, terminal_pin, review, capture, profile=None):
         if relay is not None:
             relay.owned_namespace()
         require(ask(b"1", timeout=130 if relay else 8, live=lambda: active(first), relay=relay))
-        require_turn(relay)
+        require_reply(relay)
         stop, observation = launcher.stop_planned(first.namespace)
         require(first.child.poll() is not None and observation.get("workerAcknowledgedTerm") is True)
         if relay is not None:
@@ -133,7 +133,7 @@ def exercise(root, node, runtime, terminal_pin, review, capture, profile=None):
         if relay is not None:
             relay.owned_namespace()
         require(ask(b"2", timeout=250 if relay else 130, live=lambda: active(second), relay=relay))
-        require_turn(relay)
+        require_reply(relay)
         launcher.stop_planned(second.namespace)
         require(second.child.poll() is not None and launcher.peers_live(generation))
         require(admission["capture"]["snapshot"]((enrollment,)) == before)
