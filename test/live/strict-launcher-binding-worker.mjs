@@ -34,8 +34,8 @@ function boundFixtureLifetime(stream) {
 }
 
 function boundRestartLifetime(operator = false) {
-  // Keep the endpoint owner alive during fixture mutations, even after its link closes.
-  setTimeout(() => process.exit(1), operator ? 540000 : 45000);
+  // Cover 510 s of operator phases plus listener startup and namespace teardown.
+  setTimeout(() => process.exit(1), operator ? 720_000 : 45_000);
 }
 
 function seatMatched(seat) {

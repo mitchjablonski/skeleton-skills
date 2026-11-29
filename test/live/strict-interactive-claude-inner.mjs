@@ -132,7 +132,8 @@ function statusPipeAbsent(pid) {
 // private PTY descriptors are intentionally inherited by Claude.
 child = spawn('/opt/claude', args, { cwd: '/work', env, stdio: [0, 1, 2] });
 for (const signal of ['SIGTERM', 'SIGHUP', 'SIGINT']) process.on(signal, stop);
-const timeout = setTimeout(stop, 260000);
+// Leave time for the second generation's 250 s operator phase and teardown.
+const timeout = setTimeout(stop, 330_000);
 try {
   const result = await new Promise(resolve => {
     child.once('spawn', () => {
