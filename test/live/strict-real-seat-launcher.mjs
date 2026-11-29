@@ -108,7 +108,8 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
   // unproven window teardown, then the original failure. run() and the Python
   // wrapper still report an interrupt, timeout or lost terminal as such. A
   // lost seat makes the window uninspectable, so it reports teardown-unproven
-  // (inventory-unavailable) and hides the first failure: check the window by hand.
+  // (inventory-unavailable, or browser-running if the browser also outlived
+  // SIGTERM) and hides the first failure: check the window by hand.
   let failed = false, failure = null;
   try {
     await listener.start();

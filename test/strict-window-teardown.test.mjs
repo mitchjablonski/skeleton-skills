@@ -56,6 +56,12 @@ test("#79: a window still mapped at the deadline is reported, after polling for 
   assert.ok(windows.calls >= 40, "it kept polling the inventory");
 });
 
+test("#79: the default teardown deadline is two seconds", async () => {
+  const time = clock();
+  assert.equal(await windowTeardownUnproven(exited, inventory([7]), time), "window-remained");
+  assert.ok(time.now() >= 2000 && time.now() < 2050, `waited ${time.now()} ms`);
+});
+
 test("#79: no inventory query starts at or after the deadline", async () => {
   const time = clock();
   const started = [];

@@ -320,8 +320,10 @@ lines needs investigation before trying again. A code starting with
 the seat changed), so check the window by hand. Its suffix says which proof
 was missing: `-browser-running` (the browser hadn't exited four seconds after
 SIGTERM), `-inventory-unavailable` (the window list couldn't be read) or
-`-window-remained` (a decision window was still mapped two seconds after the
-browser exited). The suffix is a diagnostic; every variant is a refusal. If the result has a `leftover` list, usually after
+`-window-remained` (a decision window was still mapped when the two-second
+teardown check, which starts after the browser exited, ran out). The suffix
+is a diagnostic; every variant is a refusal. If the result has a `leftover`
+list, usually after
 `real-seat-cleanup-unproven`, keep those exact directories private and
 retain them until the owned process tree and its descendants have been
 independently verified stopped. Process-name searches and open-file listings
