@@ -342,6 +342,15 @@ try:
     finally:
         relay.node_identity = dev, inode
     out["nodeOptions"] = attached(foreground, PANE, env={"NODE_OPTIONS": "--no-warnings"})
+    # Harmless values: the loader skips a missing preload or library path, so the pane still connects.
+    # Any environment at all is refused; the operator command starts the pane under env -i.
+    out["ldPreload"] = attached(foreground, PANE, env={"LD_PRELOAD": str(root / "absent.so")})
+    out["ldLibraryPath"] = attached(foreground, PANE, env={"LD_LIBRARY_PATH": str(root / "absent")})
+    out["anyEnv"] = attached(foreground, PANE, env={"LANG": "C.UTF-8"})
+    out["opensslConf"] = attached(foreground, PANE, env={"OPENSSL_CONF": str(root / "absent.cnf")})
+    # The printed operator command: env -i clears what the shell exports, then execs the pane.
+    out["printedCommand"] = attached(foreground, ["/usr/bin/env", "-i", *PANE],
+                                     env={"LD_PRELOAD": str(root / "absent.so"), "NODE_OPTIONS": "--no-warnings"})
     out["otherSocket"] = attached(foreground, [node, pane, str(root / "elsewhere.sock")], env={"TARGET": sock})
     # The pane's own terminal is the operator's control terminal.
     def as_control(slave):
@@ -372,6 +381,11 @@ print(json.dumps(out))
     otherScript: false,
     notPinnedNode: false,
     nodeOptions: false,
+    ldPreload: false,
+    ldLibraryPath: false,
+    anyEnv: false,
+    opensslConf: false,
+    printedCommand: true,
     otherSocket: false,
     controlTerminal: false,
     secondWhileAttached: [true, false, true],
