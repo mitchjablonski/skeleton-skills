@@ -286,9 +286,17 @@ def foreground(slave):
 
 def background(slave):
     os.login_tty(slave)
-    if os.fork():
-        os.wait()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    child = os.fork()
+    if child:
+        def stop(_signal, _frame):
+            try: os.kill(child, signal.SIGKILL)
+            except ProcessLookupError: pass
+        signal.signal(signal.SIGTERM, stop)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        os.waitpid(child, 0)
         os._exit(0)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     os.setpgid(0, 0)
 
 def null_stdio(slave):
@@ -308,7 +316,7 @@ def no_terminal(slave):
 def attached(setup, argv, keep=False, on_slave=None, env=None):
     spawn(setup, argv, on_slave, env)
     if not select.select([relay.listener], [], [], 10)[0]:
-        return "no-connection"
+        raise AssertionError("pane fixture did not connect")
     before = relay.pane
     relay.attach()
     result = relay.pane is not before
@@ -326,12 +334,13 @@ try:
     out["splitStdio"] = attached(split, PANE)
     out["noTerminal"] = attached(no_terminal, PANE)
     out["otherScript"] = attached(foreground, [node, other, sock])
-    # A byte-identical copy of node is a different binary (inode) from the pinned one.
-    copy = str(root / "node-copy")
-    with open(node, "rb") as src, open(copy, "wb") as dst:
-        dst.write(src.read())
-    os.chmod(copy, 0o700)
-    out["notPinnedNode"] = attached(foreground, [copy, pane, sock])
+    # A mismatched pin exercises the executable identity check without running code from tmpdir.
+    dev, inode = relay.node_identity
+    relay.node_identity = dev, inode + 1
+    try:
+        out["notPinnedNode"] = attached(foreground, PANE)
+    finally:
+        relay.node_identity = dev, inode
     out["nodeOptions"] = attached(foreground, PANE, env={"NODE_OPTIONS": "--no-warnings"})
     out["otherSocket"] = attached(foreground, [node, pane, str(root / "elsewhere.sock")], env={"TARGET": sock})
     # The pane's own terminal is the operator's control terminal.
@@ -342,23 +351,14 @@ try:
     first = attached(foreground, PANE, keep=True)
     out["secondWhileAttached"] = [first, attached(foreground, PANE), relay.pane is not None]
 finally:
-    # The background case's pane is a grandchild in its own group: kill every
-    # process still running from this directory, not only the forked children.
-    for entry in os.listdir("/proc"):
-        if entry.isdigit() and int(entry) != os.getpid():
-            try:
-                with open(f"/proc/{entry}/cmdline", "rb") as record:
-                    if os.fsencode(str(root)) in record.read():
-                        os.kill(int(entry), signal.SIGKILL)
-            except OSError:
-                pass
-    for pid, master in children:
-        try: os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError: pass
-        os.close(master)
+    # The background supervisor terminates and reaps the child it forked.
     for pid, _ in children:
+        try: os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+    for pid, master in children:
         try: os.waitpid(pid, 0)
         except ChildProcessError: pass
+        os.close(master)
     relay.close()
     os.close(spare); os.close(spare_master)
 print(json.dumps(out))
