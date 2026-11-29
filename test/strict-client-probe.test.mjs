@@ -55,9 +55,10 @@ test("#280: the host-side corpus and file checks refuse every substitution", lin
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const make = (label, build) => {
     const work = path.join(root, label);
-    fs.mkdirSync(path.join(work, "search-corpus"), { recursive: true });
-    fs.writeFileSync(path.join(work, "search-corpus", "alpha.txt"), "SEARCH_NEEDLE\n");
+    fs.mkdirSync(path.join(work, "search-corpus", "nested"), { recursive: true });
+    fs.writeFileSync(path.join(work, "search-corpus", "alpha.txt"), "SEARCH_TOP_LEVEL\n");
     fs.writeFileSync(path.join(work, "search-corpus", "beta.md"), "SEARCH_CONTROL\n");
+    fs.writeFileSync(path.join(work, "search-corpus", "nested", "needle.md"), "SEARCH_NEEDLE\n");
     fs.writeFileSync(path.join(work, "file-tools.txt"), "FILE_EDITED\n");
     build?.(work);
     return work;
@@ -67,10 +68,17 @@ test("#280: the host-side corpus and file checks refuse every substitution", lin
     exact: make("exact"),
     extra: make("extra", (w) => fs.writeFileSync(path.join(corpus(w), "gamma.txt"), "x\n")),
     missing: make("missing", (w) => fs.rmSync(path.join(corpus(w), "beta.md"))),
-    changed: make("changed", (w) => fs.writeFileSync(path.join(corpus(w), "alpha.txt"), "SEARCH_NEEDLX\n")),
-    oversize: make("oversize", (w) => fs.writeFileSync(path.join(corpus(w), "alpha.txt"), "SEARCH_NEEDLE\n\n")),
+    changed: make("changed", (w) => fs.writeFileSync(path.join(corpus(w), "nested", "needle.md"), "SEARCH_NEEDLX\n")),
+    oversize: make("oversize", (w) => fs.writeFileSync(path.join(corpus(w), "alpha.txt"), "SEARCH_TOP_LEVEL\n\n")),
+    nestedExtra: make("nested-extra", (w) => fs.writeFileSync(path.join(corpus(w), "nested", "extra.md"), "x\n")),
+    nestedSymlink: make("nested-symlink", (w) => {
+      const nested = path.join(corpus(w), "nested");
+      const moved = path.join(w, "moved");
+      fs.renameSync(nested, moved);
+      fs.symlinkSync(moved, nested);
+    }),
     symlinkMember: make("symlink-member", (w) => {
-      fs.writeFileSync(path.join(w, "real-alpha"), "SEARCH_NEEDLE\n");
+      fs.writeFileSync(path.join(w, "real-alpha"), "SEARCH_TOP_LEVEL\n");
       fs.rmSync(path.join(corpus(w), "alpha.txt"));
       fs.symlinkSync(path.join(w, "real-alpha"), path.join(corpus(w), "alpha.txt"));
     }),
@@ -101,6 +109,7 @@ print(json.dumps({k: [g["search_corpus_matches"](v), g["file_tool_result_matches
   assert.deepEqual(got, {
     exact: [true, true],
     extra: [false, true], missing: [false, true], changed: [false, true], oversize: [false, true],
+    nestedExtra: [false, true], nestedSymlink: [false, true],
     symlinkMember: [false, true], hardlinkMember: [false, true], fifoMember: [false, true], symlinkCorpus: [false, true],
     fileChanged: [true, false], fileSymlink: [true, false], fileHardlink: [true, false],
     workSymlink: [false, false],

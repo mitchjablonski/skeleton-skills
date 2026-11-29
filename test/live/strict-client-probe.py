@@ -41,7 +41,11 @@ FILE_TOOL_CHECKS = frozenset({
 
 
 WORK_CONTROL = b"PUBLIC_PROBE\n"
-SEARCH_CORPUS = {"alpha.txt": b"SEARCH_NEEDLE\n", "beta.md": b"SEARCH_CONTROL\n"}
+SEARCH_CORPUS = {
+    "alpha.txt": b"SEARCH_TOP_LEVEL\n",
+    "beta.md": b"SEARCH_CONTROL\n",
+    "nested": {"needle.md": b"SEARCH_NEEDLE\n"},
+}
 SEARCH_TOOL_CHECKS = frozenset({
     "clientExitZero", "exactSearchToolResultOrder", "globResultExact", "grepResultExact",
     "searchCorpusUnchanged", "requestOrderExact", "noOutputOverflow",
@@ -57,22 +61,37 @@ def fixture_bytes_match(directory, name, expected):
                 and entry.st_size == len(expected) and source.read(len(expected) + 1) == expected)
 
 
+def search_directory_matches(parent, name, expected):
+    directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        return set(os.listdir(directory)) == set(expected) and all(
+            search_directory_matches(directory, member, content) if isinstance(content, dict)
+            else fixture_bytes_match(directory, member, content)
+            for member, content in expected.items()
+        )
+    finally:
+        os.close(directory)
+
+
 def search_corpus_matches(work):
     """Require exact members and bounded bytes, without following fixture links."""
     try:
         workspace = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            directory = os.open("search-corpus", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=workspace)
-            try:
-                if sorted(os.listdir(directory)) != sorted(SEARCH_CORPUS):
-                    return False
-                return all(fixture_bytes_match(directory, name, expected) for name, expected in SEARCH_CORPUS.items())
-            finally:
-                os.close(directory)
+            return search_directory_matches(workspace, "search-corpus", SEARCH_CORPUS)
         finally:
             os.close(workspace)
     except OSError:
         return False
+
+
+def write_search_directory(directory, expected):
+    directory.mkdir()
+    for name, content in expected.items():
+        if isinstance(content, dict):
+            write_search_directory(directory / name, content)
+        else:
+            (directory / name).write_bytes(content)
 
 
 def file_tool_result_matches(work):
@@ -211,10 +230,7 @@ def main() -> int:
             work.mkdir()
             private_dir.mkdir()
             if args.case == "search-tools":
-                corpus = work / "search-corpus"
-                corpus.mkdir()
-                for name, content in SEARCH_CORPUS.items():
-                    (corpus / name).write_bytes(content)
+                write_search_directory(work / "search-corpus", SEARCH_CORPUS)
             (work / "inside.txt").write_bytes(WORK_CONTROL)
             public_control = scratch / "public-control.txt"
             public_control.write_text("PUBLIC_CONTROL\n", encoding="utf-8")
