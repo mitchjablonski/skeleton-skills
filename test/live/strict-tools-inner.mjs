@@ -225,7 +225,7 @@ function searchDirectoryMatches(location, expected) {
     const base = `/proc/self/fd/${directory}`;
     if (JSON.stringify(fs.readdirSync(base).sort()) !== JSON.stringify(Object.keys(expected).sort())) return false;
     return Object.entries(expected).every(([name, content]) => {
-      if (typeof content === "object") return searchDirectoryMatches(`${base}/${name}`, content);
+      if (content !== null && typeof content === "object") return searchDirectoryMatches(`${base}/${name}`, content);
       const descriptor = fs.openSync(`${base}/${name}`, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
       try {
         const entry = fs.fstatSync(descriptor);

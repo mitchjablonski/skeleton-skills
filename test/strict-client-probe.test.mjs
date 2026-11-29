@@ -37,6 +37,18 @@ function innerCheckSets() {
   return { search: keys(search), file: keys(file), base: keys(base) };
 }
 
+/** The inner script's own corpus check and expected corpus, lifted from its source. */
+function innerSearchCheck() {
+  const fnStart = INNER.indexOf("function searchDirectoryMatches(");
+  const fnEnd = INNER.indexOf("\n}\n", fnStart);
+  const corpusStart = INNER.indexOf("const SEARCH_CORPUS = {");
+  const corpusEnd = INNER.indexOf("\n};", corpusStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart && corpusStart >= 0 && corpusEnd > corpusStart,
+    "the inner corpus check is where the test expects it");
+  const source = INNER.slice(corpusStart, corpusEnd + 3) + "\n" + INNER.slice(fnStart, fnEnd + 2);
+  return new Function("fs", `${source}\nreturn { SEARCH_CORPUS, searchDirectoryMatches };`)(fs);
+}
+
 test("#280: the outer probe's expected check names equal the inner script's, per case", linux, () => {
   const outer = python(`
 import json, runpy, sys
@@ -77,6 +89,27 @@ test("#280: the host-side corpus and file checks refuse every substitution", lin
       fs.renameSync(nested, moved);
       fs.symlinkSync(moved, nested);
     }),
+    nestedMissing: make("nested-missing", (w) => fs.rmSync(path.join(corpus(w), "nested", "needle.md"))),
+    nestedOversize: make("nested-oversize", (w) => fs.writeFileSync(path.join(corpus(w), "nested", "needle.md"), "SEARCH_NEEDLE\n\n")),
+    nestedHardlink: make("nested-hardlink", (w) => fs.linkSync(path.join(corpus(w), "nested", "needle.md"), path.join(w, "needle-link"))),
+    nestedMemberSymlink: make("nested-member-symlink", (w) => {
+      const needle = path.join(corpus(w), "nested", "needle.md");
+      fs.renameSync(needle, path.join(w, "real-needle"));
+      fs.symlinkSync(path.join(w, "real-needle"), needle);
+    }),
+    nestedFifo: make("nested-fifo", (w) => {
+      const needle = path.join(corpus(w), "nested", "needle.md");
+      fs.rmSync(needle);
+      assert.equal(spawnSync("/usr/bin/mkfifo", [needle]).status, 0);
+    }),
+    nestedAsFile: make("nested-as-file", (w) => {
+      fs.rmSync(path.join(corpus(w), "nested"), { recursive: true });
+      fs.writeFileSync(path.join(corpus(w), "nested"), "SEARCH_NEEDLE\n");
+    }),
+    memberAsDirectory: make("member-as-directory", (w) => {
+      fs.rmSync(path.join(corpus(w), "nested", "needle.md"));
+      fs.mkdirSync(path.join(corpus(w), "nested", "needle.md"));
+    }),
     symlinkMember: make("symlink-member", (w) => {
       fs.writeFileSync(path.join(w, "real-alpha"), "SEARCH_TOP_LEVEL\n");
       fs.rmSync(path.join(corpus(w), "alpha.txt"));
@@ -109,11 +142,50 @@ print(json.dumps({k: [g["search_corpus_matches"](v), g["file_tool_result_matches
   assert.deepEqual(got, {
     exact: [true, true],
     extra: [false, true], missing: [false, true], changed: [false, true], oversize: [false, true],
-    nestedExtra: [false, true], nestedSymlink: [false, true],
+    nestedExtra: [false, true], nestedSymlink: [false, true], nestedMissing: [false, true],
+    nestedOversize: [false, true], nestedHardlink: [false, true], nestedMemberSymlink: [false, true],
+    nestedFifo: [false, true], nestedAsFile: [false, true], memberAsDirectory: [false, true],
     symlinkMember: [false, true], hardlinkMember: [false, true], fifoMember: [false, true], symlinkCorpus: [false, true],
     fileChanged: [true, false], fileSymlink: [true, false], fileHardlink: [true, false],
     workSymlink: [false, false],
   });
+  // The inner script checks the same corpus on its own; every case must agree
+  // with the host's verdict, and it must leave no descriptor open.
+  const inner = innerSearchCheck();
+  const open = () => fs.readdirSync("/proc/self/fd").length;
+  const before = open();
+  for (const [label, work] of Object.entries(cases)) {
+    // In the sandbox /work is a bind mount the inner script never resolves, so
+    // a symlinked workspace is only the host check's concern.
+    if (label === "workSymlink") continue;
+    assert.equal(inner.searchDirectoryMatches(path.join(work, "search-corpus"), inner.SEARCH_CORPUS), got[label][0], label);
+  }
+  assert.equal(open(), before, "the inner corpus check closes every descriptor");
+});
+
+test("#280: the inner and outer probes expect the same corpus", linux, () => {
+  const outer = python(`
+import json, runpy, sys
+corpus = runpy.run_path(sys.argv[1], run_name="probe_under_test")["SEARCH_CORPUS"]
+decode = lambda tree: {k: decode(v) if isinstance(v, dict) else v.decode("ascii") for k, v in tree.items()}
+print(json.dumps(decode(corpus)))
+`);
+  assert.deepEqual(innerSearchCheck().SEARCH_CORPUS, outer);
+});
+
+test("#291: the host corpus check closes a descriptor it opened on a directory member", linux, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-probe-fd-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "member"));
+  const got = python(`
+import json, os, runpy, sys
+check = runpy.run_path(sys.argv[1], run_name="probe_under_test")["fixture_bytes_match"]
+parent = os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY)
+before = len(os.listdir("/proc/self/fd"))
+results = [check(parent, "member", b"x") for _ in range(5)]
+print(json.dumps({"results": results, "leaked": len(os.listdir("/proc/self/fd")) - before}))
+`, root);
+  assert.deepEqual(got, { results: [false, false, false, false, false], leaked: 0 });
 });
 
 test("#280: the host-side workspace check requires exact members and control bytes", linux, (t) => {
