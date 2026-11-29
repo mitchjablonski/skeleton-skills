@@ -246,3 +246,134 @@ print(json.dumps(out))
     fifo: refused, oversize: refused, symlink: ["oserror"], "existing-target": ["exists"],
   });
 });
+
+test("#270: attach accepts only the pinned pane script, foreground on its own terminal", linux, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skel-attach-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pane = path.join(dir, "pane.mjs");
+  const other = path.join(dir, "other.mjs");
+  // TARGET lets one case connect to the relay while naming another socket in argv.
+  const source = 'import net from "node:net"; net.connect(process.env.TARGET ?? process.argv[2]); setTimeout(() => {}, 30000);\n';
+  fs.writeFileSync(pane, source);
+  fs.writeFileSync(other, source);
+  const got = python(`
+import pathlib, select, signal, time
+node, pane, other, root = sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5])
+identity = m["terminal_identity"]
+spare_master, spare = os.openpty()
+relay = Relay(root, identity(os.fstat(spare)), node, pane)
+sock = str(relay.path)
+children = []
+
+def spawn(setup, argv, on_slave=None, env=None):
+    """Fork a child that arranges its terminal with setup(), then execs argv."""
+    master, slave = os.openpty()
+    if on_slave is not None:
+        on_slave(slave)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            setup(slave)
+            os.execve(argv[0], argv, env if env is not None else {})
+        finally:
+            os._exit(127)
+    os.close(slave)
+    children.append((pid, master))
+    return pid
+
+def foreground(slave):
+    os.login_tty(slave)
+
+def background(slave):
+    os.login_tty(slave)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    child = os.fork()
+    if child:
+        def stop(_signal, _frame):
+            try: os.kill(child, signal.SIGKILL)
+            except ProcessLookupError: pass
+        signal.signal(signal.SIGTERM, stop)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        os.waitpid(child, 0)
+        os._exit(0)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    os.setpgid(0, 0)
+
+def null_stdio(slave):
+    os.login_tty(slave)
+    null = os.open("/dev/null", os.O_RDWR)
+    os.dup2(null, 0); os.dup2(null, 1)
+
+def split(slave):
+    os.login_tty(slave)
+    os.dup2(spare, 1)
+
+def no_terminal(slave):
+    os.setsid()
+    null = os.open("/dev/null", os.O_RDWR)
+    os.dup2(null, 0); os.dup2(null, 1)
+
+def attached(setup, argv, keep=False, on_slave=None, env=None):
+    spawn(setup, argv, on_slave, env)
+    if not select.select([relay.listener], [], [], 10)[0]:
+        raise AssertionError("pane fixture did not connect")
+    before = relay.pane
+    relay.attach()
+    result = relay.pane is not before
+    if result and not keep:
+        relay.pane.close()
+        relay.pane = None
+    return result
+
+PANE = [node, pane, sock]
+out = {}
+try:
+    out["foreground"] = attached(foreground, PANE)
+    out["background"] = attached(background, PANE)
+    out["nullStdio"] = attached(null_stdio, PANE)
+    out["splitStdio"] = attached(split, PANE)
+    out["noTerminal"] = attached(no_terminal, PANE)
+    out["otherScript"] = attached(foreground, [node, other, sock])
+    # A mismatched pin exercises the executable identity check without running code from tmpdir.
+    dev, inode = relay.node_identity
+    relay.node_identity = dev, inode + 1
+    try:
+        out["notPinnedNode"] = attached(foreground, PANE)
+    finally:
+        relay.node_identity = dev, inode
+    out["nodeOptions"] = attached(foreground, PANE, env={"NODE_OPTIONS": "--no-warnings"})
+    out["otherSocket"] = attached(foreground, [node, pane, str(root / "elsewhere.sock")], env={"TARGET": sock})
+    # The pane's own terminal is the operator's control terminal.
+    def as_control(slave):
+        relay.control_identity = identity(os.fstat(slave))
+    out["controlTerminal"] = attached(foreground, PANE, on_slave=as_control)
+    relay.control_identity = identity(os.fstat(spare))
+    first = attached(foreground, PANE, keep=True)
+    out["secondWhileAttached"] = [first, attached(foreground, PANE), relay.pane is not None]
+finally:
+    # The background supervisor terminates and reaps the child it forked.
+    for pid, _ in children:
+        try: os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+    for pid, master in children:
+        try: os.waitpid(pid, 0)
+        except ChildProcessError: pass
+        os.close(master)
+    relay.close()
+    os.close(spare); os.close(spare_master)
+print(json.dumps(out))
+`, process.execPath, pane, other, dir);
+  assert.deepEqual(got, {
+    foreground: true,
+    background: false,
+    nullStdio: false,
+    splitStdio: false,
+    noTerminal: false,
+    otherScript: false,
+    notPinnedNode: false,
+    nodeOptions: false,
+    otherSocket: false,
+    controlTerminal: false,
+    secondWhileAttached: [true, false, true],
+  });
+});
