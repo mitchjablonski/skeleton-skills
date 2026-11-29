@@ -27,6 +27,9 @@ def fresh():
     r.text_filter = Filter()
     r.pending, r.output, r.input, r.send = bytearray(), bytearray(), bytearray(), bytearray()
     r.ready = r.prompted = r.turn = False
+    r.prompt_sent = r.reply_delivered = False
+    r.pre_prompt_output = 0
+    r.reply_tail = b""
     return r
 def frame(kind, payload): return kind + len(payload).to_bytes(2, "big") + payload
 def outcome(fn):
@@ -150,6 +153,43 @@ print(json.dumps({
   assert.deepEqual(got["not-ready"], ["refused:42", false, ""]);
   // The second poll drains PROMPT to the channel before refusing the extra byte.
   assert.deepEqual(got.again, ["refused:41", true, ""]);
+});
+
+test("#270: completion evidence comes from the current pane delivery", linux, () => {
+  const got = python(`
+r = fresh()
+r.listener, listener = socket.socketpair()
+r.channel, channel = socket.socketpair()
+r.pane, pane = socket.socketpair()
+reply = m["FIXTURE_REPLY"]
+try:
+    r.ready = r.prompted = True
+    r.receive(frame(b"O", reply))
+    r.send.extend(m["PROMPT"])
+    r.poll(0.2)
+    assert channel.recv(512) == m["PROMPT"]
+    assert pane.recv(512) == reply
+    old = r.witnessed_reply()
+
+    r.receive(frame(b"O", reply[:8]))
+    r.poll(0.2)
+    assert pane.recv(512) == reply[:8]
+    partial = r.witnessed_reply()
+    r.receive(frame(b"O", reply[8:]))
+    queued = r.witnessed_reply()
+    r.poll(0.2)
+    assert pane.recv(512) == reply[8:]
+    delivered = r.witnessed_reply()
+
+    status_only = fresh()
+    status_only.pane = r.pane
+    status_only.ready = status_only.prompted = status_only.prompt_sent = True
+    status_only.receive(frame(b"S", b'{"event":"turn"}'))
+    print(json.dumps([old, partial, queued, delivered, status_only.witnessed_reply()]))
+finally:
+    for endpoint in (r.listener, listener, r.channel, channel, r.pane, pane): endpoint.close()
+`);
+  assert.deepEqual(got, [false, false, false, true, false]);
 });
 
 test("#270: pin_client copies exactly the pinned ELF bytes and refuses anything else", linux, (t) => {

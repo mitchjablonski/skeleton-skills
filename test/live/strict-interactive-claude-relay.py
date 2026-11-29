@@ -11,6 +11,7 @@ import struct
 MAX_BUFFER = 128 * 1024
 PTY_CHUNK = 8192
 PROMPT = b"Desktop witness message: DESKTOP-WITNESS\r"
+FIXTURE_REPLY = b"LOCAL-FIXTURE-REPLY"
 HERE = Path(__file__).resolve().parent
 RelayTextFilter = runpy.run_path(str(HERE / "strict-agent-relay-filter.py"))["RelayTextFilter"]
 
@@ -117,6 +118,9 @@ class AgentRelay:
         self.input = bytearray()
         self.send = bytearray(b"s")
         self.ready = self.prompted = self.turn = False
+        self.prompt_sent = self.reply_delivered = False
+        self.pre_prompt_output = 0
+        self.reply_tail = b""
         self.channel.setblocking(False)
         return self.inner
 
@@ -207,10 +211,13 @@ class AgentRelay:
             if self.output:
                 writers.append(self.pane)
         readable, writable, _ = select.select(readers, writers, [], timeout)
-        if self.channel in writable:
-            del self.send[:self.channel.send(self.send)]
         if self.channel in readable:
             self.receive(self.channel.recv(PTY_CHUNK))
+        if self.channel in writable:
+            del self.send[:self.channel.send(self.send)]
+            if self.prompted and not self.send and not self.prompt_sent:
+                self.prompt_sent = True
+                self.pre_prompt_output = len(self.output)
         if self.pane in readable:
             data = self.pane.recv(32)
             if not data:
@@ -224,10 +231,22 @@ class AgentRelay:
                 self.prompted = True
                 self.send.extend(PROMPT)
         if self.pane in writable:
-            del self.output[:self.pane.send(self.output)]
+            self.flush_pane_output()
         if self.listener in readable:
             self.attach()
         return 0 in readable
 
-    def verified_turn(self):
-        return self.pane is not None and self.prompted and self.turn
+    def flush_pane_output(self):
+        count = self.pane.send(self.output)
+        if self.prompt_sent and not self.reply_delivered:
+            skip = min(self.pre_prompt_output, count)
+            self.pre_prompt_output -= skip
+            delivered = self.reply_tail + self.output[skip:count]
+            self.reply_delivered = FIXTURE_REPLY in delivered
+            self.reply_tail = delivered[-(len(FIXTURE_REPLY) - 1):]
+        del self.output[:count]
+
+    def witnessed_reply(self):
+        # The status stream is advisory. Count only filtered bytes delivered
+        # to the attached pane after the host sent this generation's prompt.
+        return self.pane is not None and self.reply_delivered

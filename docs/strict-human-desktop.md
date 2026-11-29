@@ -433,6 +433,11 @@ Both turns use the same predetermined prompt, a disposable HOME, and a
 local API fixture. Personal credentials, user settings, tools, plugins and
 arbitrary prompt input are outside this run.
 
+The host records delivery of the filtered fixture reply to the attached pane
+after sending each prompt. The protected control tab still requires your
+confirmation. The child status channel reports progress only. This evidence
+covers the fixture's pane exchange. Upstream provenance is a separate check.
+
 1. Before launch, note the control and agent tab titles and put a harmless
    marker on your clipboard using an empty scratch editor. Keep terminal
    broadcast and pane synchronization off.
