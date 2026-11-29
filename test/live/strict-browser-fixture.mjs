@@ -194,15 +194,58 @@ export function heldListeners(pids) {
   return { processes: pids.length, readable, unreadable, netUnreadable, sockets, listeningInodesSeen: listening.size, held };
 }
 /** Files named `name` under `dir`, skipping the directories in `exclude`. */
-export function findNamed(dir, name, exclude = new Set(), depth = 0) {
-  if (depth > 12) return 1;
-  let n = 0;
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+// Chromium creates and removes temporary directories while it runs, so a
+// subdirectory can vanish between listing its parent and reading it. That
+// scan is incomplete, not evidence of absence: the whole scan is repeated,
+// and a scan that never completes refuses. A file already seen is evidence
+// even from an incomplete scan, so the result is the highest count any
+// attempt reached, and a positive partial count stands even if no attempt
+// completes. Any other error, or a missing root, refuses at once (#270).
+class ScanChanged extends Error {}
+
+function countNamed(dir, name, exclude, depth, read, seen) {
+  if (depth > 12) { seen.n++; return; }
+  let entries;
+  try {
+    entries = read(dir, { withFileTypes: true });
+  } catch (error) {
+    if (depth > 0 && (error.code === "ENOENT" || error.code === "ENOTDIR")) throw new ScanChanged(dir);
+    throw error;
+  }
+  for (const e of entries) {
     const full = path.join(dir, e.name);
     if (exclude.has(full)) continue;
-    if (e.name === name) n++;
-    if (e.isDirectory() && !e.isSymbolicLink()) n += findNamed(full, name, exclude, depth + 1);
+    if (e.name === name) seen.n++;
+    if (e.isDirectory() && !e.isSymbolicLink()) countNamed(full, name, exclude, depth + 1, read, seen);
   }
+}
+
+export function findNamed(dir, name, exclude = new Set(), { attempts = 3, read = fs.readdirSync } = {}) {
+  if (!Number.isInteger(attempts) || attempts < 1) throw new TypeError("attempts must be a positive integer");
+  let best = 0;
+  for (let attempt = 1; ; attempt++) {
+    const seen = { n: 0 };
+    try {
+      countNamed(dir, name, exclude, 0, read, seen);
+      return Math.max(best, seen.n);
+    } catch (error) {
+      if (!(error instanceof ScanChanged)) throw error;
+      best = Math.max(best, seen.n);
+      if (attempt >= attempts) {
+        if (best > 0) return best;
+        throw new Fail("profile-scan-incomplete");
+      }
+    }
+  }
+}
+
+/** One launch's port-file count over the scratch root. The launch's own data
+ *  directory must still be a directory (lstat, so not a link) after the scan:
+ *  a scan whose profile directory has vanished is not evidence (#287). */
+export function launchPortFiles(scratch, dir, exclude, options) {
+  const n = findNamed(scratch, "DevToolsActivePort", exclude, options);
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st?.isDirectory()) throw new Fail("browser-data-directory-missing");
   return n;
 }
 
@@ -496,7 +539,7 @@ export function createFixture({ prefix }) {
       if (!("value" in command)) { if (command.unreadable) cmdlineUnreadable++; continue; }
       if (/--remote-debugging/.test(command.value)) debuggingFlag++;
     }
-    return { ...heldListeners(pids), devToolsActivePort: findNamed(state.scratch, "DevToolsActivePort", otherDirs(rec)), debuggingFlag, cmdlineUnreadable,
+    return { ...heldListeners(pids), devToolsActivePort: launchPortFiles(state.scratch, rec.dir, otherDirs(rec)), debuggingFlag, cmdlineUnreadable,
       sandboxed: SANDBOX_EVIDENCE === "measured" ? pids.filter((p) => addedBoundary(p, state.binary)).length : null };
   }
 
@@ -543,7 +586,7 @@ export function createFixture({ prefix }) {
     }
     guard();
     if (rec.exit === null && window === null) throw new Fail("dump-dom-timeout");
-    agg.devToolsActivePort = Math.max(agg.devToolsActivePort, findNamed(state.scratch, "DevToolsActivePort", otherDirs(rec)));
+    agg.devToolsActivePort = Math.max(agg.devToolsActivePort, launchPortFiles(state.scratch, rec.dir, otherDirs(rec)));
     agg.browserExit = rec.exit ? { code: rec.exit.code, signal: rec.exit.signal } : "running-at-window-end";
     return agg;
   }
