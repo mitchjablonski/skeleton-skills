@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { findNamed, labelOf } from "./live/strict-browser-fixture.mjs";
+import { findNamed, labelOf, launchPortFiles } from "./live/strict-browser-fixture.mjs";
 
 function tree(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-profile-scan-"));
@@ -90,4 +90,24 @@ test("the depth cap counts as evidence", (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, ...Array(14).fill("d")), { recursive: true });
   assert.equal(findNamed(root, "DevToolsActivePort"), 1);
+});
+
+test("a launch's scan refuses if its own data directory has vanished or been replaced", (t) => {
+  const root = tree(t);
+  const dir = path.join(root, "Default");
+  assert.equal(launchPortFiles(root, dir, new Set()), 3);
+  const missing = (error) => labelOf(error) === "browser-data-directory-missing";
+  // Vanishes during the scan: the repeat no longer lists it, so its count would read clean.
+  const read = (d, options) => {
+    const entries = fs.readdirSync(d, options);
+    if (d === root && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true });
+    return entries;
+  };
+  assert.throws(() => launchPortFiles(root, dir, new Set(), { read }), missing);
+  fs.writeFileSync(dir, "");
+  assert.throws(() => launchPortFiles(root, dir, new Set()), missing);
+  fs.rmSync(dir);
+  fs.mkdirSync(path.join(root, "elsewhere"));
+  fs.symlinkSync(path.join(root, "elsewhere"), dir);
+  assert.throws(() => launchPortFiles(root, dir, new Set()), missing);
 });

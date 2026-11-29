@@ -239,6 +239,16 @@ export function findNamed(dir, name, exclude = new Set(), { attempts = 3, read =
   }
 }
 
+/** One launch's port-file count over the scratch root. The launch's own data
+ *  directory must still be a directory (lstat, so not a link) after the scan:
+ *  a scan whose profile directory has vanished is not evidence (#287). */
+export function launchPortFiles(scratch, dir, exclude, options) {
+  const n = findNamed(scratch, "DevToolsActivePort", exclude, options);
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st?.isDirectory()) throw new Fail("browser-data-directory-missing");
+  return n;
+}
+
 // --- sandboxed worker -------------------------------------------------------
 const WORKER = String.raw`
 import errno, json, resource, socket, sys
@@ -529,7 +539,7 @@ export function createFixture({ prefix }) {
       if (!("value" in command)) { if (command.unreadable) cmdlineUnreadable++; continue; }
       if (/--remote-debugging/.test(command.value)) debuggingFlag++;
     }
-    return { ...heldListeners(pids), devToolsActivePort: findNamed(state.scratch, "DevToolsActivePort", otherDirs(rec)), debuggingFlag, cmdlineUnreadable,
+    return { ...heldListeners(pids), devToolsActivePort: launchPortFiles(state.scratch, rec.dir, otherDirs(rec)), debuggingFlag, cmdlineUnreadable,
       sandboxed: SANDBOX_EVIDENCE === "measured" ? pids.filter((p) => addedBoundary(p, state.binary)).length : null };
   }
 
@@ -576,7 +586,7 @@ export function createFixture({ prefix }) {
     }
     guard();
     if (rec.exit === null && window === null) throw new Fail("dump-dom-timeout");
-    agg.devToolsActivePort = Math.max(agg.devToolsActivePort, findNamed(state.scratch, "DevToolsActivePort", otherDirs(rec)));
+    agg.devToolsActivePort = Math.max(agg.devToolsActivePort, launchPortFiles(state.scratch, rec.dir, otherDirs(rec)));
     agg.browserExit = rec.exit ? { code: rec.exit.code, signal: rec.exit.signal } : "running-at-window-end";
     return agg;
   }
