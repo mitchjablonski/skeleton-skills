@@ -206,3 +206,115 @@ print(json.dumps(out))
     fifo: refused, oversize: refused, symlink: ["oserror"], "existing-target": ["exists"],
   });
 });
+
+test("#270: attach accepts only the pinned pane script, foreground on its own terminal", linux, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skel-attach-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pane = path.join(dir, "pane.mjs");
+  const other = path.join(dir, "other.mjs");
+  const source = 'import net from "node:net"; net.connect(process.argv[2]); setTimeout(() => {}, 30000);\n';
+  fs.writeFileSync(pane, source);
+  fs.writeFileSync(other, source);
+  const got = python(`
+import pathlib, select, signal, time
+node, pane, other, root = sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5])
+identity = m["terminal_identity"]
+spare_master, spare = os.openpty()
+relay = Relay(root, identity(os.fstat(spare)), node, pane)
+sock = str(relay.path)
+children = []
+
+def spawn(setup, argv, on_slave=None):
+    """Fork a child that arranges its terminal with setup(), then execs argv."""
+    master, slave = os.openpty()
+    if on_slave is not None:
+        on_slave(slave)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            setup(slave)
+            os.execv(argv[0], argv)
+        finally:
+            os._exit(127)
+    os.close(slave)
+    children.append((pid, master))
+    return pid
+
+def foreground(slave):
+    os.login_tty(slave)
+
+def background(slave):
+    os.login_tty(slave)
+    if os.fork():
+        os.wait()
+        os._exit(0)
+    os.setpgid(0, 0)
+
+def null_stdio(slave):
+    os.login_tty(slave)
+    null = os.open("/dev/null", os.O_RDWR)
+    os.dup2(null, 0); os.dup2(null, 1)
+
+def split(slave):
+    os.login_tty(slave)
+    os.dup2(spare, 1)
+
+def no_terminal(slave):
+    os.setsid()
+    null = os.open("/dev/null", os.O_RDWR)
+    os.dup2(null, 0); os.dup2(null, 1)
+
+def attached(setup, argv, keep=False, on_slave=None):
+    spawn(setup, argv, on_slave)
+    if not select.select([relay.listener], [], [], 10)[0]:
+        return "no-connection"
+    before = relay.pane
+    relay.attach()
+    result = relay.pane is not before
+    if result and not keep:
+        relay.pane.close()
+        relay.pane = None
+    return result
+
+PANE = [node, pane, sock]
+out = {}
+try:
+    out["foreground"] = attached(foreground, PANE)
+    out["background"] = attached(background, PANE)
+    out["nullStdio"] = attached(null_stdio, PANE)
+    out["splitStdio"] = attached(split, PANE)
+    out["noTerminal"] = attached(no_terminal, PANE)
+    out["otherScript"] = attached(foreground, [node, other, sock])
+    out["notNode"] = attached(foreground, ["/usr/bin/python3", "-c",
+        "import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(30)", sock])
+    # The pane's own terminal is the operator's control terminal.
+    def as_control(slave):
+        relay.control_identity = identity(os.fstat(slave))
+    out["controlTerminal"] = attached(foreground, PANE, on_slave=as_control)
+    relay.control_identity = identity(os.fstat(spare))
+    first = attached(foreground, PANE, keep=True)
+    out["secondWhileAttached"] = [first, attached(foreground, PANE), relay.pane is not None]
+finally:
+    for pid, master in children:
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.close(master)
+    for pid, _ in children:
+        try: os.waitpid(pid, 0)
+        except ChildProcessError: pass
+    relay.close()
+    os.close(spare); os.close(spare_master)
+print(json.dumps(out))
+`, process.execPath, pane, other, dir);
+  assert.deepEqual(got, {
+    foreground: true,
+    background: false,
+    nullStdio: false,
+    splitStdio: false,
+    noTerminal: false,
+    otherScript: false,
+    notNode: false,
+    controlTerminal: false,
+    secondWhileAttached: [true, false, true],
+  });
+});

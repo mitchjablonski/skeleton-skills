@@ -156,6 +156,10 @@ class AgentRelay:
             pair = [terminal_identity(os.stat(f"/proc/{pid}/fd/{fd}")) for fd in (0, 1)]
             if pair[0] is None or pair[0] != pair[1] or pair[0] == self.control_identity:
                 return
+            # Both descriptors must be the pane's own controlling terminal, not
+            # another character device such as /dev/null.
+            if pair[0][2] != int(fields[4]):
+                return
             peer.setblocking(False)
             self.pane = peer
             peer = None
