@@ -25,10 +25,11 @@ if (!refreshEnabled) {
   fs.closeSync(refreshSignalFd);
   closeRefreshReport();
 }
+// Match the operator authority lifetime so the console survives the complete restart.
 setTimeout(() => {
   closeRefreshReport();
   process.exit(3);
-}, mode === 'operator-restart' ? 540000 : 15000);
+}, mode === 'operator-restart' ? 720_000 : 15_000);
 
 const client = createHumanCommandClient(new net.Socket({fd: socketFd, readable: true, writable: true}));
 let stateCalls = 0;
