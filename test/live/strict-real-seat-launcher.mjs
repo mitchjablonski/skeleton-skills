@@ -186,14 +186,16 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
 export async function windowTeardownUnproven(browser, windows, { wait = sleep, now = () => performance.now(), timeout = 2000 } = {}) {
   if (!browser) return null;
   if (browser.exit === null) return "browser-running";
+  // No inventory query starts at or after the deadline: a late empty result
+  // doesn't prove the window went away within it.
   const deadline = now() + timeout;
-  for (;;) {
+  while (now() < deadline) {
     const remaining = windows.decisionWindows();
     if (!remaining) return "inventory-unavailable";
     if (remaining.length === 0) return null;
-    if (now() >= deadline) return "window-remained";
     await wait(50);
   }
+  return "window-remained";
 }
 
 async function run(scratch, input, output, contained) {

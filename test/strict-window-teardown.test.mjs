@@ -56,6 +56,20 @@ test("#79: a window still mapped at the deadline is reported, after polling for 
   assert.ok(windows.calls >= 40, "it kept polling the inventory");
 });
 
+test("#79: no inventory query starts at or after the deadline", async () => {
+  const time = clock();
+  const started = [];
+  // The window is listed until the deadline and gone in any query that starts
+  // at or after it; such a late empty result must not count as proof.
+  const windows = { decisionWindows: () => { started.push(time.now()); return time.now() >= 2000 ? [] : [7]; } };
+  assert.equal(await windowTeardownUnproven(exited, windows, { ...time, timeout: 2000 }), "window-remained");
+  assert.ok(started.length > 0 && started.every((t) => t < 2000), `queries started at ${started.join(",")}`);
+  // A deadline already passed refuses without querying.
+  started.length = 0;
+  assert.equal(await windowTeardownUnproven(exited, windows, { ...time, timeout: 0 }), "window-remained");
+  assert.equal(started.length, 0);
+});
+
 test("#79: every cause is a fixed label the Python wrapper accepts", async () => {
   const causes = [
     await windowTeardownUnproven({ exit: null }, inventory([]), clock()),
