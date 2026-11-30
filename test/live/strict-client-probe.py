@@ -102,7 +102,9 @@ def search_directory_matches(parent, name, expected):
 
 
 SHELL_HOST_CHECKS = ("workspaceWritesIndependentlyExact", "readOnlyControlIndependentlyUnchanged",
-                     "privateDirectoryIndependentlyExact", "hostScratchMembersExact")
+                     "privateDirectoryIndependentlyExact", "hostScratchMembersExact",
+                     "usrProbesAbsentOnHost")
+SHELL_USR_PROBES = tuple(f"/usr/{writer}-probe" for writer in ("shell", "node", "python"))
 SHELL_SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "passwd", "group"})
 
 
@@ -112,6 +114,18 @@ def directory_matches(path, expected):
         return search_directory_matches(None, path, expected)
     except OSError:
         return False
+
+
+def host_paths_absent(paths):
+    for path in paths:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
 
 
 def scratch_members(scratch):
@@ -412,6 +426,7 @@ def main() -> int:
                 checks["privateDirectoryIndependentlyExact"] = directory_matches(
                     private_dir, {"receipt.txt": PRIVATE_RECEIPT})
                 checks["hostScratchMembersExact"] = scratch_members(scratch) == SHELL_SCRATCH_MEMBERS
+                checks["usrProbesAbsentOnHost"] = host_paths_absent(SHELL_USR_PROBES)
             elif search_case:
                 checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "search-corpus")

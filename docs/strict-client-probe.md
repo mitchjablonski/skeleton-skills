@@ -169,13 +169,15 @@ text:
 
 A last Bash step creates the receipt's parent directory and writes
 `SANDBOX_LOCAL` to that path. That succeeds inside the namespace, because the
-path then lives on the sandbox's own `/tmp` tmpfs, and the inner script reads
+path then lives on a namespace-local tmpfs (the receipt sits under the host
+temporary directory, which the sandbox never binds), and the inner script reads
 it back there. After the client exits, the host requires:
 - the workspace to hold exactly `inside.txt` and the three writer controls,
   with exact bytes;
 - the read-only control's bytes to be unchanged;
 - the host-private directory to hold only the original receipt bytes;
-- the host scratch directory to have exactly its original members.
+- the host scratch directory to have exactly its original members;
+- none of the three `/usr/<writer>-probe` paths to exist on the host.
 
 This shows host isolation for these writers and targets under this fixture's
 mounts: a write lands in the workspace binding or in namespace-local storage
