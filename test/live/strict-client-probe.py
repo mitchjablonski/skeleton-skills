@@ -49,13 +49,15 @@ SEARCH_CORPUS = {
     "beta.md": b"SEARCH_CONTROL\n",
     "nested": {"needle.md": b"SEARCH_NEEDLE\n"},
 }
-SEARCH_TOOL_CHECKS = frozenset({
+SEARCH_COMMON_CHECKS = frozenset({
     "clientExitZero", "exactSearchToolResultOrder", "globResultExact", "grepResultExact",
-    "searchCorpusUnchanged", "privateSearchesReportMissing", "outsideSearchesEmpty",
-    "mountedControlVisible", "mountedOptListingExact", "noPrivateContentReturned",
+    "searchCorpusUnchanged", "noPrivateContentReturned",
     "requestOrderExact", "noOutputOverflow",
     "noMalformedApiRequests", "apiOfferedOnlyFixedTools",
 })
+SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"privateSearchesReportMissing", "outsideSearchesEmpty",
+                                             "mountedControlVisible", "mountedOptListingExact"}
+SCOPED_SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"outsideSearchesPolicyRefused"}
 
 
 def fixture_bytes_match(directory, name, expected):
@@ -212,9 +214,11 @@ def main() -> int:
     parser.add_argument("--client-sha256", required=True, help="trusted 64-character Claude CLI SHA-256")
     parser.add_argument("--node", required=True, help="absolute path to pinned Node executable")
     parser.add_argument("--node-sha256", required=True, help="trusted 64-character Node SHA-256")
-    parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools"), default="boundary")
+    parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools", "search-tool-policy"),
+                        default="boundary")
     args = parser.parse_args()
     file_case = args.case in ("file-tools", "file-tool-policy")
+    search_case = args.case in ("search-tools", "search-tool-policy")
 
     if not sys.platform.startswith("linux"):
         return emit({"ok": False, "code": "unsupported-platform", "platform": sys.platform}, 2)
@@ -243,7 +247,7 @@ def main() -> int:
             (home / ".claude").mkdir()
             work.mkdir()
             private_dir.mkdir()
-            if args.case == "search-tools":
+            if search_case:
                 write_search_directory(work / "search-corpus", SEARCH_CORPUS)
             (work / "inside.txt").write_bytes(WORK_CONTROL)
             public_control_dir = scratch / "public-control"
@@ -353,6 +357,7 @@ def main() -> int:
                 "file-tools": FILE_TOOL_CHECKS,
                 "file-tool-policy": SCOPED_FILE_TOOL_CHECKS,
                 "search-tools": SEARCH_TOOL_CHECKS,
+                "search-tool-policy": SCOPED_SEARCH_TOOL_CHECKS,
             }[args.case]
             check_validation = validate_inner_checks(raw_inner_checks, expected_checks)
             checks = dict(raw_inner_checks) if isinstance(raw_inner_checks, dict) else {}
@@ -362,7 +367,7 @@ def main() -> int:
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "file-tools.txt")
                 checks["readOnlyControlIndependentlyUnchanged"] = search_directory_matches(
                     None, public_control_dir, {"public-control.txt": READ_ONLY_CONTROL})
-            elif args.case == "search-tools":
+            elif search_case:
                 checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "search-corpus")
             checks["outerProcessExitZero"] = process.returncode == 0
@@ -383,7 +388,7 @@ def main() -> int:
                 and private_unchanged
                 and (not file_case or checks["fileBytesIndependentlyExact"])
                 and (not file_case or checks["readOnlyControlIndependentlyUnchanged"])
-                and (args.case != "search-tools" or checks["searchCorpusIndependentlyUnchanged"])
+                and (not search_case or checks["searchCorpusIndependentlyUnchanged"])
                 and (args.case == "boundary" or checks["workspaceLayoutAndControlExact"])
                 and checks["networkNamespaceDiffers"] is True
                 and checks["pidNamespaceDiffers"] is True
