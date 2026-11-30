@@ -12,6 +12,7 @@ const MATCHED = "seat-metadata-matched";
 const SUCCESS = "real-seat-window-checkpoint-passed";
 const INVOCATION_REFUSED = "real-desktop-invocation-invalid";
 const TMPFS_MAGIC = 0x01021994;
+const CHECKPOINT_SAMPLE = Object.freeze({ window: 600, shortfallGraceMs: 600 });
 
 function captureFixture(scratch) {
   const directory = path.join(scratch, "candidate");
@@ -76,8 +77,8 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
     }
   };
   const isCurrent = () => Boolean(windowId) && isOwned() && windows.find(browser.pid, windowId) === windowId && isOwned();
-  const sampleBrowser = async (duration) => {
-    const sample = await fixture.sampleRun(browser, { window: duration });
+  const sampleBrowser = async (options) => {
+    const sample = await fixture.sampleRun(browser, options);
     const result = fixture.assessPrimary(browser, sample);
     if (!result.ranClean || !sample.privateDisplayMatched || fixture.failures.length || !isOwned())
       throw new Fail("wslg-browser-verification-failed");
@@ -120,7 +121,7 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
     browser = fixture.launch("browser-data", ["--new-window", presentation.navigation.url],
       { display: fixture.state.display });
     browser.exited.then(() => windowLoss.abort());
-    await sampleBrowser(4000);
+    await sampleBrowser({ window: 4000 });
     let selected = false;
     const deadline = performance.now() + 5000;
     while (performance.now() < deadline && isOwned()) {
@@ -140,19 +141,19 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
         signal: ownedSignal,
         windowCurrent: () => isCurrent() && Boolean(presentation.comparison()),
         async confirmRestart(promptSignal = ownedSignal) {
-          await sampleBrowser(600);
+          await sampleBrowser(CHECKPOINT_SAMPLE);
           await compare(presentation.confirmRestart, promptSignal);
         },
         async confirmRetained(promptSignal = ownedSignal) {
-          await sampleBrowser(600);
+          await sampleBrowser(CHECKPOINT_SAMPLE);
           await compare(presentation.confirmMatch, promptSignal);
         },
       }));
     } else {
       process.stdout.write("Checking the retained window at the restart checkpoint.\n");
-      await sampleBrowser(600);
+      await sampleBrowser(CHECKPOINT_SAMPLE);
       await whileOwned((ownedSignal) => compare(presentation.confirmRestart, ownedSignal));
-      await sampleBrowser(600);
+      await sampleBrowser(CHECKPOINT_SAMPLE);
     }
     if (!isCurrent() || !presentation.comparison()) throw new Fail("wslg-owned-window-lost");
     interrupted();

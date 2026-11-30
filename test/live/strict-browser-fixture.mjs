@@ -249,6 +249,20 @@ export function launchPortFiles(scratch, dir, exclude, options) {
   return n;
 }
 
+const MIN_BROWSER_SAMPLES = 2;
+
+/** Continue the same observation window when scheduling leaves fewer than two
+ * live samples at the nominal cutoff. The optional grace has its own cutoff. */
+export async function sampleBrowserWindow({ windowMs, shortfallGraceMs = 0, running, observe,
+  now = () => performance.now(), wait = sleep }) {
+  const deadline = now() + windowMs;
+  let liveSamples = 0;
+  while (running() && now() < deadline + (liveSamples < MIN_BROWSER_SAMPLES ? shortfallGraceMs : 0)) {
+    liveSamples = observe();
+    await wait(50);
+  }
+}
+
 // --- sandboxed worker -------------------------------------------------------
 const WORKER = String.raw`
 import errno, json, resource, socket, sys
@@ -546,14 +560,13 @@ export function createFixture({ prefix }) {
   /** The sampling loop: about every 50 ms plus scan time, until the --dump-dom browser exits.
    *  `window` ends sampling after that many ms instead (the private-display window and a
    *  debugging-port browser keep running). `onSample(agg, sample)` is called after each sample. */
-  async function sampleRun(rec, { window = null, onSample = null } = {}) {
+  async function sampleRun(rec, { window = null, onSample = null, shortfallGraceMs = 0 } = {}) {
     const agg = { samples: 0, samplesWithBrowser: 0, samplesWithHeld: 0, samplesWithDevToolsActivePort: 0, samplesWithSwitch: 0,
       maxProcesses: 0, maxSockets: 0, held: 0, unreadable: 0, netUnreadable: 0, cmdlineUnreadable: 0,
       devToolsActivePort: 0, debuggingFlag: 0, maxSandboxed: SANDBOX_EVIDENCE === "measured" ? 0 : null,
       ownSession: false, exePinned: false, displayVariable: false, privateDisplayMatched: false };
     let announced = false;
-    const deadline = Date.now() + (window ?? 60000);
-    while (rec.exit === null && Date.now() < deadline) {
+    const observe = () => {
       guard();
       const c = debuggingCheck(rec);
       const browser = stat(rec.pid);
@@ -582,8 +595,10 @@ export function createFixture({ prefix }) {
       }
       if (rec.primary && ANNOUNCE && !announced && browserSampled) { announced = true; process.stderr.write("probe: browser launched\n"); }
       onSample?.(agg, c);
-      await sleep(50);
-    }
+      return agg.samplesWithBrowser;
+    };
+    await sampleBrowserWindow({ windowMs: window ?? 60000, shortfallGraceMs,
+      running: () => rec.exit === null, observe });
     guard();
     if (rec.exit === null && window === null) throw new Fail("dump-dom-timeout");
     agg.devToolsActivePort = Math.max(agg.devToolsActivePort, launchPortFiles(state.scratch, rec.dir, otherDirs(rec)));
@@ -604,7 +619,7 @@ export function createFixture({ prefix }) {
     const tablesRead = agg.unreadable === 0 && agg.netUnreadable === 0 && agg.cmdlineUnreadable === 0; // else "no debugging" is unverified
     if (!ranClean && !debugSeen && tablesRead && Number.isInteger(rec.exit?.code) && rec.exit.code !== 0 && sandboxText && !dom.length)
       return { block, dom, unavailable: true };
-    expect(agg.samplesWithBrowser >= 2, "browser not sampled at least twice while running");
+    expect(agg.samplesWithBrowser >= MIN_BROWSER_SAMPLES, "browser not sampled at least twice while running");
     expect(agg.debuggingFlag === 0, "a browser process carries a remote-debugging switch");
     expect(agg.devToolsActivePort === 0, "DevToolsActivePort present");
     expect(agg.held === 0, "a browser process holds a TCP listener");
