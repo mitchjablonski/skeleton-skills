@@ -64,6 +64,16 @@ def require_reply(relay):
         raise RelayRefused(RelayRefused.TURN_MISSING)
 
 
+def report_withheld(generation, withheld):
+    if generation in (1, 2):
+        kind, count = withheld
+        try:
+            # One small record per generation. A lost diagnostic cannot stall cleanup.
+            os.write(3, f"{generation} {kind} {count}\n".encode("ascii"))
+        except OSError:
+            pass
+
+
 class OperatorLauncher(NamespaceLauncher):
     agent = None
 
@@ -97,7 +107,7 @@ def exercise(root, node, runtime, terminal_pin, review, capture, profile=None):
             client, expected_pin, control_identity = profile
             pinned = interactive["pin_client"](client, expected_pin, root)
             relay = interactive["AgentRelay"](root, control_identity, node,
-                                              HERE / "strict-real-seat-agent-pane.mjs")
+                                              HERE / "strict-real-seat-agent-pane.mjs", report_withheld)
             launcher.agent = relay, pinned
         expected = {"phase": "fill", "revision": 1, "reviewVersion": review, "captureVersion": capture,
                     "admissions": "live"}
@@ -183,6 +193,11 @@ def main(args):
         if (not Path(client).is_absolute() or not re.fullmatch(r"[0-9a-f]{64}", client_pin)
                 or not re.fullmatch(r"[0-9]{1,20}:[0-9]{1,20}:[0-9]{1,20}", terminal)):
             return 1
+        mode = os.fstat(3).st_mode
+        if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+            return 1
+        os.set_inheritable(3, False)
+        os.set_blocking(3, False)
         profile = client, client_pin, tuple(map(int, terminal.split(":")))
     return exercise(root, node, runtime, *args[3:6], profile)
 

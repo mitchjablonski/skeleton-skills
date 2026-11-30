@@ -479,6 +479,11 @@ covers the fixture's pane exchange. Upstream provenance is a separate check.
    run's approval code, phrase and private navigation data out of the
    report.
 
+The control tab can report that the agent pane may be incomplete when the
+host filter ended inside an unfinished terminal sequence. This notice comes
+from the launcher after the driver stops. Use the expected reply and the
+final run result when recording the witness.
+
 The local fixture exercises the real CLI and terminal path on the candidate
 seat. The remaining #79 matrix covers upstream authentication, tools,
 general client behavior, and additional profiles. Strict remains

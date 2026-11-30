@@ -1,12 +1,22 @@
-// Trusted host worker: stdout is exclusively a bounded framed text protocol.
+// Trusted host worker: text replies are length-prefixed. A zero-length request
+// finishes the parser and returns one fixed-size status record on this pipe.
 import { once } from 'node:events';
 import { createStrictPtyOutput } from '../../lib/strict-pty-output.mjs';
 
 const filter = createStrictPtyOutput();
+const kinds = [null, 'osc', 'dcs', 'apc', 'pm', 'sos', 'csi', 'escape'];
 const header = Buffer.alloc(2);
 let headerUsed = 0;
 let body = null;
 let bodyUsed = 0;
+
+async function finish() {
+  const pending = filter.withheld();
+  const record = Buffer.alloc(9);
+  record[0] = kinds.indexOf(pending?.kind ?? null);
+  record.writeBigUInt64BE(BigInt(pending?.bytes ?? 0), 1);
+  if (!process.stdout.write(record)) await once(process.stdout, 'drain');
+}
 
 async function respond(input) {
   // Buffer is a Uint8Array subclass; the parser intentionally requires the
@@ -22,7 +32,7 @@ async function respond(input) {
 }
 
 try {
-  for await (const chunk of process.stdin) {
+  input: for await (const chunk of process.stdin) {
     let offset = 0;
     while (offset < chunk.length) {
       if (body === null) {
@@ -32,7 +42,13 @@ try {
         offset += count;
         if (headerUsed !== 2) continue;
         const size = header.readUInt16BE();
-        if (size < 1 || size > 8192) throw new Error('filter-protocol');
+        if (size === 0) {
+          if (offset !== chunk.length) throw new Error('filter-protocol');
+          await finish();
+          headerUsed = 0;
+          break input;
+        }
+        if (size > 8192) throw new Error('filter-protocol');
         body = Buffer.alloc(size);
         bodyUsed = 0;
       }
