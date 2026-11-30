@@ -82,6 +82,21 @@ The default remains `--case boundary`. This case makes no
 inference calls. Upstream authentication requires the separate
 [host-only authentication witness](strict-model-broker.md#host-only-upstream-authentication-witness-79).
 
+#### Scoped native mutation policy
+
+Run `--case file-tool-policy` with the same pinned executables. This uses a
+fresh config scope and `dontAsk` with native edits pre-approved inside `/work`.
+The workspace Write/Read/Edit sequence must succeed. Both mutation calls to
+the read-only control and the Write to the unmounted synthetic receipt path
+must report a permission refusal. The fixture independently checks that the
+receipt path stays absent inside the namespace and that the host receipt and
+workspace controls retain their expected bytes.
+
+This is opt-in evidence for native permissions on the pinned client. The
+ordinary `file-tools` case tests the mount boundary. Shell and subprocess
+write scope, production policy adoption, and the recursive root search case
+remain open under #280. [Claude Code permission rules](https://code.claude.com/docs/en/permissions#what-read-and-edit-rules-cover)
+
 ### Disposable native search tools
 
 Add `--case search-tools` to qualify Glob and Grep inside and outside the

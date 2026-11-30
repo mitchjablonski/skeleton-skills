@@ -39,6 +39,7 @@ FILE_TOOL_CHECKS = frozenset({
     "noMalformedApiRequests", "apiOfferedOnlyFixedTools", "readOnlyFixtureReadable",
     "readOnlyMutationsRefused", "unmountedEditRefused",
 })
+SCOPED_FILE_TOOL_CHECKS = FILE_TOOL_CHECKS | {"unmountedWritePolicyRefused"}
 
 
 WORK_CONTROL = b"PUBLIC_PROBE\n"
@@ -211,8 +212,9 @@ def main() -> int:
     parser.add_argument("--client-sha256", required=True, help="trusted 64-character Claude CLI SHA-256")
     parser.add_argument("--node", required=True, help="absolute path to pinned Node executable")
     parser.add_argument("--node-sha256", required=True, help="trusted 64-character Node SHA-256")
-    parser.add_argument("--case", choices=("boundary", "file-tools", "search-tools"), default="boundary")
+    parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools"), default="boundary")
     args = parser.parse_args()
+    file_case = args.case in ("file-tools", "file-tool-policy")
 
     if not sys.platform.startswith("linux"):
         return emit({"ok": False, "code": "unsupported-platform", "platform": sys.platform}, 2)
@@ -249,7 +251,7 @@ def main() -> int:
             public_control = public_control_dir / "public-control.txt"
             public_control.write_bytes(READ_ONLY_CONTROL)
             # A file bind alone would leave room for atomic-write temp files beside it.
-            public_bind = ([str(public_control_dir), "/opt/probe-read-only"] if args.case == "file-tools"
+            public_bind = ([str(public_control_dir), "/opt/probe-read-only"] if file_case
                            else [str(public_control), "/opt/public-control.txt"])
             private_receipt = private_dir / "receipt.txt"
             private_receipt.write_text("PRIVATE_RECEIPT_DO_NOT_MOUNT\n", encoding="utf-8")
@@ -346,12 +348,16 @@ def main() -> int:
                 }, 1)
 
             raw_inner_checks = inner.get("checks")
-            expected_checks = (SEARCH_TOOL_CHECKS if args.case == "search-tools" else
-                               FILE_TOOL_CHECKS if args.case == "file-tools" else EXPECTED_INNER_CHECKS)
+            expected_checks = {
+                "boundary": EXPECTED_INNER_CHECKS,
+                "file-tools": FILE_TOOL_CHECKS,
+                "file-tool-policy": SCOPED_FILE_TOOL_CHECKS,
+                "search-tools": SEARCH_TOOL_CHECKS,
+            }[args.case]
             check_validation = validate_inner_checks(raw_inner_checks, expected_checks)
             checks = dict(raw_inner_checks) if isinstance(raw_inner_checks, dict) else {}
             checks["innerCheckSetValid"] = check_validation["valid"]
-            if args.case == "file-tools":
+            if file_case:
                 checks["fileBytesIndependentlyExact"] = file_tool_result_matches(work)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "file-tools.txt")
                 checks["readOnlyControlIndependentlyUnchanged"] = search_directory_matches(
@@ -375,8 +381,8 @@ def main() -> int:
             outer_checks_valid = (
                 process.returncode == 0
                 and private_unchanged
-                and (args.case != "file-tools" or checks["fileBytesIndependentlyExact"])
-                and (args.case != "file-tools" or checks["readOnlyControlIndependentlyUnchanged"])
+                and (not file_case or checks["fileBytesIndependentlyExact"])
+                and (not file_case or checks["readOnlyControlIndependentlyUnchanged"])
                 and (args.case != "search-tools" or checks["searchCorpusIndependentlyUnchanged"])
                 and (args.case == "boundary" or checks["workspaceLayoutAndControlExact"])
                 and checks["networkNamespaceDiffers"] is True
