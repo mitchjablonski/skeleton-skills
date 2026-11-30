@@ -37,7 +37,7 @@ FILE_TOOL_CHECKS = frozenset({
     "clientExitZero", "exactFileToolResultOrder", "fileReadInitial", "fileReadEdited",
     "initialFileBytesExact", "fileBytesExact", "requestOrderExact", "noOutputOverflow",
     "noMalformedApiRequests", "apiOfferedOnlyFixedTools", "readOnlyFixtureReadable",
-    "readOnlyMutationsRefused",
+    "readOnlyMutationsRefused", "unmountedEditRefused",
 })
 
 
