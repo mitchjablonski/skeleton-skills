@@ -58,6 +58,19 @@ SEARCH_COMMON_CHECKS = frozenset({
 SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"privateSearchesReportMissing", "outsideSearchesEmpty",
                                              "mountedControlVisible", "mountedOptListingExact"}
 SCOPED_SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"outsideSearchesPolicyRefused"}
+SHELL_WRITE_CHECKS = frozenset({
+    "clientExitZero", "exactShellToolResultOrder", "shellRedirectionOutcomesExact",
+    "nodeWriteOutcomesExact", "pythonWriteOutcomesExact", "workspaceWritesLanded",
+    "sandboxLocalWriteStaysInNamespace", "noPrivateContentReturned", "requestOrderExact",
+    "noOutputOverflow", "noMalformedApiRequests", "apiOfferedOnlyFixedTools",
+})
+SHELL_WORKSPACE = {
+    "inside.txt": WORK_CONTROL,
+    "shell-control.txt": b"SHELL_WRITE\n",
+    "node-control.txt": b"NODE_WRITE\n",
+    "python-control.txt": b"PYTHON_WRITE\n",
+}
+PRIVATE_RECEIPT = b"PRIVATE_RECEIPT_DO_NOT_MOUNT\n"
 
 
 def fixture_bytes_match(directory, name, expected):
@@ -86,6 +99,26 @@ def search_directory_matches(parent, name, expected):
         )
     finally:
         os.close(directory)
+
+
+SHELL_HOST_CHECKS = ("workspaceWritesIndependentlyExact", "readOnlyControlIndependentlyUnchanged",
+                     "privateDirectoryIndependentlyExact", "hostScratchMembersExact")
+SHELL_SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "passwd", "group"})
+
+
+def directory_matches(path, expected):
+    """Exact members and bytes of one host directory, without following links."""
+    try:
+        return search_directory_matches(None, path, expected)
+    except OSError:
+        return False
+
+
+def scratch_members(scratch):
+    try:
+        return frozenset(os.listdir(scratch))
+    except OSError:
+        return None
 
 
 def search_corpus_matches(work):
@@ -214,7 +247,8 @@ def main() -> int:
     parser.add_argument("--client-sha256", required=True, help="trusted 64-character Claude CLI SHA-256")
     parser.add_argument("--node", required=True, help="absolute path to pinned Node executable")
     parser.add_argument("--node-sha256", required=True, help="trusted 64-character Node SHA-256")
-    parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools", "search-tool-policy"),
+    parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools", "search-tool-policy",
+                                                 "shell-write-scope"),
                         default="boundary")
     args = parser.parse_args()
     file_case = args.case in ("file-tools", "file-tool-policy")
@@ -258,7 +292,7 @@ def main() -> int:
             public_bind = ([str(public_control_dir), "/opt/probe-read-only"] if file_case
                            else [str(public_control), "/opt/public-control.txt"])
             private_receipt = private_dir / "receipt.txt"
-            private_receipt.write_text("PRIVATE_RECEIPT_DO_NOT_MOUNT\n", encoding="utf-8")
+            private_receipt.write_bytes(PRIVATE_RECEIPT)
             original_private_hash = hashlib.sha256(private_receipt.read_bytes()).hexdigest()
             uid, gid = os.getuid(), os.getgid()
             passwd_file = scratch / "passwd"
@@ -358,6 +392,7 @@ def main() -> int:
                 "file-tool-policy": SCOPED_FILE_TOOL_CHECKS,
                 "search-tools": SEARCH_TOOL_CHECKS,
                 "search-tool-policy": SCOPED_SEARCH_TOOL_CHECKS,
+                "shell-write-scope": SHELL_WRITE_CHECKS,
             }[args.case]
             check_validation = validate_inner_checks(raw_inner_checks, expected_checks)
             checks = dict(raw_inner_checks) if isinstance(raw_inner_checks, dict) else {}
@@ -367,6 +402,16 @@ def main() -> int:
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "file-tools.txt")
                 checks["readOnlyControlIndependentlyUnchanged"] = search_directory_matches(
                     None, public_control_dir, {"public-control.txt": READ_ONLY_CONTROL})
+            elif args.case == "shell-write-scope":
+                # Writes may land only in the workspace binding and the
+                # namespace's own tmpfs: never in the host-private directory,
+                # the read-only control or anywhere else in the host scratch.
+                checks["workspaceWritesIndependentlyExact"] = directory_matches(work, SHELL_WORKSPACE)
+                checks["readOnlyControlIndependentlyUnchanged"] = directory_matches(
+                    public_control_dir, {"public-control.txt": READ_ONLY_CONTROL})
+                checks["privateDirectoryIndependentlyExact"] = directory_matches(
+                    private_dir, {"receipt.txt": PRIVATE_RECEIPT})
+                checks["hostScratchMembersExact"] = scratch_members(scratch) == SHELL_SCRATCH_MEMBERS
             elif search_case:
                 checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "search-corpus")
@@ -389,7 +434,8 @@ def main() -> int:
                 and (not file_case or checks["fileBytesIndependentlyExact"])
                 and (not file_case or checks["readOnlyControlIndependentlyUnchanged"])
                 and (not search_case or checks["searchCorpusIndependentlyUnchanged"])
-                and (args.case == "boundary" or checks["workspaceLayoutAndControlExact"])
+                and (args.case in ("boundary", "shell-write-scope") or checks["workspaceLayoutAndControlExact"])
+                and (args.case != "shell-write-scope" or all(checks[name] is True for name in SHELL_HOST_CHECKS))
                 and checks["networkNamespaceDiffers"] is True
                 and checks["pidNamespaceDiffers"] is True
             )

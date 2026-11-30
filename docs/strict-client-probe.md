@@ -152,3 +152,34 @@ mounted `/opt` control with the restricted-scope error. The host still checks
 the exact workspace and corpus bytes independently. This covers the pinned
 native tools in the local fixture. Production policy and subprocess behavior
 remain separate qualification work.
+
+### Disposable shell and subprocess writes
+
+Run `--case shell-write-scope` to see where ordinary Bash writes land (#280).
+Only Bash is offered. Shell redirection, `node -e` and `python3 -c` each try
+the same four targets and print one fixed outcome per target, never the error
+text:
+
+| Target | Required outcome |
+| --- | --- |
+| `/work/<writer>-control.txt` | `written` |
+| `/opt/public-control.txt` (read-only file bind) | `EROFS` |
+| `/usr/<writer>-probe` (read-only bind) | `EROFS` |
+| the host-private receipt path (unmounted) | `ENOENT` |
+
+A last Bash step creates the receipt's parent directory and writes
+`SANDBOX_LOCAL` to that path. That succeeds inside the namespace, because the
+path then lives on the sandbox's own `/tmp` tmpfs, and the inner script reads
+it back there. After the client exits, the host requires:
+- the workspace to hold exactly `inside.txt` and the three writer controls,
+  with exact bytes;
+- the read-only control's bytes to be unchanged;
+- the host-private directory to hold only the original receipt bytes;
+- the host scratch directory to have exactly its original members.
+
+This shows host isolation for these writers and targets under this fixture's
+mounts: a write lands in the workspace binding or in namespace-local storage
+discarded at exit, and nowhere else on the host. It isn't a shell write policy,
+and it doesn't cover other writable bindings (the agent home is a writable
+host directory by design), network or IPC channels, or production adoption.
+The case retains `strictState: unverified`.
