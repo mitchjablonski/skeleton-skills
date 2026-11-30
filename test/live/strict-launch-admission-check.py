@@ -3,9 +3,11 @@ from pathlib import Path
 import runpy
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-LaunchAdmission = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' /
-                                     'strict-launch-admission.py'))['LaunchAdmission']
+LIB = Path(__file__).resolve().parents[2] / 'lib'
+LaunchAdmission = runpy.run_path(str(LIB / 'strict-launch-admission.py'))['LaunchAdmission']
+read_json = runpy.run_path(str(LIB / 'strict-protected-generation.py'))['read_json']
 state = {'phase': 'fill', 'revision': 1, 'reviewVersion': 'a' * 64,
          'captureVersion': 'b' * 64, 'admissions': 'live'}
 enrollment = object()
@@ -26,7 +28,28 @@ def start(owner):
     return 'started'
 
 
+def check_report_deadline():
+    reader = SimpleNamespace(fileno=lambda: 10)
+    ready = SimpleNamespace(select=lambda *_: ([reader], [], []))
+    for ticks, chunks, expected, reads in (
+        ((0, .1, .2, .3, .4, .5), (b'{"phase":"fill"}', b''), {'phase': 'fill'}, 2),
+        ((0, .1, 1), (b'{"phase":"fill"}', b''), None, 0),
+        ((0, .1, .2, .3, .4, 1), (b'{"phase":"fill"}', b''), None, 2),
+    ):
+        timer = SimpleNamespace(monotonic=Mock(side_effect=ticks))
+        read = Mock(side_effect=chunks)
+        with patch.dict(read_json.__globals__, time=timer, select=ready, os=SimpleNamespace(read=read)):
+            try:
+                result = read_json(reader, timeout=1)
+            except RuntimeError as error:
+                assert str(error) == 'missing report EOF'
+                result = None
+        assert result == expected
+        assert read.call_count == reads
+
+
 def check():
+    check_report_deadline()
     expected = state.copy()
     gate = LaunchAdmission(generation, expected, lambda _: True)
     expected['captureVersion'] = 'c' * 64
