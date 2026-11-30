@@ -131,7 +131,8 @@ export function startPrivateDisplay(scratch, { beforeSpawn } = {}) {
 
   const environment = { DISPLAY: `:${number}`, XAUTHORITY: authority };
   beforeSpawn?.(number);
-  const server = spawn(XVFB, [environment.DISPLAY, "-nolisten", "tcp", "-auth", authority, "-screen", "0", "1024x768x24"],
+  // A reset after the last client disconnects can interrupt the teardown inventory query.
+  const server = spawn(XVFB, [environment.DISPLAY, "-nolisten", "tcp", "-noreset", "-auth", authority, "-screen", "0", "1024x768x24"],
     { env: TOOL_ENV, stdio: "ignore" });
   const display = { environment, server, number, failed: false, socketDirectory: socketDirectoryLabel(), netNamespace: readNetNs("self") };
   server.once("error", () => { display.failed = true; });
