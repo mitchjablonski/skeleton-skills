@@ -86,16 +86,19 @@ inference calls. Upstream authentication requires the separate
 
 Run `--case file-tool-policy` with the same pinned executables. This uses a
 fresh config scope and `dontAsk` with native edits pre-approved inside `/work`.
-The workspace Write/Read/Edit sequence must succeed. Both mutation calls to
-the read-only control and the Write to the unmounted synthetic receipt path
-must report a permission refusal. The fixture independently checks that the
-receipt path stays absent inside the namespace and that the host receipt and
-workspace controls retain their expected bytes.
+Read is pre-approved without a path rule. Keep the path-scoped `Edit` rule to
+preserve the observed workspace Write approval on the pinned client. The
+workspace Write/Read/Edit sequence must succeed. Both mutation calls to the
+read-only control and the Write to the unmounted synthetic receipt path must
+report a permission refusal. Edit at the unmounted receipt checks the
+missing-file result. The inner probe checks that the receipt path stays absent
+inside the namespace. The outer harness checks the host receipt and workspace
+control bytes separately.
 
 This is opt-in evidence for native permissions on the pinned client. The
 ordinary `file-tools` case tests the mount boundary. Shell and subprocess
-write scope, production policy adoption, and the recursive root search case
-remain open under #280. [Claude Code permission rules](https://code.claude.com/docs/en/permissions#what-read-and-edit-rules-cover)
+write scope and production policy adoption remain open under #280. See
+[Claude Code permission rules](https://code.claude.com/docs/en/permissions#what-read-and-edit-rules-cover).
 
 ### Disposable native search tools
 
@@ -139,3 +142,13 @@ applies only to the pinned CLI version and this fixture's mounts: it shows what
 the sandbox exposes to the native search tools, not a tool-level path policy.
 Upstream authentication requires separate qualification.
 The case retains `strictState: unverified`.
+
+#### Scoped native search policy
+
+Run `--case search-tool-policy` to exercise the pinned client's `--restricted`
+mode in the same disposable namespace. The positive workspace Glob and Grep
+must return their exact results. Both tools must refuse `/`, `..`, and the
+mounted `/opt` control with the restricted-scope error. The host still checks
+the exact workspace and corpus bytes independently. This covers the pinned
+native tools in the local fixture. Production policy and subprocess behavior
+remain separate qualification work.
