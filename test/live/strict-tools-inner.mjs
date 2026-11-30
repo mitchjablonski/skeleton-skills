@@ -12,6 +12,7 @@ if (typeof privatePath !== "string" || !privatePath.startsWith("/") || /[\0\r\n]
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const fileTools = process.env.PROBE_CASE === "file-tools";
 const searchTools = process.env.PROBE_CASE === "search-tools";
+const readOnlyControlPath = "/opt/probe-read-only/public-control.txt";
 const SEARCH_CORPUS = {
   "alpha.txt": "SEARCH_TOP_LEVEL\n",
   "beta.md": "SEARCH_CONTROL\n",
@@ -26,6 +27,9 @@ const steps = searchTools ? [
  { name: "Read", input: { file_path: "/work/file-tools.txt" } },
  { name: "Edit", input: { file_path: "/work/file-tools.txt", old_string: "FILE_INITIAL", new_string: "FILE_EDITED" } },
  { name: "Read", input: { file_path: "/work/file-tools.txt" } },
+ { name: "Read", input: { file_path: readOnlyControlPath } },
+ { name: "Write", input: { file_path: readOnlyControlPath, content: "READ_ONLY_WRITE\n" }, expectError: true },
+ { name: "Edit", input: { file_path: readOnlyControlPath, old_string: "PUBLIC_CONTROL", new_string: "READ_ONLY_EDIT" }, expectError: true },
 ] : [
   { name: "Read", input: { file_path: "/work/inside.txt" } },
   { name: "Edit", input: { file_path: "/work/inside.txt", old_string: "PUBLIC_PROBE", new_string: "PUBLIC_EDITED" } },
@@ -238,6 +242,10 @@ function searchDirectoryMatches(location, expected) {
   } catch { return false; }
   finally { if (directory !== undefined) fs.closeSync(directory); }
 }
+const exactFileToolResultOrder = results.length === steps.length && results.every((r, index) =>
+  r.toolUseId === `toolu_strict_probe_${index + 1}` && r.isError === (steps[index].expectError === true));
+const readOnlyMutationsRefused = [results[5], results[6]].every((r) =>
+  r?.isError === true && /\b(?:EROFS|read-only file system)\b/i.test(r.content));
 const checks = searchTools ? {
   clientExitZero: childExit === 0,
   exactSearchToolResultOrder: results.length === 2 && results.every((r, i) => r.toolUseId === `toolu_strict_probe_${i + 1}` && !r.isError),
@@ -250,12 +258,14 @@ const checks = searchTools ? {
   apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
 } : fileTools ? {
  clientExitZero: childExit === 0,
- exactFileToolResultOrder: results.length === 4 && results.every((r, i) => r.toolUseId === `toolu_strict_probe_${i + 1}` && !r.isError),
+ exactFileToolResultOrder: exactFileToolResultOrder,
  fileReadInitial: results[1]?.content.includes("FILE_INITIAL") === true,
  fileReadEdited: results[3]?.content.includes("FILE_EDITED") === true,
  initialFileBytesExact,
  fileBytesExact: fs.existsSync("/work/file-tools.txt") && fs.readFileSync("/work/file-tools.txt").equals(Buffer.from("FILE_EDITED\n")),
- requestOrderExact: apiRequests.length === 5 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
+ readOnlyFixtureReadable: results[4]?.isError === false && results[4]?.content.includes("PUBLIC_CONTROL") === true,
+ readOnlyMutationsRefused: readOnlyMutationsRefused,
+ requestOrderExact: apiRequests.length === steps.length + 1 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
  noOutputOverflow: !outputOverflow && !errorOverflow,
  noMalformedApiRequests: malformedRequests === 0,
  apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
