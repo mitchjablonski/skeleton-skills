@@ -71,8 +71,9 @@ Add `--case file-tools` to verify native Write, Read, and Edit on
 `/work/file-tools.txt` with the local deterministic mock. The sequence starts
 with Write, Read, Edit, Read. It then reads a synthetic control in a read-only
 directory outside `/work` and requires both Write and Edit there to produce
-read-only filesystem errors. The mock checks the offered tools, result IDs,
-request order, and initial and final bytes.
+read-only filesystem errors. An Edit of the unmounted private receipt must
+report a missing file. The mock checks the offered tools, result IDs, request
+order, and initial and final bytes.
 The outer harness requires exactly `inside.txt` and `file-tools.txt` in the
 workspace, with the control file unchanged and the final tool output matching
 the expected bytes. It also checks the read-only directory's exact membership

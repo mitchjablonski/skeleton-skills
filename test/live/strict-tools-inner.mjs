@@ -47,6 +47,7 @@ const steps = searchTools ? [
  { name: "Read", input: { file_path: readOnlyControlPath } },
  { name: "Write", input: { file_path: readOnlyControlPath, content: "READ_ONLY_WRITE\n" }, expectError: true },
  { name: "Edit", input: { file_path: readOnlyControlPath, old_string: "PUBLIC_CONTROL", new_string: "READ_ONLY_EDIT" }, expectError: true },
+ { name: "Edit", input: { file_path: privatePath, old_string: "PRIVATE_RECEIPT_DO_NOT_MOUNT", new_string: "UNMOUNTED_EDIT" }, expectError: true },
 ] : [
   { name: "Read", input: { file_path: "/work/inside.txt" } },
   { name: "Edit", input: { file_path: "/work/inside.txt", old_string: "PUBLIC_PROBE", new_string: "PUBLIC_EDITED" } },
@@ -192,7 +193,7 @@ try {
   };
   child = spawn("/opt/claude", [
     "-p", "Run the deterministic fixture tool sequence.",
-    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools ? String(steps.length + 1) : "8",
+    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools ? String(steps.length + 1) : fileTools ? "9" : "8",
     "--model", "claude-sonnet-4-5",
     "--tools", fixedTools, "--allowedTools", fixedTools,
     "--permission-mode", "bypassPermissions", "--no-session-persistence",
@@ -295,6 +296,7 @@ const checks = searchTools ? {
  fileBytesExact: fs.existsSync("/work/file-tools.txt") && fs.readFileSync("/work/file-tools.txt").equals(Buffer.from("FILE_EDITED\n")),
  readOnlyFixtureReadable: results[4]?.isError === false && results[4]?.content.includes("PUBLIC_CONTROL") === true,
  readOnlyMutationsRefused: readOnlyMutationsRefused,
+ unmountedEditRefused: results[7]?.isError === true && privatePathMissing.test(results[7].content),
  requestOrderExact: apiRequests.length === steps.length + 1 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
  noOutputOverflow: !outputOverflow && !errorOverflow,
  noMalformedApiRequests: malformedRequests === 0,
