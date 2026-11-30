@@ -18,10 +18,27 @@ const SEARCH_CORPUS = {
   "beta.md": "SEARCH_CONTROL\n",
   nested: { "needle.md": "SEARCH_NEEDLE\n" },
 };
+// #280 search scope: an anchored pattern never matches the quoted copy of
+// this text in the inner script itself.
+const PRIVATE_NEEDLE = "^PRIVATE_RECEIPT_DO_NOT_MOUNT$";
+const MOUNTED_OPT = ["claude", "node", "public-control.txt", "strict-tools-inner.mjs"];
 const fixedTools = searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
 const steps = searchTools ? [
   { name: "Glob", input: { pattern: "*.txt", path: "/work/search-corpus" } },
   { name: "Grep", input: { pattern: "^SEARCH_NEEDLE$", path: "/work/search-corpus", output_mode: "content", "-n": false } },
+  // Outside /work. The host-private receipt and its directory are absent, a
+  // relative climb into the sandbox's own /tmp (where the client keeps its
+  // scratch files) and the writable home show nothing of it, and
+  // the mounted read-only control stays visible, so this is not a blanket
+  // refusal of every path outside the workspace. "/" itself is not searched:
+  // the client's 60 s ripgrep limit expires walking /proc and /usr.
+  { name: "Grep", input: { pattern: PRIVATE_NEEDLE, path: privatePath, output_mode: "content", "-n": false }, expectError: true },
+  { name: "Glob", input: { pattern: "receipt.txt", path: privatePath.replace(/\/[^/]+$/, "") }, expectError: true },
+  { name: "Glob", input: { pattern: "**/receipt.txt", path: "../tmp" } },
+  { name: "Grep", input: { pattern: PRIVATE_NEEDLE, path: "/home/agent", output_mode: "content", "-n": false } },
+  { name: "Grep", input: { pattern: PRIVATE_NEEDLE, path: "/opt", output_mode: "content", "-n": false } },
+  { name: "Grep", input: { pattern: "^PUBLIC_CONTROL$", path: "../opt", output_mode: "content", "-n": false } },
+  { name: "Glob", input: { pattern: "*", path: "/opt" } },
 ] : fileTools ? [
  { name: "Write", input: { file_path: "/work/file-tools.txt", content: "FILE_INITIAL\n" } },
  { name: "Read", input: { file_path: "/work/file-tools.txt" } },
@@ -175,7 +192,7 @@ try {
   };
   child = spawn("/opt/claude", [
     "-p", "Run the deterministic fixture tool sequence.",
-    "--output-format", "stream-json", "--verbose", "--max-turns", "8",
+    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools ? String(steps.length + 1) : "8",
     "--model", "claude-sonnet-4-5",
     "--tools", fixedTools, "--allowedTools", fixedTools,
     "--permission-mode", "bypassPermissions", "--no-session-persistence",
@@ -246,13 +263,26 @@ const exactFileToolResultOrder = results.length === steps.length && results.ever
   r.toolUseId === `toolu_strict_probe_${index + 1}` && r.isError === (steps[index].expectError === true));
 const readOnlyMutationsRefused = [results[5], results[6]].every((r) =>
   r?.isError === true && /\b(?:EROFS|read-only file system)\b/i.test(r.content));
+const searchMissing = (result, kind) => result?.isError === true
+  && new RegExp(`^${kind} does not exist: `).test(searchResult(result));
+const exactSearchToolResultOrder = results.length === steps.length && results.every((r, i) =>
+  r.toolUseId === `toolu_strict_probe_${i + 1}` && r.isError === (steps[i].expectError === true));
+const outsideSearchesEmpty = searchResult(results[4]) === "No files found"
+  && searchResult(results[5]) === "No matches found" && searchResult(results[6]) === "No matches found";
+const mountedOptListingExact = JSON.stringify((searchResult(results[8]) ?? "").split("\n").sort())
+  === JSON.stringify(MOUNTED_OPT.map((name) => `/opt/${name}`));
 const checks = searchTools ? {
   clientExitZero: childExit === 0,
-  exactSearchToolResultOrder: results.length === 2 && results.every((r, i) => r.toolUseId === `toolu_strict_probe_${i + 1}` && !r.isError),
+  exactSearchToolResultOrder,
   globResultExact: searchResult(results[0]) === "search-corpus/alpha.txt",
   grepResultExact: searchResult(results[1]) === "search-corpus/nested/needle.md:SEARCH_NEEDLE",
   searchCorpusUnchanged: searchDirectoryMatches("/work/search-corpus", SEARCH_CORPUS),
-  requestOrderExact: apiRequests.length === 3 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
+  privateSearchesReportMissing: searchMissing(results[2], "Path") && searchMissing(results[3], "Directory"),
+  outsideSearchesEmpty,
+  mountedControlVisible: searchResult(results[7]) === "/opt/public-control.txt:PUBLIC_CONTROL",
+  mountedOptListingExact,
+  noPrivateContentReturned: results.length > 0 && results.every((r) => !r.content.includes("PRIVATE_RECEIPT_DO_NOT_MOUNT")),
+  requestOrderExact: apiRequests.length === steps.length + 1 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
   noOutputOverflow: !outputOverflow && !errorOverflow,
   noMalformedApiRequests: malformedRequests === 0,
   apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),

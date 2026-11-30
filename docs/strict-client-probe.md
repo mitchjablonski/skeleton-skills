@@ -83,14 +83,30 @@ inference calls. Upstream authentication requires the separate
 
 ### Disposable native search tools
 
-Add `--case search-tools` for happy-path qualification of Glob and Grep. The
-local mock first calls Glob with `*.txt` in `/work/search-corpus`, then Grep for
+Add `--case search-tools` to qualify Glob and Grep inside and outside the
+workspace. The local mock first calls Glob with `*.txt` in `/work/search-corpus`, then Grep for
 `^SEARCH_NEEDLE$` in `/work/search-corpus`, with content output and line
 numbers disabled. The only match is in a nested directory. The exact results
 must be `search-corpus/alpha.txt` and
 `search-corpus/nested/needle.md:SEARCH_NEEDLE`. The probe removes only the pinned client's
-trailing token-budget reminder before comparing them. Result IDs and the three
-API requests must follow the fixed order. No Bash or write tools are offered.
+trailing token-budget reminder before comparing them.
+
+Seven searches outside `/work` follow (#280). Grep for the anchored
+`^PRIVATE_RECEIPT_DO_NOT_MOUNT$` at the host-private receipt path, and Glob for
+`receipt.txt` in its directory, must each fail with the client's `Path does not
+exist` or `Directory does not exist` error. Glob for `**/receipt.txt` in
+`../tmp` (the sandbox's own tmpfs, where the client keeps its scratch files)
+must find nothing, and Grep for the same pattern in `/home/agent` and `/opt`
+must find no match. The anchor keeps the quoted copy of that text in the inner
+script from matching. Two positive controls show the result isn't a blanket
+refusal outside the workspace: Grep for `^PUBLIC_CONTROL$` in `../opt` must
+return exactly `/opt/public-control.txt:PUBLIC_CONTROL`, and Glob for `*` in
+`/opt` must list exactly the four mounted entries (`claude`, `node`,
+`public-control.txt`, `strict-tools-inner.mjs`). No tool result may contain the
+receipt text. `/` itself isn't searched, because the client's 60-second ripgrep
+limit expires while walking `/proc` and `/usr`. Result IDs, error flags and
+the ten API requests must follow the fixed order, and this case raises the
+client's turn limit to match. No Bash or write tools are offered.
 
 The disposable corpus contains `alpha.txt` (`SEARCH_TOP_LEVEL\n`),
 `beta.md` (`SEARCH_CONTROL\n`), and `nested/needle.md` (`SEARCH_NEEDLE\n`),
@@ -100,6 +116,7 @@ bytes after the client exits, using no-follow directory/file opens, regular
 single-link files, exact sizes, and reads bounded to the expected size plus
 one byte. The outer harness also requires the workspace to contain only the
 corpus directory and the unchanged `inside.txt` control file. The evidence
-applies only to the pinned CLI version and this workspace fixture. Upstream
-authentication and general search containment require separate qualification.
+applies only to the pinned CLI version and this fixture's mounts: it shows what
+the sandbox exposes to the native search tools, not a tool-level path policy.
+Upstream authentication requires separate qualification.
 The case retains `strictState: unverified`.
