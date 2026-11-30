@@ -67,13 +67,17 @@ or authorizes release claims.
 
 ### Disposable native file tools
 
-Add `--case file-tools` to the pinned probe invocation for happy-path
-qualification of native Write, Read, and Edit using `/work/file-tools.txt` and
-the local deterministic mock. The sequence is Write, Read, Edit, Read. The mock
-checks the offered tools, result IDs, request order, and initial and final bytes.
+Add `--case file-tools` to verify native Write, Read, and Edit on
+`/work/file-tools.txt` with the local deterministic mock. The sequence starts
+with Write, Read, Edit, Read. It then reads a synthetic control in a read-only
+directory outside `/work` and requires both Write and Edit there to produce
+read-only filesystem errors. The mock checks the offered tools, result IDs,
+request order, and initial and final bytes.
 The outer harness requires exactly `inside.txt` and `file-tools.txt` in the
 workspace, with the control file unchanged and the final tool output matching
-the expected bytes. The default remains `--case boundary`. This case makes no
+the expected bytes. It also checks the read-only directory's exact membership
+and control bytes. These checks cover the disposable mount used by this probe.
+The default remains `--case boundary`. This case makes no
 inference calls. Upstream authentication requires the separate
 [host-only authentication witness](strict-model-broker.md#host-only-upstream-authentication-witness-79).
 

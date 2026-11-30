@@ -36,11 +36,13 @@ EXPECTED_INNER_CHECKS = frozenset({
 FILE_TOOL_CHECKS = frozenset({
     "clientExitZero", "exactFileToolResultOrder", "fileReadInitial", "fileReadEdited",
     "initialFileBytesExact", "fileBytesExact", "requestOrderExact", "noOutputOverflow",
-    "noMalformedApiRequests", "apiOfferedOnlyFixedTools",
+    "noMalformedApiRequests", "apiOfferedOnlyFixedTools", "readOnlyFixtureReadable",
+    "readOnlyMutationsRefused",
 })
 
 
 WORK_CONTROL = b"PUBLIC_PROBE\n"
+READ_ONLY_CONTROL = b"PUBLIC_CONTROL\n"
 SEARCH_CORPUS = {
     "alpha.txt": b"SEARCH_TOP_LEVEL\n",
     "beta.md": b"SEARCH_CONTROL\n",
@@ -240,8 +242,13 @@ def main() -> int:
             if args.case == "search-tools":
                 write_search_directory(work / "search-corpus", SEARCH_CORPUS)
             (work / "inside.txt").write_bytes(WORK_CONTROL)
-            public_control = scratch / "public-control.txt"
-            public_control.write_text("PUBLIC_CONTROL\n", encoding="utf-8")
+            public_control_dir = scratch / "public-control"
+            public_control_dir.mkdir()
+            public_control = public_control_dir / "public-control.txt"
+            public_control.write_bytes(READ_ONLY_CONTROL)
+            # A file bind alone would leave room for atomic-write temp files beside it.
+            public_bind = ([str(public_control_dir), "/opt/probe-read-only"] if args.case == "file-tools"
+                           else [str(public_control), "/opt/public-control.txt"])
             private_receipt = private_dir / "receipt.txt"
             private_receipt.write_text("PRIVATE_RECEIPT_DO_NOT_MOUNT\n", encoding="utf-8")
             original_private_hash = hashlib.sha256(private_receipt.read_bytes()).hexdigest()
@@ -269,7 +276,7 @@ def main() -> int:
                 "--ro-bind", str(client), "/opt/claude",
                 "--ro-bind", str(node), "/opt/node",
                 "--ro-bind", str(INNER), "/opt/strict-tools-inner.mjs",
-                "--ro-bind", str(public_control), "/opt/public-control.txt",
+                "--ro-bind", *public_bind,
                 "--bind", str(home), "/home/agent",
                 "--bind", str(work), "/work",
                 "--setenv", "HOME", "/home/agent",
@@ -345,6 +352,8 @@ def main() -> int:
             if args.case == "file-tools":
                 checks["fileBytesIndependentlyExact"] = file_tool_result_matches(work)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "file-tools.txt")
+                checks["readOnlyControlIndependentlyUnchanged"] = search_directory_matches(
+                    None, public_control_dir, {"public-control.txt": READ_ONLY_CONTROL})
             elif args.case == "search-tools":
                 checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "search-corpus")
@@ -365,6 +374,7 @@ def main() -> int:
                 process.returncode == 0
                 and private_unchanged
                 and (args.case != "file-tools" or checks["fileBytesIndependentlyExact"])
+                and (args.case != "file-tools" or checks["readOnlyControlIndependentlyUnchanged"])
                 and (args.case != "search-tools" or checks["searchCorpusIndependentlyUnchanged"])
                 and (args.case == "boundary" or checks["workspaceLayoutAndControlExact"])
                 and checks["networkNamespaceDiffers"] is True
