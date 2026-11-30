@@ -554,7 +554,9 @@ test("#270: only plain text enters the agent relay's pane queue", { skip: proces
 import pathlib, runpy, sys, tempfile
 Relay = runpy.run_path(sys.argv[1])["AgentRelay"]
 with tempfile.TemporaryDirectory(prefix="skel-relay-filter-") as directory:
-    relay = Relay(pathlib.Path(directory), None, sys.argv[2], sys.argv[3])
+    reports = []
+    relay = Relay(pathlib.Path(directory), None, sys.argv[2], sys.argv[3],
+                  lambda generation, status: reports.append((generation, status)))
     def receive(data):
         relay.receive(b"O" + len(data).to_bytes(2, "big") + data)
     try:
@@ -571,11 +573,15 @@ with tempfile.TemporaryDirectory(prefix="skel-relay-filter-") as directory:
         relay.receive((b"O" + bytes([0, 1]) + b"a") * 1024)
         assert batches == [1024]
         assert relay.output.endswith(b"a" * 1024)
-        receive(bytes([27, 91]))
+        receive(bytes([27, 93]) + b"withheld")
+        assert relay.output.endswith(b"a" * 1024)
         relay.end_generation()
+        assert reports == [(1, ("osc", 9))]
         relay.prepare()
-        receive(b"fresh\\n")
-        assert relay.output == b"fresh\\n"
+        receive(b"fresh\\n2 osc 123\\n")
+        assert relay.output == b"fresh\\n2 osc 123\\n"
+        relay.end_generation()
+        assert reports == [(1, ("osc", 9))]
     finally:
         relay.close()
 `;
@@ -613,6 +619,35 @@ for script in sys.argv[3:]:
         child.close()
         assert child._child.poll() is not None
     child.close()
+`;
+  const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, filter, process.execPath, ...workers],
+    { encoding: "utf8", timeout: 12000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+});
+
+test("#78: corrupt or stalled filter finalization yields no diagnostic and reaps the child", { skip: process.platform !== "linux" }, (t) => {
+  const filter = fileURLToPath(new URL("./live/strict-agent-relay-filter.py", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skel-relay-finish-fault-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const workers = [
+    "process.stdout.write(Buffer.from([255, 0, 0, 0, 0, 0, 0, 0, 1]));",
+    "process.stdout.write(Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 1, 65]));",
+    "process.stdout.write(Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 1])); process.exitCode = 1;",
+    "setInterval(() => {}, 1000);",
+  ].map((source, index) => {
+    const filename = path.join(dir, `child-${index}.mjs`);
+    fs.writeFileSync(filename, source);
+    return filename;
+  });
+  const script = `
+import runpy, sys
+Filter = runpy.run_path(sys.argv[1])["RelayTextFilter"]
+for script in sys.argv[3:]:
+    child = Filter(sys.argv[2], script)
+    assert child.finish() is None
+    assert child._child.poll() is not None
+    assert child.finish() is None
 `;
   const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, filter, process.execPath, ...workers],
     { encoding: "utf8", timeout: 12000 });

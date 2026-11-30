@@ -94,13 +94,16 @@ function restartDriver(confirmAgent) {
   const child = new EventEmitter();
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();
+  const report = new PassThrough();
+  child.stdio = [child.stdin, child.stdout, null, report];
+  const output = [];
   const acks = [];
   child.stdin.on('data', (bytes) => acks.push(bytes.toString()));
   let prompt;
   const prompting = new Promise((resolve) => { prompt = resolve; });
   const run = runNamespace({
     scratch: '/fixture', review: { binding: {} },
-    output: { write() {} }, client: {},
+    output: { write(text) { output.push(text); } }, client: {},
     control: { signal: new AbortController().signal, windowCurrent: () => true },
     confirmAgent: async (_text, signal) => {
       prompt();
@@ -110,10 +113,11 @@ function restartDriver(confirmAgent) {
   const stop = (status) => {
     child.emit('exit', status);
     child.stdout.end();
+    report.end();
     child.emit('close', status);
   };
   child.stdout.write('1');
-  return { prompting, run, stop, acks };
+  return { prompting, run, stop, acks, report, output };
 }
 
 test('a failed driver aborts the pending confirmation and preserves its fixed outcome', { timeout: 2000 }, async () => {
@@ -133,6 +137,55 @@ test('a failed driver aborts the pending confirmation and preserves its fixed ou
     await fixture.prompting;
     fixture.stop(status);
     await rejected;
+    assert.deepEqual(fixture.acks, []);
+  }
+});
+
+test('only a valid private withheld record can supplement a fixed launcher refusal', { timeout: 2000 }, async () => {
+  for (const [chunks, expected] of [
+    [['1 osc ', '9\n'], /worker 1.*OSC.*9 withheld bytes/],
+    [['1 osc 0\n2 csi 2\n'], /worker 1.*0 withheld bytes.*worker 2.*2 withheld bytes/s],
+    [['1 osc 9\n1 osc 10\n'], null],
+    [['1 osc 9\n2 csi 2\n2 escape 3\n'], null],
+    [['2 osc 9007199254740992\n'], null],
+    [['1 osc 9\n2 osc 1'], null],
+  ]) {
+    const fixture = restartDriver((signal) => new Promise((resolve) => {
+      signal.addEventListener('abort', () => resolve(false), { once: true });
+    }));
+    const rejected = assert.rejects(fixture.run, { label: 'interactive-agent-pane-closed' });
+    await fixture.prompting;
+    for (const chunk of chunks) fixture.report.write(chunk);
+    fixture.stop(40);
+    await rejected;
+    const text = fixture.output.join('');
+    if (expected) assert.match(text, expected);
+    else assert.doesNotMatch(text, /withheld bytes/);
+    assert.deepEqual(fixture.acks, []);
+  }
+});
+
+test('the private notice pipe drops excess bytes before copying and discards reports on error', { timeout: 2000 }, async () => {
+  const invalidate = [
+    (report) => {
+      const excess = Buffer.alloc(57);
+      excess.copy = () => assert.fail('copied a chunk past the report limit');
+      report.emit('data', excess);
+    },
+    (report) => report.emit('error', new Error('report pipe failed')),
+  ];
+  for (const rejectReport of invalidate) {
+    const fixture = restartDriver((signal) => new Promise((resolve) => {
+      signal.addEventListener('abort', () => resolve(false), { once: true });
+    }));
+    const rejected = assert.rejects(fixture.run, { label: 'interactive-agent-pane-closed' });
+    await fixture.prompting;
+    fixture.report.write('1 osc 9\n');
+    rejectReport(fixture.report);
+    fixture.report.write('2 csi 2\n');
+    fixture.stop(40);
+    await rejected;
+    assert.doesNotMatch(fixture.output.join(''), /withheld bytes/);
     assert.deepEqual(fixture.acks, []);
   }
 });

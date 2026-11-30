@@ -12,15 +12,15 @@ Use a fresh `createStrictPtyOutput()` instance for each stream. Each `push(chunk
 
 An unterminated control string hides everything after it, and the transcript alone can't show that anything is missing. `withheld()` returns `null`, or a frozen `{ kind, bytes }` while a sequence is unfinished: `kind` is `osc`, `dcs`, `apc`, `pm`, `sos`, `csi` or `escape`, and `bytes` counts the bytes consumed inside sequences since the last emitted character. Bytes dropped as plain text (CR, tabs, non-ASCII) aren't counted. Only emitted text resets it; a new introducer doesn't, so repeated unfinished sequences can't keep it small. It stays readable after `end()`, so it also reports a sequence left open at EOF. A pending CSI or escape ends at the next final byte, so any letter ends it. Until then it hides digits, spaces, punctuation, LF and controls, so a stray CSI can hide numeric output such as progress lines or counters. Unlike real terminals, CAN and SUB don't abort it. A pending CSI is also normal for a moment when a sequence is split across reads, so `bytes` and the threshold matter more than a non-null result.
 
-The planned launcher indication reads `withheld()` after each push and at `end()` and uses the parser's kind and count at EOF or past a threshold while the stream is idle. The launcher shows it in its own controls. It must never insert the indication into the transcript text, where agent output could imitate it. Showing this in each real terminal emulator is part of the manual N6 acceptance (#78).
+The opt-in witness launcher can show the host filter's kind and count after the driver stops. The launcher shows it in its own controls. It must never insert the indication into the transcript text, where agent output could imitate it. Checking `withheld()` after pushes for an idle-time indication and showing the notice in each real terminal emulator remain open for N6 acceptance (#78).
 
-The current witness relay sends filtered text only. An operator who cannot
+The witness relay sends filtered text to the pane and finalization status on
+a separate host-only pipe. An operator who cannot
 observe the expected reply should record the transcript as incomplete and
 inspect the final JSON. If it lists `leftover` directories, follow the
 [leftover guidance](strict-human-desktop.md#operator-run-for-the-real-wslg-window).
-A trusted indication needs to
-carry the original filter's state to the launcher separately from the text.
-The agent pane receives already-filtered bytes, so it cannot recover that state.
+A missing notice leaves transcript completeness unverified. The report is
+advisory and the expected reply and final result still determine the witness.
 
 This filter treats plain ASCII as data and makes no claims about the text's origin or trustworthiness. N6 still requires manual acceptance in each real terminal emulator before deployment. That acceptance must cover the full output path and confirm that downstream rendering treats the result as plain text.
 

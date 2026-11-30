@@ -26,6 +26,19 @@ const RELAY_REFUSALS = new Map([
   [43, "interactive-agent-channel-refused"],
   [44, "interactive-agent-turn-missing"],
 ]);
+const WITHHELD_REPORT_LIMIT = 64;
+
+function renderWithheldReports(buffer, output) {
+  const lines = buffer.toString("latin1").split("\n");
+  if (lines.pop() !== "" || lines.length > 2) return;
+  const reports = lines.map((line) =>
+    /^([12]) (osc|dcs|apc|pm|sos|csi|escape) (0|[1-9][0-9]{0,15})$/.exec(line));
+  if (reports.some((entry, index) => !entry || !Number.isSafeInteger(Number(entry[3]))
+    || (index === 1 && entry[1] <= reports[0]?.[1]))) return;
+  for (const [, generation, kind, count] of reports) {
+    output.write(`Agent pane output may be incomplete for worker ${generation}. The filter ended inside ${kind.toUpperCase()} with ${count} withheld bytes.\n`);
+  }
+}
 
 function prepareReview(scratch) {
   const candidate = path.join(scratch, "candidate");
@@ -83,7 +96,23 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
   const { reviewVersion, captureVersion } = review.binding;
   const clientArgs = client ? [client.path, client.pin, terminal] : [];
   const child = spawnDriver("/usr/bin/python3", ["-I", DRIVER, scratch, process.execPath, receipt,
-    terminalPin, reviewVersion, captureVersion, ...clientArgs], { detached: true, env: {}, stdio: ["pipe", "pipe", "ignore"] });
+    terminalPin, reviewVersion, captureVersion, ...clientArgs], {
+    detached: true, env: {}, stdio: client ? ["pipe", "pipe", "ignore", "pipe"] : ["pipe", "pipe", "ignore"],
+  });
+  // Status is advisory and travels on a host-only pipe, separate from prompt steps and pane text.
+  const withheldReports = Buffer.alloc(WITHHELD_REPORT_LIMIT);
+  let reportLength = 0;
+  const reportPipe = child.stdio?.[3];
+  reportPipe?.on("data", (bytes) => {
+    if (reportLength === null) return;
+    if (bytes.length > withheldReports.length - reportLength) {
+      reportLength = null;
+      return;
+    }
+    bytes.copy(withheldReports, reportLength);
+    reportLength += bytes.length;
+  });
+  reportPipe?.once("error", () => { reportLength = null; });
   const exited = new Promise((resolve) => {
     child.once("error", () => resolve({ code: 1 }));
     child.once("close", (code) => resolve({ code }));
@@ -147,6 +176,10 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
   const status = await waitForExit(exited, 25_000);
   if (!status || status.code === 125 || status.code === null)
     throw new Fail("real-seat-cleanup-unproven");
+  if (reportLength) {
+    // Reporting a transcript diagnostic must not replace the driver's outcome.
+    try { renderWithheldReports(withheldReports.subarray(0, reportLength), output); } catch {}
+  }
   if (RELAY_REFUSALS.has(status.code)) throw new Fail(RELAY_REFUSALS.get(status.code));
   if (failed) throw failure;
   if (status.code !== 0 || phase !== steps.length) throw new Fail("contained-restart-refused");

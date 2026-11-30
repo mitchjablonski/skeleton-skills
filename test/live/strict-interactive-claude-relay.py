@@ -91,7 +91,7 @@ def pane_process_matches(pid, node_identity, script, sock):
 
 
 class AgentRelay:
-    def __init__(self, root, control_identity, node, pane_script):
+    def __init__(self, root, control_identity, node, pane_script, report_withheld=None):
         self.path = root / "agent.sock"
         self.control_identity = control_identity
         self.node = node
@@ -111,10 +111,13 @@ class AgentRelay:
             raise
         self.channel = self.pane = self.inner = None
         self.text_filter = None
+        self.generation = 0
+        self.report_withheld = report_withheld
 
     def prepare(self):
         self.end_generation()
         self.text_filter = RelayTextFilter(self.node, HERE / "strict-agent-relay-filter.mjs")
+        self.generation += 1
         self.channel, self.inner = socket.socketpair()
         self.pending = bytearray()
         self.output = bytearray()
@@ -135,8 +138,10 @@ class AgentRelay:
         finally:
             self.channel = self.pane = self.inner = None
             if self.text_filter is not None:
-                self.text_filter.close()
+                withheld = self.text_filter.finish()
                 self.text_filter = None
+                if withheld is not None and self.report_withheld is not None:
+                    self.report_withheld(self.generation, withheld)
 
     def close(self):
         try:
