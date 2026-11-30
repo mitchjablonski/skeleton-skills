@@ -18,7 +18,8 @@ function seat(...codes) {
 const ok = (stdout) => () => ({ status: 0, signal: null, stdout });
 const bind = (spawn, s = seat(MATCHED)) => bindDecisionWindows(s, {}, { spawn });
 
-test("#79: each spawnSync outcome maps to one fixed cause", () => {
+// Real local processes: Linux only, like the X11 inventory itself.
+test("#79: each spawnSync outcome maps to one fixed cause", { skip: process.platform !== "linux" && "Linux-only process outcomes" }, () => {
   const options = { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 300, killSignal: "SIGKILL", maxBuffer: 1024 };
   assert.equal(queryFailure(spawnSync("/bin/sleep", ["5"], options)), "query-timeout");
   assert.equal(queryFailure(spawnSync("/usr/bin/yes", [], options)), "query-output-too-large");
