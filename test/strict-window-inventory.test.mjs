@@ -40,6 +40,8 @@ test("#79: an inventory failure is null with its cause", () => {
     [bind(() => ({ error: { code: "ETIMEDOUT" }, status: null, signal: "SIGKILL" })), "query-timeout"],
     [bind(() => ({ status: 1, signal: null, stdout: "" })), "query-exit-nonzero"],
     [bind(ok("xwininfo: unable to open display\n")), "tree-malformed"],
+    // An error refuses even beside a zero status and a well-formed tree.
+    [bind(() => ({ error: { code: "ENOBUFS" }, status: 0, signal: null, stdout: TREE })), "query-output-too-large"],
     [bind(ok(""), seat("seat-changed")), "seat-changed-before-query"],
     [bind(ok(TREE), seat(MATCHED, "seat-changed")), "seat-changed-after-query"],
   ];
