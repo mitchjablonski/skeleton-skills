@@ -48,7 +48,7 @@ function requireCode(code, expected = MATCHED) {
 export async function launchWindowCheckpoint({ seat, scratch, signal, environment, review, exercise }) {
   const windows = bindDecisionWindows(seat, environment);
   const before = windows.decisionWindows();
-  if (!before) throw new Fail("wslg-window-inventory-unavailable");
+  if (!before) throw new Fail(`wslg-window-inventory-unavailable-${windows.inventoryFailure() ?? "unknown"}`);
   if (before.length) throw new Fail("wslg-decision-window-already-present");
 
   const fixed = review ?? captureFixture(scratch);
@@ -180,8 +180,9 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
 
 /**
  * Null when the owned window is proven gone, otherwise which proof is missing
- * (#79): the browser was still running, the window inventory couldn't be read,
- * or a decision window stayed mapped until the deadline. The cause is a
+ * (#79): the browser was still running, the window inventory couldn't be read
+ * (with the inventory's own fixed cause), or a decision window stayed mapped
+ * until the deadline. The cause is a
  * diagnostic only; every cause refuses the same way. With no browser launched
  * there is no owned window to prove gone.
  */
@@ -193,7 +194,7 @@ export async function windowTeardownUnproven(browser, windows, { wait = sleep, n
   const deadline = now() + timeout;
   while (now() < deadline) {
     const remaining = windows.decisionWindows();
-    if (!remaining) return "inventory-unavailable";
+    if (!remaining) return `inventory-unavailable-${windows.inventoryFailure?.() ?? "unknown"}`;
     if (remaining.length === 0) return null;
     await wait(50);
   }

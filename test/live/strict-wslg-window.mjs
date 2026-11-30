@@ -22,24 +22,49 @@ export function matchesWindowClaim(properties, geometry, pid, hostname) {
     && /^\s*Map State: IsViewable\s*$/m.test(geometry);
 }
 
+/**
+ * Why a query produced no usable output (#79), as a fixed label: the seat
+ * binding changed around it, the query timed out, overflowed its output cap,
+ * couldn't start, was killed by a signal or exited non-zero, or its output
+ * wasn't a window tree. Diagnostic only; every cause still yields null.
+ */
+export function queryFailure(result) {
+  const code = result.error?.code;
+  if (code === "ETIMEDOUT") return "query-timeout";
+  if (code === "ENOBUFS") return "query-output-too-large";
+  if (result.error) return "query-spawn-failed";
+  if (result.signal) return "query-signaled";
+  if (result.status !== 0) return "query-exit-nonzero";
+  return null;
+}
+
 // Only the attested launcher calls this, and only with a current seat binding.
 // Empty output for a failed connection never counts as proof of absence.
-export function bindDecisionWindows(seat, environment) {
+export function bindDecisionWindows(seat, environment, { spawn = spawnSync } = {}) {
+  let failure = null, queryCause = null;
   const query = (file, args) => {
-    if (seat.recheck() !== "seat-metadata-matched") return null;
-    const result = spawnSync(file, args, {
+    if (seat.recheck() !== "seat-metadata-matched") return (queryCause = "seat-changed-before-query"), null;
+    const result = spawn(file, args, {
       env: { ...environment, LC_ALL: "C", PATH: "/usr/bin:/bin" },
       stdio: ["ignore", "pipe", "ignore"], encoding: "utf8",
       timeout: 800, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
     });
-    return result.status === 0 && seat.recheck() === "seat-metadata-matched" ? result.stdout : null;
+    const cause = queryFailure(result);
+    if (cause) return (queryCause = cause), null;
+    if (seat.recheck() !== "seat-metadata-matched") return (queryCause = "seat-changed-after-query"), null;
+    return result.stdout;
   };
   const decisionWindows = () => {
+    failure = null;
     const tree = query(XWININFO, ["-root", "-tree"]);
-    return tree && /^\s*Root window id: 0x[0-9a-f]+\b/m.test(tree) ? parseDecisionWindows(tree) : null;
+    if (tree === null) return (failure = queryCause), null;
+    if (!/^\s*Root window id: 0x[0-9a-f]+\b/m.test(tree)) return (failure = "tree-malformed"), null;
+    return parseDecisionWindows(tree);
   };
   return Object.freeze({
     decisionWindows,
+    /** The fixed cause of the last decisionWindows() null, otherwise null. */
+    inventoryFailure: () => failure,
     find(pid, expected) {
       const ids = decisionWindows();
       if (ids?.length !== 1 || (expected && ids[0] !== expected)) return null;
