@@ -5,7 +5,36 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { findNamed, labelOf, launchPortFiles } from "./live/strict-browser-fixture.mjs";
+import { findNamed, labelOf, launchPortFiles, sampleBrowserWindow } from "./live/strict-browser-fixture.mjs";
+
+test("#79: a slow first browser sample can use the shortfall grace", async () => {
+  async function sample(shortfallGraceMs) {
+    let time = 0;
+    const starts = [];
+    await sampleBrowserWindow({ windowMs: 600, shortfallGraceMs, running: () => true,
+      now: () => time, wait: async (ms) => { time += ms; }, observe: () => {
+        starts.push(time);
+        if (starts.length === 1) time += 575;
+        return starts.length;
+      } });
+    return starts;
+  }
+  assert.deepEqual(await sample(0), [0]);
+  assert.deepEqual(await sample(600), [0, 625]);
+});
+
+test("#79: missing browser samples stop at the grace cutoff or browser exit", async () => {
+  async function sample(runningUntil) {
+    let time = 0;
+    const starts = [];
+    await sampleBrowserWindow({ windowMs: 600, shortfallGraceMs: 600,
+      running: () => time < runningUntil, now: () => time, wait: async (ms) => { time += ms; },
+      observe: () => { starts.push(time); return 0; } });
+    return starts;
+  }
+  assert.equal((await sample(Infinity)).at(-1), 1150);
+  assert.equal((await sample(650)).at(-1), 600);
+});
 
 function tree(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-profile-scan-"));
