@@ -1,6 +1,6 @@
 # Strict PTY output prototype
 
-The N6 prototype in [lib/strict-pty-output.mjs](../lib/strict-pty-output.mjs) accepts raw bytes from one agent PTY stream and returns plain text. It is disabled and has no launcher or terminal integration. The only emitted characters are ASCII space through tilde and LF. CR, tabs, non-ASCII characters, and formatting are discarded. CRLF becomes LF. This lossy output is suitable for a plain transcript. It cannot reproduce an interactive TUI, cursor position, or inline progress updates that depend on CR.
+The N6 prototype in [lib/strict-pty-output.mjs](../lib/strict-pty-output.mjs) accepts raw bytes from one agent PTY stream and returns plain text. The WSLg witness prototype uses filtered output for its agent pane. The only emitted characters are ASCII space through tilde and LF. CR, tabs, non-ASCII characters, and formatting are discarded. CRLF becomes LF. This lossy output is suitable for a plain transcript. It cannot reproduce an interactive TUI, cursor position, or inline progress updates that depend on CR.
 
 Use a fresh `createStrictPtyOutput()` instance for each stream. Each `push(chunk)` accepts up to 16 KiB in a `Uint8Array` or Node.js `Buffer` and returns an independent string of at most that many characters. The filter snapshots each accepted byte view, keeps only fixed-size parser state across reads, and never buffers a pending control string. Invalid input closes the instance and throws. Subsequent pushes throw even if the input is corrected. `end()` closes the instance, discards unfinished framing, and returns an empty string.
 
@@ -12,7 +12,13 @@ Use a fresh `createStrictPtyOutput()` instance for each stream. Each `push(chunk
 
 An unterminated control string hides everything after it, and the transcript alone can't show that anything is missing. `withheld()` returns `null`, or a frozen `{ kind, bytes }` while a sequence is unfinished: `kind` is `osc`, `dcs`, `apc`, `pm`, `sos`, `csi` or `escape`, and `bytes` counts the bytes consumed inside sequences since the last emitted character. Bytes dropped as plain text (CR, tabs, non-ASCII) aren't counted. Only emitted text resets it; a new introducer doesn't, so repeated unfinished sequences can't keep it small. It stays readable after `end()`, so it also reports a sequence left open at EOF. A pending CSI or escape ends at the next final byte, so any letter ends it. Until then it hides digits, spaces, punctuation, LF and controls, so a stray CSI can hide numeric output such as progress lines or counters. Unlike real terminals, CAN and SUB don't abort it. A pending CSI is also normal for a moment when a sequence is split across reads, so `bytes` and the threshold matter more than a non-null result.
 
-The launcher should read it after each push and at `end()`. When it isn't `null` (at EOF, or past a threshold the launcher chooses while the stream is idle), the launcher shows the indication in its own chrome, for example "output withheld: unterminated OSC, 4,096 bytes". It must never insert the indication into the transcript text, where agent output could imitate it. The kind and count come from the launcher's parser state, not from the agent's bytes. Showing this in each real terminal emulator is part of the manual N6 acceptance (#78).
+The planned launcher indication uses the parser's kind and count at EOF, or past a threshold while the stream is idle. It belongs in the launcher controls, where agent output cannot imitate it. Showing this in each real terminal emulator is part of the manual N6 acceptance (#78).
+
+The current witness relay sends filtered text only. An operator who cannot
+observe the expected reply should record the transcript as incomplete and
+follow the launcher's recovery instructions. A trusted indication needs to
+carry the original filter's state to the launcher separately from the text.
+The agent pane receives already-filtered bytes, so it cannot recover that state.
 
 This filter treats plain ASCII as data and makes no claims about the text's origin or trustworthiness. N6 still requires manual acceptance in each real terminal emulator before deployment. That acceptance must cover the full output path and confirm that downstream rendering treats the result as plain text.
 
