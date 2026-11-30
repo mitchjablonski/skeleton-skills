@@ -37,7 +37,7 @@ FILE_TOOL_CHECKS = frozenset({
     "clientExitZero", "exactFileToolResultOrder", "fileReadInitial", "fileReadEdited",
     "initialFileBytesExact", "fileBytesExact", "requestOrderExact", "noOutputOverflow",
     "noMalformedApiRequests", "apiOfferedOnlyFixedTools", "readOnlyFixtureReadable",
-    "readOnlyMutationsRefused",
+    "readOnlyMutationsRefused", "unmountedEditRefused",
 })
 
 
@@ -50,7 +50,9 @@ SEARCH_CORPUS = {
 }
 SEARCH_TOOL_CHECKS = frozenset({
     "clientExitZero", "exactSearchToolResultOrder", "globResultExact", "grepResultExact",
-    "searchCorpusUnchanged", "requestOrderExact", "noOutputOverflow",
+    "searchCorpusUnchanged", "privateSearchesReportMissing", "outsideSearchesEmpty",
+    "mountedControlVisible", "mountedOptListingExact", "noPrivateContentReturned",
+    "requestOrderExact", "noOutputOverflow",
     "noMalformedApiRequests", "apiOfferedOnlyFixedTools",
 })
 
