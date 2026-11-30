@@ -319,11 +319,15 @@ lines needs investigation before trying again. A code starting with
 `wslg-window-teardown-unproven` can hide the first failure (for example after
 the seat changed), so check the window by hand. Its suffix says which proof
 was missing: `-browser-running` (the browser hadn't exited four seconds after
-SIGTERM), `-inventory-unavailable` (the window list couldn't be read) or
-`-window-remained` (a decision window was still mapped when the two-second
-teardown check, which starts after the browser exited, ran out). The suffix
-is a diagnostic; every variant is a refusal. If the result has a `leftover`
-list, usually after
+SIGTERM), `-inventory-unavailable-<cause>` (the window list couldn't be
+read) or `-window-remained` (a decision window was still mapped when the
+two-second teardown check, which starts after the browser exited, ran out).
+The same `<cause>` ends `wslg-window-inventory-unavailable` before launch:
+`seat-changed-before-query` or `seat-changed-after-query`, `query-timeout`
+(over 800 ms), `query-output-too-large`, `query-spawn-failed`,
+`query-signaled`, `query-exit-nonzero`, or `tree-malformed` (exit 0 without
+a root window line). These suffixes are diagnostics; every variant is a
+refusal. If the result has a `leftover` list, usually after
 `real-seat-cleanup-unproven`, keep those exact directories private and
 retain them until the owned process tree and its descendants have been
 independently verified stopped. Process-name searches and open-file listings

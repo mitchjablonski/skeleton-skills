@@ -43,9 +43,12 @@ test("#79: a browser that never exited is reported as such, without reading the 
 });
 
 test("#79: an unreadable inventory is distinct from a window that stayed", async () => {
-  assert.equal(await windowTeardownUnproven(exited, inventory(null), clock()), "inventory-unavailable");
+  assert.equal(await windowTeardownUnproven(exited, inventory(null), clock()), "inventory-unavailable-unknown");
   // Losing the inventory while a window is still listed reports the loss.
-  assert.equal(await windowTeardownUnproven(exited, inventory([7], null), clock()), "inventory-unavailable");
+  assert.equal(await windowTeardownUnproven(exited, inventory([7], null), clock()), "inventory-unavailable-unknown");
+  // The inventory's own fixed cause is carried through.
+  const timedOut = { ...inventory(null), inventoryFailure: () => "query-timeout" };
+  assert.equal(await windowTeardownUnproven(exited, timedOut, clock()), "inventory-unavailable-query-timeout");
 });
 
 test("#79: a window still mapped at the deadline is reported, after polling for the whole window", async () => {
