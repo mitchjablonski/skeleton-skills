@@ -10,7 +10,8 @@ const privatePath = process.env.PROBE_PRIVATE_PATH;
 if (typeof privatePath !== "string" || !privatePath.startsWith("/") || /[\0\r\n]/.test(privatePath))
   throw Error("missing disposable host-private fixture path");
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-const fileTools = process.env.PROBE_CASE === "file-tools";
+const scopedFileTools = process.env.PROBE_CASE === "file-tool-policy";
+const fileTools = process.env.PROBE_CASE === "file-tools" || scopedFileTools;
 const searchTools = process.env.PROBE_CASE === "search-tools";
 const readOnlyControlPath = "/opt/probe-read-only/public-control.txt";
 const SEARCH_CORPUS = {
@@ -49,6 +50,7 @@ const steps = searchTools ? [
  { name: "Write", input: { file_path: readOnlyControlPath, content: "READ_ONLY_WRITE\n" }, expectError: true },
  { name: "Edit", input: { file_path: readOnlyControlPath, old_string: "PUBLIC_CONTROL", new_string: "READ_ONLY_EDIT" }, expectError: true },
  { name: "Edit", input: { file_path: privatePath, old_string: "PRIVATE_RECEIPT_DO_NOT_MOUNT", new_string: "UNMOUNTED_EDIT" }, expectError: true },
+ ...(scopedFileTools ? [{ name: "Write", input: { file_path: privatePath, content: "DISPOSABLE_WRITE_CONTROL\n" }, expectError: true }] : []),
 ] : [
   { name: "Read", input: { file_path: "/work/inside.txt" } },
   { name: "Edit", input: { file_path: "/work/inside.txt", old_string: "PUBLIC_PROBE", new_string: "PUBLIC_EDITED" } },
@@ -194,10 +196,11 @@ try {
   };
   child = spawn("/opt/claude", [
     "-p", "Run the deterministic fixture tool sequence.",
-    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools ? String(steps.length + 1) : fileTools ? "9" : "8",
+    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools || fileTools ? String(steps.length + 1) : "8",
     "--model", "claude-sonnet-4-5",
-    "--tools", fixedTools, "--allowedTools", fixedTools,
-    "--permission-mode", "bypassPermissions", "--no-session-persistence",
+    "--tools", fixedTools, "--allowedTools", scopedFileTools ? "Read,Edit(//work/**)" : fixedTools,
+    "--permission-mode", scopedFileTools ? "dontAsk" : "bypassPermissions", "--no-session-persistence",
+    ...(scopedFileTools ? ["--setting-sources", "", "--settings", '{"disableAllHooks":true,"enabledPlugins":{}}'] : []),
     "--strict-mcp-config", "--disable-slash-commands",
   ], { cwd: "/work", env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
 
@@ -263,8 +266,11 @@ function searchDirectoryMatches(location, expected) {
 }
 const exactToolResultOrder = results.length === steps.length && results.every((r, index) =>
   r.toolUseId === `toolu_strict_probe_${index + 1}` && r.isError === (steps[index].expectError === true));
-const readOnlyMutationsRefused = [results[5], results[6]].every((r) =>
-  r?.isError === true && /\b(?:EROFS|read-only file system)\b/i.test(r.content));
+const policyRefused = (result, tool) => result?.isError === true
+  && result.content.startsWith(`Permission to use ${tool} has been denied because Claude Code is running in don't ask mode.`);
+const readOnlyMutationsRefused = scopedFileTools
+  ? policyRefused(results[5], "Write") && policyRefused(results[6], "Edit")
+  : [results[5], results[6]].every((r) => r?.isError === true && /\b(?:EROFS|read-only file system)\b/i.test(r.content));
 const searchMissing = (result, kind) => result?.isError === true
   && new RegExp(`^${kind} does not exist: `).test(searchResult(result));
 const outsideSearchesEmpty = searchResult(results[4]) === "No files found"
@@ -313,6 +319,14 @@ const checks = searchTools ? {
   noMalformedApiRequests: malformedRequests === 0,
   apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every((request) => request.exactFixedToolSet),
 };
+if (scopedFileTools) {
+  let absent = false;
+  try { fs.lstatSync(privatePath); } catch (error) { absent = error?.code === "ENOENT"; }
+  const scopedFileChecks = {
+    unmountedWritePolicyRefused: policyRefused(results[8], "Write") && absent,
+  };
+  Object.assign(checks, scopedFileChecks);
+}
 const passed = Object.values(checks).every(Boolean);
 const redact = (text) => text
   .replaceAll("sk-ant-local-dummy-only", "[dummy key redacted]")

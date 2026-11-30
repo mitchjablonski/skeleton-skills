@@ -20,13 +20,17 @@ function python(script, ...args) {
   return JSON.parse(child.stdout);
 }
 
-/** Keys of each of the inner script's three check-object literals, in source order. */
+/** Keys of the inner script's check-object literals, in source order. */
 function innerCheckSets() {
   const start = INNER.indexOf("const checks = searchTools ? {");
   const end = INNER.indexOf("\n};", start);
   assert.ok(start >= 0 && end > start, "the inner checks literal is where the test expects it");
   const body = INNER.slice(start + "const checks = searchTools ? {".length, end);
   const [search, file, base] = body.split(/\n\s*\}\s*:\s*(?:fileTools\s*\?\s*)?\{/);
+  const scopedPrefix = "const scopedFileChecks = {";
+  const scopedStart = INNER.indexOf(scopedPrefix, end);
+  const scopedEnd = INNER.indexOf("\n  };", scopedStart);
+  assert.ok(scopedStart > end && scopedEnd > scopedStart, "the scoped file checks have their own literal");
   const keys = (block) => {
     // Every entry must be a plain identifier key on its own line, so a quoted,
     // computed or spread key can't hide from the comparison.
@@ -34,7 +38,8 @@ function innerCheckSets() {
     for (const line of lines) assert.match(line, /^\s*[A-Za-z]\w*\s*(?::|,|$)/, `unparsed check entry: ${line.trim().slice(0, 60)}`);
     return lines.map((line) => /^\s*([A-Za-z]\w*)/.exec(line)[1]);
   };
-  return { search: keys(search), file: keys(file), base: keys(base) };
+  return { search: keys(search), file: keys(file), base: keys(base),
+    scoped: keys(INNER.slice(scopedStart + scopedPrefix.length, scopedEnd)) };
 }
 
 /** The inner script's own corpus check and expected corpus, lifted from its source. */
@@ -53,12 +58,13 @@ test("#280: the outer probe's expected check names equal the inner script's, per
   const outer = python(`
 import json, runpy, sys
 g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
-print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS")}))
+print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "FILE_TOOL_CHECKS", "SCOPED_FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS")}))
 `);
   const inner = innerCheckSets();
   for (const [label, keys] of Object.entries(inner)) assert.equal(new Set(keys).size, keys.length, `${label} keys are unique`);
   assert.deepEqual(outer.SEARCH_TOOL_CHECKS, [...inner.search].sort());
   assert.deepEqual(outer.FILE_TOOL_CHECKS, [...inner.file].sort());
+  assert.deepEqual(outer.SCOPED_FILE_TOOL_CHECKS, [...inner.file, ...inner.scoped].sort());
   assert.deepEqual(outer.EXPECTED_INNER_CHECKS, [...inner.base].sort());
 });
 
