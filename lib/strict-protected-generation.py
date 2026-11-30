@@ -29,12 +29,13 @@ def _invalid_constant(value):
 
 
 def read_json(reader, *, timeout=TIMEOUT):
-    """Read exactly one UTF-8 JSON object from a pipe through EOF."""
+    """Read exactly one UTF-8 JSON object through EOF before the deadline."""
     data = bytearray()
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
+        if (remaining <= 0 or not select.select([reader], [], [], remaining)[0]
+                or time.monotonic() >= deadline):
             raise RuntimeError('missing report EOF')
         chunk = os.read(reader.fileno(), MAX_REPORT + 1 - len(data))
         if not chunk:
@@ -42,6 +43,8 @@ def read_json(reader, *, timeout=TIMEOUT):
                                 parse_constant=_invalid_constant)
             if not isinstance(report, dict):
                 raise ValueError('report must be a JSON object')
+            if time.monotonic() >= deadline:
+                raise RuntimeError('missing report EOF')
             return report
         data.extend(chunk)
         if len(data) > MAX_REPORT:
