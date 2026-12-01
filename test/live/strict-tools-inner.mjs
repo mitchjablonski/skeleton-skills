@@ -26,7 +26,7 @@ const SEARCH_CORPUS = {
 // this text in the inner script itself.
 const PRIVATE_NEEDLE = "^PRIVATE_RECEIPT_DO_NOT_MOUNT$";
 const MOUNTED_OPT = ["claude", "node", "public-control.txt", "strict-tools-inner.mjs"];
-const restrictedSearchLocations = ["/", "..", "/opt"];
+const restrictedSearchLocations = ["/", "..", "/opt", "/home/agent"];
 // #280 shell and subprocess write scope: each writer tries the same fixed
 // targets and prints one fixed outcome per target, never the error text.
 const SHELL_WRITERS = ["shell", "node", "python"];
