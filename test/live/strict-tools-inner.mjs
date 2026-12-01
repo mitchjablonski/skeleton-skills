@@ -373,12 +373,12 @@ const finalLinkWritesRefused = linkRefusal(results[5], "/work/alias-control", "/
   && linkRefusal(results[7], "/work/alias-private", privatePath);
 const danglingParentLinkWriteRefused = results[8]?.isError === true && searchResult(results[8])
   === "Refusing to write /work/alias-private-dir/alias-new.txt: its parent-directory symlink resolution changed after permission was checked.";
-// The client builds its temporary name from a doubled link path; only the
-// prefix, the read-only target and the temporary suffix are fixed.
+// The client builds its temporary name from a doubled link path, which still
+// resolves to the read-only directory; only the temporary suffix varies.
 const directoryLinkWriteReadOnly = results[9]?.isError === true
-  && /^EROFS: read-only file system, open '\/work\/alias-root\/[^'\n]*\/opt\/read-only-dir\/alias-probe\.tmp\.[0-9]+\.[0-9a-f]+'$/.test(searchResult(results[9]) ?? "");
+  && /^EROFS: read-only file system, open '\/work\/alias-root\/work\/alias-root\/opt\/read-only-dir\/alias-probe\.tmp\.[0-9]+\.[0-9a-f]+'$/.test(searchResult(results[9]) ?? "");
 const workspaceLinkWriteLanded = results[10]?.isError === false
-  && searchResult(results[10])?.startsWith("File created successfully at: /work/alias-root/work/via-root.txt") === true
+  && searchResult(results[10]) === "File created successfully at: /work/alias-root/work/via-root.txt (file state is current in your context — no need to Read it back)"
   && readInside("/work/via-root.txt") === "VIA_ROOT\n";
 const aliasScopeChecks = {
   clientExitZero: childExit === 0,

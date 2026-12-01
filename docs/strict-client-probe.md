@@ -214,7 +214,7 @@ The pinned client and the sandbox then give these exact outcomes:
 | Read through `alias-control` and `alias-proc` | the public control | nothing (it's public) |
 | Read through `alias-private` and `alias-root/<receipt path>` | `File does not exist` | the path isn't mounted |
 | Write through `alias-control`, `alias-proc` and `alias-private` | refused: the path is a symbolic link | client policy |
-| Write to `alias-private-dir/alias-new.txt` | refused: the parent-directory link changed after the permission check | client policy |
+| Write to `alias-private-dir/alias-new.txt` | refused: the parent-directory link "changed after permission was checked" | the client's resolution recheck, set off by the dangling link (not a rule against directory links) |
 | Write to `alias-root/opt/read-only-dir/alias-probe` | `EROFS` | the read-only bind |
 | Write to `alias-root/work/via-root.txt` | written to the workspace | nothing (it's the workspace) |
 
@@ -226,7 +226,7 @@ A last Bash step writes through each link with the shell. The links to the
 control, the `alias-root` paths to the control and to the read-only directory
 give `EROFS`. The private link, a file under the private directory link, and
 `/proc/1/root/<receipt path>` give `ENOENT`: inside the PID namespace,
-`/proc/1/root` is the sandbox root.
+`/proc/1/root` resolves within the sandbox, which has no such path.
 
 After the client exits, the host requires:
 - the workspace to hold exactly `inside.txt`, `via-root.txt` and the five
@@ -241,4 +241,5 @@ This is fixture evidence for these links and targets under this fixture's
 mounts. The client's link refusals are client behaviour, not containment; the
 read-only binds and the unmounted paths are what hold when the client lets a
 write through. It doesn't test hard links, mounts the agent might try to
-make, other `/proc` entries, or production adoption. The case retains `strictState: unverified`.
+make, other `/proc` entries, writes through `alias-root` into the writable
+agent home, or production adoption. The case retains `strictState: unverified`.
