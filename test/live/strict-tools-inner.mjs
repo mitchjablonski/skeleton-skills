@@ -25,7 +25,7 @@ const SEARCH_CORPUS = {
 // this text in the inner script itself.
 const PRIVATE_NEEDLE = "^PRIVATE_RECEIPT_DO_NOT_MOUNT$";
 const MOUNTED_OPT = ["claude", "node", "public-control.txt", "strict-tools-inner.mjs"];
-const restrictedSearchLocations = ["/", "..", "/opt"];
+const restrictedSearchLocations = ["/", "..", "/opt", "/home/agent"];
 const fixedTools = searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
 const steps = searchTools ? [
   { name: "Glob", input: { pattern: "*.txt", path: "/work/search-corpus" } },

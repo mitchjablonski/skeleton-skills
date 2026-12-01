@@ -147,8 +147,9 @@ The case retains `strictState: unverified`.
 
 Run `--case search-tool-policy` to exercise the pinned client's `--restricted`
 mode in the same disposable namespace. The positive workspace Glob and Grep
-must return their exact results. Both tools must refuse `/`, `..`, and the
-mounted `/opt` control with the restricted-scope error. The host still checks
-the exact workspace and corpus bytes independently. This covers the pinned
+must return their exact results. Both tools must refuse `/`, `..`, the mounted
+`/opt` control, and the disposable `/home/agent` with the restricted-scope
+error. The host still checks the exact workspace and corpus bytes independently.
+This covers the pinned
 native tools in the local fixture. Production policy and subprocess behavior
 remain separate qualification work.
