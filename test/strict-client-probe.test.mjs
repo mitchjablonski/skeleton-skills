@@ -22,10 +22,11 @@ function python(script, ...args) {
 
 /** Keys of the inner script's check-object literals, in source order. */
 function innerCheckSets() {
-  const start = INNER.indexOf("const checks = searchTools ? {");
+  const head = "const checks = shellWrite ? shellWriteChecks : searchTools ? {";
+  const start = INNER.indexOf(head);
   const end = INNER.indexOf("\n};", start);
   assert.ok(start >= 0 && end > start, "the inner checks literal is where the test expects it");
-  const body = INNER.slice(start + "const checks = searchTools ? {".length, end);
+  const body = INNER.slice(start + head.length, end);
   const [search, file, base] = body.split(/\n\s*\}\s*:\s*(?:fileTools\s*\?\s*)?\{/);
   const keys = (block) => {
     // Every entry must be a plain identifier key on its own line, so a quoted,
@@ -41,7 +42,11 @@ function innerCheckSets() {
     assert.ok(at > end && close > at, `${name} has its own literal`);
     return keys(INNER.slice(at + prefix.length, close));
   };
+  const shellAt = INNER.indexOf("const shellWriteChecks = {");
+  const shellClose = INNER.indexOf("\n};", shellAt);
+  assert.ok(shellAt >= 0 && shellClose > shellAt && shellClose < start, "shellWriteChecks has its own literal before the checks");
   return { search: keys(search), file: keys(file), base: keys(base),
+    shellWrite: keys(INNER.slice(shellAt + "const shellWriteChecks = {".length, shellClose)),
     scopedFile: extraKeys("scopedFileChecks"), mountedSearch: extraKeys("mountedSearchChecks"),
     scopedSearch: extraKeys("scopedSearchChecks") };
 }
@@ -63,7 +68,8 @@ test("#280: the outer probe's expected check names equal the inner script's, per
 import json, runpy, sys
 g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
 print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH_TOOL_CHECKS",
-                                         "FILE_TOOL_CHECKS", "SCOPED_FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS")}))
+                                         "FILE_TOOL_CHECKS", "SCOPED_FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS",
+                                         "SHELL_WRITE_CHECKS")}))
 `);
   const inner = innerCheckSets();
   for (const [label, keys] of Object.entries(inner)) assert.equal(new Set(keys).size, keys.length, `${label} keys are unique`);
@@ -72,6 +78,7 @@ print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH
   assert.deepEqual(outer.FILE_TOOL_CHECKS, [...inner.file].sort());
   assert.deepEqual(outer.SCOPED_FILE_TOOL_CHECKS, [...inner.file, ...inner.scopedFile].sort());
   assert.deepEqual(outer.EXPECTED_INNER_CHECKS, [...inner.base].sort());
+  assert.deepEqual(outer.SHELL_WRITE_CHECKS, [...inner.shellWrite].sort());
 });
 
 test("#280: the host-side corpus and file checks refuse every substitution", linux, (t) => {

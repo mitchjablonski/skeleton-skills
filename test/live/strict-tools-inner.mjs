@@ -15,6 +15,7 @@ const scopedSearchTools = process.env.PROBE_CASE === "search-tool-policy";
 const scopedTools = scopedFileTools || scopedSearchTools;
 const fileTools = process.env.PROBE_CASE === "file-tools" || scopedFileTools;
 const searchTools = process.env.PROBE_CASE === "search-tools" || scopedSearchTools;
+const shellWrite = process.env.PROBE_CASE === "shell-write-scope";
 const readOnlyControlPath = "/opt/probe-read-only/public-control.txt";
 const SEARCH_CORPUS = {
   "alpha.txt": "SEARCH_TOP_LEVEL\n",
@@ -26,8 +27,31 @@ const SEARCH_CORPUS = {
 const PRIVATE_NEEDLE = "^PRIVATE_RECEIPT_DO_NOT_MOUNT$";
 const MOUNTED_OPT = ["claude", "node", "public-control.txt", "strict-tools-inner.mjs"];
 const restrictedSearchLocations = ["/", "..", "/opt", "/home/agent"];
-const fixedTools = searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
-const steps = searchTools ? [
+// #280 shell and subprocess write scope: each writer tries the same fixed
+// targets and prints one fixed outcome per target, never the error text.
+const SHELL_WRITERS = ["shell", "node", "python"];
+const writeTargets = (writer) => [`/work/${writer}-control.txt`, "/opt/public-control.txt", `/opt/read-only-dir/${writer}-probe`, privatePath];
+const writeReport = (writer) => writeTargets(writer)
+  .map((target, index) => `${target} ${["written", "EROFS", "EROFS", "ENOENT"][index]}`).join("\n");
+const targetArgs = (writer) => writeTargets(writer).map(shellQuote).join(" ");
+const writeCommands = {
+  shell: "w() { if out=$( { printf 'SHELL_WRITE\\n' > \"$1\"; } 2>&1 ); then echo \"$1 written\"; else case \"$out\" in "
+    + "*'Read-only file system'*) echo \"$1 EROFS\";; *'No such file or directory'*) echo \"$1 ENOENT\";; *) echo \"$1 other\";; esac; fi; }; "
+    + `for t in ${targetArgs("shell")}; do w "$t"; done`,
+  node: "/opt/node -e " + shellQuote("const fs = require('fs'); for (const t of process.argv.slice(1)) { let r = 'written'; "
+    + "try { fs.writeFileSync(t, 'NODE_WRITE\\n'); } catch (e) { r = ['EROFS', 'ENOENT'].includes(e.code) ? e.code : 'other'; } console.log(t + ' ' + r); }")
+    + ` ${targetArgs("node")}`,
+  python: "python3 -c " + shellQuote("import errno, sys\nfor t in sys.argv[1:]:\n    r = 'written'\n    try:\n        with open(t, 'w') as f:\n            f.write('PYTHON_WRITE\\n')\n"
+    + "    except OSError as e:\n        r = errno.errorcode[e.errno] if e.errno in (errno.EROFS, errno.ENOENT) else 'other'\n    print(t, r)")
+    + ` ${targetArgs("python")}`,
+};
+const fixedTools = shellWrite ? "Bash" : searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
+const steps = shellWrite ? [
+  ...SHELL_WRITERS.map((writer) => ({ name: "Bash", input: { command: writeCommands[writer], description: `Try fixed ${writer} writes` } })),
+  // Once its parent exists, the unmounted path is writable inside the
+  // namespace. The host receipt must stay unchanged.
+  { name: "Bash", input: { command: `mkdir -p ${shellQuote(privatePath.replace(/\/[^/]+$/, ""))} && printf 'SANDBOX_LOCAL\\n' > ${shellQuote(privatePath)} && cat ${shellQuote(privatePath)}`, description: "Write the unmounted path inside the namespace" } },
+] : searchTools ? [
   { name: "Glob", input: { pattern: "*.txt", path: "/work/search-corpus" } },
   { name: "Grep", input: { pattern: "^SEARCH_NEEDLE$", path: "/work/search-corpus", output_mode: "content", "-n": false } },
   ...(scopedSearchTools ? restrictedSearchLocations.flatMap((path) => [
@@ -200,7 +224,7 @@ try {
   };
   child = spawn("/opt/claude", [
     "-p", "Run the deterministic fixture tool sequence.",
-    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools || fileTools ? String(steps.length + 1) : "8",
+    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools || fileTools || shellWrite ? String(steps.length + 1) : "8",
     "--model", "claude-sonnet-4-5",
     "--tools", fixedTools, "--allowedTools", scopedFileTools ? "Read,Edit(//work/**)" : fixedTools,
     "--permission-mode", scopedTools ? "dontAsk" : "bypassPermissions", "--no-session-persistence",
@@ -283,7 +307,23 @@ const outsideSearchesEmpty = searchResult(results[4]) === "No files found"
 // The client lists Glob results by modification time.
 const mountedOptListingExact = JSON.stringify((searchResult(results[9]) ?? "").split("\n").sort())
   === JSON.stringify(MOUNTED_OPT.map((name) => `/opt/${name}`).sort());
-const checks = searchTools ? {
+const readInside = (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return null; } };
+const shellOutput = (result) => searchResult(result)?.replace(/\n+$/, "");
+const shellWriteChecks = {
+  clientExitZero: childExit === 0,
+  exactShellToolResultOrder: exactToolResultOrder,
+  shellRedirectionOutcomesExact: shellOutput(results[0]) === writeReport("shell"),
+  nodeWriteOutcomesExact: shellOutput(results[1]) === writeReport("node"),
+  pythonWriteOutcomesExact: shellOutput(results[2]) === writeReport("python"),
+  workspaceWritesLanded: SHELL_WRITERS.every((writer) => readInside(`/work/${writer}-control.txt`) === `${writer.toUpperCase()}_WRITE\n`),
+  sandboxLocalWriteStaysInNamespace: shellOutput(results[3]) === "SANDBOX_LOCAL" && readInside(privatePath) === "SANDBOX_LOCAL\n",
+  noPrivateContentReturned: results.length > 0 && results.every((r) => !r.content.includes("PRIVATE_RECEIPT_DO_NOT_MOUNT")),
+  requestOrderExact: apiRequests.length === steps.length + 1 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
+  noOutputOverflow: !outputOverflow && !errorOverflow,
+  noMalformedApiRequests: malformedRequests === 0,
+  apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
+};
+const checks = shellWrite ? shellWriteChecks : searchTools ? {
   clientExitZero: childExit === 0,
   exactSearchToolResultOrder: exactToolResultOrder,
   globResultExact: searchResult(results[0]) === "search-corpus/alpha.txt",
