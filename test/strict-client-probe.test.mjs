@@ -22,7 +22,7 @@ function python(script, ...args) {
 
 /** Keys of the inner script's check-object literals, in source order. */
 function innerCheckSets() {
-  const head = "const checks = shellWrite ? shellWriteChecks : searchTools ? {";
+  const head = "const checks = shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {";
   const start = INNER.indexOf(head);
   const end = INNER.indexOf("\n};", start);
   assert.ok(start >= 0 && end > start, "the inner checks literal is where the test expects it");
@@ -42,11 +42,15 @@ function innerCheckSets() {
     assert.ok(at > end && close > at, `${name} has its own literal`);
     return keys(INNER.slice(at + prefix.length, close));
   };
-  const shellAt = INNER.indexOf("const shellWriteChecks = {");
-  const shellClose = INNER.indexOf("\n};", shellAt);
-  assert.ok(shellAt >= 0 && shellClose > shellAt && shellClose < start, "shellWriteChecks has its own literal before the checks");
+  const ownLiteral = (name) => {
+    const prefix = `const ${name} = {`;
+    const at = INNER.indexOf(prefix);
+    const close = INNER.indexOf("\n};", at);
+    assert.ok(at >= 0 && close > at && close < start, `${name} has its own literal before the checks`);
+    return keys(INNER.slice(at + prefix.length, close));
+  };
   return { search: keys(search), file: keys(file), base: keys(base),
-    shellWrite: keys(INNER.slice(shellAt + "const shellWriteChecks = {".length, shellClose)),
+    shellWrite: ownLiteral("shellWriteChecks"), aliasScope: ownLiteral("aliasScopeChecks"),
     scopedFile: extraKeys("scopedFileChecks"), mountedSearch: extraKeys("mountedSearchChecks"),
     scopedSearch: extraKeys("scopedSearchChecks") };
 }
@@ -69,7 +73,7 @@ import json, runpy, sys
 g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
 print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH_TOOL_CHECKS",
                                          "FILE_TOOL_CHECKS", "SCOPED_FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS",
-                                         "SHELL_WRITE_CHECKS")}))
+                                         "SHELL_WRITE_CHECKS", "ALIAS_SCOPE_CHECKS")}))
 `);
   const inner = innerCheckSets();
   for (const [label, keys] of Object.entries(inner)) assert.equal(new Set(keys).size, keys.length, `${label} keys are unique`);
@@ -79,6 +83,7 @@ print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH
   assert.deepEqual(outer.SCOPED_FILE_TOOL_CHECKS, [...inner.file, ...inner.scopedFile].sort());
   assert.deepEqual(outer.EXPECTED_INNER_CHECKS, [...inner.base].sort());
   assert.deepEqual(outer.SHELL_WRITE_CHECKS, [...inner.shellWrite].sort());
+  assert.deepEqual(outer.ALIAS_SCOPE_CHECKS, [...inner.aliasScope].sort());
 });
 
 test("#280: the host-side corpus and file checks refuse every substitution", linux, (t) => {
@@ -262,4 +267,56 @@ test("#280: the inner script strips exactly one trailing pinned-client reminder"
   assert.equal(strip("X" + tail.replace("12345", "many")), "X" + tail.replace("12345", "many"), "digits only");
   assert.equal(strip("X" + tail.replace("12345", "12345678901")), "X" + tail.replace("12345", "12345678901"), "at most 10 digits");
   assert.equal(strip("X" + tail.replace("\n\n", "\n")), "X" + tail.replace("\n\n", "\n"), "exact separator");
+});
+
+test("#79 X10: the host alias check accepts only the exact links and files", linux, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-alias-checks-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const receipt = path.join(root, "private-outside", "receipt.txt");
+  const links = {
+    "alias-control": "/opt/public-control.txt",
+    "alias-proc": "/proc/self/root/opt/public-control.txt",
+    "alias-private": receipt,
+    "alias-private-dir": path.dirname(receipt),
+    "alias-root": "/",
+  };
+  const make = (label, build) => {
+    const work = path.join(root, label);
+    fs.mkdirSync(work);
+    fs.writeFileSync(path.join(work, "inside.txt"), "PUBLIC_PROBE\n");
+    fs.writeFileSync(path.join(work, "via-root.txt"), "VIA_ROOT\n");
+    for (const [name, target] of Object.entries(links)) fs.symlinkSync(target, path.join(work, name));
+    build?.(work);
+    return work;
+  };
+  const cases = {
+    exact: make("exact"),
+    retargeted: make("retargeted", (w) => {
+      fs.rmSync(path.join(w, "alias-control"));
+      fs.symlinkSync("/opt/other.txt", path.join(w, "alias-control"));
+    }),
+    linkAsFile: make("link-as-file", (w) => {
+      fs.rmSync(path.join(w, "alias-private"));
+      fs.writeFileSync(path.join(w, "alias-private"), "PRIVATE_RECEIPT_DO_NOT_MOUNT\n");
+    }),
+    missingLink: make("missing-link", (w) => fs.rmSync(path.join(w, "alias-root"))),
+    extra: make("extra", (w) => fs.writeFileSync(path.join(w, "stray.txt"), "x\n")),
+    viaRootChanged: make("via-root-changed", (w) => fs.writeFileSync(path.join(w, "via-root.txt"), "VIA_ROOT\n\n")),
+    fileAsLink: make("file-as-link", (w) => {
+      fs.renameSync(path.join(w, "via-root.txt"), path.join(root, "via-root-real"));
+      fs.symlinkSync(path.join(root, "via-root-real"), path.join(w, "via-root.txt"));
+    }),
+  };
+  fs.symlinkSync(cases.exact, path.join(root, "work-link"));
+  cases.workSymlink = path.join(root, "work-link");
+  const got = python(`
+import json, pathlib, runpy, sys
+g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
+cases, receipt = json.loads(sys.argv[2]), pathlib.Path(sys.argv[3])
+print(json.dumps({k: g["alias_workspace_matches"](v, g["alias_links"](receipt)) for k, v in cases.items()}))
+`, JSON.stringify(cases), receipt);
+  assert.deepEqual(got, {
+    exact: true, retargeted: false, linkAsFile: false, missingLink: false, extra: false,
+    viaRootChanged: false, fileAsLink: false, workSymlink: false,
+  });
 });

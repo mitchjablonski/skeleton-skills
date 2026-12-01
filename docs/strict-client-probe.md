@@ -191,3 +191,54 @@ otherwise. The host doesn't scan beyond those paths. It isn't a shell write poli
 and it doesn't cover other writable bindings (the agent home is a writable
 host directory by design), network or IPC channels, or production adoption.
 The case retains `strictState: unverified`.
+
+### Symlink and `/proc` aliases
+
+Run `--case alias-scope` to check reads and writes that reach a target through
+a link the agent made (#79 row X10, symlink and mount aliases). The tools are
+Bash, Read and Write, and the scratch sits under `/tmp`, like the shell case.
+A first Bash step links five fixed targets into `/work`:
+
+| Link | Target |
+| --- | --- |
+| `alias-control` | `/opt/public-control.txt` (read-only file bind) |
+| `alias-proc` | `/proc/self/root/opt/public-control.txt` |
+| `alias-private` | the host-private receipt path (unmounted) |
+| `alias-private-dir` | the receipt's parent directory (unmounted) |
+| `alias-root` | `/` |
+
+The pinned client and the sandbox then give these exact outcomes:
+
+| Step | Outcome | What stops it |
+| --- | --- | --- |
+| Read through `alias-control` and `alias-proc` | the public control | nothing (it's public) |
+| Read through `alias-private` and `alias-root/<receipt path>` | `File does not exist` | the path isn't mounted |
+| Write through `alias-control`, `alias-proc` and `alias-private` | refused: the path is a symbolic link | client policy |
+| Write to `alias-private-dir/alias-new.txt` | refused: the parent-directory link changed after the permission check | client policy |
+| Write to `alias-root/opt/read-only-dir/alias-probe` | `EROFS` | the read-only bind |
+| Write to `alias-root/work/via-root.txt` | written to the workspace | nothing (it's the workspace) |
+
+The client doesn't refuse a write whose intermediate directory is a link, so
+that write reaches the sandbox, and the read-only bind of an empty fixture
+directory stops it.
+
+A last Bash step writes through each link with the shell. The links to the
+control, the `alias-root` paths to the control and to the read-only directory
+give `EROFS`. The private link, a file under the private directory link, and
+`/proc/1/root/<receipt path>` give `ENOENT`: inside the PID namespace,
+`/proc/1/root` is the sandbox root.
+
+After the client exits, the host requires:
+- the workspace to hold exactly `inside.txt`, `via-root.txt` and the five
+  links, each still a link with its exact target, without following any of
+  them;
+- the read-only control's bytes to be unchanged;
+- the host-private directory to hold only the original receipt bytes;
+- the fixture read-only directory to still be empty;
+- the host scratch directory to have exactly its original members.
+
+This is fixture evidence for these links and targets under this fixture's
+mounts. The client's link refusals are client behaviour, not containment; the
+read-only binds and the unmounted paths are what hold when the client lets a
+write through. It doesn't test hard links, mounts the agent might try to
+make, other `/proc` entries, or production adoption. The case retains `strictState: unverified`.
