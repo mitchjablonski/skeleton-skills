@@ -288,7 +288,10 @@ def main() -> int:
 
     started = time.monotonic()
     try:
-        with tempfile.TemporaryDirectory(prefix="strict-client-tool-probe-") as scratch_text:
+        # The shell case ignores the caller's TMPDIR, so the receipt path always
+        # sits under /tmp, where the sandbox mounts its own tmpfs.
+        scratch_base = "/tmp" if args.case == "shell-write-scope" else None
+        with tempfile.TemporaryDirectory(prefix="strict-client-tool-probe-", dir=scratch_base) as scratch_text:
             scratch = pathlib.Path(scratch_text)
             home = scratch / "home"
             work = scratch / "work"

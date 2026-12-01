@@ -170,9 +170,9 @@ text:
 
 A last Bash step creates the receipt's parent directory and writes
 `SANDBOX_LOCAL` to that path. That succeeds inside the namespace, because the
-path then lives on a namespace-local tmpfs (the receipt sits under the host
-temporary directory, which the sandbox never binds), and the inner script reads
-it back there. After the client exits, the host requires:
+path then lives on the sandbox's own `/tmp` tmpfs, and the inner script reads
+it back there. This case always creates its host scratch under `/tmp`,
+whatever the caller's `TMPDIR`, so the receipt path is under that tmpfs. After the client exits, the host requires:
 - the workspace to hold exactly `inside.txt` and the three writer controls,
   with exact bytes;
 - the read-only control's bytes to be unchanged;
@@ -186,7 +186,8 @@ bind would damage only the fixture, never a real runtime directory such as
 
 This shows host isolation for these writers and targets under this fixture's
 mounts: a write lands in the workspace binding or in namespace-local storage
-discarded at exit, and nowhere else on the host. It isn't a shell write policy,
+discarded at exit, and none of the checked host fixture paths above changes
+otherwise. The host doesn't scan beyond those paths. It isn't a shell write policy,
 and it doesn't cover other writable bindings (the agent home is a writable
 host directory by design), network or IPC channels, or production adoption.
 The case retains `strictState: unverified`.
