@@ -165,7 +165,7 @@ text:
 | --- | --- |
 | `/work/<writer>-control.txt` | `written` |
 | `/opt/public-control.txt` (read-only file bind) | `EROFS` |
-| `/usr/<writer>-probe` (read-only bind) | `EROFS` |
+| `/opt/read-only-dir/<writer>-probe` (read-only bind of an empty fixture directory) | `EROFS` |
 | the host-private receipt path (unmounted) | `ENOENT` |
 
 A last Bash step creates the receipt's parent directory and writes
@@ -178,7 +178,11 @@ it back there. After the client exits, the host requires:
 - the read-only control's bytes to be unchanged;
 - the host-private directory to hold only the original receipt bytes;
 - the host scratch directory to have exactly its original members;
-- none of the three `/usr/<writer>-probe` paths to exist on the host.
+- the fixture read-only directory to still be empty.
+
+Every write target is disposable fixture scratch or a missing path, so a wrong
+bind would damage only the fixture, never a real runtime directory such as
+`/usr`. The host reads each control with bounded, no-follow regular-file checks.
 
 This shows host isolation for these writers and targets under this fixture's
 mounts: a write lands in the workspace binding or in namespace-local storage

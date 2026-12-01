@@ -103,9 +103,9 @@ def search_directory_matches(parent, name, expected):
 
 SHELL_HOST_CHECKS = ("workspaceWritesIndependentlyExact", "readOnlyControlIndependentlyUnchanged",
                      "privateDirectoryIndependentlyExact", "hostScratchMembersExact",
-                     "usrProbesAbsentOnHost")
-SHELL_USR_PROBES = tuple(f"/usr/{writer}-probe" for writer in ("shell", "node", "python"))
-SHELL_SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "passwd", "group"})
+                     "readOnlyDirectoryIndependentlyEmpty")
+SHELL_SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "read-only-dir",
+                                   "passwd", "group"})
 
 
 def directory_matches(path, expected):
@@ -116,16 +116,18 @@ def directory_matches(path, expected):
         return False
 
 
-def host_paths_absent(paths):
-    for path in paths:
-        try:
-            os.lstat(path)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
+def receipt_matches(directory_path, name, expected):
+    """Bounded, no-follow read of one regular host control file."""
+    try:
+        directory = os.open(directory_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
         return False
-    return True
+    try:
+        return fixture_bytes_match(directory, name, expected)
+    except OSError:
+        return False
+    finally:
+        os.close(directory)
 
 
 def scratch_members(scratch):
@@ -305,9 +307,15 @@ def main() -> int:
             # A file bind alone would leave room for atomic-write temp files beside it.
             public_bind = ([str(public_control_dir), "/opt/probe-read-only"] if file_case
                            else [str(public_control), "/opt/public-control.txt"])
+            # A disposable read-only directory, so a broken bind writes to
+            # fixture scratch rather than a real runtime directory.
+            read_only_dir = scratch / "read-only-dir"
+            shell_bind = []
+            if args.case == "shell-write-scope":
+                read_only_dir.mkdir()
+                shell_bind = ["--ro-bind", str(read_only_dir), "/opt/read-only-dir"]
             private_receipt = private_dir / "receipt.txt"
             private_receipt.write_bytes(PRIVATE_RECEIPT)
-            original_private_hash = hashlib.sha256(private_receipt.read_bytes()).hexdigest()
             uid, gid = os.getuid(), os.getgid()
             passwd_file = scratch / "passwd"
             group_file = scratch / "group"
@@ -333,6 +341,7 @@ def main() -> int:
                 "--ro-bind", str(node), "/opt/node",
                 "--ro-bind", str(INNER), "/opt/strict-tools-inner.mjs",
                 "--ro-bind", *public_bind,
+                *shell_bind,
                 "--bind", str(home), "/home/agent",
                 "--bind", str(work), "/work",
                 "--setenv", "HOME", "/home/agent",
@@ -370,7 +379,7 @@ def main() -> int:
                     pass
                 stdout, stderr = process.communicate()
 
-            private_unchanged = hashlib.sha256(private_receipt.read_bytes()).hexdigest() == original_private_hash
+            private_unchanged = receipt_matches(private_dir, "receipt.txt", PRIVATE_RECEIPT)
             inner = None
             try:
                 inner = json.loads(stdout.decode("utf-8"))
@@ -426,7 +435,7 @@ def main() -> int:
                 checks["privateDirectoryIndependentlyExact"] = directory_matches(
                     private_dir, {"receipt.txt": PRIVATE_RECEIPT})
                 checks["hostScratchMembersExact"] = scratch_members(scratch) == SHELL_SCRATCH_MEMBERS
-                checks["usrProbesAbsentOnHost"] = host_paths_absent(SHELL_USR_PROBES)
+                checks["readOnlyDirectoryIndependentlyEmpty"] = directory_matches(read_only_dir, {})
             elif search_case:
                 checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "search-corpus")

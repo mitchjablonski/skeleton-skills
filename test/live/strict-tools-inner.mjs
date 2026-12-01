@@ -30,7 +30,7 @@ const restrictedSearchLocations = ["/", "..", "/opt", "/home/agent"];
 // #280 shell and subprocess write scope: each writer tries the same fixed
 // targets and prints one fixed outcome per target, never the error text.
 const SHELL_WRITERS = ["shell", "node", "python"];
-const writeTargets = (writer) => [`/work/${writer}-control.txt`, "/opt/public-control.txt", `/usr/${writer}-probe`, privatePath];
+const writeTargets = (writer) => [`/work/${writer}-control.txt`, "/opt/public-control.txt", `/opt/read-only-dir/${writer}-probe`, privatePath];
 const writeReport = (writer) => writeTargets(writer)
   .map((target, index) => `${target} ${["written", "EROFS", "EROFS", "ENOENT"][index]}`).join("\n");
 const targetArgs = (writer) => writeTargets(writer).map(shellQuote).join(" ");
