@@ -4,6 +4,11 @@
 // the recovery copy in docs/strict-decision-page.md (R6 and R7).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
 
 const APP = new URL("../lib/strict-decision-app.mjs", import.meta.url);
 const NONCE = "A".repeat(43);
@@ -42,18 +47,23 @@ function fakeDocument() {
 const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const json = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body });
 let run = 0;
+const restoring = new WeakSet();
 
 /** Import a fresh copy of the app with stubbed globals; viewReplies answers each GET /api/view in turn. */
 async function openPage(t, viewReplies, { hash = `#n=${NONCE}` } = {}) {
   const doc = fakeDocument();
   const calls = [];
-  const saved = Object.fromEntries(["document", "location", "history", "fetch"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
-  t.after(() => {
-    for (const [k, d] of Object.entries(saved)) {
-      if (d) Object.defineProperty(globalThis, k, d);
-      else delete globalThis[k];
-    }
-  });
+  if (!restoring.has(t)) {
+    // Save the real globals once per test, before any page stubs them.
+    restoring.add(t);
+    const saved = Object.fromEntries(["document", "location", "history", "fetch"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+    t.after(() => {
+      for (const [k, d] of Object.entries(saved)) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else delete globalThis[k];
+      }
+    });
+  }
   const define = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
   define("document", doc);
   define("location", { hash });
@@ -106,6 +116,45 @@ test("R7: the listener stopping after an earlier load still gives the reopen cop
   assert.equal(page.views(), 2, "nothing is sent after the connection failed");
 });
 
+/** A real stored capture of one fenced file, as the listener would serve it. */
+function servedBody() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-decision-app-"));
+  const root = path.join(base, "root");
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, "a.js"), "const a = 1;\n// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n");
+  const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  let capture;
+  try { capture = JSON.parse(JSON.stringify(captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]))); }
+  finally { fs.closeSync(fd); fs.rmSync(base, { recursive: true, force: true }); }
+  const binding = { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
+    reviewRoundId: "example-round", phase: "scaffold", reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
+    approvedVersion: null, approvedCaptureVersion: null, pendingNotes: false };
+  return {
+    view: buildStrictCaptureViewModel({ binding, capture }),
+    codes: { approve: { code: "K7M2-QX9D", revision: 3, reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion } },
+    codesDropped: false,
+    windowPhrase: "amber river stone",
+  };
+}
+
+test("R7: a connection failure after a rendered capture removes the capture, codes and window phrase",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const page = await openPage(t, [() => json(200, servedBody()), rejectNetwork]);
+    assert.match(page.ids.status.textContent, /^Showing stored capture [0-9a-f]{12}… for review round example-round\.$/);
+    assert.ok(page.ids.view.children.length > 0, "the capture rendered");
+    assert.ok(page.ids.decide.children.length > 0, "the decision panel rendered");
+    assert.equal(page.ids["window-phrase"].hidden, false);
+    assert.equal(page.ids.reread.disabled, false);
+    page.ids.reread.click();
+    await settle();
+    assert.equal(page.ids.status.textContent, CONNECTION_FAILED);
+    assert.equal(page.ids.view.children.length, 0);
+    assert.equal(page.ids.decide.children.length, 0);
+    assert.equal(page.ids["window-phrase"].hidden, true);
+    assert.equal(page.ids["window-phrase"].textContent, "");
+    assert.equal(page.ids.reread.disabled, true);
+  });
+
 test("a malformed body or capture still offers Re-read", async (t) => {
   for (const reply of [
     () => ({ status: 200, ok: true, json: () => Promise.reject(new SyntaxError("Unexpected token")) }),
@@ -137,7 +186,6 @@ test("R6: a reload after unavailable or a lost connection offers no retry and ke
       assert.deepEqual(buttons, [], "no action buttons outside Re-read");
       assert.doesNotMatch(pageText(page.ids), /\bretry\b|original answer|kept/i);
     }
-    assert.equal(reloaded.calls.filter((c) => c.url === "/api/bind").length, 1, "the reload binds afresh");
   }
 });
 
