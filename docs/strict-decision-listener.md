@@ -17,7 +17,7 @@ read-only capture view from [docs/strict-capture-view.md](strict-capture-view.md
 | File | Runs in | Job |
 | --- | --- | --- |
 | `lib/strict-decision-listener.mjs` | host (Node) | Loopback HTTP server: request checks, nonce/tab binding, fixed assets, view reads |
-| `lib/strict-decision-app.mjs` | browser | Consume the fragment nonce, bind the tab, fetch and render the view, Re-read |
+| `lib/strict-decision-app.mjs` | browser | Consume the fragment nonce, bind the tab, fetch and render the view, Re-read. A network failure clears the page, holds Re-read and sends the human to the control window (R7); `test/strict-decision-app.test.mjs` runs it against a fake DOM |
 | `lib/strict-decision.css` | browser | Fixed, project-independent styles |
 
 ```js
