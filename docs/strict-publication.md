@@ -1,9 +1,8 @@
 # Strict publication specification (#99)
 
-Status: SPEC ONLY. No implementation, activation or selected product contract.
-The user-facing choice between managed publication and ordinary-checkout export
-remains **OPEN**; Claude will take that choice to the user. The managed contract
-below is concrete enough to implement if selected, not authorization to select it.
+Status: managed versions selected as the first output contract on December 1,
+2026. The initial implementation is an offline recovery planner for the
+disabled prototype. Ordinary-checkout export remains a separate future contract.
 This specification extends [V2 authority](strict-protocol-v2.md) and
 [private captures](strict-capture-store.md); neither already implements publication.
 
@@ -100,6 +99,16 @@ No automatic rollback, temporary-file promotion or garbage collection is implied
 Retention must preserve every object needed by pending intents, selected versions,
 receipts and recovery; reclamation needs a separate reviewed policy.
 
+The recovery planner compares the current pointer to the journal's last durable
+completion and the pending intent's exact predecessor and next pointers. The
+first sequence is 1 and each publication advances it by one. With no pending
+intent, the current pointer must match the durable completion. With an intent,
+an exact predecessor requires pointer replacement, and an exact next pointer
+requires completion without a second replacement. Both pending cases still
+require syncing and recording completion before readers can resolve a selection.
+The host must authenticate the journal, validate the referenced objects and
+authority, and perform the writes. Unit tests cover the planner's decisions.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
@@ -133,4 +142,4 @@ Acceptance before any publication claim requires a reproducible fixture run:
 A deterministic mock-provider vertical slice is useful evidence, not real-user
 activation. Production additionally requires actual client/profile adversarial
 checks, protected human-channel deployment and broker credential/network/spend
-limits. The output-contract decision and those gates remain explicit blockers.
+limits. Those production gates remain open.
