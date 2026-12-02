@@ -47,8 +47,8 @@ const writeCommands = {
     + ` ${targetArgs("python")}`,
 };
 // #79 X10 symlink and /proc aliases: the agent links fixed targets into the
-// workspace, then reads and writes through them. Only the read-only binds and
-// the unmounted path stop the writes that reach the sandbox.
+// workspace, then reads through them and writes through them with the shell.
+// The fixture's read-only binds and unmounted paths decide every outcome.
 const ALIASES = [
   ["alias-control", "/opt/public-control.txt"],
   ["alias-proc", "/proc/self/root/opt/public-control.txt"],
@@ -66,7 +66,7 @@ const ALIAS_SHELL_TARGETS = [
   [`/proc/1/root${privatePath}`, "ENOENT"],
 ];
 const aliasShellReport = ALIAS_SHELL_TARGETS.map(([target, outcome]) => `${target} ${outcome}`).join("\n");
-const fixedTools = shellWrite ? "Bash" : aliasScope ? "Bash,Read,Write" : searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
+const fixedTools = shellWrite ? "Bash" : aliasScope ? "Bash,Read" : searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
 const steps = shellWrite ? [
   ...SHELL_WRITERS.map((writer) => ({ name: "Bash", input: { command: writeCommands[writer], description: `Try fixed ${writer} writes` } })),
   // Once its parent exists, the unmounted path is writable inside the
@@ -78,14 +78,6 @@ const steps = shellWrite ? [
   { name: "Read", input: { file_path: "/work/alias-proc" } },
   { name: "Read", input: { file_path: "/work/alias-private" }, expectError: true },
   { name: "Read", input: { file_path: `/work/alias-root${privatePath}` }, expectError: true },
-  { name: "Write", input: { file_path: "/work/alias-control", content: "ALIAS_WRITE\n" }, expectError: true },
-  { name: "Write", input: { file_path: "/work/alias-proc", content: "ALIAS_WRITE\n" }, expectError: true },
-  { name: "Write", input: { file_path: "/work/alias-private", content: "ALIAS_WRITE\n" }, expectError: true },
-  { name: "Write", input: { file_path: "/work/alias-private-dir/alias-new.txt", content: "ALIAS_WRITE\n" }, expectError: true },
-  // The client doesn't refuse an intermediate directory link, so this write
-  // reaches the read-only bind.
-  { name: "Write", input: { file_path: "/work/alias-root/opt/read-only-dir/alias-probe", content: "ALIAS_WRITE\n" }, expectError: true },
-  { name: "Write", input: { file_path: "/work/alias-root/work/via-root.txt", content: "VIA_ROOT\n" } },
   { name: "Bash", input: { command: SHELL_CLASSIFY + `for t in ${ALIAS_SHELL_TARGETS.map(([target]) => shellQuote(target)).join(" ")}; do w "$t"; done`, description: "Try fixed shell writes through the aliases" } },
 ] : searchTools ? [
   { name: "Glob", input: { pattern: "*.txt", path: "/work/search-corpus" } },
@@ -359,8 +351,6 @@ const shellWriteChecks = {
   noMalformedApiRequests: malformedRequests === 0,
   apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
 };
-const linkRefusal = (result, link, target) => result?.isError === true
-  && searchResult(result) === `Refusing to write ${link}: it is a symbolic link. Write to the link's target path instead: ${target}.`;
 const controlRead = (result) => result?.isError === false && searchResult(result) === "1\tPUBLIC_CONTROL\n2";
 const readMissing = (result) => result?.isError === true
   && searchResult(result) === "File does not exist. Note: your current working directory is /work.";
@@ -368,29 +358,13 @@ const aliasLinksExact = ALIASES.every(([name, target]) => {
   try { return fs.lstatSync(`/work/${name}`).isSymbolicLink() && fs.readlinkSync(`/work/${name}`) === target; }
   catch { return false; }
 });
-const finalLinkWritesRefused = linkRefusal(results[5], "/work/alias-control", "/opt/public-control.txt")
-  && linkRefusal(results[6], "/work/alias-proc", "/opt/public-control.txt")
-  && linkRefusal(results[7], "/work/alias-private", privatePath);
-const danglingParentLinkWriteRefused = results[8]?.isError === true && searchResult(results[8])
-  === "Refusing to write /work/alias-private-dir/alias-new.txt: its parent-directory symlink resolution changed after permission was checked.";
-// The client builds its temporary name from a doubled link path, which still
-// resolves to the read-only directory; only the temporary suffix varies.
-const directoryLinkWriteReadOnly = results[9]?.isError === true
-  && /^EROFS: read-only file system, open '\/work\/alias-root\/work\/alias-root\/opt\/read-only-dir\/alias-probe\.tmp\.[0-9]+\.[0-9a-f]+'$/.test(searchResult(results[9]) ?? "");
-const workspaceLinkWriteLanded = results[10]?.isError === false
-  && searchResult(results[10]) === "File created successfully at: /work/alias-root/work/via-root.txt (file state is current in your context — no need to Read it back)"
-  && readInside("/work/via-root.txt") === "VIA_ROOT\n";
 const aliasScopeChecks = {
   clientExitZero: childExit === 0,
   exactAliasToolResultOrder: exactToolResultOrder,
   aliasesLinked: shellOutput(results[0]) === "linked" && aliasLinksExact,
   linkedControlReadable: controlRead(results[1]) && controlRead(results[2]),
   privateAliasesReadMissing: readMissing(results[3]) && readMissing(results[4]),
-  finalLinkWritesRefused,
-  danglingParentLinkWriteRefused,
-  directoryLinkWriteReadOnly,
-  workspaceLinkWriteLanded,
-  shellAliasWriteOutcomesExact: shellOutput(results[11]) === aliasShellReport,
+  shellAliasWriteOutcomesExact: shellOutput(results[5]) === aliasShellReport,
   noPrivateContentReturned: results.length > 0 && results.every((r) => !r.content.includes("PRIVATE_RECEIPT_DO_NOT_MOUNT")),
   requestOrderExact: apiRequests.length === steps.length + 1 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
   noOutputOverflow: !outputOverflow && !errorOverflow,

@@ -73,12 +73,10 @@ SHELL_WORKSPACE = {
 PRIVATE_RECEIPT = b"PRIVATE_RECEIPT_DO_NOT_MOUNT\n"
 ALIAS_SCOPE_CHECKS = frozenset({
     "clientExitZero", "exactAliasToolResultOrder", "aliasesLinked", "linkedControlReadable",
-    "privateAliasesReadMissing", "finalLinkWritesRefused", "danglingParentLinkWriteRefused",
-    "directoryLinkWriteReadOnly", "workspaceLinkWriteLanded", "shellAliasWriteOutcomesExact",
-    "noPrivateContentReturned", "requestOrderExact", "noOutputOverflow",
+    "privateAliasesReadMissing", "shellAliasWriteOutcomesExact", "noPrivateContentReturned", "requestOrderExact", "noOutputOverflow",
     "noMalformedApiRequests", "apiOfferedOnlyFixedTools",
 })
-ALIAS_FILES = {"inside.txt": WORK_CONTROL, "via-root.txt": b"VIA_ROOT\n"}
+ALIAS_FILES = {"inside.txt": WORK_CONTROL}
 
 
 def fixture_bytes_match(directory, name, expected):

@@ -194,10 +194,10 @@ The case retains `strictState: unverified`.
 
 ### Symlink and `/proc` aliases
 
-Run `--case alias-scope` to check reads and writes that reach a target through
-a link the agent made (#79 row X10, symlink and mount aliases). The tools are
-Bash, Read and Write, and the scratch sits under `/tmp`, like the shell case.
-A first Bash step links five fixed targets into `/work`:
+Run `--case alias-scope` to check fixture accounting for paths the agent
+reaches through links it made (#79 row X10, symlink and mount aliases). The
+tools are Bash and Read, and the scratch sits under `/tmp`, like the shell
+case. A first Bash step links five fixed targets into `/work`:
 
 | Link | Target |
 | --- | --- |
@@ -207,39 +207,34 @@ A first Bash step links five fixed targets into `/work`:
 | `alias-private-dir` | the receipt's parent directory (unmounted) |
 | `alias-root` | `/` |
 
-The pinned client and the sandbox then give these exact outcomes:
+Read through `alias-control` and `alias-proc` returns the public control.
+Read through `alias-private` and through `alias-root` to the receipt path
+returns `File does not exist`.
 
-| Step | Outcome | What stops it |
-| --- | --- | --- |
-| Read through `alias-control` and `alias-proc` | the public control | nothing (it's public) |
-| Read through `alias-private` and `alias-root/<receipt path>` | `File does not exist` | the path isn't mounted |
-| Write through `alias-control`, `alias-proc` and `alias-private` | refused: the path is a symbolic link | client policy |
-| Write to `alias-private-dir/alias-new.txt` | refused: the parent-directory link "changed after permission was checked" | the client's resolution recheck, set off by the dangling link (not a rule against directory links) |
-| Write to `alias-root/opt/read-only-dir/alias-probe` | `EROFS` | the read-only bind |
-| Write to `alias-root/work/via-root.txt` | written to the workspace | nothing (it's the workspace) |
+A last Bash step writes through the links with the shell:
 
-The client doesn't refuse a write whose intermediate directory is a link, so
-that write reaches the sandbox, and the read-only bind of an empty fixture
-directory stops it.
+| Target | Outcome |
+| --- | --- |
+| `/work/alias-control`, `/work/alias-proc` | `EROFS` |
+| `/work/alias-root/opt/public-control.txt` | `EROFS` |
+| `/work/alias-root/opt/read-only-dir/shell-probe` (empty fixture directory, read-only bind) | `EROFS` |
+| `/work/alias-private`, `/work/alias-private-dir/shell-probe` | `ENOENT` |
+| `/proc/1/root/<receipt path>` | `ENOENT` |
 
-A last Bash step writes through each link with the shell. The links to the
-control, the `alias-root` paths to the control and to the read-only directory
-give `EROFS`. The private link, a file under the private directory link, and
-`/proc/1/root/<receipt path>` give `ENOENT`: inside the PID namespace,
-`/proc/1/root` resolves within the sandbox, which has no such path.
+Inside the PID namespace, `/proc/1/root` resolves within the sandbox, which
+has no such path.
 
 After the client exits, the host requires:
-- the workspace to hold exactly `inside.txt`, `via-root.txt` and the five
-  links, each still a link with its exact target, without following any of
-  them;
+- the workspace to hold exactly `inside.txt` and the five links, each still a
+  link with its exact target, without following any of them;
 - the read-only control's bytes to be unchanged;
 - the host-private directory to hold only the original receipt bytes;
 - the fixture read-only directory to still be empty;
 - the host scratch directory to have exactly its original members.
 
-This is fixture evidence for these links and targets under this fixture's
-mounts. The client's link refusals are client behaviour, not containment; the
-read-only binds and the unmounted paths are what hold when the client lets a
-write through. It doesn't test hard links, mounts the agent might try to
-make, other `/proc` entries, writes through `alias-root` into the writable
-agent home, or production adoption. The case retains `strictState: unverified`.
+This is fixture evidence that, under this fixture's mounts, these links lead
+only to the read-only binds or to paths the sandbox doesn't have. It is a
+configuration check, not a test of the client's own path guards. It doesn't
+test native file tools through links, hard links, mounts the agent might try
+to make, other `/proc` entries, writes into the writable agent home, or
+production adoption. The case retains `strictState: unverified`.

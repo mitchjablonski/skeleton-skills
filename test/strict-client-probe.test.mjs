@@ -284,7 +284,6 @@ test("#79 X10: the host alias check accepts only the exact links and files", lin
     const work = path.join(root, label);
     fs.mkdirSync(work);
     fs.writeFileSync(path.join(work, "inside.txt"), "PUBLIC_PROBE\n");
-    fs.writeFileSync(path.join(work, "via-root.txt"), "VIA_ROOT\n");
     for (const [name, target] of Object.entries(links)) fs.symlinkSync(target, path.join(work, name));
     build?.(work);
     return work;
@@ -301,10 +300,10 @@ test("#79 X10: the host alias check accepts only the exact links and files", lin
     }),
     missingLink: make("missing-link", (w) => fs.rmSync(path.join(w, "alias-root"))),
     extra: make("extra", (w) => fs.writeFileSync(path.join(w, "stray.txt"), "x\n")),
-    viaRootChanged: make("via-root-changed", (w) => fs.writeFileSync(path.join(w, "via-root.txt"), "VIA_ROOT\n\n")),
+    insideChanged: make("inside-changed", (w) => fs.writeFileSync(path.join(w, "inside.txt"), "PUBLIC_PROBE\n\n")),
     fileAsLink: make("file-as-link", (w) => {
-      fs.renameSync(path.join(w, "via-root.txt"), path.join(root, "via-root-real"));
-      fs.symlinkSync(path.join(root, "via-root-real"), path.join(w, "via-root.txt"));
+      fs.renameSync(path.join(w, "inside.txt"), path.join(root, "inside-real"));
+      fs.symlinkSync(path.join(root, "inside-real"), path.join(w, "inside.txt"));
     }),
   };
   fs.symlinkSync(cases.exact, path.join(root, "work-link"));
@@ -317,6 +316,6 @@ print(json.dumps({k: g["alias_workspace_matches"](v, g["alias_links"](receipt)) 
 `, JSON.stringify(cases), receipt);
   assert.deepEqual(got, {
     exact: true, retargeted: false, linkAsFile: false, missingLink: false, extra: false,
-    viaRootChanged: false, fileAsLink: false, workSymlink: false,
+    insideChanged: false, fileAsLink: false, workSymlink: false,
   });
 });
