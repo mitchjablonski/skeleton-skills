@@ -32,12 +32,12 @@ test("managed pointer installs a synced file and syncs exact installed state and
     },
   });
   assert.equal(store.read(), null);
-  store.replace(first);
+  assert.equal(store.replace(first), true);
   assert.deepEqual(operations, ["file", "rename"]);
   assert.deepEqual(open().read(), first);
   assert.throws(() => store.sync(next), /does not match/);
   assert.deepEqual(operations, ["file", "rename"]);
-  store.sync(first);
+  assert.equal(store.sync(first), true);
   assert.deepEqual(operations, ["file", "rename", "file", "directory", "directory"]);
   assert.deepEqual(fs.readdirSync(dir), ["current.json"]);
 });
@@ -94,3 +94,26 @@ test("a missing namespace is unavailable, not a missing pointer", linux, t => {
   fs.rmdirSync(dir);
   assert.throws(() => store.read(), { code: "ENOENT" });
 });
+
+test("a pointer entry with another hard link is unavailable and stays untouched", linux, t => {
+  const { dir, current, open } = fixture(t);
+  const store = open();
+  store.replace(first);
+  fs.linkSync(current, path.join(dir, "retained-copy.json"));
+  assert.throws(() => store.read(), /invalid publication pointer file/);
+  assert.throws(() => store.replace(next), /invalid publication pointer file/);
+  assert.equal(JSON.parse(fs.readFileSync(current, "utf8")).publicationId, first.publicationId);
+});
+
+test("a denied pointer lookup is an error even when the directory can be stated",
+  { skip: process.platform !== "linux" || process.geteuid() === 0 }, t => {
+    const { dir, open } = fixture(t);
+    const store = open();
+    store.replace(first);
+    fs.chmodSync(dir, 0o600);
+    try {
+      assert.throws(() => store.read(), { code: "EACCES" });
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+  });

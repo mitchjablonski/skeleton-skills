@@ -111,21 +111,33 @@ authority, and perform the writes. Unit tests cover the planner's decisions.
 
 The host coordinator runs selection and recovery through the same synchronous
 storage transaction. A reader receives a selection only from settled state with
-a verified version. Recovery verifies the pending intent, checks the new pointer
+a verified version or independently confirmed absence. Recovery verifies the pending intent, checks the new pointer
 after replacement, syncs the pointer, and records durable completion before
 allowing selection. Offline tests simulate a failure during sync, a failure
 before completion, and a lost completion reply. The production storage adapter
 still needs to enforce the shared lock and establish durability before it reports
 a completion to the coordinator.
 
+The transaction calls its callback once, synchronously, and throws if it cannot
+complete the requested work or safely release its lock. The adapter reports each
+successful write step with `true`. Intent verification checks the complete
+authenticated record for the planned successor, including the predecessor,
+referenced objects and authority facts. An interrupted transaction makes no
+success claim. Recovery derives the outcome from what is durable at reopen,
+including when a transaction has rolled back.
+
 The Linux pointer file uses a fixed `current.json` filename in the host-owned
 publication directory. Its reader treats only an absent entry in a verified
-directory as absence. It validates bounded bytes and the expected project
-identity before returning the pointer. Replacement syncs the temporary file
-before rename. Recovery checks the installed pointer and syncs the file and
-directories before recording completion. Tests exercise this ordering and
-reopen a pointer after an injected directory-sync failure. Journal storage
-and assembly under the shared transaction remain open.
+directory as absence. These checks detect misconfiguration in a host-owned
+namespace. A bounded read verifies the project before returning the pointer.
+Replacement syncs the temporary file before rename. Recovery checks the
+installed pointer and syncs the file and directories before recording completion.
+Tests exercise that ordering and reopen after an injected sync failure. A real
+writeback error requires stopping writes and checking storage health outside the
+session before resuming. A later successful sync alone cannot establish that
+the earlier writeback succeeded. Recovery ignores leftover temporary files,
+which require outside-host inspection. Journal storage and assembly under the
+shared transaction remain open.
 
 ## Trust and acceptance
 
