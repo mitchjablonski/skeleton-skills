@@ -34,7 +34,7 @@ negative state live in `lib/strict-status.mjs` and are tested in
 | State | Meaning | Approve, reshape, finalize (strict requested) |
 | --- | --- | --- |
 | `active` | Fresh evidence for this project and session | Never through the in-boundary CLI; only the protected human flow would decide (finalize: not offered in v1, see section 4) |
-| `unverified` + reason | `launcher-absent`, `profile-unsupported`, `evidence-stale`, `evidence-unreadable`, `dependency-missing` or `evidence-mismatch` | Refused, with a next step |
+| `unverified` + reason | `launcher-absent`, `profile-unsupported`, `evidence-stale`, `evidence-unreadable`, `dependency-missing`, `state-diverged`, `authority-refusing` or `evidence-mismatch` | Refused, with a next step |
 | `unsupported` | This release has no strict enforcement | Refused if strict was requested; skel never falls back to default mode on its own |
 | `ended` | The strict session is over | Refused until a new launcher session starts |
 

@@ -510,3 +510,19 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
   assert.ok(flat.includes("Strict is not available in this release and nothing here enforces it."));
   assert.ok(flat.includes("Finalize is not offered in the proposed v1"));
 });
+
+test("#79 C16: record-side reasons refuse, name no workaround, and only come from the verifier", async () => {
+  for (const reason of ["state-diverged", "authority-refusing"]) {
+    const evidence = { kind: "unverified", reason };
+    const status = classifyEvidence(evidence, { ...CONTEXT, requested: true });
+    assert.equal(status.state, "unverified");
+    assert.equal(status.reason, reason);
+    notActive(status, reason);
+    assert.match(status.next, /Don't edit.*\.skeleton\//);
+    assert.doesNotMatch(`${status.summary} ${status.next}`, /skel (approve|reshape|finalize|init)/);
+    assert.equal((await strictStatus({ ...CONTEXT, verifier: fixtureVerifier(evidence) })).reason, reason);
+  }
+  // Nothing local produces them: the default verifier and malformed records don't.
+  assert.equal((await strictStatus({ ...CONTEXT, requested: true })).reason, undefined);
+  assert.equal(classifyEvidence({ kind: "unverified", reason: "State-Diverged" }, CONTEXT).reason, "evidence-unreadable");
+});
