@@ -232,9 +232,11 @@ After the client exits, the host requires:
 - the fixture read-only directory to still be empty;
 - the host scratch directory to have exactly its original members.
 
-This is fixture evidence that, under this fixture's mounts, these links lead
-only to the read-only binds or to paths the sandbox doesn't have. It is a
-configuration check, not a test of the client's own path guards. It doesn't
-test native file tools through links, hard links, mounts the agent might try
+This is fixture evidence that, under this fixture's mounts, the tested paths
+through these links, and the direct `/proc/1/root` path, reach only the
+read-only binds or paths the sandbox doesn't have. `alias-root` also leads to
+writable locations that this case doesn't write. It is a configuration check,
+not a test of the client's own path guards. It doesn't test native write tools
+(Write, Edit) or their path guards through links, hard links, mounts the agent might try
 to make, other `/proc` entries, writes into the writable agent home, or
 production adoption. The case retains `strictState: unverified`.
