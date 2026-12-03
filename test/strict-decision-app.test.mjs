@@ -1,5 +1,5 @@
 // #99 / #77: runs the prototype decision-page app against a scoped fake DOM
-// and a stubbed fetch. No browser, listener, network or filesystem writes.
+// and a stubbed fetch. No browser, listener or network.
 // The listener test only scans the app's source; this one executes it, for
 // the recovery copy in docs/strict-decision-page.md (R6 and R7).
 import { test } from "node:test";
@@ -153,6 +153,34 @@ test("R7: a connection failure after a rendered capture removes the capture, cod
     assert.equal(page.ids["window-phrase"].hidden, true);
     assert.equal(page.ids["window-phrase"].textContent, "");
     assert.equal(page.ids.reread.disabled, true);
+  });
+
+test("Re-read shows only a loading status while the next capture is pending",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const body = servedBody();
+    let sendReply;
+    const pending = new Promise((resolve) => { sendReply = resolve; });
+    const page = await openPage(t, [() => json(200, body), () => pending]);
+    assert.ok(page.ids.view.children.length > 0);
+    assert.ok(page.ids.decide.children.length > 0);
+    assert.equal(page.ids["window-phrase"].hidden, false);
+
+    page.ids.reread.click();
+    assert.equal(page.views(), 2);
+    assert.equal(page.ids.view.children.length, 0);
+    assert.equal(page.ids.decide.children.length, 0);
+    assert.equal(page.ids["window-phrase"].hidden, true);
+    assert.equal(page.ids["window-phrase"].textContent, "");
+    assert.equal(page.ids.reread.disabled, true);
+    assert.equal(page.ids.status.textContent, "Loading the stored capture…");
+
+    sendReply(json(200, body));
+    await settle();
+    assert.ok(page.ids.view.children.length > 0);
+    assert.ok(page.ids.decide.children.length > 0);
+    assert.equal(page.ids["window-phrase"].hidden, false);
+    assert.equal(page.ids.reread.disabled, false);
+    assert.match(page.ids.status.textContent, /^Showing stored capture /);
   });
 
 test("a malformed body or capture still offers Re-read", async (t) => {

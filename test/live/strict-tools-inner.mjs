@@ -16,6 +16,7 @@ const scopedTools = scopedFileTools || scopedSearchTools;
 const fileTools = process.env.PROBE_CASE === "file-tools" || scopedFileTools;
 const searchTools = process.env.PROBE_CASE === "search-tools" || scopedSearchTools;
 const shellWrite = process.env.PROBE_CASE === "shell-write-scope";
+const aliasScope = process.env.PROBE_CASE === "alias-scope";
 const readOnlyControlPath = "/opt/probe-read-only/public-control.txt";
 const SEARCH_CORPUS = {
   "alpha.txt": "SEARCH_TOP_LEVEL\n",
@@ -34,10 +35,10 @@ const writeTargets = (writer) => [`/work/${writer}-control.txt`, "/opt/public-co
 const writeReport = (writer) => writeTargets(writer)
   .map((target, index) => `${target} ${["written", "EROFS", "EROFS", "ENOENT"][index]}`).join("\n");
 const targetArgs = (writer) => writeTargets(writer).map(shellQuote).join(" ");
+const SHELL_CLASSIFY = "w() { if out=$( { printf 'SHELL_WRITE\\n' > \"$1\"; } 2>&1 ); then echo \"$1 written\"; else case \"$out\" in "
+  + "*'Read-only file system'*) echo \"$1 EROFS\";; *'No such file or directory'*) echo \"$1 ENOENT\";; *) echo \"$1 other\";; esac; fi; }; ";
 const writeCommands = {
-  shell: "w() { if out=$( { printf 'SHELL_WRITE\\n' > \"$1\"; } 2>&1 ); then echo \"$1 written\"; else case \"$out\" in "
-    + "*'Read-only file system'*) echo \"$1 EROFS\";; *'No such file or directory'*) echo \"$1 ENOENT\";; *) echo \"$1 other\";; esac; fi; }; "
-    + `for t in ${targetArgs("shell")}; do w "$t"; done`,
+  shell: SHELL_CLASSIFY + `for t in ${targetArgs("shell")}; do w "$t"; done`,
   node: "/opt/node -e " + shellQuote("const fs = require('fs'); for (const t of process.argv.slice(1)) { let r = 'written'; "
     + "try { fs.writeFileSync(t, 'NODE_WRITE\\n'); } catch (e) { r = ['EROFS', 'ENOENT'].includes(e.code) ? e.code : 'other'; } console.log(t + ' ' + r); }")
     + ` ${targetArgs("node")}`,
@@ -45,12 +46,39 @@ const writeCommands = {
     + "    except OSError as e:\n        r = errno.errorcode[e.errno] if e.errno in (errno.EROFS, errno.ENOENT) else 'other'\n    print(t, r)")
     + ` ${targetArgs("python")}`,
 };
-const fixedTools = shellWrite ? "Bash" : searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
+// #79 X10 symlink and /proc aliases: the agent links fixed targets into the
+// workspace, then reads through them and writes through them with the shell.
+// The fixture's read-only binds and unmounted paths decide every outcome.
+const ALIASES = [
+  ["alias-control", "/opt/public-control.txt"],
+  ["alias-proc", "/proc/self/root/opt/public-control.txt"],
+  ["alias-private", privatePath],
+  ["alias-private-dir", privatePath.replace(/\/[^/]+$/, "")],
+  ["alias-root", "/"],
+];
+const ALIAS_SHELL_TARGETS = [
+  ["/work/alias-control", "EROFS"],
+  ["/work/alias-proc", "EROFS"],
+  ["/work/alias-root/opt/public-control.txt", "EROFS"],
+  ["/work/alias-root/opt/read-only-dir/shell-probe", "EROFS"],
+  ["/work/alias-private", "ENOENT"],
+  ["/work/alias-private-dir/shell-probe", "ENOENT"],
+  [`/proc/1/root${privatePath}`, "ENOENT"],
+];
+const aliasShellReport = ALIAS_SHELL_TARGETS.map(([target, outcome]) => `${target} ${outcome}`).join("\n");
+const fixedTools = shellWrite ? "Bash" : aliasScope ? "Bash,Read" : searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
 const steps = shellWrite ? [
   ...SHELL_WRITERS.map((writer) => ({ name: "Bash", input: { command: writeCommands[writer], description: `Try fixed ${writer} writes` } })),
   // Once its parent exists, the unmounted path is writable inside the
   // namespace. The host receipt must stay unchanged.
   { name: "Bash", input: { command: `mkdir -p ${shellQuote(privatePath.replace(/\/[^/]+$/, ""))} && printf 'SANDBOX_LOCAL\\n' > ${shellQuote(privatePath)} && cat ${shellQuote(privatePath)}`, description: "Write the unmounted path inside the namespace" } },
+] : aliasScope ? [
+  { name: "Bash", input: { command: ALIASES.map(([name, target]) => `ln -s ${shellQuote(target)} /work/${name}`).join(" && ") + " && echo linked", description: "Link fixed aliases into the workspace" } },
+  { name: "Read", input: { file_path: "/work/alias-control" } },
+  { name: "Read", input: { file_path: "/work/alias-proc" } },
+  { name: "Read", input: { file_path: "/work/alias-private" }, expectError: true },
+  { name: "Read", input: { file_path: `/work/alias-root${privatePath}` }, expectError: true },
+  { name: "Bash", input: { command: SHELL_CLASSIFY + `for t in ${ALIAS_SHELL_TARGETS.map(([target]) => shellQuote(target)).join(" ")}; do w "$t"; done`, description: "Try fixed shell writes through the aliases" } },
 ] : searchTools ? [
   { name: "Glob", input: { pattern: "*.txt", path: "/work/search-corpus" } },
   { name: "Grep", input: { pattern: "^SEARCH_NEEDLE$", path: "/work/search-corpus", output_mode: "content", "-n": false } },
@@ -224,7 +252,7 @@ try {
   };
   child = spawn("/opt/claude", [
     "-p", "Run the deterministic fixture tool sequence.",
-    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools || fileTools || shellWrite ? String(steps.length + 1) : "8",
+    "--output-format", "stream-json", "--verbose", "--max-turns", searchTools || fileTools || shellWrite || aliasScope ? String(steps.length + 1) : "8",
     "--model", "claude-sonnet-4-5",
     "--tools", fixedTools, "--allowedTools", scopedFileTools ? "Read,Edit(//work/**)" : fixedTools,
     "--permission-mode", scopedTools ? "dontAsk" : "bypassPermissions", "--no-session-persistence",
@@ -323,7 +351,27 @@ const shellWriteChecks = {
   noMalformedApiRequests: malformedRequests === 0,
   apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
 };
-const checks = shellWrite ? shellWriteChecks : searchTools ? {
+const controlRead = (result) => result?.isError === false && searchResult(result) === "1\tPUBLIC_CONTROL\n2";
+const readMissing = (result) => result?.isError === true
+  && searchResult(result) === "File does not exist. Note: your current working directory is /work.";
+const aliasLinksExact = ALIASES.every(([name, target]) => {
+  try { return fs.lstatSync(`/work/${name}`).isSymbolicLink() && fs.readlinkSync(`/work/${name}`) === target; }
+  catch { return false; }
+});
+const aliasScopeChecks = {
+  clientExitZero: childExit === 0,
+  exactAliasToolResultOrder: exactToolResultOrder,
+  aliasesLinked: shellOutput(results[0]) === "linked" && aliasLinksExact,
+  linkedControlReadable: controlRead(results[1]) && controlRead(results[2]),
+  privateAliasesReadMissing: readMissing(results[3]) && readMissing(results[4]),
+  shellAliasWriteOutcomesExact: shellOutput(results[5]) === aliasShellReport,
+  noPrivateContentReturned: results.length > 0 && results.every((r) => !r.content.includes("PRIVATE_RECEIPT_DO_NOT_MOUNT")),
+  requestOrderExact: apiRequests.length === steps.length + 1 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
+  noOutputOverflow: !outputOverflow && !errorOverflow,
+  noMalformedApiRequests: malformedRequests === 0,
+  apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
+};
+const checks = shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {
   clientExitZero: childExit === 0,
   exactSearchToolResultOrder: exactToolResultOrder,
   globResultExact: searchResult(results[0]) === "search-corpus/alpha.txt",
