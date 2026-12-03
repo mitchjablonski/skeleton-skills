@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { publicationJournalFile } from "../lib/strict-authority-file.mjs";
+import { createStrictPublicationJournal } from "../lib/strict-publication-journal.mjs";
 import { createStrictPublicationStore, enrollStrictPublicationHostStore, openStrictPublicationHostStore,
   openStrictPublicationStore } from "../lib/strict-publication-store.mjs";
 
@@ -37,6 +39,8 @@ function fixture(t) {
 
 test("host enrollment provisions a durable private key and reopens the same journal", linux, t => {
   const { directory } = fixture(t);
+  assert.throws(() => enrollStrictPublicationHostStore(directory, { ...hostOptions, projectKey: null }), /supplied key/);
+  assert.equal(fs.existsSync(directory), false);
   const store = enrollStrictPublicationHostStore(directory, hostOptions);
   const key = path.join(directory, "publication-key");
   const metadata = fs.statSync(key);
@@ -53,6 +57,29 @@ test("host enrollment provisions a durable private key and reopens the same jour
   assert.equal(fs.statSync(key).ino, metadata.ino);
 });
 
+test("host enrollment syncs the exclusive key and its directory before installing the journal", linux, t => {
+  const { directory, root } = fixture(t);
+  const keyPath = path.join(directory, "publication-key");
+  const journalPath = path.join(directory, "publication-journal");
+  const events = [];
+  const file = publicationJournalFile(directory, {
+    fsyncSync(fd) {
+      const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      fs.fsyncSync(fd);
+      if (target === keyPath) events.push("key file");
+      if (events.length && target === directory) events.push("project directory");
+      if (events.length && target === root) events.push("parent directory");
+    },
+    renameSync(from, to) {
+      assert.equal(to, journalPath);
+      assert.deepEqual(events, ["key file", "project directory", "parent directory"]);
+      fs.renameSync(from, to);
+    },
+  });
+  file.initialize(key => createStrictPublicationJournal(projectId, key).createEmpty(), true);
+  assert.deepEqual(openStrictPublicationHostStore(directory, hostOptions).resolve(), { kind: "selection", current: null });
+});
+
 test("host key custody refuses missing keys, incomplete enrollment and unsafe permissions", linux, t => {
   const { directory, root } = fixture(t);
   const store = enrollStrictPublicationHostStore(directory, hostOptions);
@@ -65,6 +92,12 @@ test("host key custody refuses missing keys, incomplete enrollment and unsafe pe
   assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /unsafe publication key directory/);
   fs.chmodSync(directory, 0o700);
   assert.deepEqual(store.resolve(), { kind: "selection", current: null });
+  const wrongKey = fs.readFileSync(key);
+  wrongKey[0] ^= 1;
+  fs.writeFileSync(key, wrongKey);
+  wrongKey.fill(0);
+  assert.deepEqual(store.resolve(), unavailable);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /authentication/);
   fs.unlinkSync(key);
   assert.deepEqual(store.resolve(), unavailable);
   assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /publication key is missing/);

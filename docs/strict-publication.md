@@ -151,9 +151,9 @@ eviction. An empty authenticated snapshot is created at enrollment only.
 A missing journal in an enrolled publication store requires recovery.
 New intent and completion
 bytes are prospective until an outside-host transaction persists them. That
-transaction must still verify referenced objects and authority state, manage
-the key and enforce the shared lock. The codec cannot detect rollback of a
-whole authenticated snapshot.
+transaction must still verify referenced objects and authority state and
+enforce the shared lock. The codec cannot detect rollback of a whole
+authenticated snapshot.
 
 The Linux store now holds the journal and pointer operations under the same
 publication lock. Enrollment creates an authenticated empty journal and syncs
@@ -166,13 +166,15 @@ must be stored after an exact pointer sync. The host independently verifies
 intents and output versions. The fixture can supply a synthetic key.
 
 The outside-host enrollment API generates a dedicated random project key under
-the publication lock. It installs and syncs `publication-key` with mode `0600`
-in the verified `0700` project directory before creating the empty journal.
+the publication lock. It creates `publication-key` exclusively with mode `0600`
+inside the verified `0700` project directory. It syncs the key, its directory,
+and the parent before creating the empty journal.
 Reopen and later transactions check existing custody under the same lock.
 Missing, unsafe or mismatched keys refuse without generating replacements, and
-partial enrollment requires outside-host recovery. The API accepts no key input
-from the agent or review channel. Launcher wiring, protected final-output
-authority and filesystem qualification remain open.
+partial enrollment requires outside-host recovery. Losing the key makes the
+journal unreadable. Backup and rotation remain open. The API accepts no supplied
+key. Launcher wiring, protected final-output authority and filesystem
+qualification remain open.
 
 ## Trust and acceptance
 
