@@ -25,6 +25,15 @@ function fakeDocument() {
       tag, attrs: {}, children: [], parent: null, listeners: {}, disabled: false, hidden: false,
       setAttribute(k, v) { n.attrs[k] = String(v); },
       hasAttribute(k) { return Object.hasOwn(n.attrs, k); },
+      // Only the [attr] selectors the app uses.
+      querySelectorAll(sel) {
+        const attr = /^\[([a-z-]+)\]$/.exec(sel)?.[1];
+        if (!attr) throw new Error(`unsupported selector ${sel}`);
+        const out = [];
+        const walk = (x) => { for (const c of x.children) { if (Object.hasOwn(c.attrs, attr)) out.push(c); walk(c); } };
+        walk(n);
+        return out;
+      },
       append(...kids) { for (const k of kids) { k.parent = n; n.children.push(k); } },
       replaceChildren(...kids) { for (const c of n.children) c.parent = null; n.children = []; n.append(...kids); },
       remove() { if (n.parent) n.parent.children = n.parent.children.filter((c) => c !== n); n.parent = null; },
@@ -230,14 +239,16 @@ test("the nonce leaves history before any request, and a missing link sends noth
 function fakeObservers() {
   const live = [];
   class FakeObserver {
-    constructor(callback) { this.callback = callback; this.targets = []; this.connected = true; live.push(this); }
+    constructor(callback, options) { this.callback = callback; this.options = options; this.targets = []; this.connected = true; live.push(this); }
     observe(target) { this.targets.push(target); }
     disconnect() { this.connected = false; }
   }
   Object.defineProperty(globalThis, "IntersectionObserver", { value: FakeObserver, configurable: true, writable: true });
   return {
     live,
-    show(observer, target, isIntersecting = true) { observer.callback([{ target, isIntersecting }]); },
+    show(observer, target, { isIntersecting = true, intersectionRatio = 1, top = 100 } = {}) {
+      observer.callback([{ target, isIntersecting, intersectionRatio, boundingClientRect: { top } }]);
+    },
   };
 }
 const viewedText = (ids) => all(ids.decide).find((n) => n.attrs?.class === "viewed-count")?.textContent;
@@ -248,7 +259,7 @@ test("C3: the approve choice shows how many files were scrolled to their end, an
     const io = fakeObservers();
     const body = servedBody(["a.js", "b.js"]);
     const page = await openPage(t, [() => json(200, body), () => json(200, body)]);
-    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.");
+    assert.equal(viewedText(page.ids), "Files whose last line has been fully on screen: 0 of 2 files.");
     const [first] = io.live;
     assert.equal(first.targets.length, 2, "one target per file");
     for (const target of first.targets) assert.ok(target.attrs["data-line"], "each target is a file's line");
@@ -256,20 +267,34 @@ test("C3: the approve choice shows how many files were scrolled to their end, an
       .map((section) => all(section).filter((n) => n.attrs?.["data-line"]).at(-1));
     assert.equal(lastLines.length, 2);
     assert.deepEqual(first.targets, lastLines, "each target is its file's last line");
-    io.show(first, first.targets[1], false);
-    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.", "leaving the screen doesn't count");
+    assert.deepEqual(first.options, { threshold: 1 });
+    const none = "Files whose last line has been fully on screen: 0 of 2 files.";
+    const counterNode = all(page.ids.decide).find((n) => n.attrs?.class === "viewed-count");
+    assert.equal(counterNode.attrs["aria-live"], "off");
+    const textBefore = counterNode.children[0];
+    io.show(first, first.targets[1], { isIntersecting: false });
+    assert.equal(viewedText(page.ids), none, "off screen doesn't count");
+    assert.equal(counterNode.children[0], textBefore, "an unchanged count isn't rewritten");
+    io.show(first, first.targets[1], { intersectionRatio: 0.5 });
+    assert.equal(viewedText(page.ids), none, "a partly visible last line doesn't count");
+    page.ids.decide.getBoundingClientRect = () => ({ bottom: 120 });
+    io.show(first, first.targets[1], { top: 80 });
+    assert.equal(viewedText(page.ids), none, "a line under the sticky panel doesn't count");
+    io.show(first, first.targets[1], { top: 130 });
+    assert.equal(viewedText(page.ids), "Files whose last line has been fully on screen: 1 of 2 files.", "fully below the panel counts");
+    delete page.ids.decide.getBoundingClientRect;
     io.show(first, first.targets[1]);
     io.show(first, first.targets[1]);
-    assert.equal(viewedText(page.ids), "You've scrolled to the end of 1 of 2 files.");
+    assert.equal(viewedText(page.ids), "Files whose last line has been fully on screen: 1 of 2 files.");
     io.show(first, first.targets[0]);
-    assert.equal(viewedText(page.ids), "You've scrolled to the end of 2 of 2 files.");
+    assert.equal(viewedText(page.ids), "Files whose last line has been fully on screen: 2 of 2 files.");
 
     page.ids.reread.click();
     await settle();
     assert.equal(first.connected, false, "Re-read disconnects the old count");
-    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.");
+    assert.equal(viewedText(page.ids), "Files whose last line has been fully on screen: 0 of 2 files.");
     io.show(first, first.targets[0]);
-    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.", "a stale observer can't count");
+    assert.equal(viewedText(page.ids), "Files whose last line has been fully on screen: 0 of 2 files.", "a stale observer can't count");
   });
 
 test("C3: without IntersectionObserver the page says it can't tell, and claims no count",
@@ -278,4 +303,18 @@ test("C3: without IntersectionObserver the page says it can't tell, and claims n
     delete globalThis.IntersectionObserver;
     const page = await openPage(t, [() => json(200, servedBody())]);
     assert.equal(viewedText(page.ids), "This page can't tell which files you've scrolled through.");
+  });
+
+test("C3: a failed Re-read after a render disconnects the file count",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    if (!restoring.has(t)) await openPage(t, [() => json(503, {})]);
+    const io = fakeObservers();
+    const page = await openPage(t, [() => json(200, servedBody()), () => json(503, {})]);
+    const [first] = io.live;
+    assert.equal(first.connected, true);
+    page.ids.reread.click();
+    await settle();
+    assert.equal(page.ids.status.textContent, UNAVAILABLE);
+    assert.equal(first.connected, false);
+    assert.equal(viewedText(page.ids), undefined);
   });
