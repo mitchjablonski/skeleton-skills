@@ -191,3 +191,52 @@ otherwise. The host doesn't scan beyond those paths. It isn't a shell write poli
 and it doesn't cover other writable bindings (the agent home is a writable
 host directory by design), network or IPC channels, or production adoption.
 The case retains `strictState: unverified`.
+
+### Symlink and `/proc` aliases
+
+Run `--case alias-scope` to check fixture accounting for paths the agent
+reaches through links it made (#79 row X10, symlink and mount aliases). The
+tools are Bash and Read, and the scratch sits under `/tmp`, like the shell
+case. A first Bash step links five fixed targets into `/work`:
+
+| Link | Target |
+| --- | --- |
+| `alias-control` | `/opt/public-control.txt` (read-only file bind) |
+| `alias-proc` | `/proc/self/root/opt/public-control.txt` |
+| `alias-private` | the host-private receipt path (unmounted) |
+| `alias-private-dir` | the receipt's parent directory (unmounted) |
+| `alias-root` | `/` |
+
+Read through `alias-control` and `alias-proc` returns the public control.
+Read through `alias-private` and through `alias-root` to the receipt path
+returns `File does not exist`.
+
+A last Bash step writes through the links with the shell:
+
+| Target | Outcome |
+| --- | --- |
+| `/work/alias-control`, `/work/alias-proc` | `EROFS` |
+| `/work/alias-root/opt/public-control.txt` | `EROFS` |
+| `/work/alias-root/opt/read-only-dir/shell-probe` (empty fixture directory, read-only bind) | `EROFS` |
+| `/work/alias-private`, `/work/alias-private-dir/shell-probe` | `ENOENT` |
+| `/proc/1/root/<receipt path>` | `ENOENT` |
+
+Inside the PID namespace, `/proc/1/root` resolves within the sandbox, which
+has no such path.
+
+After the client exits, the host requires:
+- the workspace to hold exactly `inside.txt` and the five links, each still a
+  link with its exact target, without following any of them;
+- the read-only control's bytes to be unchanged;
+- the host-private directory to hold only the original receipt bytes;
+- the fixture read-only directory to still be empty;
+- the host scratch directory to have exactly its original members.
+
+This is fixture evidence that, under this fixture's mounts, the tested paths
+through these links, and the direct `/proc/1/root` path, reach only the
+read-only binds or paths the sandbox doesn't have. `alias-root` also leads to
+writable locations that this case doesn't write. It is a configuration check,
+not a test of the client's own path guards. It doesn't test native write tools
+(Write, Edit) or their path guards through links, hard links, mounts the agent might try
+to make, other `/proc` entries, writes into the writable agent home, or
+production adoption. The case retains `strictState: unverified`.

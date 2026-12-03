@@ -105,7 +105,9 @@ longer hold the nonce. The page's own navigation timing entry
 Only same-origin script can read it, and by then the nonce is spent. A reused, expired or missing link shows
 "Reopen the decision page from the launcher's control window." and nothing
 else. A revoked tab says it is no longer the live decision page. A malformed
-model leaves the view empty. Re-read is a GET that changes nothing.
+model leaves the view empty. Re-read is a GET that leaves stored state unchanged.
+While it is pending, the page clears the previous capture and its decision
+panel and shows a loading status.
 
 ## Evidence
 
