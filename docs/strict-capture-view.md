@@ -16,8 +16,9 @@ split in two:
 | `lib/strict-capture-view-dom.mjs` | browser (plain ES module) | Structurally re-check the view model and render it |
 | `lib/strict-capture-view.mjs` | host | Convenience: model then render, same API as before the split |
 
-The browser module's whole import graph is `strict-capture-view-dom.mjs` ->
-`review-decision.mjs` -> `strict-protocol.mjs`, with no `node:` imports,
+The browser module's whole import graph is `strict-capture-view-dom.mjs`
+importing `review-decision.mjs` and `strict-protocol.mjs` (plus
+`review-decision.mjs` -> `strict-protocol.mjs`), with no `node:` imports,
 Buffer, process or require. A unit test walks that graph.
 `test/live/strict-capture-view-browser.mjs` loads it in real headless Chrome
 under `script-src 'self'`, renders a model built from a real capture of a
@@ -56,8 +57,11 @@ applies to what the view shows. It refuses:
 
 The host can't produce any of these, so `renderStrictCaptureView` only returns
 `VIEW_MODEL` if the host and browser rules ever disagree, which would be a bug.
-Fence titles and line text with invisible or reordering characters are also
-shown escaped.
+Paths (`.path-escaped`), fence ids, fence titles (`.fence-title-escaped`),
+and line text (`.line-escaped`) with control, format, lone-surrogate,
+line/paragraph-separator, combining, default-ignorable, or non-ASCII space
+characters (`STRICT_HIDDEN_CHARS` plus non-space `\p{Zs}`) are also shown
+escaped.
 
 These checks are defence in depth. Authenticity comes only from the protected
 origin that served the model.
@@ -142,14 +146,20 @@ The layout shows:
 - **Identity rows:** protocol, project, session, round, phase, full shape and
   raw digests, the approved pair (or "none"), the file count and total bytes.
 - **Coverage:** every path in canonical order with its `[whole]`/`[fenced]`
-  mode.
-- **Per file:** path, mode, octal unix mode, bytes, full raw SHA-256 and line
-  count, then fences (id, line range, title) or a whole-file note.
+  mode, plus `.path-escaped` (`escaped: \u{…}`) if the path holds any
+  character from `STRICT_HIDDEN_CHARS` or non-space `\p{Zs}`.
+- **Per file:** path (with `.path-escaped` in the heading and metadata row
+  when applicable), mode, octal unix mode, bytes, full raw SHA-256 and line
+  count, then fences (id passed through `escapeInvisible`, line range, title,
+  plus `.fence-title-escaped` when applicable) or a whole-file note.
 - **Source lines:** line number, kind (`exterior`/`marker`/`body`), text, and
   an explicit ending label: `LF`, `CRLF`, `CR`, `VT`, `FF`, `NEL`, `LS`, `PS`,
   or `EOF (no line ending)`. Raw differences such as CRLF vs LF are visible. A
-  line holding control, format, separator or non-ASCII space characters (for
-  example bidi overrides or tabs) also gets an escaped `\u{…}` rendering.
+  line holding control, format, lone-surrogate, line/paragraph-separator,
+  combining, default-ignorable, or non-ASCII space characters (`STRICT_HIDDEN_CHARS`
+  plus non-space `\p{Zs}`, for example bidi overrides, combining marks,
+  default-ignorables, or tabs) also gets an escaped `.line-escaped` `\u{…}`
+  rendering.
 
 ## Shown context for the V2 decision adapter
 
