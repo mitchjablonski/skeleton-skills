@@ -569,20 +569,20 @@ test("parseStrictCaptureViewModel rejects lone surrogates in path/line/title, Cf
 });
 
 test("#77 C3: paths flag every non-ASCII character, so a confusable can't pass for ASCII", () => {
-  assert.equal(escapePath("src/pаth.js"), "src/p\\u{430}th.js"); // Cyrillic а
-  assert.equal(escapePath("src/café.js"), "src/caf\\u{E9}.js");
+  assert.equal(escapePath("src/p\u0430th.js"), "src/p\\u{430}th.js"); // Cyrillic \u0430
+  assert.equal(escapePath("src/caf\u00E9.js"), "src/caf\\u{E9}.js");
   assert.equal(escapePath("src/\u{1F600}.js"), "src/\\u{1F600}.js");
-  assert.equal(escapePath("src/á.js"), escapeInvisible("src/á.js"));
+  assert.equal(escapePath("src/a\u0301.js"), escapeInvisible("src/a\u0301.js"));
   assert.equal(escapePath("plain dir/ascii-~_.js"), "plain dir/ascii-~_.js");
   // Titles and line text are prose: ordinary non-ASCII letters stay unescaped there.
-  assert.equal(escapeInvisible("café pаth"), "café pаth");
+  assert.equal(escapeInvisible("caf\u00E9 p\u0430th"), "caf\u00E9 p\u0430th");
 
   const cases = [
-    { path: "a/pаth.js", esc: "escaped: a/p\\u{430}th.js" },
-    { path: "b/café.js", esc: "escaped: b/caf\\u{E9}.js" },
+    { path: "a/p\u0430th.js", esc: "escaped: a/p\\u{430}th.js" },
+    { path: "b/caf\u00E9.js", esc: "escaped: b/caf\\u{E9}.js" },
     { path: "c/path.js", esc: null },
   ];
-  const cap = makeCapture(cases.map((c) => ({ path: c.path, mode: "fenced", text: "// SKEL[1] Café step\nx\n// /SKEL[1]\n" })));
+  const cap = makeCapture(cases.map((c) => ({ path: c.path, mode: "fenced", text: "// SKEL[1] Caf\u00E9 step\nx\n// /SKEL[1]\n" })));
   const { doc, container } = mount();
   renderStrictCaptureView({ doc, container, capture: cap, binding: bindingFor(cap) });
   const cov = byAttr(container, "data-capture-coverage")[0].children;

@@ -57,10 +57,9 @@ applies to what the view shows. It refuses:
 
 The host can't produce any of these, so `renderStrictCaptureView` only returns
 `VIEW_MODEL` if the host and browser rules ever disagree, which would be a bug.
-Paths (`.path-escaped`), fence ids, fence titles (`.fence-title-escaped`),
-and line text (`.line-escaped`) with control, format, lone-surrogate,
-line/paragraph-separator, combining, default-ignorable, or non-ASCII space
-characters (`STRICT_HIDDEN_CHARS` plus non-space `\p{Zs}`) are also shown
+Fence titles (`.fence-title-escaped`) and line text (`.line-escaped`) with
+control, format, lone-surrogate, line/paragraph-separator, combining,
+default-ignorable, or non-ASCII space characters (`STRICT_HIDDEN_CHARS` plus non-space `\p{Zs}`) are also shown
 escaped.
 Paths are identifiers, so a path with any character outside printable ASCII
 gets `.path-escaped` with every such character escaped (`escapePath`). That
