@@ -325,3 +325,47 @@ test("remediation round-trip restores healthy scaffold and preserves fill gate m
   assert.equal(fillAsk.permissionDecision, "ask");
   assert.match(fillAsk.permissionDecisionReason, /touches the skeleton tool's own state/);
 });
+
+test("inspector faults fail visibly on non-repair paths while preserving protected short-circuit and repair ask", t => {
+  const root = fixture(t), outside = fixture(t);
+  const env = cleanEnv({ CLAUDE_PROJECT_DIR: root });
+  const hookUrl = new URL("../lib/hook.mjs", import.meta.url).href;
+  const configHookUrl = new URL("../lib/config-hook.mjs", import.meta.url).href;
+  const stateFile = path.join(root, ".skeleton", "state.json");
+  const runWith = (checkEnrollmentExpr, cwd, command) => {
+    const code = [
+      `import { runHook } from ${JSON.stringify(hookUrl)};`,
+      `import { enrollment } from ${JSON.stringify(configHookUrl)};`,
+      `const checkEnrollment = ${checkEnrollmentExpr};`,
+      `await runHook({ checkEnrollment });`,
+    ].join(" ");
+    return spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+      input: JSON.stringify({ cwd, tool_name: "Bash", tool_input: { command } }),
+      encoding: "utf8",
+      env,
+    });
+  };
+
+  for (const cmd of ["cat .skeleton/state.json", "echo ok"]) {
+    const failed = runWith('() => { throw new Error("inspector fault"); }', root, cmd);
+    assert.notEqual(failed.status, 0);
+    assert.equal(failed.stdout, "");
+    assert.match(failed.stderr, /inspector fault/);
+  }
+
+  state(root, "{");
+  const partialExpr = `(base, cache, opts) => { if (base === ${JSON.stringify(outside)}) throw new Error("cwd inspector fault"); return enrollment(base, cache, opts); }`;
+  const denied = runWith(partialExpr, outside, "cat .skeleton/state.json");
+  assert.equal(denied.status, 0, denied.stderr);
+  assert.equal(JSON.parse(denied.stdout).hookSpecificOutput.permissionDecision, "deny");
+
+  const repairAllThrow = runWith('() => { throw new Error("inspector fault"); }', outside, 'skel init --force "repaired"');
+  assert.equal(repairAllThrow.status, 0, repairAllThrow.stderr);
+  assert.equal(JSON.parse(repairAllThrow.stdout).hookSpecificOutput.permissionDecision, "ask");
+
+  const repairPartial = runWith(partialExpr, outside, 'skel init --force "repaired"');
+  assert.equal(repairPartial.status, 0, repairPartial.stderr);
+  const repairPartialOut = JSON.parse(repairPartial.stdout).hookSpecificOutput;
+  assert.equal(repairPartialOut.permissionDecision, "ask");
+  assert.ok(repairPartialOut.permissionDecisionReason.includes(stateFile));
+});
