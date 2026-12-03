@@ -172,6 +172,35 @@ test("after interruption following pointer replacement, reopen finishes the exac
   assert.deepEqual(reopened.begin(intent), { kind: "completed", next });
 });
 
+test("a pointer file sync failure prevents durable completion", linux, t => {
+  const f = fixture(t);
+  assert.deepEqual(f.create().begin(intent), pending);
+  const journal = path.join(f.directory, "publication-journal");
+  const current = path.join(f.directory, "current.json");
+  const before = fs.readFileSync(journal);
+  let failed = false;
+  const broken = f.open({
+    fsyncSync(fd) {
+      if (fs.readlinkSync(`/proc/self/fd/${fd}`) === current) {
+        failed = true;
+        throw Error("injected current file fsync failure");
+      }
+      fs.fsyncSync(fd);
+    },
+  });
+  assert.deepEqual(broken.recover(), unavailable);
+  assert.equal(failed, true);
+  assert.deepEqual(fs.readFileSync(journal), before);
+  assert.deepEqual(f.open().resolve(), unavailable);
+  const reopened = f.open({
+    renameSync(from, to) {
+      assert.notEqual(to, current, "the installed pointer needs sync, not a second replacement");
+      fs.renameSync(from, to);
+    },
+  });
+  assert.deepEqual(reopened.recover(), selected);
+});
+
 test("a lost acknowledgement after completion sync is resolved from the durable journal", linux, t => {
   const f = fixture(t);
   assert.deepEqual(f.create().begin(intent), pending);
@@ -202,8 +231,11 @@ test("a lost acknowledgement after completion sync is resolved from the durable 
 test("unverified facts, corrupt or missing journal and abandoned lock refuse without repair", linux, t => {
   const f = fixture(t);
   const store = f.create();
+  const journal = path.join(f.directory, "publication-journal");
+  const empty = fs.readFileSync(journal);
   const unverified = f.open(undefined, { verifyIntent: () => false });
   assert.deepEqual(unverified.begin(intent), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), empty);
   assert.deepEqual(store.begin(intent), pending);
   assert.deepEqual(unverified.begin(intent), unavailable, "a pending retry rechecks host authority");
   assert.deepEqual(unverified.recover(), unavailable);
@@ -213,7 +245,6 @@ test("unverified facts, corrupt or missing journal and abandoned lock refuse wit
   assert.deepEqual(store.recover(), unavailable);
   assert.ok(fs.existsSync(lock), "the store does not remove an abandoned lock");
   fs.rmdirSync(lock);
-  const journal = path.join(f.directory, "publication-journal");
   fs.writeFileSync(journal, "unreadable snapshot");
   assert.deepEqual(store.resolve(), unavailable);
   assert.deepEqual(store.begin(intent), unavailable);
@@ -222,4 +253,26 @@ test("unverified facts, corrupt or missing journal and abandoned lock refuse wit
   assert.deepEqual(store.resolve(), unavailable);
   assert.deepEqual(store.recover(), unavailable);
   assert.equal(fs.existsSync(journal), false);
+});
+
+test("begin and recovery require exact boolean verification from both host checks", linux, t => {
+  const f = fixture(t);
+  const store = f.create();
+  const journal = path.join(f.directory, "publication-journal");
+  const nonBoolean = [
+    f.open(undefined, { verifyVersion: () => 1 }),
+    f.open(undefined, { verifyIntent: () => "true" }),
+  ];
+  const empty = fs.readFileSync(journal);
+  for (const invalid of nonBoolean) assert.deepEqual(invalid.begin(intent), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), empty);
+  assert.deepEqual(store.begin(intent), pending);
+  const withPending = fs.readFileSync(journal);
+  for (const invalid of nonBoolean) {
+    assert.deepEqual(invalid.begin(intent), unavailable);
+    assert.deepEqual(invalid.recover(), unavailable);
+  }
+  assert.deepEqual(fs.readFileSync(journal), withPending);
+  assert.equal(fs.existsSync(path.join(f.directory, "current.json")), false);
+  assert.deepEqual(store.recover(), selected);
 });

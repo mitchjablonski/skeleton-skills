@@ -158,9 +158,13 @@ authenticated snapshot.
 The Linux store now holds the journal and pointer operations under the same
 publication lock. Enrollment creates an authenticated empty journal and syncs
 it before releasing the lock. The store replaces the bounded journal file
-using a synced temporary file, atomic rename and directory sync. Reopen reads
-and authenticates the existing journal. Missing or corrupt journals and
-leftover locks refuse. The store never removes a lock left by another invocation.
+using a synced temporary file, atomic rename and directory sync. Each transaction
+reads and authenticates the journal under the lock. Missing or corrupt journals
+and leftover locks refuse. The store never removes a lock left by another
+invocation. An interrupted enrollment can leave an incomplete directory that
+requires outside-host inspection before any retry. An `unavailable` result after
+an uncertain write leaves the outcome unknown. Reopen and retry the exact request
+to establish the retained outcome after the host resolves any storage fault.
 An intent must be stored before recovery can replace the pointer, and completion
 must be stored after an exact pointer sync. The host independently verifies
 intents and output versions. The fixture can supply a synthetic key.
