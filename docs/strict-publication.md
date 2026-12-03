@@ -136,8 +136,7 @@ Tests exercise that ordering and reopen after an injected sync failure. A real
 writeback error requires stopping writes and checking storage health outside the
 session before resuming. A later successful sync alone cannot establish that
 the earlier writeback succeeded. Recovery ignores leftover temporary files,
-which require outside-host inspection. Journal storage and assembly under the
-shared transaction remain open.
+which require outside-host inspection.
 
 The journal codec authenticates a versioned canonical snapshot with a dedicated
 project key. There is one pending intent and a retained history of completed
@@ -163,10 +162,17 @@ using a synced temporary file, atomic rename and directory sync. Reopen reads
 and authenticates the existing journal. Missing or corrupt journals and
 leftover locks refuse. The store never removes a lock left by another invocation.
 An intent must be stored before recovery can replace the pointer, and completion
-must be stored after an exact pointer sync. The host supplies the project key
-and independently verifies intents and output versions. The test fixture uses
-synthetic keys and verification callbacks. Launcher wiring, real authority
-validation and filesystem qualification remain open.
+must be stored after an exact pointer sync. The host independently verifies
+intents and output versions. The fixture can supply a synthetic key.
+
+The outside-host enrollment API generates a dedicated random project key under
+the publication lock. It installs and syncs `publication-key` with mode `0600`
+in the verified `0700` project directory before creating the empty journal.
+Reopen and later transactions check existing custody under the same lock.
+Missing, unsafe or mismatched keys refuse without generating replacements, and
+partial enrollment requires outside-host recovery. The API accepts no key input
+from the agent or review channel. Launcher wiring, protected final-output
+authority and filesystem qualification remain open.
 
 ## Trust and acceptance
 

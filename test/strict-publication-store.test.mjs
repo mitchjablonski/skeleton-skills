@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createStrictPublicationStore, openStrictPublicationStore } from "../lib/strict-publication-store.mjs";
+import { createStrictPublicationStore, enrollStrictPublicationHostStore, openStrictPublicationHostStore,
+  openStrictPublicationStore } from "../lib/strict-publication-store.mjs";
 
 const linux = { skip: process.platform !== "linux" };
 const projectId = "publication-example";
@@ -19,18 +20,62 @@ const unavailable = { kind: "unavailable" };
 const pending = { kind: "pending", next };
 const selected = { kind: "selection", current: next };
 
+const hostOptions = {
+  projectId,
+  verifyVersion: value => value.outputVersion === next.outputVersion,
+  verifyIntent: value => value.finalCaptureVersion === intent.finalCaptureVersion,
+};
+
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-managed-journal-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, "publication");
-  const options = {
-    projectId, projectKey: Buffer.alloc(32, 7),
-    verifyVersion: value => value.outputVersion === next.outputVersion,
-    verifyIntent: value => value.finalCaptureVersion === intent.finalCaptureVersion,
-  };
+  const options = { ...hostOptions, projectKey: Buffer.alloc(32, 7) };
   const open = (operations, overrides) => openStrictPublicationStore(directory, { ...options, ...overrides }, operations);
   return { root, directory, open, create: operations => createStrictPublicationStore(directory, options, operations) };
 }
+
+test("host enrollment provisions a durable private key and reopens the same journal", linux, t => {
+  const { directory } = fixture(t);
+  const store = enrollStrictPublicationHostStore(directory, hostOptions);
+  const key = path.join(directory, "publication-key");
+  const metadata = fs.statSync(key);
+  assert.equal(metadata.size, 32);
+  assert.equal(metadata.mode & 0o777, 0o600);
+  assert.equal(fs.statSync(directory).mode & 0o777, 0o700);
+  assert.deepEqual(store.begin(intent), pending);
+  assert.throws(() => enrollStrictPublicationHostStore(directory, hostOptions), { code: "EEXIST" });
+  assert.throws(() => openStrictPublicationHostStore(directory, { ...hostOptions, projectId: "other" }));
+  const reopened = openStrictPublicationHostStore(directory, hostOptions);
+  assert.deepEqual(reopened.resolve(), unavailable);
+  assert.deepEqual(reopened.recover(), selected);
+  assert.deepEqual(reopened.begin(intent), { kind: "completed", next });
+  assert.equal(fs.statSync(key).ino, metadata.ino);
+});
+
+test("host key custody refuses missing keys, incomplete enrollment and unsafe permissions", linux, t => {
+  const { directory, root } = fixture(t);
+  const store = enrollStrictPublicationHostStore(directory, hostOptions);
+  const key = path.join(directory, "publication-key");
+  fs.chmodSync(key, 0o640);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /invalid publication key file/);
+  assert.deepEqual(store.begin(intent), unavailable);
+  fs.chmodSync(key, 0o600);
+  fs.chmodSync(directory, 0o750);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /unsafe publication key directory/);
+  fs.chmodSync(directory, 0o700);
+  assert.deepEqual(store.resolve(), { kind: "selection", current: null });
+  fs.unlinkSync(key);
+  assert.deepEqual(store.resolve(), unavailable);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /publication key is missing/);
+  assert.equal(fs.existsSync(key), false);
+  const incomplete = path.join(root, "incomplete");
+  enrollStrictPublicationHostStore(incomplete, hostOptions);
+  const journal = path.join(incomplete, "publication-journal");
+  fs.unlinkSync(journal);
+  assert.throws(() => openStrictPublicationHostStore(incomplete, hostOptions), /publication journal is missing/);
+  assert.equal(fs.existsSync(journal), false);
+});
 
 test("durable journal and pointer share one lock until completion and survive reopen", linux, t => {
   const f = fixture(t);
