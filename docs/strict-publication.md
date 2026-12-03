@@ -118,6 +118,15 @@ before completion, and a lost completion reply. The production storage adapter
 still needs to enforce the shared lock and establish durability before it reports
 a completion to the coordinator.
 
+The Linux pointer file uses a fixed `current.json` filename in the host-owned
+publication directory. Its reader treats only an absent entry in a verified
+directory as absence. It validates bounded bytes and the expected project
+identity before returning the pointer. Replacement syncs the temporary file
+before rename. Recovery checks the installed pointer and syncs the file and
+directories before recording completion. Tests exercise this ordering and
+reopen a pointer after an injected directory-sync failure. Journal storage
+and assembly under the shared transaction remain open.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
