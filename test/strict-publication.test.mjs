@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planStrictPublicationRecovery } from "../lib/strict-publication.mjs";
+import { createStrictPublicationCoordinator, planStrictPublicationRecovery } from "../lib/strict-publication.mjs";
 
 const project = "example-project";
 const old = { projectId: project, publicationId: "pub-1", sequence: 1, outputVersion: "a".repeat(64) };
@@ -61,4 +61,99 @@ test("malformed or inconsistent journal projections fail closed", () => {
   assert.equal(plan(old, old, unreadable).kind, "refused");
   assert.equal(plan(accessor, old, null).kind, "refused");
   assert.equal(read, false);
+});
+
+function publicationFixture() {
+  let coordinator;
+  let locked = false;
+  let state = { current: old, completed: old, pending: { previous: old, next } };
+  let failAt;
+  let verified = true;
+  const observedDuringWrite = [];
+  const writes = [];
+  const fail = step => { if (failAt === step) throw new Error(step); };
+  const transaction = {
+    readState() { fail("read"); return state; },
+    verifyVersion() { return verified; },
+    verifyPending(pointer) { return verified && pointer.publicationId === next.publicationId; },
+    replaceCurrent(pointer) {
+      fail("replace");
+      writes.push("replace");
+      state = { ...state, current: pointer };
+      observedDuringWrite.push(coordinator.resolve().kind);
+    },
+    syncCurrent(pointer) {
+      assert.deepEqual(state.current, pointer);
+      assert.ok(state.pending);
+      fail("sync");
+      writes.push("sync");
+    },
+    completePending(pointer) {
+      fail("before-complete");
+      writes.push("complete");
+      state = { ...state, completed: pointer, pending: null };
+      fail("after-complete");
+    },
+  };
+  const storage = {
+    withTransaction(action) {
+      if (locked) throw new Error("storage busy");
+      locked = true;
+      try { return action(transaction); } finally { locked = false; }
+    },
+  };
+  const reopen = () => { coordinator = createStrictPublicationCoordinator(project, storage); return coordinator; };
+  return {
+    reopen, observedDuringWrite, writes,
+    failAt(step) { failAt = step; },
+    setVerified(value) { verified = value; },
+  };
+}
+
+test("the offline coordinator withholds selection until pointer sync and durable completion", () => {
+  const fixture = publicationFixture();
+  const api = fixture.reopen();
+  assert.deepEqual(api.resolve(), { kind: "unavailable" });
+  assert.deepEqual(api.recover(), { kind: "selection", current: next });
+  assert.deepEqual(fixture.writes, ["replace", "sync", "complete"]);
+  assert.deepEqual(fixture.observedDuringWrite, ["unavailable"]);
+  assert.deepEqual(api.resolve(), { kind: "selection", current: next });
+});
+
+test("recovery after interrupted sync or completion does not replace the pointer again", () => {
+  for (const step of ["sync", "before-complete"]) {
+    const fixture = publicationFixture();
+    fixture.failAt(step);
+    assert.deepEqual(fixture.reopen().recover(), { kind: "unavailable" });
+    assert.deepEqual(fixture.reopen().resolve(), { kind: "unavailable" });
+    fixture.failAt(undefined);
+    assert.deepEqual(fixture.reopen().recover(), { kind: "selection", current: next });
+    assert.equal(fixture.writes.filter(write => write === "replace").length, 1);
+    assert.equal(fixture.writes.at(-1), "complete");
+  }
+});
+
+test("a lost completion acknowledgement reconciles without repeating a write", () => {
+  const fixture = publicationFixture();
+  fixture.failAt("after-complete");
+  assert.deepEqual(fixture.reopen().recover(), { kind: "unavailable" });
+  assert.deepEqual(fixture.writes, ["replace", "sync", "complete"]);
+  assert.deepEqual(fixture.reopen().recover(), { kind: "selection", current: next });
+  assert.deepEqual(fixture.writes, ["replace", "sync", "complete"]);
+});
+
+test("unreadable storage or unverifiable objects refuse without writes", () => {
+  const fixture = publicationFixture();
+  fixture.failAt("read");
+  const api = fixture.reopen();
+  assert.deepEqual(api.resolve(), { kind: "unavailable" });
+  assert.deepEqual(api.recover(), { kind: "unavailable" });
+  fixture.failAt(undefined);
+  fixture.setVerified(false);
+  assert.deepEqual(api.recover(), { kind: "unavailable" });
+  assert.deepEqual(fixture.writes, []);
+  fixture.setVerified(true);
+  assert.equal(api.recover().kind, "selection");
+  fixture.setVerified(false);
+  assert.equal(api.resolve().kind, "unavailable");
 });
