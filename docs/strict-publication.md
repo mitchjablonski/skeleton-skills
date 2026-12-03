@@ -146,6 +146,7 @@ capture, coverage policy, completion evidence and exact pointer transition.
 Replay checks project identity, unique request and publication IDs, and the
 contiguous predecessor chain. A matching request returns its retained outcome
 or existing pending target. Reusing an ID with different evidence refuses.
+A pending intent can only be completed by rolling forward.
 The limits are 1,024 retained intents and a 4 MiB encoded snapshot, with no
 eviction. An empty authenticated snapshot is created at enrollment only.
 A missing journal in an enrolled publication store requires recovery.
