@@ -189,7 +189,7 @@ The controller's `shown` value (version and pending notes) has no trustworthy so
 - Drawn text isn't necessarily what the human perceives, so the page:
   - shows bidi controls, zero-width and other invisible characters as visible escapes;
   - wraps long lines (nothing hides past the right edge);
-  - flags non-ASCII and confusable characters in paths and identifiers.
+  - flags non-ASCII and confusable characters in paths and identifiers. Non-ASCII flagging covers confusables from other scripts; lookalikes within ASCII (`l` and `1`) are not detected (matrix C3).
 - **Fences are lexical.** The parser finds SKEL markers as text, so markers inside a multi-line string literal or comment can put "body" at what is really exterior level. The page shows each fence with its surrounding exterior lines, so the human can judge where the fence actually sits.
 - Paging shows "you've viewed n of m files" next to Approve.
 
