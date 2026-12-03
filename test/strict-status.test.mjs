@@ -510,3 +510,25 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
   assert.ok(flat.includes("Strict is not available in this release and nothing here enforces it."));
   assert.ok(flat.includes("Finalize is not offered in the proposed v1"));
 });
+
+const RECORD_NEXT = {
+  "state-diverged": "Return to the launcher's control window. Don't edit, restore or delete .skeleton/ to make it match.",
+  "authority-refusing": "It needs recovery outside this session. Don't edit or delete .skeleton/ to work around it.",
+};
+test("#79 C16: record-side reasons refuse, name no workaround, and arrive through a verifier", async () => {
+  for (const reason of ["state-diverged", "authority-refusing"]) {
+    const evidence = { kind: "unverified", reason };
+    const status = classifyEvidence(evidence, CONTEXT);
+    assert.equal(status.state, "unverified");
+    assert.equal(status.reason, reason);
+    notActive(status, reason);
+    // Pinned to docs/strict-decision-page.md: the only .skeleton/ advice is not to touch it.
+    assert.ok(status.next.startsWith(RECORD_NEXT[reason]), reason);
+    assert.equal(status.next.match(/\.skeleton\//g).length, 1, reason);
+    assert.doesNotMatch(status.summary + status.next, /\bskel (approve|reshape|finalize|init|done)\b/, reason);
+    assert.equal((await strictStatus({ ...CONTEXT, verifier: fixtureVerifier(evidence) })).reason, reason);
+  }
+  assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /new decisions are refused across sessions/);
+  // Near-miss reason strings are unreadable, not a record-side reason.
+  assert.equal(classifyEvidence({ kind: "unverified", reason: "State-Diverged" }, CONTEXT).reason, "evidence-unreadable");
+});

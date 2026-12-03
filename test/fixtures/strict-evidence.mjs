@@ -22,7 +22,7 @@
 
 export const SCHEMA = "strict-runtime-evidence/proposed-1";
 
-export const UNVERIFIED_REASONS = ["launcher-absent", "profile-unsupported", "evidence-stale", "evidence-unreadable", "dependency-missing"];
+export const UNVERIFIED_REASONS = ["launcher-absent", "profile-unsupported", "evidence-stale", "evidence-unreadable", "dependency-missing", "state-diverged", "authority-refusing"];
 
 // The current project and session a verifier is asked about, and the clock.
 export const NOW = Date.parse("2026-11-09T12:00:00.000Z");
