@@ -224,3 +224,104 @@ test("approved external owner with broken state denies descendant target and per
     assert.equal(JSON.parse(run({ cwd: root, tool_name: "Bash", tool_input: { command: "skel init --force" } }).stdout).hookSpecificOutput.permissionDecision, "ask");
   }
 });
+
+test("corrupt owning state denies state-path mentions and diagnoses named path on repair and gate fault", t => {
+  const root = fixture(t), outside = fixture(t), config = path.join(root, "config");
+  const env = cleanEnv({ CLAUDE_PROJECT_DIR: root, XDG_STATE_HOME: config });
+  const stateFile = path.join(root, ".skeleton", "state.json");
+  const cli = args => {
+    const r = spawnSync(process.execPath, [path.resolve("bin/skel.mjs"), ...args], { cwd: root, env, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r;
+  };
+  cli(["init", "contract"]);
+  fs.writeFileSync(path.join(root, "code.js"), "// SKEL[1] value\nconst x = 1;\n// /SKEL[1]\n");
+  cli(["approve"]);
+  const runHookBin = (cwd, command) => {
+    const r = spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], {
+      input: JSON.stringify({ cwd, tool_name: "Bash", tool_input: { command } }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).hookSpecificOutput;
+  };
+  for (const broken of ["{", "{}", "missing-dir"]) {
+    if (broken === "missing-dir") fs.rmSync(path.join(root, ".skeleton"), { recursive: true, force: true });
+    else state(root, broken);
+    for (const cwd of [root, outside]) {
+      for (const cmd of ["cat .skeleton/state.json", "ls .skeleton", `ls ${JSON.stringify(path.join(config, "skel"))}`]) {
+        const denied = runHookBin(cwd, cmd);
+        assert.equal(denied.permissionDecision, "deny");
+        assert.ok(denied.permissionDecisionReason.includes(stateFile));
+      }
+      const repair = runHookBin(cwd, 'skel init --force "repaired"');
+      assert.equal(repair.permissionDecision, "ask");
+      assert.ok(repair.permissionDecisionReason.includes(stateFile));
+    }
+  }
+  state(root, "{");
+  const hookUrl = new URL("../lib/hook.mjs", import.meta.url).href;
+  const runFault = (cwd, command) => {
+    const code = `import { runHook } from ${JSON.stringify(hookUrl)}; await runHook({ loadGate: () => Promise.reject(new Error("gate load fault")) });`;
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+      input: JSON.stringify({ cwd, tool_name: "Bash", tool_input: { command } }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).hookSpecificOutput;
+  };
+  for (const cwd of [root, outside]) {
+    const denied = runFault(cwd, "cat .skeleton/state.json");
+    assert.equal(denied.permissionDecision, "deny");
+    assert.ok(denied.permissionDecisionReason.includes(stateFile));
+    const repair = runFault(cwd, 'skel init --force "repaired"');
+    assert.equal(repair.permissionDecision, "ask");
+    assert.ok(repair.permissionDecisionReason.includes(stateFile));
+  }
+});
+
+test("remediation round-trip restores healthy scaffold and preserves fill gate modes", t => {
+  const root = fixture(t), config = path.join(root, "config");
+  const env = cleanEnv({ CLAUDE_PROJECT_DIR: root, XDG_STATE_HOME: config });
+  const cli = args => {
+    const r = spawnSync(process.execPath, [path.resolve("bin/skel.mjs"), ...args], { cwd: root, env, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r;
+  };
+  const runBash = command => spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], {
+    input: JSON.stringify({ cwd: root, tool_name: "Bash", tool_input: { command } }),
+    encoding: "utf8",
+    env,
+  });
+  state(root, "{");
+  const denied = JSON.parse(runBash("cat .skeleton/state.json").stdout).hookSpecificOutput;
+  assert.equal(denied.permissionDecision, "deny");
+  assert.ok(denied.permissionDecisionReason.includes(path.join(root, ".skeleton", "state.json")));
+
+  cli(["init", "--force", "repaired"]);
+  const ok = runBash("echo ok");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, "");
+  const healthyAsk = JSON.parse(runBash("cat .skeleton/state.json").stdout).hookSpecificOutput;
+  assert.equal(healthyAsk.permissionDecision, "ask");
+  assert.doesNotMatch(healthyAsk.permissionDecisionReason, /malformed|invalid|hook failed/i);
+  assert.match(healthyAsk.permissionDecisionReason, /touches the skeleton tool's own state/);
+  const healthyRepair = JSON.parse(runBash('skel init --force "again"').stdout).hookSpecificOutput;
+  assert.equal(healthyRepair.permissionDecision, "ask");
+  assert.doesNotMatch(healthyRepair.permissionDecisionReason, /undefined|malformed|invalid|hook failed/i);
+
+  state(root, JSON.stringify({ phase: "fill", activeStep: null, gate: "deny", files: [] }));
+  const fillDeny = JSON.parse(runBash("cat .skeleton/state.json").stdout).hookSpecificOutput;
+  assert.equal(fillDeny.permissionDecision, "deny");
+  assert.match(fillDeny.permissionDecisionReason, /touches the skeleton tool's own state/);
+  const fillRepair = JSON.parse(runBash('skel init --force "again"').stdout).hookSpecificOutput;
+  assert.equal(fillRepair.permissionDecision, "ask");
+  assert.doesNotMatch(fillRepair.permissionDecisionReason, /undefined|malformed|invalid|hook failed/i);
+
+  state(root, JSON.stringify({ phase: "fill", activeStep: null, gate: "ask", files: [] }));
+  const fillAsk = JSON.parse(runBash("cat .skeleton/state.json").stdout).hookSpecificOutput;
+  assert.equal(fillAsk.permissionDecision, "ask");
+  assert.match(fillAsk.permissionDecisionReason, /touches the skeleton tool's own state/);
+});
