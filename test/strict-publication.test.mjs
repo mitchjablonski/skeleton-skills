@@ -15,6 +15,8 @@ test("without an intent, only a pointer agreeing with durable completion settles
   assert.equal(plan(old, null, null).kind, "refused");
   assert.equal(plan(null, old, null).kind, "refused");
   assert.equal(plan(old, old, undefined).kind, "refused");
+  const zero = { ...old, sequence: 0 };
+  assert.equal(plan(zero, zero, null).kind, "refused");
 });
 
 test("a pending intent plans exact replacement or completion without settling", () => {
