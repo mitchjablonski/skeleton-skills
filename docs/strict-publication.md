@@ -109,6 +109,23 @@ require syncing and recording completion before readers can resolve a selection.
 The host must authenticate the journal, validate the referenced objects and
 authority, and perform the writes. Unit tests cover the planner's decisions.
 
+The host coordinator runs selection and recovery through the same synchronous
+storage transaction. A reader receives a selection only from settled state with
+a verified version or independently confirmed absence. Recovery verifies the pending intent, checks the new pointer
+after replacement, syncs the pointer, and records durable completion before
+allowing selection. Offline tests simulate a failure during sync, a failure
+before completion, and a lost completion reply. The production storage adapter
+still needs to enforce the shared lock and establish durability before it reports
+a completion to the coordinator.
+
+The transaction calls its callback once, synchronously, and throws if it cannot
+complete the requested work or safely release its lock. The adapter reports each
+successful write step with `true`. Intent verification checks the complete
+authenticated record for the planned successor, including the predecessor,
+referenced objects and authority facts. An interrupted transaction makes no
+success claim. Recovery derives the outcome from what is durable at reopen,
+including when a transaction has rolled back.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
