@@ -136,8 +136,7 @@ Tests exercise that ordering and reopen after an injected sync failure. A real
 writeback error requires stopping writes and checking storage health outside the
 session before resuming. A later successful sync alone cannot establish that
 the earlier writeback succeeded. Recovery ignores leftover temporary files,
-which require outside-host inspection. Journal storage and assembly under the
-shared transaction remain open.
+which require outside-host inspection.
 
 The journal codec authenticates a versioned canonical snapshot with a dedicated
 project key. There is one pending intent and a retained history of completed
@@ -159,9 +158,13 @@ whole authenticated snapshot.
 The Linux store now holds the journal and pointer operations under the same
 publication lock. Enrollment creates an authenticated empty journal and syncs
 it before releasing the lock. The store replaces the bounded journal file
-using a synced temporary file, atomic rename and directory sync. Reopen reads
-and authenticates the existing journal. Missing or corrupt journals and
-leftover locks refuse. The store never removes a lock left by another invocation.
+using a synced temporary file, atomic rename and directory sync. Each transaction
+reads and authenticates the journal under the lock. Missing or corrupt journals
+and leftover locks refuse. The store never removes a lock left by another
+invocation. An interrupted enrollment can leave an incomplete directory that
+requires outside-host inspection before any retry. An `unavailable` result after
+an uncertain write leaves the outcome unknown. Reopen and retry the exact request
+to establish the retained outcome after the host resolves any storage fault.
 An intent must be stored before recovery can replace the pointer, and completion
 must be stored after an exact pointer sync. The host supplies the project key
 and independently verifies intents and output versions. The test fixture uses
