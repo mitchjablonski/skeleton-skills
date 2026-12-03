@@ -191,7 +191,7 @@ The controller's `shown` value (version and pending notes) has no trustworthy so
   - wraps long lines (nothing hides past the right edge);
   - flags non-ASCII and confusable characters in paths and identifiers. Non-ASCII flagging covers confusables from other scripts; lookalikes within ASCII (`l` and `1`) are not detected (matrix C3).
 - **Fences are lexical.** The parser finds SKEL markers as text, so markers inside a multi-line string literal or comment can put "body" at what is really exterior level. The page shows each fence with its surrounding exterior lines, so the human can judge where the fence actually sits.
-- Paging shows "you've viewed n of m files" next to Approve.
+- Paging shows "you've viewed n of m files" next to Approve. The prototype page shows "You've scrolled to the end of n of m files" above the notes declaration. A file counts once its last line has been on screen, which shows scrolling, not reading. The count is a reminder, not a gate: it never holds the approve code. Each render or Re-read starts it at zero. Without IntersectionObserver the page says it can't tell, rather than showing a count.
 
 **C4. Re-read and Recapture are separate actions.**
 

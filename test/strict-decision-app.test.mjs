@@ -24,6 +24,7 @@ function fakeDocument() {
     const n = {
       tag, attrs: {}, children: [], parent: null, listeners: {}, disabled: false, hidden: false,
       setAttribute(k, v) { n.attrs[k] = String(v); },
+      hasAttribute(k) { return Object.hasOwn(n.attrs, k); },
       append(...kids) { for (const k of kids) { k.parent = n; n.children.push(k); } },
       replaceChildren(...kids) { for (const c of n.children) c.parent = null; n.children = []; n.append(...kids); },
       remove() { if (n.parent) n.parent.children = n.parent.children.filter((c) => c !== n); n.parent = null; },
@@ -56,7 +57,7 @@ async function openPage(t, viewReplies, { hash = `#n=${NONCE}` } = {}) {
   if (!restoring.has(t)) {
     // Save the real globals once per test, before any page stubs them.
     restoring.add(t);
-    const saved = Object.fromEntries(["document", "location", "history", "fetch"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+    const saved = Object.fromEntries(["document", "location", "history", "fetch", "IntersectionObserver"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
     t.after(() => {
       for (const [k, d] of Object.entries(saved)) {
         if (d) Object.defineProperty(globalThis, k, d);
@@ -117,14 +118,14 @@ test("R7: the listener stopping after an earlier load still gives the reopen cop
 });
 
 /** A real stored capture of one fenced file, as the listener would serve it. */
-function servedBody() {
+function servedBody(names = ["a.js"]) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-decision-app-"));
   const root = path.join(base, "root");
   fs.mkdirSync(root);
-  fs.writeFileSync(path.join(root, "a.js"), "const a = 1;\n// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n");
+  for (const name of names) fs.writeFileSync(path.join(root, name), "const a = 1;\n// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n");
   const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   let capture;
-  try { capture = JSON.parse(JSON.stringify(captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]))); }
+  try { capture = JSON.parse(JSON.stringify(captureStrictManifest(fd, names.map((name) => ({ path: name, mode: "fenced" }))))); }
   finally { fs.closeSync(fd); fs.rmSync(base, { recursive: true, force: true }); }
   const binding = { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
     reviewRoundId: "example-round", phase: "scaffold", reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
@@ -224,3 +225,57 @@ test("the nonce leaves history before any request, and a missing link sends noth
   assert.equal(bare.ids.status.textContent, `This page has no fresh link. ${REOPEN}`);
   assert.equal(bare.calls.filter((c) => c.url).length, 0);
 });
+
+/** A scripted IntersectionObserver: show(target) reports it on screen. */
+function fakeObservers() {
+  const live = [];
+  class FakeObserver {
+    constructor(callback) { this.callback = callback; this.targets = []; this.connected = true; live.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.connected = false; }
+  }
+  Object.defineProperty(globalThis, "IntersectionObserver", { value: FakeObserver, configurable: true, writable: true });
+  return {
+    live,
+    show(observer, target, isIntersecting = true) { observer.callback([{ target, isIntersecting }]); },
+  };
+}
+const viewedText = (ids) => all(ids.decide).find((n) => n.attrs?.class === "viewed-count")?.textContent;
+
+test("C3: the approve choice shows how many files were scrolled to their end, and resets per capture",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    if (!restoring.has(t)) await openPage(t, [() => json(503, {})]); // saves real globals first
+    const io = fakeObservers();
+    const body = servedBody(["a.js", "b.js"]);
+    const page = await openPage(t, [() => json(200, body), () => json(200, body)]);
+    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.");
+    const [first] = io.live;
+    assert.equal(first.targets.length, 2, "one target per file");
+    for (const target of first.targets) assert.ok(target.attrs["data-line"], "each target is a file's line");
+    const lastLines = all(page.ids.view).filter((n) => n.attrs?.["data-capture-file"] !== undefined)
+      .map((section) => all(section).filter((n) => n.attrs?.["data-line"]).at(-1));
+    assert.equal(lastLines.length, 2);
+    assert.deepEqual(first.targets, lastLines, "each target is its file's last line");
+    io.show(first, first.targets[1], false);
+    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.", "leaving the screen doesn't count");
+    io.show(first, first.targets[1]);
+    io.show(first, first.targets[1]);
+    assert.equal(viewedText(page.ids), "You've scrolled to the end of 1 of 2 files.");
+    io.show(first, first.targets[0]);
+    assert.equal(viewedText(page.ids), "You've scrolled to the end of 2 of 2 files.");
+
+    page.ids.reread.click();
+    await settle();
+    assert.equal(first.connected, false, "Re-read disconnects the old count");
+    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.");
+    io.show(first, first.targets[0]);
+    assert.equal(viewedText(page.ids), "You've scrolled to the end of 0 of 2 files.", "a stale observer can't count");
+  });
+
+test("C3: without IntersectionObserver the page says it can't tell, and claims no count",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    if (!restoring.has(t)) await openPage(t, [() => json(503, {})]);
+    delete globalThis.IntersectionObserver;
+    const page = await openPage(t, [() => json(200, servedBody())]);
+    assert.equal(viewedText(page.ids), "This page can't tell which files you've scrolled through.");
+  });
