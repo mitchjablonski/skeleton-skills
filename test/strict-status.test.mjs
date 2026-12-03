@@ -512,7 +512,7 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
 });
 
 const RECORD_NEXT = {
-  "state-diverged": "Decisions go only through the decision page. Don't edit, restore or delete .skeleton/ to make it match.",
+  "state-diverged": "Return to the launcher's control window. Don't edit, restore or delete .skeleton/ to make it match.",
   "authority-refusing": "It needs recovery outside this session. Don't edit or delete .skeleton/ to work around it.",
 };
 test("#79 C16: record-side reasons refuse, name no workaround, and arrive through a verifier", async () => {
@@ -528,6 +528,7 @@ test("#79 C16: record-side reasons refuse, name no workaround, and arrive throug
     assert.doesNotMatch(status.summary + status.next, /\bskel (approve|reshape|finalize|init|done)\b/, reason);
     assert.equal((await strictStatus({ ...CONTEXT, verifier: fixtureVerifier(evidence) })).reason, reason);
   }
+  assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /new decisions are refused across sessions/);
   // Near-miss reason strings are unreadable, not a record-side reason.
   assert.equal(classifyEvidence({ kind: "unverified", reason: "State-Diverged" }, CONTEXT).reason, "evidence-unreadable");
 });
