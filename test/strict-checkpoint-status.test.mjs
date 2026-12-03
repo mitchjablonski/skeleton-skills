@@ -6,6 +6,7 @@ import {
   checkpointStatus, parseCheckpointReport, CHECKPOINT_PHASES, CHECKPOINT_REFUSALS, DRIFT_KINDS, CHECKPOINT_ACTIONS,
   CONTENT_CODES, BOUNDARY_CODES, LINK_CODES, HOST_CODES, NO_CLAIM, AGENT_WAIT,
 } from "../lib/strict-checkpoint-status.mjs";
+import { CONSOLE_COPY } from "../lib/strict-control-console.mjs";
 
 const report = (o = {}) => ({ version: 1, phase: "running", stage: "fill", round: "round-1", refusal: null, detail: null, ...o });
 const refused = (refusal, detail = null, stage = "fill") => report({ phase: "refused", refusal, detail, stage });
@@ -38,8 +39,8 @@ test("every valid report renders complete copy with only fixed actions and the s
 });
 
 test("exact actions per phase", () => {
-  const expected = { running: ["stop-for-review", "end-session"], stopping: [], "verifying-stop": [], capturing: [],
-    "awaiting-review": ["reopen-decision-page", "end-session"], restarting: [], checking: [], checked: ["end-session"], ended: [] };
+  const expected = { running: ["stop-for-review", "launcher-stop"], stopping: [], "verifying-stop": [], capturing: [],
+    "awaiting-review": ["reopen-decision-page", "launcher-stop"], restarting: [], checking: [], checked: ["launcher-stop"], ended: [] };
   for (const [phase, actions] of Object.entries(expected)) {
     const stage = FILL_ONLY_PHASES.includes(phase) ? "fill" : "scaffold";
     assert.deepEqual([...checkpointStatus(report({ phase, stage })).actions], actions, phase);
@@ -67,11 +68,11 @@ test("boundary doubt: the copy says a process may still be running and refuses c
     assert.match(s.detail, /may still be running/);
     assert.match(s.detail, /untrusted, from before and after the stop/);
     assert.match(s.next, /doesn't prove every process is gone/);
-    assert.deepEqual([...s.actions], ["show-details", "end-session"], label(r));
+    assert.deepEqual([...s.actions], ["show-details", "launcher-stop"], label(r));
   }
   const unknown = checkpointStatus({ nope: 1 });
   assert.match(unknown.detail, /possibly still running and nothing as approved/);
-  assert.deepEqual([...unknown.actions], ["end-session"]);
+  assert.deepEqual([...unknown.actions], ["launcher-stop"]);
 });
 
 test("other refusals: not used, no reopen of review, restart only for fill causes a clean session can fix", () => {
@@ -79,7 +80,7 @@ test("other refusals: not used, no reopen of review, restart only for fill cause
     const s = checkpointStatus(r);
     assert.equal(s.boundaryInDoubt, false);
     assert.ok(!s.actions.includes("reopen-decision-page"), label(r));
-    assert.ok(s.actions.includes("end-session"));
+    assert.ok(s.actions.includes("launcher-stop"));
     const restartable = r.stage === "fill" && (r.refusal === "check-unavailable" || (r.refusal === "drift" && r.detail.kind !== "link")
       || (r.refusal === "capture-refused" && Object.hasOwn(CONTENT_CODES, r.detail.kind)));
     assert.equal(s.actions.includes("restart-from-approved"), restartable, label(r));
@@ -114,7 +115,7 @@ test("the agent notice only says to wait", () => {
 test("the decision page gets its own next step; it never points at actions it doesn't have", () => {
   for (const r of [...ALL(), null]) {
     const s = checkpointStatus(r);
-    assert.doesNotMatch(s.pageNext, /Restart|from this window|End the session/, label(r ?? {}));
+    assert.doesNotMatch(s.pageNext, /Restart|from this window|End the session|launcher's stop/i, label(r ?? {}));
   }
   assert.equal(checkpointStatus(report({ phase: "awaiting-review" })).pageNext, "Review the stored snapshot on this page.");
 });
@@ -228,4 +229,36 @@ test("links never offer restart, and the copy says the session probably made the
     assert.ok(!s.actions.includes("restart-from-approved"), label(r));
     assert.match(s.detail, /session probably created it/);
   }
+});
+
+test("copy asking the operator to stop the session names the launcher's stop and never reads as console end", () => {
+  const reports = [
+    ...ALL(),
+    ...DRIFT_KINDS.flatMap((kind) => [
+      refused("drift", { kind, path: "src/a.js", line: 3 }, "fill"),
+      refused("drift", { kind, path: null, line: null }, "fill"),
+    ]),
+    null,
+    { nope: 1 },
+  ];
+  for (const r of reports) {
+    const s = checkpointStatus(r);
+    const combined = text(s);
+    assert.doesNotMatch(combined, /\bend the session\b/i, label(r ?? {}));
+    assert.doesNotMatch(combined, /\btype\s+[`"']?end[`"']?\b/i, label(r ?? {}));
+    const asksStop = s.phase === "checked" || s.phase === "refused" || s.phase === "unknown"
+      || (/\b(?:stop|end)\b.*\bsession\b/i.test(s.next) && s.phase !== "running");
+    if (asksStop) {
+      assert.match(s.next, /launcher's stop/i, label(r ?? {}));
+      assert.ok(s.actions.includes("launcher-stop"), label(r ?? {}));
+    }
+  }
+  assert.ok(!CHECKPOINT_ACTIONS.includes("end-session"));
+  assert.ok(CHECKPOINT_ACTIONS.includes("launcher-stop"));
+});
+
+test("control console end copy stays distinct: closing new decisions does not stop the agent or prove exit", () => {
+  assert.match(CONSOLE_COPY.revoked, /New decisions are now closed for this session/);
+  assert.match(CONSOLE_COPY.revoked, /doesn't stop the agent or prove any process has exited/);
+  assert.match(CONSOLE_COPY.revoked, /the launcher's own stop does that/);
 });
