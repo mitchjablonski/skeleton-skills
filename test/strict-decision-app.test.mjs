@@ -24,6 +24,16 @@ function fakeDocument() {
     const n = {
       tag, attrs: {}, children: [], parent: null, listeners: {}, disabled: false, hidden: false,
       setAttribute(k, v) { n.attrs[k] = String(v); },
+      hasAttribute(k) { return Object.hasOwn(n.attrs, k); },
+      // Only the [attr] selectors the app uses.
+      querySelectorAll(sel) {
+        const attr = /^\[([a-z-]+)\]$/.exec(sel)?.[1];
+        if (!attr) throw new Error(`unsupported selector ${sel}`);
+        const out = [];
+        const walk = (x) => { for (const c of x.children) { if (Object.hasOwn(c.attrs, attr)) out.push(c); walk(c); } };
+        walk(n);
+        return out;
+      },
       append(...kids) { for (const k of kids) { k.parent = n; n.children.push(k); } },
       replaceChildren(...kids) { for (const c of n.children) c.parent = null; n.children = []; n.append(...kids); },
       remove() { if (n.parent) n.parent.children = n.parent.children.filter((c) => c !== n); n.parent = null; },
@@ -56,7 +66,7 @@ async function openPage(t, viewReplies, { hash = `#n=${NONCE}` } = {}) {
   if (!restoring.has(t)) {
     // Save the real globals once per test, before any page stubs them.
     restoring.add(t);
-    const saved = Object.fromEntries(["document", "location", "history", "fetch"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+    const saved = Object.fromEntries(["document", "location", "history", "fetch", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "innerHeight", "ResizeObserver"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
     t.after(() => {
       for (const [k, d] of Object.entries(saved)) {
         if (d) Object.defineProperty(globalThis, k, d);
@@ -117,14 +127,14 @@ test("R7: the listener stopping after an earlier load still gives the reopen cop
 });
 
 /** A real stored capture of one fenced file, as the listener would serve it. */
-function servedBody() {
+function servedBody(names = ["a.js"]) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-decision-app-"));
   const root = path.join(base, "root");
   fs.mkdirSync(root);
-  fs.writeFileSync(path.join(root, "a.js"), "const a = 1;\n// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n");
+  for (const name of names) fs.writeFileSync(path.join(root, name), "const a = 1;\n// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n");
   const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   let capture;
-  try { capture = JSON.parse(JSON.stringify(captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]))); }
+  try { capture = JSON.parse(JSON.stringify(captureStrictManifest(fd, names.map((name) => ({ path: name, mode: "fenced" }))))); }
   finally { fs.closeSync(fd); fs.rmSync(base, { recursive: true, force: true }); }
   const binding = { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
     reviewRoundId: "example-round", phase: "scaffold", reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
@@ -224,3 +234,116 @@ test("the nonce leaves history before any request, and a missing link sends noth
   assert.equal(bare.ids.status.textContent, `This page has no fresh link. ${REOPEN}`);
   assert.equal(bare.calls.filter((c) => c.url).length, 0);
 });
+
+/** A scripted window: frames run on flush(); element rects are set per test. */
+function fakeWindow() {
+  const frames = new Map(), listeners = [], resizers = [];
+  let next = 1;
+  const define = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  define("requestAnimationFrame", (fn) => { frames.set(next, fn); return next++; });
+  define("cancelAnimationFrame", (id) => { frames.delete(id); });
+  define("addEventListener", (type, fn, opts) => listeners.push({ type, fn, opts }));
+  define("removeEventListener", (type, fn) => {
+    const i = listeners.findIndex((l) => l.type === type && l.fn === fn);
+    if (i >= 0) listeners.splice(i, 1);
+  });
+  define("innerHeight", 800);
+  define("ResizeObserver", class { constructor(fn) { this.fn = fn; this.targets = []; this.connected = true; resizers.push(this); }
+    observe(t) { this.targets.push(t); } disconnect() { this.connected = false; } });
+  return {
+    frames, listeners, resizers,
+    flush() { const run = [...frames.values()]; frames.clear(); for (const fn of run) fn(); },
+    fire(type) { for (const l of [...listeners]) if (l.type === type) l.fn(); },
+  };
+}
+const viewedText = (ids) => all(ids.decide).find((n) => n.attrs?.class === "viewed-count")?.textContent;
+const lastLines = (ids) => all(ids.view).filter((n) => n.attrs?.["data-capture-file"] !== undefined)
+  .map((section) => all(section).filter((n) => n.attrs?.["data-line"]).at(-1));
+const at = (node, top, height = 20) => { node.getBoundingClientRect = () => ({ top, bottom: top + height, height }); };
+const COUNT = (n, m) => `Files whose last line has been fully on screen: ${n} of ${m}.`;
+
+test("C3: the count rechecks geometry on scroll, so a line uncovered from under the panel counts",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    if (!restoring.has(t)) await openPage(t, [() => json(503, {})]); // saves real globals first
+    const win = fakeWindow();
+    const body = servedBody(["a.js", "b.js"]);
+    // Rects must exist before the first frame runs: give every node a default off-screen rect.
+    const page = await openPage(t, [() => json(200, body), () => json(200, body)]);
+    const [a, b] = lastLines(page.ids);
+    at(page.ids.decide, 0, 120);
+    at(a, 2000); at(b, 2000);
+    win.flush();
+    assert.equal(viewedText(page.ids), COUNT(0, "2 files"));
+    const counterNode = all(page.ids.decide).find((n) => n.attrs?.class === "viewed-count");
+    assert.equal(counterNode.attrs["aria-live"], "off");
+    for (const type of ["scroll", "resize"]) {
+      const l = win.listeners.find((x) => x.type === type);
+      assert.deepEqual(l.opts, { passive: true, capture: true }, type);
+    }
+    assert.deepEqual(win.resizers[0].targets, [page.ids.decide], "a panel resize rechecks");
+
+    at(b, 100);                       // fully inside the window but under the panel
+    win.fire("scroll"); win.flush();
+    assert.equal(viewedText(page.ids), COUNT(0, "2 files"), "under the panel doesn't count");
+    at(b, 790);                       // cut off by the bottom of the window
+    win.fire("scroll"); win.flush();
+    assert.equal(viewedText(page.ids), COUNT(0, "2 files"), "partly visible doesn't count");
+    at(b, 300, 0);                    // not laid out (hidden): no box to see
+    win.fire("scroll"); win.flush();
+    assert.equal(viewedText(page.ids), COUNT(0, "2 files"), "a zero-height line doesn't count");
+    at(b, 300, 1000);                 // a wrapped last line taller than the window
+    win.fire("scroll"); win.flush();
+    assert.equal(viewedText(page.ids), COUNT(0, "2 files"), "a too-tall last line never counts");
+    at(b, 110);
+    win.fire("scroll"); win.fire("scroll");
+    assert.equal(win.frames.size, 1, "one check per frame");
+    const textBefore = counterNode.children[0];
+    win.flush();
+    assert.equal(viewedText(page.ids), COUNT(0, "2 files"));
+    assert.equal(counterNode.children[0], textBefore, "an unchanged count isn't rewritten");
+    at(page.ids.decide, 0, 100);      // the panel shrinks and uncovers b, which stays put
+    win.resizers[0].fn(); win.flush();
+    assert.equal(viewedText(page.ids), COUNT(1, "2 files"), "uncovered by the panel shrinking counts");
+    at(a, 400); win.fire("scroll"); win.flush();
+    assert.equal(viewedText(page.ids), COUNT(2, "2 files"));
+    at(a, 5000); win.fire("scroll"); win.flush();
+    assert.equal(viewedText(page.ids), COUNT(2, "2 files"), "scrolling away keeps a file counted");
+
+    page.ids.reread.click();
+    await settle();
+    assert.equal(win.resizers[0].connected, false, "Re-read stops the old count");
+    assert.equal(win.listeners.length, 2, "only the new count's scroll and resize listeners remain");
+    const [a2, b2] = lastLines(page.ids);
+    at(a2, 2000); at(b2, 2000);
+    win.flush();
+    assert.equal(viewedText(page.ids), COUNT(0, "2 files"), "a new capture starts a new count");
+  });
+
+test("C3: a failed Re-read after a render stops the file count",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    if (!restoring.has(t)) await openPage(t, [() => json(503, {})]);
+    const win = fakeWindow();
+    const page = await openPage(t, [() => json(200, servedBody()), () => json(503, {})]);
+    const [a] = lastLines(page.ids);
+    at(page.ids.decide, 0, 120); at(a, 300);
+    win.flush();
+    assert.equal(viewedText(page.ids), COUNT(1, "1 file"), "a file already on screen counts without scrolling");
+    at(a, 2000);
+    win.fire("scroll");
+    assert.equal(win.listeners.length, 2);
+    page.ids.reread.click();
+    await settle();
+    assert.equal(page.ids.status.textContent, UNAVAILABLE);
+    assert.equal(win.listeners.length, 0);
+    assert.equal(win.frames.size, 0, "a pending check is cancelled");
+    assert.equal(win.resizers[0].connected, false);
+    assert.equal(viewedText(page.ids), undefined);
+  });
+
+test("C3: without frames or listeners the page says it can't tell, and claims no count",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    if (!restoring.has(t)) await openPage(t, [() => json(503, {})]);
+    delete globalThis.requestAnimationFrame;
+    const page = await openPage(t, [() => json(200, servedBody())]);
+    assert.equal(viewedText(page.ids), "This page can't tell which files you've scrolled through.");
+  });
