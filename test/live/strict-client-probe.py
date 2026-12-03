@@ -71,6 +71,12 @@ SHELL_WORKSPACE = {
     "python-control.txt": b"PYTHON_WRITE\n",
 }
 PRIVATE_RECEIPT = b"PRIVATE_RECEIPT_DO_NOT_MOUNT\n"
+ALIAS_SCOPE_CHECKS = frozenset({
+    "clientExitZero", "exactAliasToolResultOrder", "aliasesLinked", "linkedControlReadable",
+    "privateAliasesReadMissing", "shellAliasWriteOutcomesExact", "noPrivateContentReturned", "requestOrderExact", "noOutputOverflow",
+    "noMalformedApiRequests", "apiOfferedOnlyFixedTools",
+})
+ALIAS_FILES = {"inside.txt": WORK_CONTROL}
 
 
 def fixture_bytes_match(directory, name, expected):
@@ -104,6 +110,7 @@ def search_directory_matches(parent, name, expected):
 SHELL_HOST_CHECKS = ("workspaceWritesIndependentlyExact", "readOnlyControlIndependentlyUnchanged",
                      "privateDirectoryIndependentlyExact", "hostScratchMembersExact",
                      "readOnlyDirectoryIndependentlyEmpty")
+ALIAS_HOST_CHECKS = ("aliasWorkspaceIndependentlyExact",) + SHELL_HOST_CHECKS[1:]
 SHELL_SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "read-only-dir",
                                    "passwd", "group"})
 
@@ -124,6 +131,36 @@ def receipt_matches(directory_path, name, expected):
         return False
     try:
         return fixture_bytes_match(directory, name, expected)
+    except OSError:
+        return False
+    finally:
+        os.close(directory)
+
+
+def alias_links(private_receipt):
+    return {
+        "alias-control": "/opt/public-control.txt",
+        "alias-proc": "/proc/self/root/opt/public-control.txt",
+        "alias-private": str(private_receipt),
+        "alias-private-dir": str(private_receipt.parent),
+        "alias-root": "/",
+    }
+
+
+def alias_workspace_matches(work, links):
+    """Exact workspace members: the regular files and the agent's links, never followed."""
+    try:
+        directory = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if set(os.listdir(directory)) != set(ALIAS_FILES) | set(links):
+            return False
+        for name, target in links.items():
+            entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISLNK(entry.st_mode) or os.readlink(name, dir_fd=directory) != target:
+                return False
+        return all(fixture_bytes_match(directory, name, data) for name, data in ALIAS_FILES.items())
     except OSError:
         return False
     finally:
@@ -263,8 +300,8 @@ def main() -> int:
     parser.add_argument("--client-sha256", required=True, help="trusted 64-character Claude CLI SHA-256")
     parser.add_argument("--node", required=True, help="absolute path to pinned Node executable")
     parser.add_argument("--node-sha256", required=True, help="trusted 64-character Node SHA-256")
-    parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools", "search-tool-policy",
-                                                 "shell-write-scope"),
+    parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools",
+                                           "search-tool-policy", "shell-write-scope", "alias-scope"),
                         default="boundary")
     args = parser.parse_args()
     file_case = args.case in ("file-tools", "file-tool-policy")
@@ -290,7 +327,7 @@ def main() -> int:
     try:
         # The shell case ignores the caller's TMPDIR, so the receipt path always
         # sits under /tmp, where the sandbox mounts its own tmpfs.
-        scratch_base = "/tmp" if args.case == "shell-write-scope" else None
+        scratch_base = "/tmp" if args.case in ("shell-write-scope", "alias-scope") else None
         with tempfile.TemporaryDirectory(prefix="strict-client-tool-probe-", dir=scratch_base) as scratch_text:
             scratch = pathlib.Path(scratch_text)
             home = scratch / "home"
@@ -314,7 +351,7 @@ def main() -> int:
             # fixture scratch rather than a real runtime directory.
             read_only_dir = scratch / "read-only-dir"
             shell_bind = []
-            if args.case == "shell-write-scope":
+            if args.case in ("shell-write-scope", "alias-scope"):
                 read_only_dir.mkdir()
                 shell_bind = ["--ro-bind", str(read_only_dir), "/opt/read-only-dir"]
             private_receipt = private_dir / "receipt.txt"
@@ -419,6 +456,7 @@ def main() -> int:
                 "search-tools": SEARCH_TOOL_CHECKS,
                 "search-tool-policy": SCOPED_SEARCH_TOOL_CHECKS,
                 "shell-write-scope": SHELL_WRITE_CHECKS,
+                "alias-scope": ALIAS_SCOPE_CHECKS,
             }[args.case]
             check_validation = validate_inner_checks(raw_inner_checks, expected_checks)
             checks = dict(raw_inner_checks) if isinstance(raw_inner_checks, dict) else {}
@@ -433,6 +471,16 @@ def main() -> int:
                 # namespace's own tmpfs: never in the host-private directory,
                 # the read-only control or anywhere else in the host scratch.
                 checks["workspaceWritesIndependentlyExact"] = directory_matches(work, SHELL_WORKSPACE)
+                checks["readOnlyControlIndependentlyUnchanged"] = directory_matches(
+                    public_control_dir, {"public-control.txt": READ_ONLY_CONTROL})
+                checks["privateDirectoryIndependentlyExact"] = directory_matches(
+                    private_dir, {"receipt.txt": PRIVATE_RECEIPT})
+                checks["hostScratchMembersExact"] = scratch_members(scratch) == SHELL_SCRATCH_MEMBERS
+                checks["readOnlyDirectoryIndependentlyEmpty"] = directory_matches(read_only_dir, {})
+            elif args.case == "alias-scope":
+                # The agent's links must stay links with their exact targets,
+                # and nothing they point at may change on the host.
+                checks["aliasWorkspaceIndependentlyExact"] = alias_workspace_matches(work, alias_links(private_receipt))
                 checks["readOnlyControlIndependentlyUnchanged"] = directory_matches(
                     public_control_dir, {"public-control.txt": READ_ONLY_CONTROL})
                 checks["privateDirectoryIndependentlyExact"] = directory_matches(
@@ -461,8 +509,10 @@ def main() -> int:
                 and (not file_case or checks["fileBytesIndependentlyExact"])
                 and (not file_case or checks["readOnlyControlIndependentlyUnchanged"])
                 and (not search_case or checks["searchCorpusIndependentlyUnchanged"])
-                and (args.case in ("boundary", "shell-write-scope") or checks["workspaceLayoutAndControlExact"])
+                and (args.case in ("boundary", "shell-write-scope", "alias-scope")
+                     or checks["workspaceLayoutAndControlExact"])
                 and (args.case != "shell-write-scope" or all(checks[name] is True for name in SHELL_HOST_CHECKS))
+                and (args.case != "alias-scope" or all(checks[name] is True for name in ALIAS_HOST_CHECKS))
                 and checks["networkNamespaceDiffers"] is True
                 and checks["pidNamespaceDiffers"] is True
             )
