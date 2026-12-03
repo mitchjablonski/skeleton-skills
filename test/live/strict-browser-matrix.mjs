@@ -267,6 +267,53 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
       && afterDeclare.binding.includes(cap2.captureVersion.slice(0, 12)) && !afterDeclare.binding.includes(cap.captureVersion.slice(0, 12)),
     { afterReread, afterDeclare });
 
+  // B19: the files-on-screen count (C3) uses real geometry. File 1's last line
+  // moved from fully behind the sticky panel to fully below it, without leaving
+  // the viewport, must count; behind the panel it must not. (The last file's
+  // last line can't hide there: the panel stops sticking at the end of main.)
+  const root19 = path.join(base, "root19"); fs.mkdirSync(root19);
+  const body19 = "const a = 1;\n// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n" + "const pad = 0;\n".repeat(60);
+  for (const name of ["a.js", "b.js"]) fs.writeFileSync(path.join(root19, name), body19);
+  const fd19 = fs.openSync(root19, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  let cap19;
+  try { cap19 = JSON.parse(JSON.stringify(captureStrictManifest(fd19, [{ path: "a.js", mode: "fenced" }, { path: "b.js", mode: "fenced" }]))); }
+  finally { fs.closeSync(fd19); }
+  current = { binding: { ...binding, reviewVersion: cap19.shapeVersion, captureVersion: cap19.captureVersion }, capture: cap19,
+    codes: { approve: approveEntry(cap19, 7, "K7M2-QX9D") } };
+  const tabB19 = await browser.newPage();
+  await tabB19.goto(listener.mintNavigation());
+  await tabB19.waitUntil("!!document.querySelector('#decide .viewed-count')");
+  await tabB19.eval("document.getElementById('notes-none').click()");
+  const frames = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))";
+  const countNow = () => tabB19.eval("document.querySelector('#decide .viewed-count')?.textContent ?? null");
+  // The panel only sticks once the page scrolls, which moves its edge, so settle in a few steps.
+  const place = (offset) => tabB19.eval(`(() => {
+    const line = [...document.querySelector('#view [data-capture-file="0"]').querySelectorAll('[data-line]')].at(-1);
+    const panel = document.getElementById('decide');
+    for (let i = 0; i < 4; i += 1) {
+      const r = line.getBoundingClientRect(), p = panel.getBoundingClientRect();
+      window.scrollBy(0, r.top - (p.bottom + (${offset})));
+    }
+    const r2 = line.getBoundingClientRect(), p2 = panel.getBoundingClientRect();
+    return { lineTop: r2.top, lineBottom: r2.bottom, panelTop: p2.top, panelBottom: p2.bottom, viewport: innerHeight };
+  })()`);
+  await tabB19.eval(frames);
+  const atStart = await countNow();
+  const behind = await place("-r.height - 4");
+  await tabB19.eval(frames);
+  const countBehind = await countNow();
+  const below = await place("4");
+  await tabB19.eval(frames);
+  const countBelow = await countNow();
+  const none = "Files whose last line has been fully on screen: 0 of 2 files.";
+  row("B19", "the files-on-screen count ignores a last line behind the sticky panel and counts it once scrolling uncovers it",
+    atStart === none
+      && behind.lineTop >= behind.panelTop && behind.lineBottom <= behind.panelBottom
+      && countBehind === none
+      && below.lineTop >= below.panelBottom && below.lineBottom <= below.viewport
+      && countBelow === "Files whose last line has been fully on screen: 1 of 2 files.",
+    { atStart, behind, countBehind, below, countBelow });
+
   // B15: fill phase: the reshape code needs a click and an acknowledgement.
   current = { binding: { ...binding, phase: "fill", reviewVersion: cap2.shapeVersion, captureVersion: cap2.captureVersion,
     approvedVersion: cap2.shapeVersion, approvedCaptureVersion: cap2.captureVersion }, capture: cap2,
