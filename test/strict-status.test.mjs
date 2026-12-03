@@ -511,6 +511,10 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
   assert.ok(flat.includes("Finalize is not offered in the proposed v1"));
 });
 
+const RECORD_NEXT = {
+  "state-diverged": "Decisions go only through the decision page. Don't edit, restore or delete .skeleton/ to make it match.",
+  "authority-refusing": "It needs recovery outside this session. Don't edit or delete .skeleton/ to work around it.",
+};
 test("#79 C16: record-side reasons refuse, name no workaround, and arrive through a verifier", async () => {
   for (const reason of ["state-diverged", "authority-refusing"]) {
     const evidence = { kind: "unverified", reason };
@@ -518,10 +522,10 @@ test("#79 C16: record-side reasons refuse, name no workaround, and arrive throug
     assert.equal(status.state, "unverified");
     assert.equal(status.reason, reason);
     notActive(status, reason);
-    assert.match(status.next, /Don't edit.*\.skeleton\//);
-    // Outside the "Don't ..." sentence, nothing suggests touching .skeleton/ or running skel.
-    const advice = `${status.summary} ${status.next}`.replace(/Don't [^.]*\./g, "");
-    assert.doesNotMatch(advice, /\.skeleton|\b(restore|delete|recreate|reset|edit|rerun)\b|\bskel\b/i, reason);
+    // Pinned to docs/strict-decision-page.md: the only .skeleton/ advice is not to touch it.
+    assert.ok(status.next.startsWith(RECORD_NEXT[reason]), reason);
+    assert.equal(status.next.match(/\.skeleton\//g).length, 1, reason);
+    assert.doesNotMatch(status.summary + status.next, /\bskel (approve|reshape|finalize|init|done)\b/, reason);
     assert.equal((await strictStatus({ ...CONTEXT, verifier: fixtureVerifier(evidence) })).reason, reason);
   }
   // Near-miss reason strings are unreadable, not a record-side reason.
