@@ -126,6 +126,19 @@ referenced objects and authority facts. An interrupted transaction makes no
 success claim. Recovery derives the outcome from what is durable at reopen,
 including when a transaction has rolled back.
 
+The Linux pointer file uses a fixed `current.json` filename in the host-owned
+publication directory. Its reader treats only an absent entry in a verified
+directory as absence. These checks detect misconfiguration in a host-owned
+namespace. A bounded read verifies the project before returning the pointer.
+Replacement syncs the temporary file before rename. Recovery checks the
+installed pointer and syncs the file and directories before recording completion.
+Tests exercise that ordering and reopen after an injected sync failure. A real
+writeback error requires stopping writes and checking storage health outside the
+session before resuming. A later successful sync alone cannot establish that
+the earlier writeback succeeded. Recovery ignores leftover temporary files,
+which require outside-host inspection. Journal storage and assembly under the
+shared transaction remain open.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
