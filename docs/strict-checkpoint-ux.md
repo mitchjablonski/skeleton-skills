@@ -50,7 +50,8 @@ no recovery step. The `running` and `restarting` phases carry no notice.
   - `line` is a positive integer, and only allowed when there is a path.
 - **Anything malformed or impossible** renders as "status couldn't be read".
   The copy says to treat the session as **possibly still running** and
-  nothing as approved, and the only action is ending the session.
+  nothing as approved, and the only action is stopping the session with the
+  launcher's stop.
 
 The report carries no agent-written text.
 
@@ -60,14 +61,14 @@ The supervisor mapping below comes from Sol's review of the first draft.
 
 | Phase | Supervisor event | Human sees | Actions |
 | --- | --- | --- | --- |
-| running | launch | Nothing is captured while the agent runs | stop for review, end session |
+| running | launch | Nothing is captured while the agent runs | stop for review, launcher stop |
 | stopping | init signalled | Every process asked to end; nothing copied yet | — |
 | verifying-stop | exit and census | Nothing captured until no session process is running | — |
 | capturing | copy, list, capture, store | The private copy is captured and stored before anything refers to it | — |
-| awaiting-review | **needs host semantics** | The decision page shows the **stored snapshot**, not the live project | reopen decision page, end session |
+| awaiting-review | **needs host semantics** | The decision page shows the **stored snapshot**, not the live project | reopen decision page, launcher stop |
 | restarting | approved seed plus a fresh namespace | A fresh fill session from the stored approved snapshot | — |
 | checking | stopped candidate comparison | The fill is compared with the approved snapshot | — |
-| checked | **future gate** | Passed the checks. **Not durably stored, not delivered**; nothing in the checkout | end session |
+| checked | **future gate** | Passed the checks. **Not durably stored, not delivered**; nothing in the checkout | launcher stop |
 | ended | **needs host semantics** | "The launcher reports the session ended." An earlier unproven stop still stands | — |
 
 ## Refusals
@@ -87,9 +88,9 @@ may be a mutation, so unavailable remains a stop-in-doubt refusal.
 - **What is refused:** capture, checks and restart.
 - **Trust:** every file the session could reach is untrusted, from before and
   after the stop.
-- **Ending the session** asks the launcher to stop it again, and the copy says
-  that doesn't prove every process is gone.
-- **Actions:** show details and end session only. Restart from approved is
+- **Using the launcher's stop** asks the launcher to stop the session again,
+  and the copy says that doesn't prove every process is gone.
+- **Actions:** show details and launcher stop only. Restart from approved is
   never offered here.
 
 `writer-survived` means a member was positively observed alive after the
@@ -123,6 +124,10 @@ stage, and only for these causes:
   notice is the exact wait text; both are pinned. Actions are pinned per
   phase, and a refusal's `next` mentions restart exactly when restart is
   offered.
+- **Launcher's stop, never console `end`.** Copy asking the operator to stop
+  the session names the launcher's stop (and uses the `launcher-stop` action),
+  never bare "End the session" or the console `end` command (which only
+  closes new decisions).
 
 ## Open for Sol and the user
 
