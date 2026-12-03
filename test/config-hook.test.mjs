@@ -8,17 +8,34 @@ import { configDecision } from "../lib/config-hook.mjs";
 
 // Stores live in the state dir and migrate from the old config dir: keep every path out of the real ones.
 const isolatedHomes = fs.mkdtempSync(path.join(os.tmpdir(), "skel-suite-homes-"));
-process.env.XDG_CONFIG_HOME = path.join(isolatedHomes, "config");
-process.env.LOCALAPPDATA = path.join(isolatedHomes, "localappdata");
-process.on("exit", () => { try { fs.rmSync(isolatedHomes, { recursive: true, force: true }); } catch {} });
-const originalXdgStateHome = process.env.XDG_STATE_HOME;
-const isolatedXdgStateHome = fs.mkdtempSync(path.join(os.tmpdir(), "skel-config-suite-"));
-process.env.XDG_STATE_HOME = isolatedXdgStateHome;
+const homeOverrides = {
+  HOME: path.join(isolatedHomes, "home"),
+  USERPROFILE: path.join(isolatedHomes, "home"),
+  XDG_CONFIG_HOME: path.join(isolatedHomes, "config"),
+  XDG_STATE_HOME: path.join(isolatedHomes, "state"),
+  LOCALAPPDATA: path.join(isolatedHomes, "localappdata"),
+  CLAUDE_CONFIG_DIR: path.join(isolatedHomes, "claude"),
+};
+const savedEnv = Object.fromEntries(
+  [...Object.keys(homeOverrides), "CLAUDE_PROJECT_DIR", "CLAUDE_PLUGIN_ROOT"].map(k => [k, process.env[k]]),
+);
+Object.assign(process.env, homeOverrides);
+delete process.env.CLAUDE_PROJECT_DIR;
+delete process.env.CLAUDE_PLUGIN_ROOT;
 after(() => {
-  if (originalXdgStateHome === undefined) delete process.env.XDG_STATE_HOME;
-  else process.env.XDG_STATE_HOME = originalXdgStateHome;
-  fs.rmSync(isolatedXdgStateHome, { recursive: true, force: true, maxRetries: 5 });
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  fs.rmSync(isolatedHomes, { recursive: true, force: true, maxRetries: 5 });
 });
+
+function cleanEnv(overrides = {}) {
+  const env = { ...process.env, ...homeOverrides, ...overrides };
+  if (!("CLAUDE_PROJECT_DIR" in overrides)) delete env.CLAUDE_PROJECT_DIR;
+  if (!("CLAUDE_PLUGIN_ROOT" in overrides)) delete env.CLAUDE_PLUGIN_ROOT;
+  return env;
+}
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-config-"));
@@ -47,7 +64,7 @@ test("nested scaffold cannot hide outer fill; malformed input uses project fallb
   state(root, '{"phase":"fill"}'); state(child, '{"phase":"scaffold"}');
   assert.equal(configDecision({ cwd: child }).decision, "block");
   for (const entry of ["skel-hook.mjs", "skel-config-hook.mjs"]) {
-    const result = spawnSync(process.execPath, [path.resolve("bin", entry)], { input: '{', encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: child } });
+    const result = spawnSync(process.execPath, [path.resolve("bin", entry)], { input: '{', encoding: "utf8", env: cleanEnv({ CLAUDE_PROJECT_DIR: child }) });
     assert.match(result.stderr, /skel/);
     const output = JSON.parse(result.stdout);
     assert.equal(entry === "skel-hook.mjs" ? output.hookSpecificOutput.permissionDecision : output.decision, entry === "skel-hook.mjs" ? "deny" : "block");
@@ -55,7 +72,7 @@ test("nested scaffold cannot hide outer fill; malformed input uses project fallb
 });
 test("PreToolUse faults stay open outside fill, and corrupt enrolled state denies valid input", t => {
   const root = fixture(t);
-  const run = input => spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input, encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: root } });
+  const run = input => spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input, encoding: "utf8", env: cleanEnv({ CLAUDE_PROJECT_DIR: root }) });
   assert.equal(run('{').stdout, "");
   state(root, '{"phase":"scaffold"}');
   assert.equal(run('{').stdout, "");
@@ -75,7 +92,7 @@ test("install/reinstall/uninstall owns only standalone ConfigChange commands", t
   const old = { matcher: "local_settings", hooks: [{ type: "command", command: 'node "/old/bin/skel-config-hook.mjs"' }, { type: "command", command: "echo shared" }] };
   fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { ConfigChange: [chained, empty, user, old] } }));
   const run = cmd => {
-    const out = spawnSync(process.execPath, [path.resolve("bin/skel.mjs"), ...cmd.split(" "), project], { encoding: "utf8", env: { ...process.env, XDG_STATE_HOME: cfg } });
+    const out = spawnSync(process.execPath, [path.resolve("bin/skel.mjs"), ...cmd.split(" "), project], { encoding: "utf8", env: cleanEnv({ XDG_STATE_HOME: cfg }) });
     assert.equal(out.status, 0, out.stderr);
     return JSON.parse(fs.readFileSync(settingsPath, "utf8"));
   };
@@ -97,7 +114,7 @@ test("valid input gate exception denies using session enrollment even with outsi
   const hookUrl = new URL("../lib/hook.mjs", import.meta.url).href;
   for (const thrown of ['new Error("gate broke")', 'null']) {
     const code = `import { runHook } from ${JSON.stringify(hookUrl)}; await runHook({ loadGate: async () => { throw ${thrown}; } });`;
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { input: JSON.stringify({ cwd: outside, tool_name: "Edit", tool_input: { file_path: path.join(root, "x.js"), old_string: "x", new_string: "y" } }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: root } });
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { input: JSON.stringify({ cwd: outside, tool_name: "Edit", tool_input: { file_path: path.join(root, "x.js"), old_string: "x", new_string: "y" } }), encoding: "utf8", env: cleanEnv({ CLAUDE_PROJECT_DIR: root }) });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, "deny");
     assert.match(result.stderr, /gate broke|null/);
@@ -109,7 +126,7 @@ test("corrupt session state denies valid outside calls and corrupt outer overrid
   state(root, '{'); state(child, '{"phase":"fill"}');
   assert.match(configDecision({ cwd: child }, root).reason, /malformed JSON: .*state\.json/);
   for (const cwd of [outside, child]) {
-    const result = spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd, tool_name: "Bash", tool_input: { command: "echo hi" } }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: root } });
+    const result = spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd, tool_name: "Bash", tool_input: { command: "echo hi" } }), encoding: "utf8", env: cleanEnv({ CLAUDE_PROJECT_DIR: root }) });
     assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, "deny");
   }
 });
@@ -127,7 +144,7 @@ test("malformed ConfigChange settings are refused before installer writes", t =>
   const original = JSON.stringify({ hooks: { ConfigChange: {} } });
   fs.writeFileSync(settingsPath, original);
   for (const cmd of ["install", "uninstall"]) {
-    const result = spawnSync(process.execPath, [path.resolve("bin/skel.mjs"), cmd, root], { encoding: "utf8", env: { ...process.env, XDG_STATE_HOME: path.join(root, "config") } });
+    const result = spawnSync(process.execPath, [path.resolve("bin/skel.mjs"), cmd, root], { encoding: "utf8", env: cleanEnv({ XDG_STATE_HOME: path.join(root, "config") }) });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /hooks.ConfigChange/);
     assert.equal(fs.readFileSync(settingsPath, "utf8"), original);
@@ -141,7 +158,7 @@ test("cwd fill owns nested corrupt decoy but outside corrupt owner denies", t =>
   const source = '// SKEL[1] value\nconst value = 1;\n// /SKEL[1]\n';
   fs.writeFileSync(path.join(child, "code.js"), source);
   fs.writeFileSync(path.join(outside, "code.js"), source);
-  const run = file => spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd: root, tool_name: "Edit", tool_input: { file_path: file, old_string: "const value = 1;", new_string: "const value = 2;" } }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: root } });
+  const run = file => spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd: root, tool_name: "Edit", tool_input: { file_path: file, old_string: "const value = 1;", new_string: "const value = 2;" } }), encoding: "utf8", env: cleanEnv({ CLAUDE_PROJECT_DIR: root }) });
   const owned = run(path.join(child, "code.js"));
   assert.equal(owned.stderr, "");
   assert.equal(owned.stdout, "");
@@ -150,7 +167,7 @@ test("cwd fill owns nested corrupt decoy but outside corrupt owner denies", t =>
 test("scope ignores malformed ancestors, repair asks, odd target paths stay harmless", t => {
   const parent = fixture(t), root = path.join(parent, "project"); fs.mkdirSync(root);
   state(parent, '{');
-  const run = tool_input => spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd: root, tool_name: tool_input.command ? "Bash" : "Edit", tool_input }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: root } });
+  const run = tool_input => spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd: root, tool_name: tool_input.command ? "Bash" : "Edit", tool_input }), encoding: "utf8", env: cleanEnv({ CLAUDE_PROJECT_DIR: root }) });
   assert.equal(run({ command: "echo ok" }).stdout, "");
   fs.writeFileSync(path.join(root, "plain"), "x");
   assert.equal(run({ file_path: path.join(root, "plain", "child.js") }).stdout, "");
@@ -162,7 +179,7 @@ test("scope ignores malformed ancestors, repair asks, odd target paths stay harm
 test("blocked configuration notice persists, appears at Stop outside fill, and clears", t => {
   const root = fixture(t), config = path.join(root, "config");
   state(root, '{"phase":"fill"}');
-  const env = { ...process.env, CLAUDE_PROJECT_DIR: root, XDG_STATE_HOME: config };
+  const env = cleanEnv({ CLAUDE_PROJECT_DIR: root, XDG_STATE_HOME: config });
   const run = (entry, input) => spawnSync(process.execPath, [path.resolve("bin", entry)], { input: JSON.stringify(input), encoding: "utf8", env });
   const event = { cwd: root, source: "local_settings", file_path: "settings.local.json", content: "SECRET-MUST-NOT-STORE" };
   const blocked = run("skel-config-hook.mjs", event);
@@ -180,13 +197,13 @@ test("ignored malformed ancestors never own a sibling target with real fill", t 
   fs.writeFileSync(path.join(target, "code.js"), "// SKEL[1] value\nconst x = 1;\n// /SKEL[1]\n");
   for (const invalid of ['{', 'null', '{"phase":"foreign"}']) {
     state(parent, invalid);
-    const result = spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd, tool_name: "Edit", tool_input: { file_path: path.join(target, "code.js"), old_string: "1", new_string: "2" } }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: cwd } });
+    const result = spawnSync(process.execPath, [path.resolve("bin/skel-hook.mjs")], { input: JSON.stringify({ cwd, tool_name: "Edit", tool_input: { file_path: path.join(target, "code.js"), old_string: "1", new_string: "2" } }), encoding: "utf8", env: cleanEnv({ CLAUDE_PROJECT_DIR: cwd }) });
     assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, "ask");
   }
 });
 test("approved external owner with broken state denies descendant target and permits repair", t => {
   const root = fixture(t), session = fixture(t), config = path.join(session, "config");
-  const env = { ...process.env, CLAUDE_PROJECT_DIR: session, XDG_STATE_HOME: config };
+  const env = cleanEnv({ CLAUDE_PROJECT_DIR: session, XDG_STATE_HOME: config });
   const cli = args => {
     const r = spawnSync(process.execPath, [path.resolve("bin/skel.mjs"), ...args], { cwd: root, env, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr); return r;

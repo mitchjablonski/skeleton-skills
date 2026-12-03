@@ -137,6 +137,7 @@ test("a launch's scan refuses if its own data directory has vanished or been rep
   assert.throws(() => launchPortFiles(root, dir, new Set()), missing);
   fs.rmSync(dir);
   fs.mkdirSync(path.join(root, "elsewhere"));
-  fs.symlinkSync(path.join(root, "elsewhere"), dir);
+  try { fs.symlinkSync(path.join(root, "elsewhere"), dir); }
+  catch (err) { if (["EPERM", "EACCES"].includes(err.code)) return t.skip("symlinks require platform privilege"); throw err; }
   assert.throws(() => launchPortFiles(root, dir, new Set()), missing);
 });

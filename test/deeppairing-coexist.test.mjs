@@ -23,7 +23,8 @@ function project(t) {
   const root = path.join(base, "proj");
   fs.mkdirSync(root);
   execFileSync("git", ["init", "-q", root], { stdio: "ignore" });
-  const env = { ...process.env, CLAUDE_PROJECT_DIR: root, CLAUDE_CONFIG_DIR: path.join(base, "claude"), XDG_CONFIG_HOME: path.join(base, "config"), XDG_STATE_HOME: path.join(base, "state"), LOCALAPPDATA: path.join(base, "lad") };
+  const home = path.join(base, "home");
+  const env = { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: root, CLAUDE_CONFIG_DIR: path.join(base, "claude"), XDG_CONFIG_HOME: path.join(base, "config"), XDG_STATE_HOME: path.join(base, "state"), LOCALAPPDATA: path.join(base, "lad") };
   delete env.CLAUDE_PLUGIN_ROOT;
   const run = (args, input, { cwd = root, projectDir = root } = {}) => spawnSync(process.execPath, args, { cwd, env: { ...env, CLAUDE_PROJECT_DIR: projectDir }, encoding: "utf8", timeout: 60_000, input });
   const skel = (...args) => run([BIN, ...args]);
@@ -96,7 +97,7 @@ test("uncertain plan or scope records never read as absent ownership", (t) => {
   assert.equal(readDeepPairing(p.root).status, "unreadable");
 });
 
-test("readDeepPairing fails closed: malformed, symlinked, FIFO, over budget, too many or badly named", (t) => {
+test("readDeepPairing fails closed: malformed, symlinked, FIFO, over budget, too many or badly named", async (t) => {
   const p = project(t);
   const sid = SID;
   const cases = {
@@ -109,12 +110,18 @@ test("readDeepPairing fails closed: malformed, symlinked, FIFO, over budget, too
   };
   if (process.platform !== "win32") cases.fifo = () => { fs.mkdirSync(path.join(p.root, ".deeppairing", "sessions", sid), { recursive: true }); execFileSync("mkfifo", [path.join(p.root, ".deeppairing", "sessions", sid, "artifacts.json")]); };
   for (const [name, make] of Object.entries(cases)) {
-    resetDp(p);
-    make();
-    const t0 = Date.now();
-    const dp = readDeepPairing(p.root);
-    assert.ok(dp.unreadable > 0, name);
-    assert.ok(Date.now() - t0 < 5000, `${name}: finishes fast`);
+    await t.test(name, (st) => {
+      resetDp(p);
+      try { make(); }
+      catch (err) {
+        if (name.startsWith("symlinked ") && ["EPERM", "EACCES"].includes(err.code)) return st.skip("symlinks require platform privilege");
+        throw err;
+      }
+      const t0 = Date.now();
+      const dp = readDeepPairing(p.root);
+      assert.ok(dp.unreadable > 0, name);
+      assert.ok(Date.now() - t0 < 5000, `${name}: finishes fast`);
+    });
   }
 });
 
