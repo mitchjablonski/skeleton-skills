@@ -139,6 +139,22 @@ the earlier writeback succeeded. Recovery ignores leftover temporary files,
 which require outside-host inspection. Journal storage and assembly under the
 shared transaction remain open.
 
+The journal codec authenticates a versioned canonical snapshot with a dedicated
+project key. There is one pending intent and a retained history of completed
+intents. Each intent binds the request, session and round, approval pair, final
+capture, coverage policy, completion evidence and exact pointer transition.
+Replay checks project identity, unique request and publication IDs, and the
+contiguous predecessor chain. A matching request returns its retained outcome
+or existing pending target. Reusing an ID with different evidence refuses.
+The limits are 1,024 retained intents and a 4 MiB encoded snapshot, with no
+eviction. An empty authenticated snapshot is created at enrollment only.
+A missing journal in an enrolled publication store requires recovery.
+New intent and completion
+bytes are prospective until an outside-host transaction persists them. That
+transaction must still verify referenced objects and authority state, manage
+the key and enforce the shared lock. The codec cannot detect rollback of a
+whole authenticated snapshot.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
