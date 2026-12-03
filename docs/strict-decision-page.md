@@ -314,12 +314,12 @@ Recovery copy, per state:
 - **Outside the launcher:** from a host enrollment registry outside the workspace, written only by the launcher at enrollment. A match gives `requested: true` and `unverified:launcher-absent`, so privileged actions refuse and nothing falls back silently. The registry can only make status stricter, never `active`.
 - **Residual:** outside the launcher, the agent has full user access and can delete the registry entry. Private authority is unaffected (strict-boundary.md: removing public state can't clear private authority), and the next strict launch reports the divergence.
 
-**Recovery copy.** The existing reasons in lib/strict-status.mjs stay. `state-diverged` and `authority-refusing` are now accepted reasons there, with the copy below. lib/strict-status.mjs only renders them when a verifier reports them. It never derives them from `.skeleton/`, because public files can't vouch for their own divergence. Who emits them is still open (see Needs from Sol). The other rows are still proposals:
+**Recovery copy.** The existing reasons in lib/strict-status.mjs stay. `state-diverged` and `authority-refusing` are now accepted reasons there, with the copy below. lib/strict-status.mjs only renders them when a verifier reports them. It never derives them from `.skeleton/`, because public files can't vouch for their own divergence. Any local derivation would have to live in a verifier, not in the status module. Who emits them is still open (see Needs from Sol). The other rows are still proposals:
 
 | Condition | Who detects | Proposed state / reason | Next step |
 |---|---|---|---|
-| Public `.skeleton/` disagrees with the authority | Authority, at launch or Recapture | `unverified:state-diverged` | "This project's public review state doesn't match the strict record. Decisions go only through the decision page; don't edit `.skeleton/` to match." |
-| Record missing, corrupt or full | Authority | `unverified:authority-refusing` | R3 or R4 copy |
+| Public `.skeleton/` disagrees with the authority | Authority, at launch or Recapture | `unverified:state-diverged` | "This project's public review state doesn't match the strict record." Next: "Decisions go only through the decision page. Don't edit, restore or delete `.skeleton/` to make it match." |
+| Record missing, corrupt or full | Authority | `unverified:authority-refusing` | One string for R3 and R4 until the record can tell them apart: "The strict record for this project can't be read or is full, so it refuses decisions, in this session and new ones." Next: "It needs recovery outside this session. Don't edit or delete `.skeleton/` to work around it." |
 | Listener not running while evidence is fresh | Launcher | Not a status state; shown on the control channel | "Reopen the decision page from the control window." |
 | Skill asked to approve in strict | Skill | n/a | Tell the human to decide on the decision page, then stop. Never run `skel approve`, never ask for a token (SKILL.md already says this) |
 

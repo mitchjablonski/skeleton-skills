@@ -511,18 +511,19 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
   assert.ok(flat.includes("Finalize is not offered in the proposed v1"));
 });
 
-test("#79 C16: record-side reasons refuse, name no workaround, and only come from the verifier", async () => {
+test("#79 C16: record-side reasons refuse, name no workaround, and arrive through a verifier", async () => {
   for (const reason of ["state-diverged", "authority-refusing"]) {
     const evidence = { kind: "unverified", reason };
-    const status = classifyEvidence(evidence, { ...CONTEXT, requested: true });
+    const status = classifyEvidence(evidence, CONTEXT);
     assert.equal(status.state, "unverified");
     assert.equal(status.reason, reason);
     notActive(status, reason);
     assert.match(status.next, /Don't edit.*\.skeleton\//);
-    assert.doesNotMatch(`${status.summary} ${status.next}`, /skel (approve|reshape|finalize|init)/);
+    // Outside the "Don't ..." sentence, nothing suggests touching .skeleton/ or running skel.
+    const advice = `${status.summary} ${status.next}`.replace(/Don't [^.]*\./g, "");
+    assert.doesNotMatch(advice, /\.skeleton|\b(restore|delete|recreate|reset|edit|rerun)\b|\bskel\b/i, reason);
     assert.equal((await strictStatus({ ...CONTEXT, verifier: fixtureVerifier(evidence) })).reason, reason);
   }
-  // Nothing local produces them: the default verifier and malformed records don't.
-  assert.equal((await strictStatus({ ...CONTEXT, requested: true })).reason, undefined);
+  // Near-miss reason strings are unreadable, not a record-side reason.
   assert.equal(classifyEvidence({ kind: "unverified", reason: "State-Diverged" }, CONTEXT).reason, "evidence-unreadable");
 });
