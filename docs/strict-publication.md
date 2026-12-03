@@ -156,6 +156,18 @@ transaction must still verify referenced objects and authority state, manage
 the key and enforce the shared lock. The codec cannot detect rollback of a
 whole authenticated snapshot.
 
+The Linux store now holds the journal and pointer operations under the same
+publication lock. Enrollment creates an authenticated empty journal and syncs
+it before releasing the lock. The store replaces the bounded journal file
+using a synced temporary file, atomic rename and directory sync. Reopen reads
+and authenticates the existing journal. Missing or corrupt journals and
+leftover locks refuse. The store never removes a lock left by another invocation.
+An intent must be stored before recovery can replace the pointer, and completion
+must be stored after an exact pointer sync. The host supplies the project key
+and independently verifies intents and output versions. The test fixture uses
+synthetic keys and verification callbacks. Launcher wiring, real authority
+validation and filesystem qualification remain open.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
