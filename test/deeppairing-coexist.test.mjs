@@ -114,7 +114,7 @@ test("readDeepPairing fails closed: malformed, symlinked, FIFO, over budget, too
       resetDp(p);
       try { make(); }
       catch (err) {
-        if (name.startsWith("symlinked ") && ["EPERM", "EACCES"].includes(err.code)) return st.skip("symlinks require platform privilege");
+        if (process.platform === "win32" && name.startsWith("symlinked ") && ["EPERM", "EACCES"].includes(err.code)) return st.skip("symlinks require platform privilege");
         throw err;
       }
       const t0 = Date.now();

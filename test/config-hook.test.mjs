@@ -134,7 +134,7 @@ test("dangling state path is unreadable enrollment", t => {
   const root = fixture(t);
   fs.mkdirSync(path.join(root, ".skeleton"));
   try { fs.symlinkSync(path.join(root, "missing"), path.join(root, ".skeleton/state.json")); }
-  catch (err) { if (["EPERM", "EACCES"].includes(err.code)) return t.skip("file symlinks require platform privilege"); throw err; }
+  catch (err) { if (process.platform === "win32" && ["EPERM", "EACCES"].includes(err.code)) return t.skip("file symlinks require platform privilege"); throw err; }
   assert.equal(configDecision({ cwd: root }, root).decision, "block");
 });
 
