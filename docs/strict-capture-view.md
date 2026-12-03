@@ -57,11 +57,16 @@ applies to what the view shows. It refuses:
 
 The host can't produce any of these, so `renderStrictCaptureView` only returns
 `VIEW_MODEL` if the host and browser rules ever disagree, which would be a bug.
-Paths (`.path-escaped`), fence ids, fence titles (`.fence-title-escaped`),
-and line text (`.line-escaped`) with control, format, lone-surrogate,
-line/paragraph-separator, combining, default-ignorable, or non-ASCII space
-characters (`STRICT_HIDDEN_CHARS` plus non-space `\p{Zs}`) are also shown
+Fence titles (`.fence-title-escaped`) and line text (`.line-escaped`) with
+control, format, lone-surrogate, line/paragraph-separator, combining,
+default-ignorable, or non-ASCII space characters (`STRICT_HIDDEN_CHARS` plus non-space `\p{Zs}`) are also shown
 escaped.
+Paths are identifiers, so a path with any character outside printable ASCII
+gets `.path-escaped` with every such character escaped (`escapePath`). That
+way a confusable such as Cyrillic `а` (U+0430) can't pass for Latin `a`.
+Fence ids are ASCII-only already. Titles and line text are prose, so ordinary
+non-ASCII letters there stay unescaped. This flags confusables in paths; it
+doesn't detect lookalikes among ASCII characters (`l` and `1`, `O` and `0`).
 
 These checks are defence in depth. Authenticity comes only from the protected
 origin that served the model.
@@ -147,7 +152,7 @@ The layout shows:
   raw digests, the approved pair (or "none"), the file count and total bytes.
 - **Coverage:** every path in canonical order with its `[whole]`/`[fenced]`
   mode, plus `.path-escaped` (`escaped: \u{…}`) if the path holds any
-  character from `STRICT_HIDDEN_CHARS` or non-space `\p{Zs}`.
+  character outside printable ASCII.
 - **Per file:** path (with `.path-escaped` in the heading and metadata row
   when applicable), mode, octal unix mode, bytes, full raw SHA-256 and line
   count, then fences (id passed through `escapeInvisible`, line range, title,

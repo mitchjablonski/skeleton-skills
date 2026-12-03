@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { renderStrictCaptureView, currentStrictCaptureShown, StrictCaptureViewError } from "../lib/strict-capture-view.mjs";
 import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
-import { renderStrictCaptureViewModel, parseStrictCaptureViewModel, escapeInvisible, STRICT_CAPTURE_VIEW_MODEL_SCHEMA, StrictCaptureViewError as DomViewError } from "../lib/strict-capture-view-dom.mjs";
+import { renderStrictCaptureViewModel, parseStrictCaptureViewModel, escapeInvisible, escapePath, STRICT_CAPTURE_VIEW_MODEL_SCHEMA, StrictCaptureViewError as DomViewError } from "../lib/strict-capture-view-dom.mjs";
 import { validateStoredCapture } from "../lib/strict-capture.mjs";
 import { skelDecisionController, skelShownProtocol } from "../lib/review-decision.mjs";
 import { createPlannerAuthority } from "./fixtures/strict-results.mjs";
@@ -566,4 +566,32 @@ test("parseStrictCaptureViewModel rejects lone surrogates in path/line/title, Cf
     });
     assert.throws(() => parseStrictCaptureViewModel(model), isModel("VIEW_MODEL"), JSON.stringify(badId));
   }
+});
+
+test("#77 C3: paths flag every non-ASCII character, so a confusable can't pass for ASCII", () => {
+  assert.equal(escapePath("src/p\u0430th.js"), "src/p\\u{430}th.js"); // Cyrillic \u0430
+  assert.equal(escapePath("src/caf\u00E9.js"), "src/caf\\u{E9}.js");
+  assert.equal(escapePath("src/\u{1F600}.js"), "src/\\u{1F600}.js");
+  assert.equal(escapePath("src/a\u0301.js"), escapeInvisible("src/a\u0301.js"));
+  assert.equal(escapePath("plain dir/ascii-~_.js"), "plain dir/ascii-~_.js");
+  // Titles and line text are prose: ordinary non-ASCII letters stay unescaped there.
+  assert.equal(escapeInvisible("caf\u00E9 p\u0430th"), "caf\u00E9 p\u0430th");
+
+  const cases = [
+    { path: "a/p\u0430th.js", esc: "escaped: a/p\\u{430}th.js" },
+    { path: "b/caf\u00E9.js", esc: "escaped: b/caf\\u{E9}.js" },
+    { path: "c/path.js", esc: null },
+  ];
+  const cap = makeCapture(cases.map((c) => ({ path: c.path, mode: "fenced", text: "// SKEL[1] Caf\u00E9 step\nx\n// /SKEL[1]\n" })));
+  const { doc, container } = mount();
+  renderStrictCaptureView({ doc, container, capture: cap, binding: bindingFor(cap) });
+  const cov = byAttr(container, "data-capture-coverage")[0].children;
+  const files = byAttr(container, "data-capture-file");
+  cases.forEach((c, i) => {
+    const want = c.esc ? [c.esc] : [];
+    assert.deepEqual(byClass(cov[i], "path-escaped").map((n) => n.textContent), want, `${c.path} coverage`);
+    assert.deepEqual(byClass(files[i].children[0], "path-escaped").map((n) => n.textContent), want, `${c.path} h3`);
+    assert.deepEqual(byClass(byClass(files[i], "rows")[0], "path-escaped").map((n) => n.textContent), want, `${c.path} meta`);
+    assert.equal(byClass(files[i], "fence-title-escaped").length, 0, `${c.path}: a non-ASCII title letter isn't flagged`);
+  });
 });
