@@ -6,6 +6,7 @@ import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
 import { createStrictOutputManifest, verifyStrictOutputTree } from "../lib/strict-output-manifest.mjs";
+import { createStrictOutputStore, openStrictOutputStore } from "../lib/strict-output-store.mjs";
 import { createStrictPublicationCoordinator, planStrictPublicationRecovery } from "../lib/strict-publication.mjs";
 
 const project = "example-project";
@@ -74,6 +75,103 @@ test("managed output identity verifies exact paths, modes and bytes under the fi
   fs.unlinkSync(path.join(root, "zz-extra.txt"));
   fs.renameSync(file, path.join(src, "other.sh"));
   assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
+});
+
+function outputStoreFixture(t, text = "#!/bin/sh\r\nexit 0\r\n") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-output-store-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "source");
+  fs.mkdirSync(source);
+  fs.mkdirSync(path.join(source, "src"));
+  const script = path.join(source, "src", "test.sh");
+  fs.writeFileSync(script, text);
+  fs.chmodSync(script, 0o755);
+  const sourceFd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  let capture;
+  try { capture = captureStrictManifest(sourceFd, [{ path: "src/test.sh", mode: "whole" }]); }
+  finally { fs.closeSync(sourceFd); }
+  const policy = STRICT_ENUMERATION_POLICY_IDENTITY;
+  const expected = createStrictOutputManifest(capture, policy);
+  const versions = path.join(root, "versions");
+  const destination = path.join(versions, expected.outputVersion);
+  const writer = createStrictOutputStore(versions);
+  return { root, capture, policy, expected, versions, destination, writer, text };
+}
+
+test("managed output install durably stages once and verifies an existing version on retry", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { capture, policy, expected, versions, destination, writer, text } = outputStoreFixture(t);
+  const interrupted = openStrictOutputStore(versions, {
+    fsyncSync(fd) {
+      const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      if (target.endsWith("/src/test.sh")) throw Error("file sync interrupted");
+      fs.fsyncSync(fd);
+    },
+  });
+  assert.throws(() => interrupted.put(capture, policy), /file sync interrupted/);
+  assert.equal(fs.existsSync(destination), false);
+  const abandoned = fs.readdirSync(versions);
+  assert.equal(abandoned.length, 1);
+
+  let installed = false;
+  const trace = [];
+  const lost = openStrictOutputStore(versions, {
+    fsyncSync(fd) {
+      const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      if (target.endsWith("/src/test.sh")) trace.push("file");
+      if (target.endsWith(".tmp/src")) trace.push("nested");
+      if (target.endsWith(".tmp")) trace.push("stage");
+      if (installed && target === versions) throw Error("parent sync interrupted");
+      fs.fsyncSync(fd);
+    },
+    renameSync(from, to) {
+      assert.equal(to, destination);
+      assert.deepEqual(trace, ["file", "nested", "stage"]);
+      assert.throws(() => writer.get(expected.outputVersion), { code: "EEXIST" });
+      fs.renameSync(from, to);
+      installed = true;
+    },
+  });
+  assert.throws(() => lost.put(capture, policy), /parent sync interrupted/);
+  assert.equal(installed, true);
+  const retained = openStrictOutputStore(versions, {
+    renameSync() { assert.fail("an installed version must not be replaced"); },
+  });
+  assert.deepEqual(retained.get(expected.outputVersion), expected);
+  assert.deepEqual(retained.put(capture, policy), expected);
+  assert.deepEqual(fs.readdirSync(versions).sort(), [...abandoned, expected.outputVersion].sort());
+  const installedFile = path.join(destination, "src", "test.sh");
+  assert.equal(fs.readFileSync(installedFile, "utf8"), text);
+  assert.equal(fs.statSync(installedFile).mode & 0o777, 0o755);
+  fs.writeFileSync(installedFile, "damaged bytes\n");
+  assert.throws(() => retained.put(capture, policy), /does not match/);
+  assert.equal(fs.readFileSync(installedFile, "utf8"), "damaged bytes\n");
+});
+
+test("a final capture that fails stage verification leaves no installed version", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { capture, policy, destination, writer } = outputStoreFixture(t, "// SKEL[1] incomplete\n");
+  assert.throws(() => writer.put(capture, policy), { code: "ENUM_MARKERS" });
+  assert.equal(fs.existsSync(destination), false);
+});
+
+test("a symlink at the version path is refused even when its target is a verified tree", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { root, capture, policy, expected, destination, writer } = outputStoreFixture(t);
+  const other = path.join(root, "other-versions");
+  const otherStore = createStrictOutputStore(other);
+  assert.deepEqual(otherStore.put(capture, policy), expected);
+  const target = path.join(other, expected.outputVersion);
+  fs.symlinkSync(target, destination, "dir");
+
+  const refusedDirectory = error => ["ELOOP", "ENOTDIR"].includes(error.code);
+  assert.throws(() => writer.get(expected.outputVersion), refusedDirectory);
+  assert.throws(() => writer.put(capture, policy), refusedDirectory);
+  assert.equal(fs.readlinkSync(destination), target);
+  assert.deepEqual(otherStore.get(expected.outputVersion), expected);
 });
 
 test("without an intent, only a pointer agreeing with durable completion settles", () => {

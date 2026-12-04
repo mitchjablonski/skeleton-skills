@@ -28,8 +28,19 @@ unsupported modes. Files must allow owner read. Special bits and group or other
 writes are disallowed. The host owns all entries and every directory uses mode
 `0700`. Git metadata is refused regardless of case, including regular Git
 pointer files. Regular files named `node_modules` or `.skeleton` are ordinary
-content. The layout is derived from file paths. Version installation and sync
-remain separate.
+content. The layout is derived from file paths.
+
+The candidate host output store copies the final capture into an exclusive private stage,
+syncs its files and directories, and re-verifies the entire tree. It renames the
+stage to the exact version identity under a cooperating version-store lock. The
+store syncs the containing directory before acknowledging installation. Existing
+versions are re-verified and kept byte-for-byte, and an abandoned stage is
+retained for outside-host inspection. Host isolation and cooperating writers keep
+the installed tree immutable. File modes alone allow owner writes, and a later
+store read detects changes. Concurrent store operations can refuse on contention.
+A failed write can leave the outcome unknown. The host must reconcile storage
+faults outside the session before permitting a retry. The journal, pointer and
+final-output receipt still need to be wired to this store.
 
 The verifier is scoped to qualified, case-sensitive Linux filesystems. The
 manifest provides no Windows filename alias or checkout portability guarantee.
