@@ -100,6 +100,8 @@ commands: bounded ordered entries containing canonical envelope + identity,
 
 This is a proposed transaction/replay envelope, not an implemented parser or storage format. Validate bounded exact schemas, uniqueness, replay consistency and cross-record references. Candidate shared command cap is 1024 terminal commands, and existing V2 authority journal remains capped at 1024 entries; either cap refuses new work without evicting old results. Mismatch entries consume command capacity even though they create no V2 Intent. Recapture consumes both command and V2 capacity. Capacity and recovery rules need separate approval.
 
+See the [implemented private record formats](strict-human-authority.md#record-and-replay-contract) for the candidate v1 store and its v2 final-output receipt. The receipt belongs to the outside-host publication adapter. Operator command envelopes keep their existing shape.
+
 Existing planAuthorityTransaction parses its whole V2 history, journals terminal decisions, and resolves exact V2 retries before current facts/revision checks. Existing store.submit obtains supplied host facts before its internal lock and cannot express code/epoch/counter/lifecycle state. There is no safe implementation by first verifying a code in one store and later calling raw submit in another. The wrapper needs its own validated replay and durable transaction design. Never expose an alternate raw-Intent writer that bypasses the private operation.
 
 ## Recapture, reshape, end and read-only state
