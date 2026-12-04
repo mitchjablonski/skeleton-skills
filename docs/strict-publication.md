@@ -177,8 +177,29 @@ Reopen and later transactions check existing custody under the same lock.
 Missing, unsafe or mismatched keys refuse without generating replacements, and
 partial enrollment requires outside-host recovery. Losing the key makes the
 journal unreadable. Backup and rotation remain open. The API accepts no supplied
-key. Launcher wiring, protected final-output authority and filesystem
-qualification remain open.
+key.
+
+The protected publication adapter requires a durable final-output receipt in
+the selected session's human authority record before accepting a new intent
+or recovering a pending one. It opens that record through a host-owned
+enrollment lookup with the exact project and session. Existing authority
+records reopen as before. Writing a receipt upgrades the private record format
+and retains its replayable decision history.
+
+The host records one exact intent after decision admissions are revoked in the
+approved fill. The authority verifies the project, session, round and approved
+pair, then checks both stored captures. The final capture has a distinct digest
+and the approved shape. The host must independently observe quiescence and
+verify the final output, coverage policy and completion before recording their
+exact identities. Decision revocation supplies no process-stop evidence. The
+journal checks the retained receipt during admission and recovery and verifies
+that the successor and any predecessor still resolve to verified immutable
+versions. Neither the journal nor the operator command channel can issue a
+receipt. Project orchestration must serialize finalization and publication.
+
+The fixture supplies the completion evidence and version verifier. A launcher
+producer for that evidence, the immutable output writer, filesystem
+qualification and end-to-end runtime evidence remain open.
 
 ## Trust and acceptance
 
