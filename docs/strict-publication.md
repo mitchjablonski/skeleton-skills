@@ -98,6 +98,10 @@ result binds both capture IDs to the selected path, fence ID and exact before an
 after body hashes. Finalize still needs independent completion and writer teardown
 evidence.
 
+The host can rebuild the final capture and check that no retained fence body
+contains `SKEL_TODO`, following the existing completion predicate. Whole-file
+context, marker titles and exterior text do not contribute to this check.
+
 ### Host completion record (mock-only design)
 
 `lib/strict-completion-record.mjs` sketches the smallest outside-host flow that

@@ -6,6 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { StrictCaptureError, captureStrictManifest, validateStoredCapture } from "../lib/strict-capture.mjs";
+import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completion-content.mjs";
 import { verifyStrictFillTransition } from "../lib/strict-fill-transition.mjs";
 
 const linuxTest = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
@@ -157,6 +158,26 @@ linuxTest("selected fill transition preserves the controlled fixture result and 
   });
   write("plan.js", filled.replace("fixture exterior", "changed exterior"));
   assert.throws(() => assertSelectedFill(before, capture(manifest)), { code: "FIXTURE_EXTERIOR" });
+});
+
+linuxTest("final capture checks every fence body for placeholders on rebuilt bytes", t => {
+  const { write, capture } = fixture(t);
+  const manifest = [entry("a.js", "fenced"), entry("b.js", "fenced"), entry("context.txt")];
+  write("a.js", "// SKEL_TODO is the placeholder token\r\n// SKEL[1] SKEL_TODO example\r\nreturn 'café';\r\n// /SKEL[1]\r\n");
+  write("b.js", fenced("return 2;"));
+  write("context.txt", "Documentation for SKEL_TODO\n// SKEL[1] example\nSKEL_TODO\n// /SKEL[1]\n");
+  const final = capture(manifest);
+  const checked = validateStrictCaptureWithoutPlaceholders(final);
+  assert.deepEqual(checked, final);
+  assert.ok(Object.isFrozen(checked));
+
+  write("b.js", fenced("const pending = 'SKEL_TODO';").replaceAll("\n", "\r\n"));
+  const pending = capture(manifest);
+  assert.throws(() => validateStrictCaptureWithoutPlaceholders(pending), {
+    code: "FILL_PLACEHOLDER", path: "b.js", line: 3,
+  });
+  const invalid = { ...pending, captureVersion: final.captureVersion };
+  assert.throws(() => validateStrictCaptureWithoutPlaceholders(invalid), { code: "CAPTURE_VALIDATION" });
 });
 
 linuxTest("manifest mode, paths and permission mode bind identity without concatenation ambiguity", t => {
