@@ -48,6 +48,122 @@ def check_report_deadline():
         assert read.call_count == reads
 
 
+def expect_runtime_error(action, message):
+    try:
+        action()
+    except RuntimeError as error:
+        assert str(error) == message
+        return
+    raise AssertionError(f'expected RuntimeError({message!r})')
+
+
+def check_callback_failures():
+    report1 = SimpleNamespace(origin=generation, sequence=1, state=state.copy())
+
+    for bad_result in (False, None, 1):
+        events.clear()
+        gate = LaunchAdmission(generation, state, lambda _: True)
+
+        def bad_materialize(review, capture, value=bad_result):
+            assert (review, capture) == ('a' * 64, 'b' * 64)
+            events.append(('materialize', value))
+            return value
+
+        assert gate.admit(enrollment, report, 0, bad_materialize, start) is None
+        assert events == [('materialize', bad_result)]
+        assert gate.admit(enrollment, report, 0, materialize, start) is None
+        assert gate.admit(enrollment, report1, 1, materialize, start) == 'started'
+        assert events == [('materialize', bad_result), 'materialize', 'start']
+
+    events.clear()
+    gate = LaunchAdmission(generation, state, lambda _: True)
+
+    def failing_materialize(review, capture):
+        assert (review, capture) == ('a' * 64, 'b' * 64)
+        events.append('materialize-raise')
+        raise RuntimeError('materialize-failed')
+
+    expect_runtime_error(lambda: gate.admit(enrollment, report, 0, failing_materialize, start),
+                         'materialize-failed')
+    assert events == ['materialize-raise']
+    assert gate.admit(enrollment, report, 0, materialize, start) is None
+    assert gate.admit(enrollment, report1, 1, materialize, start) == 'started'
+    assert events == ['materialize-raise', 'materialize', 'start']
+
+    events.clear()
+    gate = LaunchAdmission(generation, state, lambda _: True)
+
+    def failing_start(owner):
+        assert owner is generation
+        events.append('start-raise')
+        raise RuntimeError('start-failed')
+
+    expect_runtime_error(lambda: gate.admit(enrollment, report, 0, materialize, failing_start),
+                         'start-failed')
+    assert events == ['materialize', 'start-raise']
+    assert gate.admit(enrollment, report, 0, materialize, start) is None
+    assert gate.admit(enrollment, report1, 1, materialize, start) == 'started'
+    assert events == ['materialize', 'start-raise', 'materialize', 'start']
+
+    for peer_outcome in (False, 1):
+        events.clear()
+        outcomes = iter((peer_outcome, True, True))
+        gate = LaunchAdmission(generation, state, lambda _: next(outcomes))
+        assert gate.admit(enrollment, report, 0, materialize, start) is None
+        assert events == []
+        assert gate.admit(enrollment, report, 0, materialize, start) is None
+        assert gate.admit(enrollment, report1, 1, materialize, start) == 'started'
+        assert events == ['materialize', 'start']
+
+    events.clear()
+    raise_first = {'fail': True}
+
+    def flaky_peers(_):
+        if raise_first['fail']:
+            raise_first['fail'] = False
+            raise RuntimeError('peers-failed')
+        return True
+
+    gate = LaunchAdmission(generation, state, flaky_peers)
+    expect_runtime_error(lambda: gate.admit(enrollment, report, 0, materialize, start),
+                         'peers-failed')
+    assert events == []
+    assert gate.admit(enrollment, report, 0, materialize, start) is None
+    assert gate.admit(enrollment, report1, 1, materialize, start) == 'started'
+    assert events == ['materialize', 'start']
+
+
+def check_presequence_and_invalid_expected():
+    events.clear()
+    allow_peers = {'ok': False}
+
+    def guarded_peers(_):
+        if not allow_peers['ok']:
+            raise AssertionError('peers_live should not run')
+        return True
+
+    gate = LaunchAdmission(generation, state, guarded_peers)
+    bool_report = SimpleNamespace(origin=generation, sequence=True, state=state.copy())
+    report1 = SimpleNamespace(origin=generation, sequence=1, state=state.copy())
+
+    assert gate.admit(enrollment, report, True, materialize, start) is None
+    assert gate.admit(enrollment, report1, True, materialize, start) is None
+    assert gate.admit(enrollment, bool_report, 0, materialize, start) is None
+    assert gate.admit(enrollment, bool_report, 1, materialize, start) is None
+    assert gate.admit(enrollment, report1, 0, materialize, start) is None
+    assert gate.admit(enrollment, report1, 1, materialize, start) is None
+    assert events == []
+    allow_peers['ok'] = True
+    assert gate.admit(enrollment, report, 0, materialize, start) == 'started'
+    assert events == ['materialize', 'start']
+
+    events.clear()
+    allow_peers['ok'] = False
+    gate = LaunchAdmission(generation, {**state, 'admissions': 'revoked'}, guarded_peers)
+    assert gate.admit(enrollment, report, 0, materialize, start) is None
+    assert events == []
+
+
 def check():
     check_report_deadline()
     expected = state.copy()
@@ -96,6 +212,8 @@ def check():
     gate = LaunchAdmission(generation, state, peer_check)
     assert gate.admit(enrollment, report, 0, materialize, start) is None
     assert events == ['materialize']
+    check_callback_failures()
+    check_presequence_and_invalid_expected()
     print('strict launch admission checks passed')
 
 
