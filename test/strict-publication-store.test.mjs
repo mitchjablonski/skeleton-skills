@@ -185,8 +185,16 @@ test("protected publication binds durable approval and final output through rest
   assert.deepEqual(reopened.recover(), unavailable);
   assert.deepEqual(fs.readFileSync(journal), recorded);
   fs.writeFileSync(finalCaptureFile, finalCaptureBytes, { mode: 0o600 });
+  fs.renameSync(versionDirectory, held);
+  assert.deepEqual(reopened.recover(), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), recorded);
+  assert.equal(fs.existsSync(path.join(directory, "current.json")), false);
+  fs.renameSync(held, versionDirectory);
+
   fs.writeFileSync(output, "wrong bytes");
   assert.deepEqual(reopened.recover(), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), recorded);
+  assert.equal(fs.existsSync(path.join(directory, "current.json")), false);
   fs.copyFileSync(file, output);
   assert.deepEqual(reopened.recover(), { kind: "selection", current: request.next });
   assert.deepEqual(reopened.begin(request), { kind: "completed", next: request.next });

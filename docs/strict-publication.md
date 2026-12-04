@@ -221,7 +221,9 @@ exact identities. Decision revocation supplies no process-stop evidence. During
 admission and recovery, the adapter reads the protected final capture and derives
 its expected output identity under the fixed coverage policy. The retained
 receipt must name that identity, and the successor and any predecessor must
-reopen as verified installed versions. Settled selection and completed retries
+reopen as verified installed versions. Keep the predecessor available until
+recovery has durably completed, including when the pointer already selects the
+successor. Settled selection and completed retries
 also verify the installed version before returning it. Neither the journal nor
 the operator command channel can issue a receipt. Project orchestration must
 serialize finalization and publication.
