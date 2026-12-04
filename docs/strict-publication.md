@@ -222,6 +222,56 @@ The fixture supplies the completion evidence and version verifier. A launcher
 producer for that evidence, the immutable output writer, filesystem
 qualification and end-to-end runtime evidence remain open.
 
+## Status and recovery copy (proposal)
+
+`lib/strict-publication-status.mjs` turns one store outcome into what the
+launcher's control window shows, plus a wait-only notice for the agent's
+terminal. It is wired into nothing. Opening or enrolling a store throws today.
+A host would map those failures to the fixed reasons below, and would inspect
+the store where one error means several things. For example, an existing
+directory can be a full enrollment, a partial one or an empty one, and
+`mkdir` reports `EEXIST` for all three.
+
+| Operation and outcome | State | What the person is told |
+| --- | --- | --- |
+| resolve/recover: empty selection | `empty` | nothing recorded yet; publish when ready |
+| resolve/recover: selection | `published` | the version as of this check; read through the host |
+| resolve: unavailable | `unavailable` | busy, unfinished, failed check or disagreement; retry; if storage may have failed, check it outside first, then recover |
+| recover: unavailable | `recovery-incomplete` | may have partly progressed; check storage outside the session before retrying if it may be a storage error (see writeback rule above) |
+| begin: pending | `pending` | new reads are refused until recovery finishes it |
+| begin: completed (exact retry) | `already-published` | nothing to do; a later publication may since have replaced it |
+| begin: unavailable | `outcome-unknown` | retry the exact request ID; if it keeps failing it may be refused for good; recovery may finish an earlier request instead |
+| open: lock held | `open-lock-held` | retry; a crash-left lock needs outside inspection, never deletion here |
+| enroll: lock taken mid-enrollment | `enroll-lock-held` | the directory now exists; open it to see its status |
+| open: not found | `open-not-found` | check whether it was ever enrolled; enroll only if never |
+| open: key missing | `open-key-missing` | permanent loss; don't enroll again |
+| open: key invalid | `open-key-invalid` | size, links, owner/mode or change while reading; keep for inspection |
+| open/enroll: unsafe directory | `*-directory-unsafe` | fix ownership/mode outside; an already-created store refuses re-enrollment |
+| open: journal missing | `open-journal-missing` | don't enroll again |
+| open: journal fails authentication | `open-journal-unauthenticated` | treat as untrusted |
+| open: records conflict | `open-records-conflict` | keep for inspection |
+| open/enroll: not Linux | `*-unsupported-platform` | use a supported Linux host |
+| enroll: directory exists | `enroll-store-exists` | open it to see its status; anything more is outside-host |
+| open/enroll: other failure, or a malformed outcome | `*-unreadable`, `unreadable` | keep for inspection |
+
+The result's `current` field is set only from a verified selection. A begin
+outcome's version (pending, or an exact historical retry) is reported as
+`target`, never as `current`. The project ID is checked up front, and the
+outcome must be a plain record with exactly its kind's own data properties. It
+is copied once, so an accessor can't change between checks. Anything else shows
+as unreadable.
+
+Every state carries a note that strict remains unverified. The copy never
+claims containment, review, delivery or durability. No unavailable or unknown
+outcome is reported as absent. No instruction tells the person to re-enroll an
+existing store, delete the key or the lock, edit `current.json` or the journal,
+or restore a backup (there is none). Removing a store is left to an outside-host
+procedure, and no paths are shown. Pointers are checked with
+`parseStrictPublicationPointer` for the exact project; anything else shows as
+unreadable. `test/strict-publication-status.test.mjs` pins the exact copy of
+every state; that snapshot is the main guard. Rule checks over each
+instruction clause are a backstop for the rules above.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
