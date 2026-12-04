@@ -120,7 +120,7 @@ linux("parseStrictStopReceipt validates schema, known-answer vector, canonical s
   assert.deepEqual(parseStrictStopReceipt(Object.fromEntries(entries), { requireDigest: true }), parsed);
   assert.throws(
     () => parseStrictStopReceipt(makeReceiptInput(), { requireDigest: true }),
-    { code: "STOP_RECEIPT_INPUT" },
+    err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_DIGEST",
   );
 
   // Signal exit, forced stopKind, startTime "0", and reused pid with distinct startTime succeed.
@@ -250,6 +250,13 @@ linux("parseStrictStopReceipt validates schema, known-answer vector, canonical s
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
     stopKind: "restart",
   })), { code: "STOP_RECEIPT_INPUT" });
+  // M4: extra properties on array fields rejected.
+  assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
+    members: Object.assign([...makeReceiptInput().members], { extra: 1 }),
+  })), err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT");
+  assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
+    provedMembersExited: Object.assign([...makeReceiptInput().provedMembersExited], { extra: 1 }),
+  })), err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT");
 });
 
 linux("store lifecycle, generation gating, idempotency, conflicts, M24/M28, and fork reopen", async t => {
@@ -330,6 +337,11 @@ linux("store lifecycle, generation gating, idempotency, conflicts, M24/M28, and 
   });
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("b") }), null);
   assert.equal(fs.existsSync(f.lock), false);
+  // N32: re-registering an already finalized generation is refused.
+  assert.throws(
+    () => store.registerGeneration(1),
+    err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_GENERATION",
+  );
 
   // Reopen in fresh child process via fork() and verify finalization receipt survives.
   const helper = path.join(f.base, "reopen-child.mjs");
@@ -360,12 +372,6 @@ linux("store lifecycle, generation gating, idempotency, conflicts, M24/M28, and 
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
   assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
 
-  // Reusing finalCaptureVersion from generation 1 in generation 2 is refused.
-  assert.throws(
-    () => store.recordStopReceipt(makeReceiptInput({ generationSequence: 2, finalCaptureVersion: digest("a") })),
-    { code: "STOP_RECEIPT_CONFLICT" },
-  );
-
   // Record generation 2 receipt; M28 & readLatestFinalizationEvidence cross-generation binding checks.
   const r2 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 2, finalCaptureVersion: digest("b") }));
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
@@ -373,10 +379,12 @@ linux("store lifecycle, generation gating, idempotency, conflicts, M24/M28, and 
   assert.equal(store.readFinalizationReceipt({ generationSequence: 2, finalCaptureVersion: digest("a") }), null);
   assert.equal(store.readFinalizationReceipt({ generationSequence: 2, finalCaptureVersion: digest("b") }).stopEvidenceVersion, r2.stopEvidenceVersion);
   assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
-  assert.deepEqual(store.readLatestFinalizationEvidence(digest("b")), {
+  const latest2 = store.readLatestFinalizationEvidence(digest("b"));
+  assert.deepEqual(latest2, {
     finalCaptureVersion: digest("b"),
     stopEvidenceVersion: r2.stopEvidenceVersion,
   });
+  assert.equal(Object.isFrozen(latest2), true);
 
   // Bad query inputs and bare booleans fail closed returning null.
   for (const badInput of [
@@ -409,9 +417,14 @@ linux("refuses M14-M19, non-contiguous disk state, and M29/M33 foreign store swa
   // M14: missing stopEvidenceVersion.
   const m14 = structuredClone(baseObj);
   delete m14.receipts[0].stopEvidenceVersion;
-  // M15: wrong receipt context.
+  // M15: wrong receipt context (resealed with valid digest for the wrong round so context check fires).
   const m15 = structuredClone(baseObj);
-  m15.receipts[1].reviewRoundId = "other-round";
+  m15.receipts[1] = parseStrictStopReceipt(makeReceiptInput({
+    ...CONTEXT,
+    reviewRoundId: "other-round",
+    generationSequence: 2,
+    finalCaptureVersion: digest("b"),
+  }));
   // M16: out-of-order receipts [gen2, gen1].
   const m16 = structuredClone(baseObj);
   m16.receipts = [m16.receipts[1], m16.receipts[0]];
@@ -428,9 +441,20 @@ linux("refuses M14-M19, non-contiguous disk state, and M29/M33 foreign store swa
   // Non-contiguous: highestGeneration: 7, activeGeneration: null, receipts: [].
   const nonContiguous = { format: STOP_RECEIPT_FORMAT, context: CONTEXT, highestGeneration: 7, activeGeneration: null, receipts: [] };
 
-  for (const tampered of [m14, m15, m16, m17, m18, m19, nonContiguous]) {
+  for (const [tampered, expectedCode] of [
+    [m14, "STOP_RECEIPT_DIGEST"],
+    [m15, "STOP_RECEIPT_CONTEXT"],
+    [m16, "STOP_RECEIPT_GENERATION"],
+    [m17, "STOP_RECEIPT_GENERATION"],
+    [m18, "STOP_RECEIPT_GENERATION"],
+    [m19, "STOP_RECEIPT_GENERATION"],
+    [nonContiguous, "STOP_RECEIPT_GENERATION"],
+  ]) {
     fs.writeFileSync(f.file, JSON.stringify(tampered) + "\n", { mode: 0o600 });
-    assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT));
+    assert.throws(
+      () => openStrictStopReceiptStore(f.dir, CONTEXT),
+      err => err instanceof StrictStopReceiptError && err.code === expectedCode,
+    );
     assert.equal(store.readFinalizationReceipt({ generationSequence: 2, finalCaptureVersion: digest("b") }), null);
     assert.equal(store.readLatestFinalizationEvidence(digest("b")), null);
   }
@@ -677,6 +701,33 @@ linux("storage fault injection preserves atomicity and durability barriers", t =
     assert.equal(faultyReader.readLatestFinalizationEvidence(digest("a")), null);
     assert.equal(tripped, 2);
   }
+
+  // 6. Mid-read replacement on a second handle (installing a new inode after read) causes unlocked readers to fail closed.
+  for (const method of ["readFinalizationReceipt", "readLatestFinalizationEvidence"]) {
+    const f = fixture(t);
+    const writer = createStrictStopReceiptStore(f.dir, CONTEXT);
+    writer.registerGeneration(1);
+    writer.recordStopReceipt(makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a") }));
+    const dirStat = fs.statSync(f.dir);
+    let arm = false;
+    let tripped = false;
+    const racingReader = openStrictStopReceiptStore(f.dir, CONTEXT, {
+      fsyncSync(fd) {
+        const st = fs.fstatSync(fd);
+        if (arm && !tripped && st.dev === dirStat.dev && st.ino === dirStat.ino) {
+          tripped = true;
+          writer.registerGeneration(2);
+        }
+        fs.fsyncSync(fd);
+      },
+    });
+    arm = true;
+    const out = method === "readFinalizationReceipt"
+      ? racingReader.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") })
+      : racingReader.readLatestFinalizationEvidence(digest("a"));
+    assert.equal(out, null);
+    assert.equal(tripped, true);
+  }
 });
 
 linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or byte budget is exhausted", t => {
@@ -799,4 +850,33 @@ linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or b
       lastReceipt.stopEvidenceVersion,
     );
   }
+});
+
+linux("R2-B1: distinct generations can share finalCaptureVersion cleanly", t => {
+  const f = fixture(t);
+  const store = createStrictStopReceiptStore(f.dir, CONTEXT);
+  const captureA = digest("a");
+
+  assert.deepEqual(store.registerGeneration(1), { generationSequence: 1, active: true });
+  const r1 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 1, finalCaptureVersion: captureA }));
+
+  assert.deepEqual(store.registerGeneration(2), { generationSequence: 2, active: true });
+  const r2 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 2, finalCaptureVersion: captureA }));
+  assert.notEqual(r2.stopEvidenceVersion, r1.stopEvidenceVersion);
+
+  const reopened = openStrictStopReceiptStore(f.dir, CONTEXT);
+  assert.equal(reopened.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: captureA }), null);
+  const final2 = reopened.readFinalizationReceipt({ generationSequence: 2, finalCaptureVersion: captureA });
+  assert.deepEqual(final2, {
+    ...CONTEXT,
+    generationSequence: 2,
+    finalCaptureVersion: captureA,
+    stopEvidenceVersion: r2.stopEvidenceVersion,
+    receipt: r2,
+  });
+  assert.deepEqual(reopened.readLatestFinalizationEvidence(captureA), {
+    finalCaptureVersion: captureA,
+    stopEvidenceVersion: r2.stopEvidenceVersion,
+  });
+  assert.deepEqual(reopened.registerGeneration(3), { generationSequence: 3, active: true });
 });
