@@ -1,5 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
+import { createStrictOutputManifest, verifyStrictOutputTree } from "../lib/strict-output-manifest.mjs";
 import { createStrictPublicationCoordinator, planStrictPublicationRecovery } from "../lib/strict-publication.mjs";
 
 const project = "example-project";
@@ -7,6 +13,68 @@ const old = { projectId: project, publicationId: "pub-1", sequence: 1, outputVer
 const next = { projectId: project, publicationId: "pub-2", sequence: 2, outputVersion: "b".repeat(64) };
 const pending = { previous: old, next };
 const plan = (current, completed, intent) => planStrictPublicationRecovery(project, { current, completed, pending: intent });
+
+test("managed output identity verifies exact paths, modes and bytes under the fixed coverage policy", {
+  skip: process.platform !== "linux",
+}, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-output-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const src = path.join(root, "src");
+  const file = path.join(src, "script.sh");
+  const original = "#!/bin/sh\r\nexit 0\r\n";
+  fs.mkdirSync(src, { mode: 0o700 });
+  fs.writeFileSync(file, original);
+  fs.chmodSync(file, 0o755);
+  const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  t.after(() => fs.closeSync(fd));
+  const capture = () => captureStrictManifest(fd, [{ path: "src/script.sh", mode: "whole" }]);
+  const version = () => createStrictOutputManifest(capture(), STRICT_ENUMERATION_POLICY_IDENTITY);
+  const expected = version();
+  assert.equal(expected.manifest.files[0].byteLength, Buffer.byteLength(original));
+  assert.deepEqual(verifyStrictOutputTree(fd, expected.outputVersion), expected);
+  assert.throws(() => createStrictOutputManifest(capture(), "f".repeat(64)), /policy/);
+
+  fs.writeFileSync(file, "#!/bin/sh\r\nexit 1\r\n");
+  assert.equal(version().manifest.files[0].byteLength, expected.manifest.files[0].byteLength);
+  assert.notEqual(version().outputVersion, expected.outputVersion);
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
+  fs.writeFileSync(file, original);
+  fs.chmodSync(file, 0o644);
+  assert.notEqual(version().outputVersion, expected.outputVersion);
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
+  fs.chmodSync(file, 0o664);
+  assert.throws(version, /unsupported managed output file/);
+  fs.chmodSync(file, 0o755);
+
+  for (const directory of [root, src]) {
+    for (const mode of [0o777, 0o755, 0o2700]) {
+      fs.chmodSync(directory, mode);
+      assert.equal(fs.statSync(directory).mode & 0o7777, mode);
+      assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_DIRECTORY/);
+    }
+    fs.chmodSync(directory, 0o700);
+  }
+  fs.mkdirSync(path.join(root, "node_modules"), { mode: 0o700 });
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /excluded entries/);
+  fs.rmdirSync(path.join(root, "node_modules"));
+  fs.mkdirSync(path.join(root, ".GIT"), { mode: 0o700 });
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_GIT/);
+  fs.rmdirSync(path.join(root, ".GIT"));
+  const gitFile = path.join(src, ".Git");
+  fs.writeFileSync(gitFile, "fixture metadata\n");
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_GIT/);
+  assert.throws(() => createStrictOutputManifest(captureStrictManifest(fd, [{ path: "src/.Git", mode: "whole" }]),
+    STRICT_ENUMERATION_POLICY_IDENTITY), /unsupported managed output file/);
+  fs.unlinkSync(gitFile);
+  fs.mkdirSync(path.join(root, "empty"), { mode: 0o700 });
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
+  fs.rmdirSync(path.join(root, "empty"));
+  fs.writeFileSync(path.join(root, "zz-extra.txt"), "unlisted file\n");
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
+  fs.unlinkSync(path.join(root, "zz-extra.txt"));
+  fs.renameSync(file, path.join(src, "other.sh"));
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
+});
 
 test("without an intent, only a pointer agreeing with durable completion settles", () => {
   assert.deepEqual(plan(null, null, null), { kind: "settled", current: null });
