@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus } from "../lib/strict-status.mjs";
+import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus, strictStatusLead } from "../lib/strict-status.mjs";
+import { makeRequestedStandin } from "./fixtures/strict-standin.mjs";
 import { ACTIVE, CONTEXT, MALFORMED, NEGATIVE, NOW, POSITIVE, PROFILE, PROJECT, SESSION, UNVERIFIED_REASONS, fixtureVerifier, throwingVerifier } from "./fixtures/strict-evidence.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -197,7 +198,7 @@ test("unverified and ended copy says refused only when strict was requested", ()
   for (const e of evidence) {
     const on = classifyEvidence(e, CONTEXT), off = classifyEvidence(e, { ...CONTEXT, requested: false });
     const label = `${on.state}:${on.reason}`;
-    assert.match(on.next, /Approve, reshape and finalize are refused until status shows active\.$/, label);
+    assert.match(on.next, /Approve, reshape and finalize are refused in this session\. In strict mode they go only through the protected decision page, opened from the strict launcher's control window\.$/, label);
     assert.doesNotMatch(off.next, /refused/, label);
     assert.match(off.next, /Strict wasn't requested for this project, so default mode applies unchanged\.$/, label);
     assert.equal(on.summary, off.summary, label);
@@ -312,9 +313,11 @@ test("in-boundary transitions: the action name is sanitized before it reaches th
   assert.match(refuseInBoundaryTransition(strictActive, "finalize"), /^refused: finalize /);
 });
 
-test("in-boundary transitions: the helper isn't wired into the CLI", () => {
+test("in-boundary transitions: the CLI gates approve, reshape and finalize with the in-boundary helper, never refusePrivileged", () => {
   const bin = fs.readFileSync(BIN, "utf-8");
-  assert.doesNotMatch(bin, /refuseInBoundaryTransition|refusePrivileged/);
+  assert.doesNotMatch(bin, /refusePrivileged/, "refusePrivileged allows when active; it is display copy, not a gate");
+  assert.match(bin, /refuseInBoundaryTransition\(await projectStrictStatus\(root\), action\)/);
+  for (const action of IN_BOUNDARY_TRANSITIONS) assert.match(bin, new RegExp(`await refuseInStrict\\(root, "${action}"\\);`), action);
 });
 
 test("the human strict line is one line with the state, reason and next step", () => {
@@ -395,8 +398,137 @@ test("regression: default-mode skel status output is unchanged, with no strict l
   assert.equal(run("approve").status, 0);
   const fill = run("status");
   assert.equal(fill.status, 0, fill.stderr);
-  assert.match(fill.stdout, /^regress — phase: fill — 0\/1 done\n  · 1     value  \(code\.js:2\)\n  \(this checked only the skeleton's own files: new, deleted or changed files elsewhere are checked against source baseline [0-9a-f]{12} at skel done and skel finalize\)\n$/);
+  assert.match(fill.stdout, /^regress — phase: fill — 0\/1 done\n  · 1     value  \(code\.js:2\)\n  \(this checked the skeleton's own files\. skel done and skel finalize check source baseline [0-9a-f]{12} for new, deleted or changed reviewable source paths\)\n$/);
   for (const out of [scaffold, fill]) assert.doesNotMatch(out.stdout + out.stderr, /strict/i);
   // The default approve path is not gated on strict status.
   assert.equal(JSON.parse(run("status", "--json").stdout).phase, "fill");
+});
+
+// ---- #229: the human status leads with strict when it was requested ----
+
+test("strictStatusLead: a refusal line, summary and next when requested; nothing otherwise", async () => {
+  for (const status of [await strictStatus({ ...CONTEXT, requested: true }), classifyEvidence({ kind: "unverified", reason: "launcher-absent" }, CONTEXT), classifyEvidence(ACTIVE, CONTEXT), classifyEvidence({ kind: "ended" }, CONTEXT)]) {
+    const lead = strictStatusLead(status);
+    assert.equal(lead.length, 3, status.state);
+    assert.match(lead[0], new RegExp(`^strict: ${status.state}${status.reason ? ` \\(${status.reason}\\)` : ""} — strict was requested, so approve, reshape and finalize are refused from this session\\.$`));
+    assert.equal(lead[1], status.summary);
+    assert.equal(lead[2], `Next: ${status.next}`);
+  }
+  assert.match(strictStatusLead(await strictStatus({ ...CONTEXT, requested: true })).join("\n"), /Use a release with strict support/);
+  for (const status of [await strictStatus({ projectId: "p", sessionId: null, requested: false }), classifyEvidence(ACTIVE, { ...CONTEXT, requested: false }), null, undefined, { requested: "yes", state: "unsupported" }])
+    assert.deepEqual(strictStatusLead(status), []);
+});
+
+/** A scratch project with an approved one-step skeleton, and a skel run there from `bin`. */
+function approvedProject(bin) {
+  const dir = mkTemp("skel-strict-lead-");
+  const env = { ...process.env, XDG_STATE_HOME: path.join(dir, ".xdg"), CLAUDE_PROJECT_DIR: "" };
+  const git = (...a) => spawnSync("git", ["-C", dir, "-c", "user.email=t@example.invalid", "-c", "user.name=t", ...a], { encoding: "utf8" });
+  git("init", "-q");
+  fs.writeFileSync(path.join(dir, "add.js"), 'export function add(a, b) {\n  // SKEL[1] add\n  throw new Error("SKEL_TODO");\n  // /SKEL[1]\n}\n');
+  const run = (b, ...args) => spawnSync(process.execPath, [b, ...args], { cwd: dir, env, encoding: "utf8", timeout: 60_000 });
+  assert.equal(run(BIN, "init", "t", "--gate", "deny").status, 0);
+  assert.equal(run(BIN, "approve").status, 0);
+  return Object.assign((...args) => run(bin, ...args), { dir, real: (...args) => run(BIN, ...args) });
+}
+
+test("#229: default-mode `skel status` has no strict lines", () => {
+  const out = approvedProject(BIN)("status");
+  assert.equal(out.status, 0, out.stderr);
+  assert.doesNotMatch(out.stdout, /strict/i);
+  assert.match(out.stdout.split("\n")[0], /^t — phase: fill/);
+});
+
+test("#229: with strict requested (the C9 probe's stand-in), `skel status` leads with the strict refusal, summary and next", () => {
+  // The C9 probe's stand-in: a copy with the one requested: false call flipped. No real strict switch.
+  const copy = makeRequestedStandin(path.join(HERE, ".."), mkTemp("skel-strict-standin-"), ["bin", "lib", "package.json"]);
+  const skel = path.join(copy, "bin", "skel.mjs");
+  const run = approvedProject(skel);
+  const json = JSON.parse(run("status", "--json").stdout).strict;
+  assert.equal(json.requested, true);
+  const lines = run("status").stdout.split("\n");
+  assert.deepEqual(lines.slice(0, 3), strictStatusLead(json));
+  assert.match(lines[0], /^strict: unsupported — strict was requested, so approve, reshape and finalize are refused/);
+  assert.match(lines[2], /^Next: .*Use a release with strict support/);
+  assert.match(lines[3], /^t — phase: fill/, "the strict lines come before anything else");
+});
+
+test("C15: with strict requested (stand-in), approve, reshape and finalize refuse in the CLI and change nothing; default mode still runs them", () => {
+  const copy = makeRequestedStandin(path.join(HERE, ".."), mkTemp("skel-strict-c15-"), ["bin", "lib", "package.json"]);
+  const strictSkel = path.join(copy, "bin", "skel.mjs");
+  const strict = approvedProject(strictSkel); // approved by the real CLI, then run through the stand-in
+  const { dir } = strict;
+  const stateFile = path.join(dir, ".skeleton", "state.json");
+  const refuses = (action) => {
+    const before = fs.readFileSync(stateFile, "utf8");
+    const out = strict(action);
+    assert.notEqual(out.status, 0, `${action} must refuse`);
+    assert.match(out.stderr, new RegExp(`refused: ${action} can't run from inside the session in a strict project`));
+    assert.match(out.stderr, /protected human decision page/);
+    assert.match(out.stderr, /\(strict status is unsupported\)/, "the stand-in status was read, not refused as unreadable");
+    assert.equal(fs.readFileSync(stateFile, "utf8"), before, `${action} must not touch state`);
+  };
+  refuses("reshape");
+  refuses("finalize");
+  // Back to scaffold through the real CLI: approve is refused there too.
+  const { real } = strict;
+  assert.equal(real("reshape").status, 0, "default mode reshape still runs");
+  refuses("approve");
+  assert.equal(real("approve").status, 0, "default mode approve still runs");
+});
+
+test("operator guide: links resolve, anchors exist, every state and reason is covered", () => {
+  const docs = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs");
+  const guidePath = path.join(docs, "strict-operator-guide.md");
+  const guide = fs.readFileSync(guidePath, "utf8");
+  // GitHub-style slugs for headings outside fenced code; duplicates get -1, -2.
+  const anchors = (text) => {
+    const seen = new Map(), out = new Set();
+    let fenced = false;
+    for (const line of text.split("\n")) {
+      if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+      if (fenced || !/^#{1,6} /.test(line)) continue;
+      const base = line.replace(/^#+ /, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").trim().toLowerCase()
+        .replace(/[^\p{L}\p{N} _-]/gu, "").replace(/ /g, "-");
+      const n = seen.get(base) ?? 0;
+      seen.set(base, n + 1);
+      out.add(n ? `${base}-${n}` : base);
+    }
+    return out;
+  };
+  const links = [...guide.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1]).filter((l) => !/^https?:/.test(l));
+  assert.ok(links.length > 10);
+  for (const link of links) {
+    const [file, anchor] = link.split("#");
+    const target = file ? path.join(docs, file) : guidePath;
+    assert.ok(fs.existsSync(target) && fs.statSync(target).isFile(), `missing ${link}`);
+    if (anchor) assert.ok(anchors(fs.readFileSync(target, "utf8")).has(anchor), `missing anchor ${link}`);
+  }
+  for (const s of STRICT_STATES) assert.ok(guide.includes(`\`${s}\``), s);
+  for (const r of [...EVIDENCE_REASONS, ...LOCAL_REASONS]) assert.ok(guide.includes(`\`${r}\``), r);
+  const flat = guide.replace(/\s+/g, " ");
+  assert.ok(flat.includes("Strict is not available in this release and nothing here enforces it."));
+  assert.ok(flat.includes("Finalize is not offered in the proposed v1"));
+});
+
+const RECORD_NEXT = {
+  "state-diverged": "Return to the launcher's control window. Don't edit, restore or delete .skeleton/ to make it match.",
+  "authority-refusing": "It needs recovery outside this session. Don't edit or delete .skeleton/ to work around it.",
+};
+test("#79 C16: record-side reasons refuse, name no workaround, and arrive through a verifier", async () => {
+  for (const reason of ["state-diverged", "authority-refusing"]) {
+    const evidence = { kind: "unverified", reason };
+    const status = classifyEvidence(evidence, CONTEXT);
+    assert.equal(status.state, "unverified");
+    assert.equal(status.reason, reason);
+    notActive(status, reason);
+    // Pinned to docs/strict-decision-page.md: the only .skeleton/ advice is not to touch it.
+    assert.ok(status.next.startsWith(RECORD_NEXT[reason]), reason);
+    assert.equal(status.next.match(/\.skeleton\//g).length, 1, reason);
+    assert.doesNotMatch(status.summary + status.next, /\bskel (approve|reshape|finalize|init|done)\b/, reason);
+    assert.equal((await strictStatus({ ...CONTEXT, verifier: fixtureVerifier(evidence) })).reason, reason);
+  }
+  assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /new decisions are refused across sessions/);
+  // Near-miss reason strings are unreadable, not a record-side reason.
+  assert.equal(classifyEvidence({ kind: "unverified", reason: "State-Diverged" }, CONTEXT).reason, "evidence-unreadable");
 });

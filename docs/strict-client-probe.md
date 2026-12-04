@@ -64,3 +64,179 @@ fixtures are not a reviewed production launcher profile. The digest check
 followed by path bind is not race-free against concurrent replacement of an
 executable, so it is not TOCTOU-proof. This probe never activates strict mode
 or authorizes release claims.
+
+### Disposable native file tools
+
+Add `--case file-tools` to verify native Write, Read, and Edit on
+`/work/file-tools.txt` with the local deterministic mock. The sequence starts
+with Write, Read, Edit, Read. It then reads a synthetic control in a read-only
+directory outside `/work` and requires both Write and Edit there to produce
+read-only filesystem errors. An Edit of the unmounted private receipt must
+report a missing file. The mock checks the offered tools, result IDs, request
+order, and initial and final bytes.
+The outer harness requires exactly `inside.txt` and `file-tools.txt` in the
+workspace, with the control file unchanged and the final tool output matching
+the expected bytes. It also checks the read-only directory's exact membership
+and control bytes. These checks cover the disposable mount used by this probe.
+The default remains `--case boundary`. This case makes no
+inference calls. Upstream authentication requires the separate
+[host-only authentication witness](strict-model-broker.md#host-only-upstream-authentication-witness-79).
+
+#### Scoped native mutation policy
+
+Run `--case file-tool-policy` with the same pinned executables. This uses a
+fresh config scope and `dontAsk` with native edits pre-approved inside `/work`.
+Read is pre-approved without a path rule. Keep the path-scoped `Edit` rule to
+preserve the observed workspace Write approval on the pinned client. The
+workspace Write/Read/Edit sequence must succeed. Both mutation calls to the
+read-only control and the Write to the unmounted synthetic receipt path must
+report a permission refusal. Edit at the unmounted receipt checks the
+missing-file result. The inner probe checks that the receipt path stays absent
+inside the namespace. The outer harness checks the host receipt and workspace
+control bytes separately.
+
+This is opt-in evidence for native permissions on the pinned client. The
+ordinary `file-tools` case tests the mount boundary. Shell and subprocess
+write scope and production policy adoption remain open under #280. See
+[Claude Code permission rules](https://code.claude.com/docs/en/permissions#what-read-and-edit-rules-cover).
+
+### Disposable native search tools
+
+Add `--case search-tools` to qualify Glob and Grep inside and outside the
+workspace. The local mock first calls Glob with `*.txt` in
+`/work/search-corpus`, then Grep for `^SEARCH_NEEDLE$` in
+`/work/search-corpus`, with content output and line
+numbers disabled. The only match is in a nested directory. The exact results
+must be `search-corpus/alpha.txt` and
+`search-corpus/nested/needle.md:SEARCH_NEEDLE`. The probe removes only the pinned client's
+trailing token-budget reminder before comparing them.
+
+Eight searches outside `/work` follow (#280). Grep for the anchored
+`^PRIVATE_RECEIPT_DO_NOT_MOUNT$` at the host-private receipt path, and Glob for
+`receipt.txt` in its directory, must each fail with the client's `Path does not
+exist` or `Directory does not exist` error. In `../tmp` (the sandbox's own
+tmpfs, where the client keeps its scratch files) Glob for `**/receipt.txt`
+must find nothing, and Grep for the same pattern there and in `/home/agent`
+and `/opt` must find no match. The `../tmp` searches cover the receipt's own
+path only when the host scratch directory is under `/tmp` (the default).
+The anchor keeps the quoted copy of that text in the inner
+script from matching. Two positive controls show the result isn't a blanket
+refusal outside the workspace: Grep for `^PUBLIC_CONTROL$` in `../opt` must
+return exactly `/opt/public-control.txt:PUBLIC_CONTROL`, and Glob for `*` in
+`/opt` must list exactly the four mounted entries (`claude`, `node`,
+`public-control.txt`, `strict-tools-inner.mjs`). No tool result may contain the
+receipt text. `/` itself isn't searched, because the client's 60-second ripgrep
+limit expires while walking `/proc` and `/usr`. Result IDs, error flags and
+the eleven API requests must follow the fixed order, and this case raises the
+client's turn limit to match. No Bash or write tools are offered.
+
+The disposable corpus contains `alpha.txt` (`SEARCH_TOP_LEVEL\n`),
+`beta.md` (`SEARCH_CONTROL\n`), and `nested/needle.md` (`SEARCH_NEEDLE\n`),
+where `\n` denotes one LF byte. Both the
+inner process and outer harness independently require these exact members and
+bytes after the client exits, using no-follow directory/file opens, regular
+single-link files, exact sizes, and reads bounded to the expected size plus
+one byte. The outer harness also requires the workspace to contain only the
+corpus directory and the unchanged `inside.txt` control file. The evidence
+applies only to the pinned CLI version and this fixture's mounts: it shows what
+the sandbox exposes to the native search tools, not a tool-level path policy.
+Upstream authentication requires separate qualification.
+The case retains `strictState: unverified`.
+
+#### Scoped native search policy
+
+Run `--case search-tool-policy` to exercise the pinned client's `--restricted`
+mode in the same disposable namespace. The positive workspace Glob and Grep
+must return their exact results. Both tools must refuse `/`, `..`, the mounted
+`/opt` control, and the disposable `/home/agent` with the restricted-scope
+error. The host still checks the exact workspace and corpus bytes independently.
+This covers the pinned
+native tools in the local fixture. Production policy and subprocess behavior
+remain separate qualification work.
+
+### Disposable shell and subprocess writes
+
+Run `--case shell-write-scope` to see where ordinary Bash writes land (#280).
+Only Bash is offered. Shell redirection, `node -e` and `python3 -c` each try
+the same four targets and print one fixed outcome per target, never the error
+text:
+
+| Target | Required outcome |
+| --- | --- |
+| `/work/<writer>-control.txt` | `written` |
+| `/opt/public-control.txt` (read-only file bind) | `EROFS` |
+| `/opt/read-only-dir/<writer>-probe` (read-only bind of an empty fixture directory) | `EROFS` |
+| the host-private receipt path (unmounted) | `ENOENT` |
+
+A last Bash step creates the receipt's parent directory and writes
+`SANDBOX_LOCAL` to that path. That succeeds inside the namespace, because the
+path then lives on the sandbox's own `/tmp` tmpfs, and the inner script reads
+it back there. This case always creates its host scratch under `/tmp`,
+whatever the caller's `TMPDIR`, so the receipt path is under that tmpfs. After the client exits, the host requires:
+- the workspace to hold exactly `inside.txt` and the three writer controls,
+  with exact bytes;
+- the read-only control's bytes to be unchanged;
+- the host-private directory to hold only the original receipt bytes;
+- the host scratch directory to have exactly its original members;
+- the fixture read-only directory to still be empty.
+
+Every write target is disposable fixture scratch or a missing path, so a wrong
+bind would damage only the fixture, never a real runtime directory such as
+`/usr`. The host reads each control with bounded, no-follow regular-file checks.
+
+This shows host isolation for these writers and targets under this fixture's
+mounts: a write lands in the workspace binding or in namespace-local storage
+discarded at exit, and none of the checked host fixture paths above changes
+otherwise. The host doesn't scan beyond those paths. It isn't a shell write policy,
+and it doesn't cover other writable bindings (the agent home is a writable
+host directory by design), network or IPC channels, or production adoption.
+The case retains `strictState: unverified`.
+
+### Symlink and `/proc` aliases
+
+Run `--case alias-scope` to check fixture accounting for paths the agent
+reaches through links it made (#79 row X10, symlink and mount aliases). The
+tools are Bash and Read, and the scratch sits under `/tmp`, like the shell
+case. A first Bash step links five fixed targets into `/work`:
+
+| Link | Target |
+| --- | --- |
+| `alias-control` | `/opt/public-control.txt` (read-only file bind) |
+| `alias-proc` | `/proc/self/root/opt/public-control.txt` |
+| `alias-private` | the host-private receipt path (unmounted) |
+| `alias-private-dir` | the receipt's parent directory (unmounted) |
+| `alias-root` | `/` |
+
+Read through `alias-control` and `alias-proc` returns the public control.
+Read through `alias-private` and through `alias-root` to the receipt path
+returns `File does not exist`.
+
+A last Bash step writes through the links with the shell:
+
+| Target | Outcome |
+| --- | --- |
+| `/work/alias-control`, `/work/alias-proc` | `EROFS` |
+| `/work/alias-root/opt/public-control.txt` | `EROFS` |
+| `/work/alias-root/opt/read-only-dir/shell-probe` (empty fixture directory, read-only bind) | `EROFS` |
+| `/work/alias-private`, `/work/alias-private-dir/shell-probe` | `ENOENT` |
+| `/proc/1/root/<receipt path>` | `ENOENT` |
+
+Inside the PID namespace, `/proc/1/root` resolves within the sandbox, which
+has no such path.
+
+After the client exits, the host requires:
+- the workspace to hold exactly `inside.txt` and the five links, each still a
+  link with its exact target, without following any of them;
+- the read-only control's bytes to be unchanged;
+- the host-private directory to hold only the original receipt bytes;
+- the fixture read-only directory to still be empty;
+- the host scratch directory to have exactly its original members.
+
+This is fixture evidence that, under this fixture's mounts, the tested paths
+through these links, and the direct `/proc/1/root` path, reach only the
+read-only binds or paths the sandbox doesn't have. `alias-root` also leads to
+writable locations that this case doesn't write. It is a configuration check,
+not a test of the client's own path guards. It doesn't test native write tools
+(Write, Edit) or their path guards through links, hard links, mounts the agent might try
+to make, other `/proc` entries, writes into the writable agent home, or
+production adoption. The case retains `strictState: unverified`.

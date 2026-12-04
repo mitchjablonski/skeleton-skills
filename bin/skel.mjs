@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { scanRepo, searchable, toSteps, stripMarkers } from "../lib/markers.mjs";
 import { STATE_DIR, findRoot, readState, writeState, initState, insideRoot, legacyConfigDir, projectKey, realish, refreshReceiptIndex, skelStateDir, storePath, writeFileAtomic } from "../lib/state.mjs";
 import { clearConfigNotice, readConfigNotice } from "../lib/config-notice.mjs";
-import { strictStatus } from "../lib/strict-status.mjs";
+import { projectStrictStatus, refuseInBoundaryTransition, strictStatusLead } from "../lib/strict-status.mjs";
 import { renderPrBody } from "../lib/pr-body.mjs";
 import { PLUGIN_ID, claudeConfigDir, hasLegacyHooks, installStatus, isSkelConfigHook, isSkelHook, pluginEvidence, pluginStatus, registrationNotice, rulePath, skelStopHook } from "../lib/install-status.mjs";
 import { isLegacyCopy, renderLegacy } from "../lib/legacy-copy.mjs";
@@ -30,6 +30,7 @@ import {
   clearRendered, clearSnapshot, compareWith, formatDrift, noteRendered, readRendered, readRenderedStore, readSnapshot, recordSkeleton, scanSkeleton, verifySnapshot, writeSnapshot,
 } from "../lib/snapshot.mjs";
 import { captureSourceSet, completionAdvice, coverageGap, describeCoverage, verifyCompletion } from "../lib/source-set.mjs";
+import { ownsFence, readDeepPairing } from "../lib/deeppairing.mjs";
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Forward slashes on every platform: these land in shell commands and skill text.
@@ -38,7 +39,28 @@ const HOOK = path.join(PKG_ROOT, "bin", "skel-hook.mjs").split(path.sep).join("/
 const STOP_HOOK = path.join(PKG_ROOT, "bin", "skel-stop.mjs").split(path.sep).join("/");
 const CONFIG_HOOK = path.join(PKG_ROOT, "bin", "skel-config-hook.mjs").split(path.sep).join("/");
 
+function warnDeepPairing(dp) {
+  if (dp.status === "unreadable" || dp.ambiguous) {
+    console.error("note: deepPairing fence ownership could not be verified. Keep skel and deepPairing plans in separate files.");
+  } else if (dp.fresh) {
+    console.error("note: a deepPairing skeleton plan is live. Both plugins use SKEL[id] fences. Keep their plans in separate files and use /deeppairing:skeleton for deepPairing.");
+  }
+}
+
 const HELP = `skel — plan as code skeleton, fill one fenced step at a time
+
+Usage: skel <command> [options]
+
+Quick path
+  1. The human sets up the project with skel install.
+  2. The agent runs skel init "<title>", writes fenced stubs, and runs skel serve.
+  3. The human reviews the skeleton and shares the approved version.
+     The agent records it with skel approve --reviewed <version>.
+  4. The agent runs skel next, fills inside the active fences, tests, and
+     runs skel done. Repeat for each step, then run the full project test suite.
+  5. When the human says yes, the agent runs skel finalize.
+     The human answers any permission prompt.
+  See docs/quickstart.md for what to do when skel refuses.
 
   init "<title>" [--gate ask|deny] [--force]
                                      start a skeleton in this project (--force replaces an existing one)
@@ -70,6 +92,31 @@ const HELP = `skel — plan as code skeleton, fill one fenced step at a time
                                      written into the project's .claude/ (kept for one release)
   uninstall [projectDir]             remove what install added (leaves .skeleton/, .gitignore and the plugin alone)
 `;
+
+/** Ask Git whether the new state file is ignored. This advisory check is bounded. */
+function gitignoresStateDir(root) {
+  try {
+    const ignoreFile = fs.lstatSync(path.join(root, ".gitignore"), { throwIfNoEntry: false });
+    if (ignoreFile && !ignoreFile.isFile()) return false;
+    execFileSync("git", ["check-ignore", "-q", "--", `${STATE_DIR}/state.json`], {
+      cwd: root,
+      stdio: "ignore",
+      timeout: 1000,
+      killSignal: "SIGKILL",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// #78 / C15: in a project that requested strict, approve, reshape and
+// finalize never run from inside the session, whatever status says. Default
+// mode (every project in this release) gets null and runs unchanged.
+async function refuseInStrict(root, action) {
+  const refusal = refuseInBoundaryTransition(await projectStrictStatus(root), action);
+  if (refusal) die(refusal);
+}
 
 function die(msg) {
   console.error(`skel: ${msg}`);
@@ -250,11 +297,40 @@ function warnLegacyQueue(root) {
   }
 }
 
+/**
+ * Progress is derived from the code (a step is filled once its fences hold no SKEL_TODO),
+ * so a step filled without being started never ran \`skel done\`'s checks. Since #247 the
+ * fill records each step started (\`startedSteps\`: empty at a first approve, carried over
+ * on re-approval after reshape for steps whose title and bodies didn't change). The skeleton version doesn't cover fence bodies, so a body
+ * filled before approval is noted too. A fill approved before that has no record (and keeps
+ * none through reshape, \`legacyFill\`), and gets no notice rather than a wrong one.
+ */
+/** A step's title and every fence (file, title, body): what \`skel done\` checked. */
+function stepPrint(step) {
+  return crypto.createHash("sha256").update(JSON.stringify([step.id, step.title, step.fences.map((f) => [f.file, f.title, f.body])])).digest("hex");
+}
+
+function skippedStepsNote(state, candidates) {
+  if (!Array.isArray(state.startedSteps)) return;
+  const skipped = candidates.filter((s) => s.status === "filled" && s.id !== state.activeStep && !state.startedSteps.includes(s.id));
+  if (!skipped.length) return;
+  const ids = skipped.map((s) => s.id).join(", ");
+  const one = skipped.length === 1;
+  console.log(`note: step${one ? "" : "s"} ${ids} ${one ? "is" : "are"} filled but ${one ? "was" : "were"} never started (filled before approval, or without \`skel next\`), so \`skel done\` never checked ${one ? "it" : "them"}; \`skel start ${skipped[0].id} --force\` reopens ${one ? "it" : "one"} for \`skel done\` to check`);
+}
+
 function setActive(root, state, step, force = false) {
-  if (step.status !== "todo" && !force) die(`step ${step.id} is already filled; \`skel start ${step.id} --force\` reopens it for rework`);
-  writeState(root, { ...state, phase: "fill", activeStep: step.id });
+  const filled = step.status !== "todo";
+  if (filled && !force) die(`step ${step.id} is already filled; \`skel start ${step.id} --force\` reopens it for rework`);
+  const startedSteps = Array.isArray(state.startedSteps) ? [...new Set([...state.startedSteps, step.id])] : state.startedSteps;
+  writeState(root, { ...state, phase: "fill", activeStep: step.id, ...(startedSteps ? { startedSteps } : {}) });
   console.log(`STEP ${step.id} active: ${step.title}`);
-  console.log(`Edit only inside these fences; replace each SKEL_TODO stub. Leave the marker lines in place.`);
+  if (filled) {
+    const action = state.activeStep === step.id ? "Already active" : "Reopened";
+    console.log(`${action} for rework because this step is filled. Edit only inside its fences and leave the marker lines in place. Run skel done again when finished.`);
+  } else {
+    console.log("Edit only inside these fences; replace each SKEL_TODO stub. Leave the marker lines in place.");
+  }
   printFences(step);
 }
 
@@ -821,6 +897,8 @@ const commands = {
       console.error(`skel: warning: couldn't clear the previous skeleton's review sessions and approval record (${err.path ?? err.code ?? err.message}${err.path ? `: ${err.code}` : ""})`);
     }
     console.log(`skel: "${title}" started in ${root} (phase: scaffold, gate: ${gate})`);
+    warnDeepPairing(readDeepPairing(root));
+    if (!gitignoresStateDir(root)) console.log(`note: ${STATE_DIR}/ holds local working state; you can add it to .gitignore (skel doesn't edit .gitignore here)`);
   },
 
   track(args) {
@@ -852,8 +930,10 @@ const commands = {
     const feedbackLock = [feedbackLockNotice(root), feedbackOrderNotice(root)].filter(Boolean).join("\n") || null;
     // #78: strict-tier status from the default verifier, which is never active
     // in this release. There is no way to request strict yet, so the human
-    // output has no strict line; the JSON always carries the field.
-    const strict = await strictStatus({ projectId: root, sessionId: null, requested: false });
+    // output has no strict lines; the JSON always carries the field. When
+    // strict is requested, the human output leads with them (#229).
+    const strict = await projectStrictStatus(root);
+    const strictLead = strictStatusLead(strict);
     const state = readState(root);
     if (!validState(state)) {
       const error = `can't read ${path.join(root, STATE_DIR, "state.json")}; repair that file or run \`skel init --force "<title>"\` from ${root} (requires approval in Claude Code)`;
@@ -862,6 +942,7 @@ const commands = {
         process.exitCode = 1;
         return;
       }
+      for (const line of strictLead) console.error(line);
       if (configNotice) console.error(configNotice);
       if (feedbackLock) console.error(feedbackLock);
       die(error);
@@ -882,6 +963,7 @@ const commands = {
       })) }, null, 2));
       return;
     }
+    for (const line of strictLead) console.log(line);
     // The same words as the review page's progress line (lib/review-progress.js).
     if (state.phase === "done") {
       const fin = finalizedRecord(state);
@@ -909,7 +991,7 @@ const commands = {
     // Rediscovering the source set takes from a quarter of a second to several
     // seconds on a Windows drive under WSL, too slow for a command agents run
     // constantly: say plainly what this didn't check (#67 B6).
-    if (coverage) console.log(`  (this checked only the skeleton's own files: new, deleted or changed files elsewhere are checked against source baseline ${coverage.id} at skel done and skel finalize)`);
+    if (coverage) console.log(`  (this checked the skeleton's own files. skel done and skel finalize check source baseline ${coverage.id} for new, deleted or changed reviewable source paths)`);
     // Diagram nodes named step_<id> that match no step are silently uncolored
     // on the page; say so here.
     for (const d of readDiagrams(root)) {
@@ -1218,6 +1300,7 @@ const commands = {
     const given = flag(args, "reviewed", null);
     if (given !== null && !isVersion(given)) die('--reviewed takes the 12-character version the human reviewed (the "Reviewed skeleton version: …" line of their feedback)');
     const root = requireRoot();
+    await refuseInStrict(root, "approve");
     let state = requireState(root);
     if (state.phase !== "scaffold") die(`the skeleton is already ${state.phase === "fill" ? "approved and being filled" : "finalized"}`);
     const { steps, errors, files } = snapshot(root);
@@ -1265,7 +1348,18 @@ const commands = {
       for (const line of describeCoverage(source.coverage, Object.keys(record.files).length)) console.log(line);
       const sourceTook = Date.now() - sourceStart;
       if (sourceTook > 3000) console.log(`  note: reading the source set took ${(sourceTook / 1000).toFixed(1)}s. \`done\` and \`finalize\` re-read it.`);
-      const next = { ...state, phase: "fill", activeStep: null, reviewEpoch: Date.now() };
+      // Started steps: none on a first approval. The version covers the code outside the
+      // fences, not the bodies, so a body already filled here was never checked by
+      // `skel done` and the note should say so. On re-approval after reshape, the steps
+      // started in the earlier round stay started only if the step is unchanged since the
+      // reshape (`startedPrints`: title and fence bodies), since bodies can change in a
+      // reshape without changing the version. A fill from before #247 that was reshaped
+      // (`legacyFill`) stays without a record.
+      const prints = state.startedPrints && typeof state.startedPrints === "object" ? state.startedPrints : {};
+      const kept = new Set(steps.filter((s) => prints[s.id] === stepPrint(s)).map((s) => s.id));
+      const startedSteps = Array.isArray(state.startedSteps) ? state.startedSteps.filter((id) => kept.has(id)) : state.legacyFill ? undefined : [];
+      const { startedSteps: _prior, startedPrints: _prints, ...rest } = state;
+      const next = { ...rest, phase: "fill", activeStep: null, reviewEpoch: Date.now(), ...(startedSteps ? { startedSteps } : {}) };
       try {
         writeSnapshot(root, next, files, record, review && { version: review.version, source: review.source, at: review.at }, source.coverage);
       } catch (err) {
@@ -1280,7 +1374,14 @@ const commands = {
       const { clearStopNotice } = await import("../lib/stop-notice.mjs");
       await clearStopNotice(root);
     } catch {}
+    if (review?.source === "rendered") console.log("note: no reviewed version was supplied or found in a Send record for this review round. Approving the version the page last rendered.");
     console.log(`skeleton approved: ${steps.length} steps, version ${record.version}${review ? (review.source === "rendered" ? " (the version the review page last showed)" : " (the version the human reviewed)") : ""}. Run \`skel next\` to start filling.`);
+    const dp = readDeepPairing(root);
+    warnDeepPairing(dp);
+    if (dp.status === "present" && !dp.ambiguous) {
+      const shared = record.fences.filter((f) => ownsFence(dp, f.file, f.id)).length;
+      if (shared) console.error(`warning: a live deepPairing plan also claims ${shared} fence(s) just approved. Use separate files and distinct IDs before finalizing.`);
+    }
     // This is where a record in an unguarded state dir gets used: say so, don't refuse.
     try { if (installStatus(root, skelStateDir()).status === "stale") console.log(`warning: ${await storeNotice(root)}`); }
     catch (err) { console.error(`note: approval succeeded; storage notice unavailable (${err.message})`); }
@@ -1300,6 +1401,7 @@ const commands = {
       }
     }
     const step = steps.find((s) => s.status === "todo");
+    skippedStepsNote(state, step ? steps.slice(0, steps.indexOf(step)) : steps);
     if (!step) {
       console.log("all steps filled — run `skel finalize` when the human is happy");
       return;
@@ -1354,14 +1456,22 @@ const commands = {
     writeState(root, { ...state, activeStep: null });
     const pending = steps.filter((s) => s.status === "todo" && s.id !== state.activeStep);
     console.log(`STEP ${state.activeStep} done. ${pending.length} pending${pending[0] ? `; next: ${pending[0].id} ${pending[0].title}` : ""}.`);
+    skippedStepsNote(state, pending.length ? steps.slice(0, steps.indexOf(step)) : steps); // the last done checks every step (Codex, #256)
+    if (!pending.length) console.log("Run the full project test suite, then ask the human whether to finalize. If they say yes, run skel finalize.");
   },
 
-  reshape(args) {
+  async reshape(args) {
     const root = requireRoot();
+    await refuseInStrict(root, "reshape");
     return withFeedbackLock(root, () => {
       const state = requireState(root);
       if (state.phase !== "fill") die(state.phase === "done" ? "this skeleton is finalized; start a new one with skel init" : "the skeleton is already open for changes");
-      writeState(root, { ...state, phase: "scaffold", activeStep: null, reviewEpoch: Date.now(), reviewRound: crypto.randomUUID() });
+      let record = { legacyFill: true };
+      if (Array.isArray(state.startedSteps)) {
+        const started = new Set(state.startedSteps);
+        record = { startedPrints: Object.fromEntries(snapshot(root, state).steps.filter((s) => started.has(s.id)).map((s) => [s.id, stepPrint(s)])) };
+      }
+      writeState(root, { ...state, phase: "scaffold", activeStep: null, reviewEpoch: Date.now(), reviewRound: crypto.randomUUID(), ...record });
       // The record is of the shape being reopened; approve writes the new one.
       clearSnapshot(root);
       clearConfigNotices(root);
@@ -1371,6 +1481,7 @@ const commands = {
 
   async finalize() {
     const root = requireRoot();
+    await refuseInStrict(root, "finalize");
     const state = requireState(root);
     const phase = state.phase;
     if (phase !== "fill") die(phase === "done" ? "already finalized" : "the skeleton hasn't been approved and filled yet");
@@ -1379,6 +1490,12 @@ const commands = {
     await requireNoDrift(root, state, fenced, "finalize");
     const pending = fences.filter((f) => f.status === "todo");
     if (pending.length) die(`still pending: ${pending.map((f) => `${f.id} (${f.file}:${f.openLine})`).join(", ")}`);
+    const dp = readDeepPairing(root);
+    warnDeepPairing(dp);
+    if (dp.status === "unreadable") die("can't tell which fences belong to deepPairing. Check its project records before finalizing.");
+    if (dp.ambiguous) die("can't tell which fences belong to deepPairing. Resolve the active reshape or future scope timestamp before finalizing.");
+    const claimed = fences.filter((f) => ownsFence(dp, f.file, f.id));
+    if (claimed.length) die(`a live deepPairing plan claims ${claimed.length} fence(s) finalize would strip. Finish or close that plan before finalizing.`);
     const files = [...new Set(fences.map((f) => f.file))];
     for (const rel of files) {
       const abs = path.join(root, rel);
@@ -1516,6 +1633,7 @@ const commands = {
 };
 
 const [cmd = "help", ...rest] = process.argv.slice(2);
-const run = Object.hasOwn(commands, cmd) ? commands[cmd] : null;
+const command = cmd === "--help" || cmd === "-h" ? "help" : cmd;
+const run = Object.hasOwn(commands, command) ? commands[command] : null;
 if (!run) die(`unknown command "${cmd}"\n\n${HELP}`);
 try { await run(rest); } catch (err) { if (isFeedbackError(err)) die(err.message); throw err; }

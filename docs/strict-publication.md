@@ -1,9 +1,8 @@
 # Strict publication specification (#99)
 
-Status: SPEC ONLY. No implementation, activation or selected product contract.
-The user-facing choice between managed publication and ordinary-checkout export
-remains **OPEN**; Claude will take that choice to the user. The managed contract
-below is concrete enough to implement if selected, not authorization to select it.
+Status: managed versions selected as the first output contract on December 1,
+2026. The initial implementation is an offline recovery planner for the
+disabled prototype. Ordinary-checkout export remains a separate future contract.
 This specification extends [V2 authority](strict-protocol-v2.md) and
 [private captures](strict-capture-store.md); neither already implements publication.
 
@@ -100,6 +99,78 @@ No automatic rollback, temporary-file promotion or garbage collection is implied
 Retention must preserve every object needed by pending intents, selected versions,
 receipts and recovery; reclamation needs a separate reviewed policy.
 
+The recovery planner compares the current pointer to the journal's last durable
+completion and the pending intent's exact predecessor and next pointers. The
+first sequence is 1 and each publication advances it by one. With no pending
+intent, the current pointer must match the durable completion. With an intent,
+an exact predecessor requires pointer replacement, and an exact next pointer
+requires completion without a second replacement. Both pending cases still
+require syncing and recording completion before readers can resolve a selection.
+The host must authenticate the journal, validate the referenced objects and
+authority, and perform the writes. Unit tests cover the planner's decisions.
+
+The host coordinator runs selection and recovery through the same synchronous
+storage transaction. A reader receives a selection only from settled state with
+a verified version or independently confirmed absence. Recovery verifies the pending intent, checks the new pointer
+after replacement, syncs the pointer, and records durable completion before
+allowing selection. Offline tests simulate a failure during sync, a failure
+before completion, and a lost completion reply. The production storage adapter
+still needs to enforce the shared lock and establish durability before it reports
+a completion to the coordinator.
+
+The transaction calls its callback once, synchronously, and throws if it cannot
+complete the requested work or safely release its lock. The adapter reports each
+successful write step with `true`. Intent verification checks the complete
+authenticated record for the planned successor, including the predecessor,
+referenced objects and authority facts. An interrupted transaction makes no
+success claim. Recovery derives the outcome from what is durable at reopen,
+including when a transaction has rolled back.
+
+The Linux pointer file uses a fixed `current.json` filename in the host-owned
+publication directory. Its reader treats only an absent entry in a verified
+directory as absence. These checks detect misconfiguration in a host-owned
+namespace. A bounded read verifies the project before returning the pointer.
+Replacement syncs the temporary file before rename. Recovery checks the
+installed pointer and syncs the file and directories before recording completion.
+Tests exercise that ordering and reopen after an injected sync failure. A real
+writeback error requires stopping writes and checking storage health outside the
+session before resuming. A later successful sync alone cannot establish that
+the earlier writeback succeeded. Recovery ignores leftover temporary files,
+which require outside-host inspection.
+
+The journal codec authenticates a versioned canonical snapshot with a dedicated
+project key. There is one pending intent and a retained history of completed
+intents. Each intent binds the request, session and round, approval pair, final
+capture, coverage policy, completion evidence and exact pointer transition.
+Replay checks project identity, unique request and publication IDs, and the
+contiguous predecessor chain. A matching request returns its retained outcome
+or existing pending target. Reusing an ID with different evidence refuses.
+A pending intent can only be completed by rolling forward.
+The limits are 1,024 retained intents and a 4 MiB encoded snapshot, with no
+eviction. An empty authenticated snapshot is created at enrollment only.
+A missing journal in an enrolled publication store requires recovery.
+New intent and completion
+bytes are prospective until an outside-host transaction persists them. That
+transaction must still verify referenced objects and authority state, manage
+the key and enforce the shared lock. The codec cannot detect rollback of a
+whole authenticated snapshot.
+
+The Linux store now holds the journal and pointer operations under the same
+publication lock. Enrollment creates an authenticated empty journal and syncs
+it before releasing the lock. The store replaces the bounded journal file
+using a synced temporary file, atomic rename and directory sync. Each transaction
+reads and authenticates the journal under the lock. Missing or corrupt journals
+and leftover locks refuse. The store never removes a lock left by another
+invocation. An interrupted enrollment can leave an incomplete directory that
+requires outside-host inspection before any retry. An `unavailable` result after
+an uncertain write leaves the outcome unknown. Reopen and retry the exact request
+to establish the retained outcome after the host resolves any storage fault.
+An intent must be stored before recovery can replace the pointer, and completion
+must be stored after an exact pointer sync. The host supplies the project key
+and independently verifies intents and output versions. The test fixture uses
+synthetic keys and verification callbacks. Launcher wiring, real authority
+validation and filesystem qualification remain open.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
@@ -133,4 +204,4 @@ Acceptance before any publication claim requires a reproducible fixture run:
 A deterministic mock-provider vertical slice is useful evidence, not real-user
 activation. Production additionally requires actual client/profile adversarial
 checks, protected human-channel deployment and broker credential/network/spend
-limits. The output-contract decision and those gates remain explicit blockers.
+limits. Those production gates remain open.

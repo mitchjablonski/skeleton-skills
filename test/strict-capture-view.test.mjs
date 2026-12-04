@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { renderStrictCaptureView, currentStrictCaptureShown, StrictCaptureViewError } from "../lib/strict-capture-view.mjs";
 import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
-import { renderStrictCaptureViewModel, parseStrictCaptureViewModel, STRICT_CAPTURE_VIEW_MODEL_SCHEMA, StrictCaptureViewError as DomViewError } from "../lib/strict-capture-view-dom.mjs";
+import { renderStrictCaptureViewModel, parseStrictCaptureViewModel, escapeInvisible, escapePath, STRICT_CAPTURE_VIEW_MODEL_SCHEMA, StrictCaptureViewError as DomViewError } from "../lib/strict-capture-view-dom.mjs";
 import { validateStoredCapture } from "../lib/strict-capture.mjs";
 import { skelDecisionController, skelShownProtocol } from "../lib/review-decision.mjs";
 import { createPlannerAuthority } from "./fixtures/strict-results.mjs";
@@ -92,7 +92,7 @@ const code = (text) => text.replace(/^\s*\/\/.*$/gm, "");
 test("modules are pure: no network/FS/listener/HTML sinks; host/browser imports are fixed", () => {
   assert.deepEqual(importsOf(SOURCE), ["./strict-capture-view-dom.mjs", "./strict-capture-view-model.mjs"]);
   assert.deepEqual(importsOf(src("strict-capture-view-model.mjs")), ["./review-decision.mjs", "./strict-capture-view-dom.mjs", "./strict-capture.mjs"]);
-  assert.deepEqual(importsOf(src("strict-capture-view-dom.mjs")), ["./review-decision.mjs"]);
+  assert.deepEqual(importsOf(src("strict-capture-view-dom.mjs")), ["./review-decision.mjs", "./strict-protocol.mjs"]);
   for (const f of ["strict-capture-view.mjs", "strict-capture-view-model.mjs", "strict-capture-view-dom.mjs"])
     for (const bad of SINKS) assert.doesNotMatch(code(src(f)), bad, `${f} ${bad}`);
 });
@@ -479,4 +479,119 @@ test("a Proxy array is copied at its checked length; a growing length is never r
   assert.equal(parsed.files.length, 2);
   assert.ok(Array.isArray(parsed.files) && !Object.isExtensible(parsed.files));
   assert.ok(reads <= 2, `length read ${reads} times`);
+});
+
+test("escapeInvisible matches checkpoint HIDDEN classes plus non-space Zs while keeping ASCII spaces and valid surrogate pairs literal", () => {
+  assert.equal(escapeInvisible("e\u0301 a\u0336"), "e\\u{301} a\\u{336}");
+  assert.equal(escapeInvisible("a\u200Db\u202Ec"), "a\\u{200D}b\\u{202E}c");
+  assert.equal(escapeInvisible("\u115F\u3164\u034F"), "\\u{115F}\\u{3164}\\u{34F}");
+  assert.equal(escapeInvisible("a\tb\u2028c\u2029d"), "a\\u{9}b\\u{2028}c\\u{2029}d");
+  assert.equal(escapeInvisible("a b\u00A0c\u2003d"), "a b\\u{A0}c\\u{2003}d");
+  assert.equal(escapeInvisible("a\uD800b"), "a\\u{D800}b");
+  assert.equal(escapeInvisible("a\uDC00b"), "a\\u{DC00}b");
+  assert.equal(escapeInvisible("\uD800 \uDC00"), "\\u{D800} \\u{DC00}");
+  assert.equal(escapeInvisible("a\u{1F600}b"), "a\u{1F600}b");
+  assert.equal(escapeInvisible("plain ascii text"), "plain ascii text");
+});
+
+test("rendered DOM escapes each hidden character class in isolation across path, fence.title and line.text while leaving ASCII space literal", () => {
+  const cases = [
+    { name: "combining-mark", path: "a/x\u0301y.js", pathEsc: "escaped: a/x\\u{301}y.js", text: "a\u0301b", textEsc: "a\\u{301}b" },
+    { name: "format-zwj", path: "b/zwj.js", pathEsc: null, text: "a\u200Db", textEsc: "a\\u{200D}b" },
+    { name: "default-ignorable-115F", path: "c/a\u115Fb.js", pathEsc: "escaped: c/a\\u{115F}b.js", text: "a\u115Fb", textEsc: "a\\u{115F}b" },
+    { name: "default-ignorable-3164", path: "d/a\u3164b.js", pathEsc: "escaped: d/a\\u{3164}b.js", text: "a\u3164b", textEsc: "a\\u{3164}b" },
+    { name: "non-space-zs", path: "e/a\u00A0b.js", pathEsc: "escaped: e/a\\u{A0}b.js", text: "a\u00A0b", textEsc: "a\\u{A0}b" },
+    { name: "ascii-space-only", path: "f/plain space.js", pathEsc: null, text: "normal text with spaces", textEsc: null },
+  ];
+  const cap = makeCapture(cases.map((c) => ({
+    path: c.path,
+    mode: "fenced",
+    text: `// SKEL[1] ${c.text}\n${c.text}\n// /SKEL[1]\n`,
+  })));
+  const { doc, container } = mount();
+  renderStrictCaptureView({ doc, container, capture: cap, binding: bindingFor(cap) });
+
+  const cov = byAttr(container, "data-capture-coverage")[0].children;
+  const files = byAttr(container, "data-capture-file");
+  cases.forEach((c, i) => {
+    const h3 = files[i].children[0];
+    const meta = byClass(files[i], "rows")[0];
+    const expectedPath = c.pathEsc ? [c.pathEsc] : [];
+    assert.deepEqual(byClass(cov[i], "path-escaped").map((n) => n.textContent), expectedPath, `${c.name} coverage`);
+    assert.deepEqual(byClass(meta, "path-escaped").map((n) => n.textContent), expectedPath, `${c.name} meta`);
+    assert.deepEqual(byClass(h3, "path-escaped").map((n) => n.textContent), expectedPath, `${c.name} h3`);
+
+    const expectedTitle = c.textEsc ? [`escaped: ${c.textEsc}`] : [];
+    assert.deepEqual(byClass(files[i], "fence-title-escaped").map((n) => n.textContent), expectedTitle, `${c.name} fence-title`);
+
+    const inv = byAttr(files[i], "data-line-invisible");
+    if (c.textEsc) {
+      assert.equal(inv.length, 2, `${c.name} invisible lines`);
+      assert.equal(byClass(inv[1], "line-escaped")[0].textContent, `escaped: ${c.textEsc}`, `${c.name} line-escaped`);
+    } else {
+      assert.equal(inv.length, 0, `${c.name} no invisible lines`);
+      assert.equal(byClass(files[i], "line-escaped").length, 0, `${c.name} no line-escaped`);
+    }
+  });
+});
+
+test("parseStrictCaptureViewModel rejects lone surrogates in path/line/title, Cf in path, and hidden or non-ASCII chars in fence.id", () => {
+  const cases = {
+    pathHighSurrogate: (m) => { m.files[0].path = "a/\uD800b"; },
+    pathLowSurrogate: (m) => { m.files[0].path = "a/\uDC00b"; },
+    pathZwj: (m) => { m.files[0].path = "a\u200Db.js"; },
+    lineLowSurrogate: (m) => { const l = m.files[1].display[0]; l.text = "\uDC00" + l.text.slice(3); },
+    titleSurrogate: (m) => { m.files[0].fences[0].title = "t\uD800"; },
+    titleAndMarkerSurrogate: (m) => {
+      const x = m.files[0].fences[0];
+      x.title = "t\uD800";
+      m.files[0].display[x.openLine - 1].text = `// SKEL[${x.id}] t\uD800`;
+    },
+    idOnlyHidden: (m) => { m.files[0].fences[0].id = "1\u200D"; },
+  };
+  for (const [name, edit] of Object.entries(cases)) {
+    assert.throws(() => parseStrictCaptureViewModel(tampered(edit)), isModel("VIEW_MODEL"), name);
+  }
+  for (const badId of ["1\u200D", "1\u0301", "1\u00A0", "1\uD800"]) {
+    const model = tampered((m) => {
+      const f = m.files[0], x = f.fences[0];
+      const open = f.display[x.openLine - 1], close = f.display[x.closeLine - 1];
+      const oldLen = Buffer.byteLength(open.text, "utf8") + Buffer.byteLength(close.text, "utf8");
+      x.id = badId;
+      open.text = `// SKEL[${badId}] ${x.title}`;
+      close.text = `// /SKEL[${badId}]`;
+      const delta = Buffer.byteLength(open.text, "utf8") + Buffer.byteLength(close.text, "utf8") - oldLen;
+      f.byteLength += delta;
+      m.totalBytes += delta;
+    });
+    assert.throws(() => parseStrictCaptureViewModel(model), isModel("VIEW_MODEL"), JSON.stringify(badId));
+  }
+});
+
+test("#77 C3: paths flag every non-ASCII character, so a confusable can't pass for ASCII", () => {
+  assert.equal(escapePath("src/p\u0430th.js"), "src/p\\u{430}th.js"); // Cyrillic \u0430
+  assert.equal(escapePath("src/caf\u00E9.js"), "src/caf\\u{E9}.js");
+  assert.equal(escapePath("src/\u{1F600}.js"), "src/\\u{1F600}.js");
+  assert.equal(escapePath("src/a\u0301.js"), escapeInvisible("src/a\u0301.js"));
+  assert.equal(escapePath("plain dir/ascii-~_.js"), "plain dir/ascii-~_.js");
+  // Titles and line text are prose: ordinary non-ASCII letters stay unescaped there.
+  assert.equal(escapeInvisible("caf\u00E9 p\u0430th"), "caf\u00E9 p\u0430th");
+
+  const cases = [
+    { path: "a/p\u0430th.js", esc: "escaped: a/p\\u{430}th.js" },
+    { path: "b/caf\u00E9.js", esc: "escaped: b/caf\\u{E9}.js" },
+    { path: "c/path.js", esc: null },
+  ];
+  const cap = makeCapture(cases.map((c) => ({ path: c.path, mode: "fenced", text: "// SKEL[1] Caf\u00E9 step\nx\n// /SKEL[1]\n" })));
+  const { doc, container } = mount();
+  renderStrictCaptureView({ doc, container, capture: cap, binding: bindingFor(cap) });
+  const cov = byAttr(container, "data-capture-coverage")[0].children;
+  const files = byAttr(container, "data-capture-file");
+  cases.forEach((c, i) => {
+    const want = c.esc ? [c.esc] : [];
+    assert.deepEqual(byClass(cov[i], "path-escaped").map((n) => n.textContent), want, `${c.path} coverage`);
+    assert.deepEqual(byClass(files[i].children[0], "path-escaped").map((n) => n.textContent), want, `${c.path} h3`);
+    assert.deepEqual(byClass(byClass(files[i], "rows")[0], "path-escaped").map((n) => n.textContent), want, `${c.path} meta`);
+    assert.equal(byClass(files[i], "fence-title-escaped").length, 0, `${c.path}: a non-ASCII title letter isn't flagged`);
+  });
 });

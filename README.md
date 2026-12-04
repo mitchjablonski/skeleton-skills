@@ -2,6 +2,8 @@
 
 **Write the plan as code. Review the plan's shape. Then fill it in one fenced step at a time.**
 
+New here? [docs/quickstart.md](docs/quickstart.md) gives the short path: who does what, the commands in order, and what to do when skel refuses.
+
 Two Claude Code skills and a small CLI that bring back the feeling of building with an AI pair one function at a time, with strong opinions about where code lives:
 
 1. **`/skel:skeleton`**: Claude writes the feature as a *skeleton*: real files, real types and signatures, real wiring, plus an architecture diagram. Every body is an empty, fenced stub. You review the skeleton in a local page, comment on lines or on the diagram, and approve.
@@ -100,7 +102,7 @@ Earlier versions copied the skills and the filler into `.claude/skills/` and `.c
 
 1. Install the plugin (step 2 above).
 2. Outside a fill, run `skel install` from your clone (step 3). Once the plugin is positively in place for the project, it removes skel's hooks from `.claude/settings.local.json` (every form any version wrote, from any clone; your own hooks, shared matchers and their metadata stay) and the skill and agent copies that are byte-for-byte what a release of skel installed. A copy you changed stays, and install names it. A Stop hook's `--notify-only` carries over to the project's Stop mode.
-3. Restart Claude Code, then check `/hooks`: skel's PreToolUse, Stop and ConfigChange hooks should each appear once, from the plugin.
+3. Restart Claude Code, then check `/hooks`: skel's PreToolUse, Stop, ConfigChange and UserPromptSubmit hooks should each appear once, from the plugin.
 
 In a linked git worktree, Claude Code keeps local settings in the main checkout: a `--scope local` install from the worktree writes `enabledPlugins` there and records the worktree as the install's project. Run `skel install` in the main checkout; it matches the worktree's install record to it (two worktrees' records for one checkout are ambiguous, and keep the old hooks).
 
@@ -176,23 +178,25 @@ For no HTTP listener, use `skel review` to generate a static HTML file, then reg
 
 ## CLI
 
+`skel help` (or `--help`, `-h`) prints the commands to stdout and exits 0, led by a short **quick path** that says who does each step.
+
 | Command | |
 |---|---|
-| `skel init "<title>" [--gate ask\|deny] [--force]` | Start a skeleton (`.skeleton/state.json`); won't replace one in progress without `--force` |
+| `skel init "<title>" [--gate ask\|deny] [--force]` | Start a skeleton (`.skeleton/state.json`). Use `--force` to replace one in progress. When Git cannot confirm that the state file is ignored, the command suggests adding `.skeleton/` to `.gitignore` |
 | `skel track <file…>` | Include unfenced skeleton files (e.g. new types) in the review; must be inside the project |
-| `skel status [--json]` | Phase, active step, each step's status, and diagram nodes that match no step |
+| `skel status [--json]` | Phase, active step, each step's status, and diagram nodes that match no step. During a fill it checks the skeleton's own files for drift. `done` and `finalize` also check the source baseline for new, deleted or changed reviewable source paths |
 | `skel pr` | Print a Markdown pull-request body from the plan: the steps with their status and locations, the architecture diagrams, and the approved version and drift result. Read-only; paste it into your PR |
 | `skel serve [--port N] [--send] [--stop]` | Default: live read-only review; copy feedback into chat. `--send` enables direct feedback delivery. Prints the page's URL with its token (`#t=…`). Reuses a server in the same mode, and prints the same URL; uses a stable port per project |
 | `skel review` | Static `.skeleton/review.html` with no HTTP listener; copy feedback into chat |
 | `skel feedback [--wait S]` | Send-mode only: print and archive the human's feedback (waits up to 110s; prints `NO_FEEDBACK` otherwise, `READ_ONLY` at once for a read-only server, or `NO_SERVER` when none has answered for 10s) |
-| `skel approve [--reviewed V]` | Enter the fill phase and record the approved skeleton. When the hook is loaded, it requests permission; human confirmation depends on Claude Code's mode and approval integrations. Refuses, with a diff, if the skeleton isn't the version you last reviewed: `--reviewed` names it from the feedback you pasted (else your latest send in Send mode, else the version the review page last rendered, which catches only edits made after it). Also baselines the reviewable source set and prints its counts, policy and exclusions; refuses, naming the file, if discovery fails or a member can't be baselined |
+| `skel approve [--reviewed V]` | Enter the fill phase and record the approved skeleton. The loaded hook requests permission. Who answers depends on Claude Code's permission mode and integrations. The command compares the current skeleton with the supplied version, then falls back to a versioned Send record for the current round or the last rendered page if needed. It reports when it uses the rendered version and refuses with a diff if the versions differ. It also records the reviewable source baseline and refuses if discovery or recording fails |
 | `skel reshape` | Back to skeleton review (also asks you) |
-| `skel next` / `skel start <id> [--force]` / `skel done` | Run steps. `--force` abandons an unfinished step or reopens a filled one. `done` refuses on drift from the approved skeleton or a change to the source baseline |
+| `skel next` / `skel start <id> [--force]` / `skel done` | Run steps. `--force` abandons an unfinished step or reopens a filled one. `done` refuses on drift from the approved skeleton or a change to the source baseline. After the last step, the agent runs the full project test suite and asks the human whether to finalize. If they agree, the agent runs `skel finalize` |
 | `skel finalize` | All filled and no drift: strip the markers |
 | `skel hook` | The `PreToolUse` scope gate |
 | `skel stop-hook [--notify-only|--block]` | The `Stop` drift check (the plugin runs `bin/skel-stop.mjs`; without a flag it uses the project's mode from `skel install`) |
 | `skel migrate [--dry-run] [dir]` | Move a project's records from the old config dir to the state dir, outside a fill ([Upgrading](#upgrading-skels-state-moved)) |
-| `skel install [--notify-only\|--block] [dir]` | Add the deny rules and the project's Stop mode; migrate an older install's hooks and copies once the plugin is in place ([Install](#install)) |
+| `skel install [--notify-only\|--block] [dir]` | Add the deny rules and the project's Stop mode. Migrate an older install's hooks and copies once the plugin is in place ([Install](#install)) |
 | `skel install --legacy [dir]` | The pre-plugin install: skills, filler, hooks and rules written into the project's `.claude/` (one more release) |
 | `skel uninstall [dir]` | Remove what install added (not the plugin) |
 
@@ -222,6 +226,7 @@ The fence is a **drift guard for a cooperative agent**: it keeps an agent that m
 | **Bash sandbox** (optional) | You (see below) | OS-level: the same deny rules become write denials for every sandboxed shell command and its child processes, scripts included | The fence: sandboxed commands can still edit your code. The built-in file tools (the deny rules cover those). Excluded commands, and unsandboxed retries you approve |
 | **`PreToolUse` hook** (`skel hook`) | The plugin (or `skel install --legacy`) | The fence itself: an edit during a fill must leave everything outside the active fence unchanged. Asks before `approve`, `reshape`, `init --force`, `finalize`, `git clean -x` and `git stash -a`. Asks for edits to any `.skeleton/` at any depth and for Bash commands that name it, and likewise for edits into skel's state dir or the old config dir from any project and for Bash commands that name them (defence in depth behind the deny rules) | Arbitrary Bash that doesn't name its target (a config path built in a variable included), hook startup failures outside an enrolled fill (a product module that fails to import denies during a fill), a launcher syntax error, a broken `node` or a hanging import, and, like the deny rules, a session that doesn't load the project's settings file |
 | **`Stop` hook** (`bin/skel-stop.mjs`) | The plugin (or `skel install --legacy`) | At the end of every Claude turn during a fill, `done` and `finalize`'s drift check on the skeleton's own files (fenced and tracked), reported to you as a `file:line` diff. On unchanged drift, Claude continues once per approval to fix it or propose a reshape, then later prompts and sessions only notify. `--notify-only` opts out ([below](#details)) | A file that newly gains fences, and the rest of the source baseline: both left to `done`, because rereading them every turn would cost seconds on a large project. It runs only when a turn ends, and fails open |
+| **`UserPromptSubmit` notice** (`bin/skel-prompt-hook.mjs`) | The plugin | In a skel project (the CLI's root: the nearest `.skeleton/state.json`; an empty `.skeleton/` doesn't count) it settles the strict request first, from the same source as `skel status --json`. **Known false** (default mode, and every project in this release): nothing, even with a corrupt `state.json` or a slow disk. **Known true:** a fixed strict notice in each prompt's context (strict isn't active in this session, approve, reshape and finalize are refused, nothing is decided here, never use or repeat a decision or approval code, and `strict.next` verbatim), plus a line if `state.json` can't be read. **Inconclusive** (the request source fails or gives no answer): a neutral fail-closed notice that doesn't claim strict is requested. Outside a skel project: nothing. It never echoes the prompt or looks for codes in it. The hook runner's 10 s `timeout` is the hard bound; a softer 8 s in-process deadline gives the same answers (silent while the request is known false or unresolved outside a project) It never echoes the prompt or looks for codes in it | It is model guidance, not enforcement: the agent can still ignore it. Strict can't be requested in this release, so today it only speaks in the C9 probe's stand-in. `skel install --legacy` doesn't add it. A hook that fails to start (a broken `node` or import) or hits the timeout adds nothing |
 | **`skel:skeleton-filler` subagent** | The plugin (or `skel install --legacy`) | The agent that writes each step's code has only `Read, Grep, Glob, Edit, MultiEdit`: no shell, no Write, no spawning agents, so every change it makes goes through Edit, where the hook judges the result exactly (see [The filler subagent](#the-filler-subagent)) | The main conversation still has a shell; the skill asks it not to write fence code itself, but nothing enforces that |
 | **Snapshot check at `done`/`finalize`** | Built: `skel approve` records it; `done`/`finalize` verify | Any drift outside the fences from the approved skeleton, and any edit, new file or deletion in the source baseline, however it was made (Edit, Bash, a script) ([below](#details)) | What the discovery policy leaves out (unless tracked), fence bodies, and a record in skel's state dir rewritten by a script or interpreter (the deny rule and the hook stop the file tools and the shell writes they recognise, not `node -e …`) |
 
@@ -297,13 +302,23 @@ An unreadable store dir by itself does not enroll a project with no skeleton. A 
 
 The Stop continuation protocol was tested on Claude Code CLI 2.1.318: `systemMessage` alone stops; both `decision: "block"` and `additionalContext` continue. The default uses `decision: "block"` only for file drift on an explicitly identified first Stop (`stop_hook_active === false`) and neither continuation field on the next, or on later prompts with the same exterior drift. Unknown flag values and approval-record faults only notify. IDE/Desktop behavior has not been probed separately; the documented hook protocol is the compatibility basis for those clients.
 
+### Next to deepPairing skeleton plans
+
+Use `/deeppairing:skeleton` for deepPairing plans and `/skel:skeleton` for skel plans. Both use `SKEL[id]` fences. Give their fences separate files and distinct IDs.
+
+Start a Claude Code session in the project with both plugins enabled before reviewing or approving the skeleton. DeepPairing's daemon adds `.deeppairing/` to `.gitignore` if the entry is missing. Skel includes `.gitignore` in the approved source baseline.
+
+- `skel init`, `approve` and `finalize` report live deepPairing plans and ambiguous ownership. The check reads up to 1 MiB of project-local plan and scope metadata under `.deeppairing/`. Edit permissions and Stop drift correction follow skel's normal checks.
+- `skel finalize` checks the approved snapshot and source baseline before removing markers. It refuses on a shared file and fence ID, any ID in a live deepPairing edit scope, or ambiguous ownership. An active reshape can restore prior fences, so finish or close the reshape before retrying finalize.
+
 ## Strict tier (in development)
 
 **Strict is not available yet, and nothing in this release enforces it.** Everything above is the default tier: a drift guard for a cooperative agent. The strict tier is being designed and built in [#19](https://github.com/mitchjablonski/skeleton-skills/issues/19).
 
 - **Candidate scope:** the Claude Code CLI on explicitly verified Linux/WSL configurations only. Other clients and platforms (native Windows, macOS, IDE extensions, Desktop) are not candidates until tests say otherwise.
 - **Status today:** `skel status --json` has a `strict` field. In this release it always says `unsupported`, with `requested: false` and no `privilegedActions` field, because default mode refuses nothing (`skel approve`, `reshape` and `finalize` are unchanged); there is no way to request strict yet, so the plain `skel status` output doesn't mention it. A file in the project, a settings or dependency check, or a review-page result can never make it `active`.
-- **Planned states:** `active` (fresh enforcement evidence for this project and session), `unverified` (with a reason: `launcher-absent`, `profile-unsupported`, `evidence-stale`, `evidence-unreadable`, `dependency-missing`, or `evidence-mismatch` for another project or session), `unsupported`, and `ended`. For a project that requested strict, anything but `active` refuses approve, reshape and finalize and names the next step, usually restarting through the strict launcher. Recovery never quietly falls back to default mode.
+- **Planned states:** `active` (fresh enforcement evidence for this project and session), `unverified` (with a reason: `launcher-absent`, `profile-unsupported`, `evidence-stale`, `evidence-unreadable`, `dependency-missing`, `state-diverged`, `authority-refusing`, or `evidence-mismatch` for another project or session), `unsupported`, and `ended`. For a project that requested strict, anything but `active` refuses approve, reshape and finalize and names the next step, usually restarting through the strict launcher. Recovery never quietly falls back to default mode.
+- **Operator guide:** [docs/strict-operator-guide.md](docs/strict-operator-guide.md) maps the proposed launch, finish and recovery behaviour to the design documents. It is a map of proposals, not instructions.
 - **Drift:** in either tier, `skel done` and `skel finalize` detect changes outside the fences and refuse. That is detection and refusal, not prevention: neither tier promises that every workspace write stays inside a fence.
 
 ## Prior art

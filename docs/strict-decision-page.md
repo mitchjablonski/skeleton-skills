@@ -189,9 +189,9 @@ The controller's `shown` value (version and pending notes) has no trustworthy so
 - Drawn text isn't necessarily what the human perceives, so the page:
   - shows bidi controls, zero-width and other invisible characters as visible escapes;
   - wraps long lines (nothing hides past the right edge);
-  - flags non-ASCII and confusable characters in paths and identifiers.
+  - flags non-ASCII and confusable characters in paths and identifiers. Non-ASCII flagging covers confusables from other scripts; lookalikes within ASCII (`l` and `1`) are not detected (matrix C3).
 - **Fences are lexical.** The parser finds SKEL markers as text, so markers inside a multi-line string literal or comment can put "body" at what is really exterior level. The page shows each fence with its surrounding exterior lines, so the human can judge where the fence actually sits.
-- Paging shows "you've viewed n of m files" next to Approve.
+- Paging shows "you've viewed n of m files" next to Approve. The prototype page shows "Files whose last line has been fully on screen: n of m files" above the notes declaration, only when an approve code is offered. A file counts once its whole last line has been visible below the sticky decision panel. That shows the end was in view, not that it was read. The page re-measures on scroll, window resize and panel resize, at most once per frame, so a line uncovered by scrolling or by the panel shrinking counts. The count errs low: a last line taller than the visible area, or one not laid out, never counts. Files that are already on screen when the page renders count immediately. The count is a reminder, not a gate: it never holds the approve code, and each render or Re-read starts a new count. It isn't announced to screen readers on every scroll. Without animation frames or event listeners the page says it can't tell, rather than showing a count.
 
 **C4. Re-read and Recapture are separate actions.**
 
@@ -271,7 +271,7 @@ Recovery copy, per state:
 | Retry still unknown | "Still unconfirmed. Retry asks for the original answer; Re-read shows the current state." |
 | Record missing or corrupt (R3) | "The strict record for this project can't be read, so every decision is refused, in this session and new ones, until the record is recovered outside this session. Don't edit or delete `.skeleton/` to work around it." |
 | Journal full (R4) | "The strict record is full, so new decisions are refused. Earlier decisions still resolve. It needs recovery outside this session." |
-| Connection failed (R7) | "Connection failed; the old request outcome may be unknown. Reopen through the launcher to inspect current state." (The launcher means its control window, not the agent's terminal.) |
+| Connection failed (R7) | "Connection failed; the old request outcome may be unknown. Reopen through the launcher to inspect current state." (The launcher means its control window, not the agent's terminal.) Under H3 the prototype page sends no decisions, so its copy claims no request outcome: "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the launcher's control window." A malformed body keeps Re-read (`lib/strict-decision-app.mjs`, `test/strict-decision-app.test.mjs`). |
 | Session ended (R5) | "No new action is accepted for this session. This does not establish whether an earlier request committed." |
 
 **Needs from Sol.** R1 to R5 as journal behaviour, consistent with #83. A rejection code or evidence reason that distinguishes "record unreadable" and "journal full" from transient `unavailable`, because their copy differs: neither is fixed by retrying.
@@ -299,7 +299,7 @@ Recovery copy, per state:
 **In-boundary privileged CLI transitions always refuse in strict, even when active.** `skel approve`, `skel reshape` and `skel finalize` inside the boundary are never a strict writer, so in a strict project they refuse whatever status says. The only strict transition path is the decision page.
 
 - **Required code change for integration:** `refusePrivileged` in lib/strict-status.mjs returns `null` (allow) when status is active. Production wiring must not use it as the gate for in-boundary CLI transitions. Those need an unconditional strict refusal, and `refusePrivileged` stays a copy helper for status display.
-- The current copy ("refused until status shows active") must change to point at the decision page.
+- The status copy points at the decision page, and `skel approve`, `skel reshape` and `skel finalize` refuse through `refuseInBoundaryTransition` (matrix C15).
 
 **Who produces evidence.**
 
@@ -314,12 +314,12 @@ Recovery copy, per state:
 - **Outside the launcher:** from a host enrollment registry outside the workspace, written only by the launcher at enrollment. A match gives `requested: true` and `unverified:launcher-absent`, so privileged actions refuse and nothing falls back silently. The registry can only make status stricter, never `active`.
 - **Residual:** outside the launcher, the agent has full user access and can delete the registry entry. Private authority is unaffected (strict-boundary.md: removing public state can't clear private authority), and the next strict launch reports the divergence.
 
-**Recovery copy.** The existing reasons in lib/strict-status.mjs stay. Proposed additions:
+**Recovery copy.** The existing reasons in lib/strict-status.mjs stay. `state-diverged` and `authority-refusing` are now accepted reasons there, with the copy below. lib/strict-status.mjs only renders them when a verifier reports them. It never derives them from `.skeleton/`, because public files can't vouch for their own divergence. Any local derivation would have to live in a verifier, not in the status module. Who emits them is still open (see Needs from Sol). The other rows are still proposals:
 
 | Condition | Who detects | Proposed state / reason | Next step |
 |---|---|---|---|
-| Public `.skeleton/` disagrees with the authority | Authority, at launch or Recapture | `unverified:state-diverged` (new) | "This project's public review state doesn't match the strict record. Decisions go only through the decision page; don't edit `.skeleton/` to match." |
-| Record missing, corrupt or full | Authority | `unverified:authority-refusing` (new) | R3 or R4 copy |
+| Public `.skeleton/` disagrees with the authority | Authority, at launch or Recapture | `unverified:state-diverged` | "This project's public review state doesn't match the strict record." Next: "Return to the launcher's control window. Don't edit, restore or delete `.skeleton/` to make it match." |
+| Record missing, corrupt or full | Authority | `unverified:authority-refusing` | One string for R3 and R4 until the record can tell them apart: "The strict record for this project can't be read or is full, so new decisions are refused across sessions." Next: "It needs recovery outside this session. Don't edit or delete `.skeleton/` to work around it." |
 | Listener not running while evidence is fresh | Launcher | Not a status state; shown on the control channel | "Reopen the decision page from the control window." |
 | Skill asked to approve in strict | Skill | n/a | Tell the human to decide on the decision page, then stop. Never run `skel approve`, never ask for a token (SKILL.md already says this) |
 

@@ -1,7 +1,9 @@
 # Prototype protected decision listener (#77)
 
-Status: **prototype, wired into nothing.** No production module imports or
-starts `lib/strict-decision-listener.mjs`, and no launcher exists to run it.
+Status: **prototype.** The opt-in [namespace admission fixture](strict-namespace-admission.md)
+starts the listener from an owned process and checks a read-only view from
+its selected stored capture. No production module imports or starts
+`lib/strict-decision-listener.mjs`.
 It has **no decision route**: no approve, reshape, finalize, Recapture or
 submit. It authenticates no human. Strict stays disabled.
 
@@ -15,7 +17,7 @@ read-only capture view from [docs/strict-capture-view.md](strict-capture-view.md
 | File | Runs in | Job |
 | --- | --- | --- |
 | `lib/strict-decision-listener.mjs` | host (Node) | Loopback HTTP server: request checks, nonce/tab binding, fixed assets, view reads |
-| `lib/strict-decision-app.mjs` | browser | Consume the fragment nonce, bind the tab, fetch and render the view, Re-read |
+| `lib/strict-decision-app.mjs` | browser | Consume the fragment nonce, bind the tab, fetch and render the view, Re-read. A network failure clears the page, holds Re-read and sends the human to the control window (R7); `test/strict-decision-app.test.mjs` runs it against a fake DOM |
 | `lib/strict-decision.css` | browser | Fixed, project-independent styles |
 
 ```js
@@ -31,6 +33,12 @@ createDecisionListener({ provider, now?, observe? })
 - `mintNavigation()` stands in for the launcher control channel's
   open/reopen. It returns `http://127.0.0.1:<port>/#n=<nonce>`. Each mint
   invalidates every earlier nonce and the live tab.
+- `mintWindowNavigation(expectedBinding)` is a host-only handoff. It returns
+  the one-time URL and `takeView()`. Only a completed `/api/view` response
+  to the bound tab for the exact selected capture binding makes `takeView()`
+  succeed once. A failed or mismatched view before the observation is taken,
+  a replacement navigation or listener shutdown invalidates it. The
+  launcher still needs to prove browser and profile ownership independently.
 - `observe` receives `{ method, url, status, code }` per request, for probes.
   It never receives headers or bodies.
 
@@ -97,7 +105,9 @@ longer hold the nonce. The page's own navigation timing entry
 Only same-origin script can read it, and by then the nonce is spent. A reused, expired or missing link shows
 "Reopen the decision page from the launcher's control window." and nothing
 else. A revoked tab says it is no longer the live decision page. A malformed
-model leaves the view empty. Re-read is a GET that changes nothing.
+model leaves the view empty. Re-read is a GET that leaves stored state unchanged.
+While it is pending, the page clears the previous capture and its decision
+panel and shows a loading status.
 
 ## Evidence
 
