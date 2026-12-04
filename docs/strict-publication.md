@@ -180,6 +180,35 @@ journal unreadable. Backup and rotation remain open. The API accepts no supplied
 key. Launcher wiring, protected final-output authority and filesystem
 qualification remain open.
 
+## Status and recovery copy (proposal)
+
+`lib/strict-publication-status.mjs` turns one store outcome into what the
+launcher's control window shows, plus a wait-only notice for the agent's
+terminal. It is wired into nothing. Opening or enrolling a store throws today;
+a host would map those failures to a fixed reason (`key-missing`,
+`custody-unsafe`, `journal-missing`, `requires-recovery`, `already-enrolled`,
+`partial-enrollment`, `unreadable`) before showing them.
+
+| Outcome | State | What the person is told to do |
+| --- | --- | --- |
+| resolve/recover selection, empty | `empty` | publish when a reviewed version is ready |
+| resolve/recover selection | `published` | read through the host, not the managed directory |
+| resolve unavailable | `unavailable` | run recovery; keep the store for inspection |
+| recover unavailable | `recovery-refused` | keep the store for inspection |
+| begin pending | `pending` | run recovery to finish; new reads wait meanwhile |
+| begin completed (exact retry) | `already-published` | nothing |
+| begin unavailable | `outcome-unknown` | don't start a different publication; run recovery |
+| open: key missing | `open-key-missing` | don't enroll again; a lost key can't be recovered |
+| enroll: partial | `enroll-partial-enrollment` | inspect outside the session; only an empty, never-used store may be removed |
+
+Every state carries a note that strict remains unverified. The copy never
+claims containment or a human decision, and never says an unknown begin
+created nothing. It never suggests re-enrolling over an existing store,
+deleting the key, editing `current.json` or the journal, or restoring from a
+backup (there is none), and it shows no paths. Pointers are checked with
+`parseStrictPublicationPointer` for the exact project; anything else shows as
+unreadable. `test/strict-publication-status.test.mjs` enforces these rules.
+
 ## Trust and acceptance
 
 Host code, ancestors, stores, journal and pointer remain unreachable from the
