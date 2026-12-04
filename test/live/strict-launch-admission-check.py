@@ -143,18 +143,28 @@ def check_presequence_and_invalid_expected():
         return True
 
     gate = LaunchAdmission(generation, state, guarded_peers)
+    false_report = SimpleNamespace(origin=generation, sequence=False, state=state.copy())
     bool_report = SimpleNamespace(origin=generation, sequence=True, state=state.copy())
     report1 = SimpleNamespace(origin=generation, sequence=1, state=state.copy())
 
-    assert gate.admit(enrollment, report, True, materialize, start) is None
-    assert gate.admit(enrollment, report1, True, materialize, start) is None
-    assert gate.admit(enrollment, bool_report, 0, materialize, start) is None
-    assert gate.admit(enrollment, bool_report, 1, materialize, start) is None
+    assert gate.admit(enrollment, false_report, False, materialize, start) is None
+    assert gate.admit(enrollment, report, False, materialize, start) is None
+    assert gate.admit(enrollment, false_report, 0, materialize, start) is None
     assert gate.admit(enrollment, report1, 0, materialize, start) is None
     assert gate.admit(enrollment, report1, 1, materialize, start) is None
     assert events == []
     allow_peers['ok'] = True
     assert gate.admit(enrollment, report, 0, materialize, start) == 'started'
+    assert events == ['materialize', 'start']
+    events.clear()
+
+    allow_peers['ok'] = False
+    assert gate.admit(enrollment, bool_report, True, materialize, start) is None
+    assert gate.admit(enrollment, report1, True, materialize, start) is None
+    assert gate.admit(enrollment, bool_report, 1, materialize, start) is None
+    assert events == []
+    allow_peers['ok'] = True
+    assert gate.admit(enrollment, report1, 1, materialize, start) == 'started'
     assert events == ['materialize', 'start']
 
     events.clear()
