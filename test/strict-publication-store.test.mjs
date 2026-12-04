@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createStrictPublicationStore, openStrictPublicationStore } from "../lib/strict-publication-store.mjs";
+import { publicationJournalFile } from "../lib/strict-authority-file.mjs";
+import { createStrictPublicationJournal } from "../lib/strict-publication-journal.mjs";
+import { createStrictPublicationStore, enrollStrictPublicationHostStore, openStrictPublicationHostStore,
+  openStrictPublicationStore } from "../lib/strict-publication-store.mjs";
 
 const linux = { skip: process.platform !== "linux" };
 const projectId = "publication-example";
@@ -19,18 +22,93 @@ const unavailable = { kind: "unavailable" };
 const pending = { kind: "pending", next };
 const selected = { kind: "selection", current: next };
 
+const hostOptions = {
+  projectId,
+  verifyVersion: value => value.outputVersion === next.outputVersion,
+  verifyIntent: value => value.finalCaptureVersion === intent.finalCaptureVersion,
+};
+
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-managed-journal-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, "publication");
-  const options = {
-    projectId, projectKey: Buffer.alloc(32, 7),
-    verifyVersion: value => value.outputVersion === next.outputVersion,
-    verifyIntent: value => value.finalCaptureVersion === intent.finalCaptureVersion,
-  };
+  const options = { ...hostOptions, projectKey: Buffer.alloc(32, 7) };
   const open = (operations, overrides) => openStrictPublicationStore(directory, { ...options, ...overrides }, operations);
   return { root, directory, open, create: operations => createStrictPublicationStore(directory, options, operations) };
 }
+
+test("host enrollment provisions a durable private key and reopens the same journal", linux, t => {
+  const { directory } = fixture(t);
+  assert.throws(() => enrollStrictPublicationHostStore(directory, { ...hostOptions, projectKey: null }), /supplied key/);
+  assert.equal(fs.existsSync(directory), false);
+  const store = enrollStrictPublicationHostStore(directory, hostOptions);
+  const key = path.join(directory, "publication-key");
+  const metadata = fs.statSync(key);
+  assert.equal(metadata.size, 32);
+  assert.equal(metadata.mode & 0o777, 0o600);
+  assert.equal(fs.statSync(directory).mode & 0o777, 0o700);
+  assert.deepEqual(store.begin(intent), pending);
+  assert.throws(() => enrollStrictPublicationHostStore(directory, hostOptions), { code: "EEXIST" });
+  assert.throws(() => openStrictPublicationHostStore(directory, { ...hostOptions, projectId: "other" }));
+  const reopened = openStrictPublicationHostStore(directory, hostOptions);
+  assert.deepEqual(reopened.resolve(), unavailable);
+  assert.deepEqual(reopened.recover(), selected);
+  assert.deepEqual(reopened.begin(intent), { kind: "completed", next });
+  assert.equal(fs.statSync(key).ino, metadata.ino);
+});
+
+test("host enrollment syncs the exclusive key and its directory before installing the journal", linux, t => {
+  const { directory, root } = fixture(t);
+  const keyPath = path.join(directory, "publication-key");
+  const journalPath = path.join(directory, "publication-journal");
+  const events = [];
+  const file = publicationJournalFile(directory, {
+    fsyncSync(fd) {
+      const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      fs.fsyncSync(fd);
+      if (target === keyPath) events.push("key file");
+      if (events.length && target === directory) events.push("project directory");
+      if (events.length && target === root) events.push("parent directory");
+    },
+    renameSync(from, to) {
+      assert.equal(to, journalPath);
+      assert.deepEqual(events, ["key file", "project directory", "parent directory"]);
+      fs.renameSync(from, to);
+    },
+  });
+  file.initialize(key => createStrictPublicationJournal(projectId, key).createEmpty(), true);
+  assert.deepEqual(openStrictPublicationHostStore(directory, hostOptions).resolve(), { kind: "selection", current: null });
+});
+
+test("host key custody refuses missing keys, incomplete enrollment and unsafe permissions", linux, t => {
+  const { directory, root } = fixture(t);
+  const store = enrollStrictPublicationHostStore(directory, hostOptions);
+  const key = path.join(directory, "publication-key");
+  fs.chmodSync(key, 0o640);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /invalid publication key file/);
+  assert.deepEqual(store.begin(intent), unavailable);
+  fs.chmodSync(key, 0o600);
+  fs.chmodSync(directory, 0o750);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /unsafe publication key directory/);
+  fs.chmodSync(directory, 0o700);
+  assert.deepEqual(store.resolve(), { kind: "selection", current: null });
+  const wrongKey = fs.readFileSync(key);
+  wrongKey[0] ^= 1;
+  fs.writeFileSync(key, wrongKey);
+  wrongKey.fill(0);
+  assert.deepEqual(store.resolve(), unavailable);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /authentication/);
+  fs.unlinkSync(key);
+  assert.deepEqual(store.resolve(), unavailable);
+  assert.throws(() => openStrictPublicationHostStore(directory, hostOptions), /publication key is missing/);
+  assert.equal(fs.existsSync(key), false);
+  const incomplete = path.join(root, "incomplete");
+  enrollStrictPublicationHostStore(incomplete, hostOptions);
+  const journal = path.join(incomplete, "publication-journal");
+  fs.unlinkSync(journal);
+  assert.throws(() => openStrictPublicationHostStore(incomplete, hostOptions), /publication journal is missing/);
+  assert.equal(fs.existsSync(journal), false);
+});
 
 test("durable journal and pointer share one lock until completion and survive reopen", linux, t => {
   const f = fixture(t);
