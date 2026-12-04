@@ -101,13 +101,14 @@ function bodies(file) {
   return file.fences.map(f => file.display.slice(f.openLine, f.closeLine-1).map(l => l.text+l.ending).join(''));
 }
 export function assertSelectedFill(approvedValue, candidateValue) {
+  const approved = validateStoredCapture(approvedValue);
   try {
-    verifyStrictFillTransition(approvedValue, candidateValue, 'plan.js', '1');
+    verifyStrictFillTransition(approved, candidateValue, 'plan.js', '1');
   } catch (error) {
     if (!(error instanceof StrictFillTransitionError)) throw error;
     check(false, error.code.replace(/^FILL_/, 'FIXTURE_'));
   }
-  const plan = approvedValue.files.find(file => file.path === 'plan.js');
+  const plan = approved.files.find(file => file.path === 'plan.js');
   assert.deepEqual(plan.fences.map(fence => fence.id), ['1', '2']);
   return Object.freeze({selectedPath:'plan.js',selectedFence:'1',selectedBodyChanged:true});
 }
