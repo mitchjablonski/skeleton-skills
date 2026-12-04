@@ -212,6 +212,13 @@ directory can be a full enrollment, a partial one or an empty one, and
 | enroll: directory exists | `enroll-store-exists` | open it to see its status; anything more is outside-host |
 | open/enroll: other failure, or a malformed outcome | `*-unreadable`, `unreadable` | keep for inspection |
 
+The result's `current` field is set only from a verified selection. A begin
+outcome's version (pending, or an exact historical retry) is reported as
+`target`, never as `current`. The project ID is checked up front, and the
+outcome must be a plain record with exactly its kind's own data properties. It
+is copied once, so an accessor can't change between checks. Anything else shows
+as unreadable.
+
 Every state carries a note that strict remains unverified. The copy never
 claims containment, review, delivery or durability. No unavailable or unknown
 outcome is reported as absent. No instruction tells the person to re-enroll an

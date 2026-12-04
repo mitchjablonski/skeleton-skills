@@ -20,8 +20,8 @@ const COPY = {
     "The host couldn't confirm a current version. Another operation may be using the store, a publication may be unfinished, a stored version may have failed the host's check, or the records may disagree.",
     "Try again shortly. If it persists, run recovery from the launcher's control window. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "recovery-incomplete": ["Recovery didn't finish",
-    "Recovery stopped before the host could confirm a current version. It may have partly progressed: the current version may already have changed.",
-    "Check the status again, then retry recovery once storage has been checked. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+    "Recovery stopped before the host could confirm a current version. It may have partly progressed: the current version may already have changed. Another operation may be using the store, a check may have failed, or the records may disagree.",
+    "Check the status again shortly, then retry recovery. If it keeps failing, the store needs inspection. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "pending": ["Publication recorded, not finished",
     "Publishing version bbbbbbbbbbbb (sequence 4) is recorded but not finished. New reads are refused until recovery finishes it.",
     "Run recovery from the launcher's control window to finish it."],
@@ -41,11 +41,11 @@ const COPY = {
     "This project's publication key is missing, so its publication records can't be verified. A lost key can't be recovered, and there is no backup or rotation yet.",
     "Don't enroll this project again: that would abandon its publication history. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "open-key-invalid": ["Publication key not usable",
-    "The publication key file has the wrong size, extra links, unexpected ownership or permissions, or changed while being read, so the host refuses to use it.",
+    "The publication key isn't a plain file of the right size with one link and the expected owner and permissions, or it changed while being read, so the host refuses to use it. A symbolic link counts as unusable.",
     "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "open-directory-unsafe": ["Publication store not trusted",
-    "The store's directory, or a directory above it, has unexpected ownership or permissions, so the host refuses to use it.",
-    "Inspect the ownership and permissions from outside the session. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+    "The store's directory, or a directory above it, isn't a plain directory with the expected owner and permissions (a symbolic link counts as unsafe), so the host refuses to use it.",
+    "Inspect it from outside the session. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "open-journal-missing": ["Publication journal missing",
     "The publication journal is missing, so the host can't tell which versions were published.",
     "Don't enroll this project again. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
@@ -68,14 +68,14 @@ const COPY = {
     "A publication store directory already exists for this project. It may be a complete enrollment, a partial one, or an empty directory. Enrollment never replaces it.",
     "Open the existing store: its status says whether it can be used. Anything beyond that is an outside-host inspection, never done from this window."],
   "enroll-directory-unsafe": ["Enrollment refused",
-    "The store's directory, or a directory above it, has unexpected ownership or permissions, so the host refused to create a key there.",
-    "Fix the ownership and permissions from outside the session. If the store directory was already created, enrollment is refused from then on; open it to see its status."],
+    "The store's directory, or a directory above it, isn't a plain directory with the expected owner and permissions (a symbolic link counts as unsafe), so the host refused to create a key there.",
+    "Correct it from outside the session; changing ownership or permissions won't fix a symbolic link or a file. If the store directory was already created, enrollment is refused from then on; open it to see its status."],
   "enroll-unsupported-platform": ["Publication not supported here",
     "Managed publication needs a Linux host filesystem, so this host can't enroll the project.",
     "Enroll from a supported Linux host."],
   "enroll-unreadable": ["Enrollment failed",
     "Enrollment failed before the host could confirm a usable store. It may have stopped partway.",
-    "Open the store to see its status before trying anything else."],
+    "Open the store to see its status before trying anything else. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "unreadable": ["Publication status unreadable",
     "The host returned a publication outcome this page doesn't recognize, so no version is shown as current.",
     "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."]
@@ -105,6 +105,12 @@ const MALFORMED = [
   ["open", { kind: "failed", reason: "store-exists" }], ["enroll", { kind: "failed", reason: "key-missing" }],
   ["open", { kind: "failed", reason: "toString" }], ["open", { kind: "unavailable" }],
   ["publish", { kind: "unavailable" }], ["begin", { get kind() { throw Error("hostile"); } }],
+  ["resolve", { kind: "unavailable", extra: 1 }], ["begin", { kind: "unavailable", next: pointer() }],
+  ["resolve", Object.assign(["unavailable"], { kind: "unavailable" })],
+  ["resolve", Object.assign(Object.create({ inherited: 1 }), { kind: "unavailable" })],
+  ["open", { kind: "failed" }], ["recover", { kind: "selection" }],
+  ["begin", { kind: "pending", get next() { return pointer(); } }],
+  ["resolve", Object.defineProperty({ kind: "selection" }, "current", { value: null, enumerable: false })],
 ];
 const ALL = [...CASES, ...MALFORMED];
 const statusOf = ([op, outcome]) => publicationStatus(PROJECT, op, outcome);
@@ -132,13 +138,47 @@ test("malformed or unexpected outcomes are unreadable and show no version", () =
   }
 });
 
-test("the version shown is the validated pointer's", () => {
+test("only a verified selection sets current; a begin outcome names its target separately", () => {
   const s = publicationStatus(PROJECT, "resolve", { kind: "selection", current: pointer(7, "c") });
   assert.match(s.summary, /version cccccccccccc \(sequence 7\)/);
   assert.deepEqual(s.current, pointer(7, "c"));
+  assert.equal(s.target, null);
   assert.ok(Object.isFrozen(s.current));
-  assert.match(publicationStatus(PROJECT, "begin", { kind: "pending", next: pointer(8, "d") }).summary, /version dddddddddddd \(sequence 8\)/);
-  for (const c of CASES) if (!["published", "pending", "already-published"].includes(statusOf(c).state)) assert.equal(statusOf(c).current, null);
+  for (const kind of ["pending", "completed"]) {
+    const b = publicationStatus(PROJECT, "begin", { kind, next: pointer(8, "d") });
+    assert.match(b.summary, /version dddddddddddd \(sequence 8\)/);
+    assert.equal(b.current, null, kind);
+    assert.deepEqual(b.target, pointer(8, "d"));
+    assert.ok(Object.isFrozen(b.target));
+  }
+  for (const c of [...CASES, ...MALFORMED]) {
+    const st = statusOf(c);
+    assert.equal(st.current !== null, st.state === "published", st.state);
+    assert.equal(st.target !== null, ["pending", "already-published"].includes(st.state), st.state);
+  }
+});
+
+test("an invalid project ID is unreadable for every outcome, including ones with no pointer", () => {
+  for (const id of [null, undefined, "", "../escape", "a b", "-lead", 7, "x".repeat(257)]) {
+    for (const [op, outcome] of CASES) assert.equal(publicationStatus(id, op, outcome).state, "unreadable", `${String(id)} ${op}`);
+  }
+  assert.equal(publicationStatus("x".repeat(256), "resolve", { kind: "selection", current: null }).state, "empty");
+});
+
+test("an outcome is read once, as a plain record with exactly its kind's keys", () => {
+  let reads = 0;
+  const flipping = { next: pointer(), get kind() { reads += 1; return reads === 1 ? "pending" : "completed"; } };
+  assert.equal(publicationStatus(PROJECT, "begin", flipping).state, "unreadable", "accessor kind refused");
+  let nextReads = 0;
+  const target = pointer();
+  const counted = new Proxy({ kind: "pending", next: target }, {
+    getOwnPropertyDescriptor(t, k) { if (k === "next") nextReads += 1; return Reflect.getOwnPropertyDescriptor(t, k); },
+  });
+  const viaProxy = publicationStatus(PROJECT, "begin", counted);
+  assert.equal(viaProxy.state, "pending");
+  assert.equal(nextReads, 1, "the descriptor is read once and copied");
+  assert.equal(publicationStatus(PROJECT, "resolve", Object.freeze({ kind: "unavailable" })).state, "unavailable");
+  assert.equal(publicationStatus(PROJECT, "resolve", Object.assign(Object.create(null), { kind: "unavailable" })).state, "unavailable");
 });
 
 const UNKNOWN = ["unavailable", "recovery-incomplete", "outcome-unknown", "open-unreadable", "enroll-unreadable", "unreadable"];
