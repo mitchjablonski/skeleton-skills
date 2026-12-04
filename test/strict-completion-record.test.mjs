@@ -27,19 +27,20 @@ function chain(t) {
   const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   t.after(() => { fs.closeSync(fd); fs.rmSync(base, { recursive: true, force: true }); });
   fs.writeFileSync(path.join(root, "README.txt"), "unchanged\n");
-  const capture = (one, two) => {
+  const capture = (one, two, extra = []) => {
     fs.writeFileSync(path.join(root, "code.js"), source(one, two));
-    return captureStrictManifest(fd, [{ path: "code.js", mode: "fenced" }, { path: "README.txt", mode: "whole" }]);
+    return captureStrictManifest(fd, [{ path: "code.js", mode: "fenced" }, { path: "README.txt", mode: "whole" }, ...extra]);
   };
   const approved = capture(TODO, TODO);
   const middle = capture("return 1;", TODO);
   const final = capture("return 1;", "return 2;");
-  return { approved, middle, final, capture };
+  const write = (rel, text) => fs.writeFileSync(path.join(root, rel), text);
+  return { approved, middle, final, capture, write };
 }
 
 const stopFor = final => version => ({ finalCaptureVersion: final.captureVersion, stopEvidenceVersion: stopDigest });
 const input = ({ approved, middle, final }, overrides = {}) => ({
-  context, captures: [approved, middle, final],
+  requestId: "request-1", context, captures: [approved, middle, final],
   fills: [{ path: "code.js", fenceId: "1" }, { path: "code.js", fenceId: "2" }],
   coveragePolicyVersion: policy, readStopEvidence: stopFor(final), ...overrides,
 });
@@ -53,6 +54,7 @@ linuxTest("a completed fill chain yields a record bound to exact captures, outpu
     readStopEvidence: version => { asked = version; return stopFor(final)(version); },
   }));
   assert.equal(asked, final.captureVersion);
+  assert.equal(record.requestId, "request-1");
   assert.equal(record.approvedVersion, approved.shapeVersion);
   assert.equal(record.approvedCaptureVersion, approved.captureVersion);
   assert.equal(record.finalCaptureVersion, final.captureVersion);
@@ -75,7 +77,7 @@ linuxTest("a completed fill chain yields a record bound to exact captures, outpu
 
   const evidence = finalOutputEvidence(record);
   assert.deepEqual(Object.keys(evidence), FINAL_OUTPUT_EVIDENCE_FIELDS);
-  assert.deepEqual(evidence, { ...context, approvedVersion: approved.shapeVersion,
+  assert.deepEqual(evidence, { requestId: "request-1", ...context, approvedVersion: approved.shapeVersion,
     approvedCaptureVersion: approved.captureVersion, finalCaptureVersion: final.captureVersion,
     outputVersion: record.outputVersion, coveragePolicyVersion: policy,
     completionEvidenceVersion: record.completionEvidenceVersion });
@@ -96,7 +98,7 @@ linuxTest("an incomplete chain, an unselected change or a broken chain refuses",
   refuses(input(captures, { fills: [{ path: "code.js", fenceId: "2" }, { path: "code.js", fenceId: "1" }] }), "FILL_OTHER_FENCE");
   // Steps and selections must line up one to one.
   refuses(input(captures, { fills: [{ path: "code.js", fenceId: "1" }] }), "COMPLETION_FILLS");
-  refuses(input(captures, { captures: [final] }), "COMPLETION_CAPTURES");
+  refuses(input(captures, { captures: [final] }), "COMPLETION_FILLS");
   refuses(input(captures, { captures: [] }), "COMPLETION_CAPTURES");
   // A step that changes nothing is refused by the transition verifier.
   refuses(input(captures, { captures: [approved, middle, middle, final],
@@ -105,6 +107,39 @@ linuxTest("an incomplete chain, an unselected change or a broken chain refuses",
   // A capture that doesn't validate never becomes a step.
   assert.throws(() => createStrictCompletionRecord(input(captures, {
     captures: [approved, { ...middle, captureVersion: approved.captureVersion }, final] })), { code: "CAPTURE_VALIDATION" });
+});
+
+linuxTest("modes must follow the policy and only fences pending in the approved capture may be filled", t => {
+  const captures = chain(t);
+  const { approved, capture, write } = captures;
+  // A whole-mode file holding a pending fence would hide it from the
+  // body-only placeholder check; the policy would classify it as fenced.
+  write("hidden.js", "// SKEL[9] hidden\nthrow Error('SKEL_TODO');\n// /SKEL[9]\n");
+  const hidden = [{ path: "hidden.js", mode: "whole" }];
+  const chainWithHidden = [capture(TODO, TODO, hidden), capture("return 1;", TODO, hidden), capture("return 1;", "return 2;", hidden)];
+  refuses(input(captures, { captures: chainWithHidden, readStopEvidence: stopFor(chainWithHidden[2]) }), "COMPLETION_MODE");
+  // The same file captured as the policy says (fenced) is caught as pending.
+  const fencedHidden = [{ path: "hidden.js", mode: "fenced" }];
+  const honest = [capture(TODO, TODO, fencedHidden), capture("return 1;", TODO, fencedHidden),
+    capture("return 1;", "return 2;", fencedHidden)];
+  refuses(input(captures, { captures: honest, readStopEvidence: stopFor(honest[2]) }), "COMPLETION_PENDING");
+  // (A fenced-mode file without a marker is already refused by capture itself.)
+  write("hidden.js", "plain text\n");
+  assert.throws(() => capture(TODO, TODO, fencedHidden), { code: "CAPTURE_MARKERS" });
+
+  // Rewriting a body the human approved as already written is refused.
+  const partial = capture("return 0;", TODO);
+  const rewritten = capture("return 9;", TODO);
+  const done = capture("return 9;", "return 2;");
+  refuses(input(captures, { captures: [partial, rewritten, done], readStopEvidence: stopFor(done) }), "COMPLETION_NOT_PENDING");
+  // Filling it in two steps is fine while it was pending in the approved capture.
+  const first = capture("return 1;", TODO);
+  const refined = capture("return 1; // refined", TODO);
+  const end = capture("return 1; // refined", "return 2;");
+  const record = createStrictCompletionRecord(input(captures, { captures: [approved, first, refined, end],
+    fills: [{ path: "code.js", fenceId: "1" }, { path: "code.js", fenceId: "1" }, { path: "code.js", fenceId: "2" }],
+    readStopEvidence: stopFor(end) }));
+  assert.equal(record.steps.length, 3);
 });
 
 linuxTest("stop evidence must be an exact record naming the final capture", t => {
@@ -132,6 +167,13 @@ linuxTest("inputs are exact plain records under the fixed policy", t => {
   refuses(input(captures, { context: { ...context, sessionId: "bad id" } }), "COMPLETION_CONTEXT");
   refuses(input(captures, { context: { ...context, extra: "x" } }), "COMPLETION_CONTEXT");
   refuses({ ...input(captures), extra: 1 }, "COMPLETION_INPUT");
+  refuses(input(captures, { requestId: "bad id" }), "COMPLETION_INPUT");
+  refuses(new Proxy(input(captures), {}), "COMPLETION_INPUT");
+  refuses(input(captures, { fills: new Proxy(input(captures).fills, {}) }), "COMPLETION_FILLS");
+  // Budgets can only be tightened.
+  for (const limits of [{ maxSteps: 65, maxBytes: 1, maxLines: 1 }, { maxSteps: 2 }, { maxSteps: 0, maxBytes: 1, maxLines: 1 }]) {
+    assert.throws(() => createStrictCompletionRecord(input(captures), { limits }), { code: "COMPLETION_INPUT" });
+  }
   refuses(input(captures, { fills: [{ path: "code.js", fenceId: "1", extra: 1 }, { path: "code.js", fenceId: "2" }] }),
     "COMPLETION_FILLS");
   const sneaky = input(captures);
@@ -139,9 +181,19 @@ linuxTest("inputs are exact plain records under the fixed policy", t => {
   Object.defineProperty(sneaky, "fills", { enumerable: true, get: () => { reads += 1; return input(captures).fills; } });
   refuses(sneaky, "COMPLETION_INPUT");
   assert.equal(reads, 0);
+  refuses(Object.assign(Object.create({ inherited: true }), input(captures)), "COMPLETION_INPUT");
+  refuses(input(captures, { context: Object.defineProperty({ projectId: "p", sessionId: "s" }, "reviewRoundId",
+    { value: "r", enumerable: false }) }), "COMPLETION_CONTEXT");
+  refuses(input(captures, { context: ["example-project", "session-1", "round-1"] }), "COMPLETION_CONTEXT");
+  class Fills extends Array {}
+  refuses(input(captures, { fills: Fills.from(input(captures).fills) }), "COMPLETION_FILLS");
+  refuses(input(captures, { fills: Array.from({ length: 65 }, () => ({ path: "code.js", fenceId: "1" })) }), "COMPLETION_FILLS");
   const sparse = [{ path: "code.js", fenceId: "1" }];
   sparse.length = 2;
   refuses(input(captures, { fills: sparse }), "COMPLETION_FILLS");
+  const tagged = input(captures).fills;
+  tagged.extra = "not an index";
+  refuses(input(captures, { fills: tagged }), "COMPLETION_FILLS");
 });
 
 linuxTest("an edited stored record no longer parses", t => {
@@ -184,6 +236,17 @@ linuxTest("a forged record with a recomputed digest still needs a continuous cha
     r => { r.steps[1].nextCaptureVersion = "2".repeat(64); },
     r => { r.steps[1].nextBodySha256 = r.steps[1].previousBodySha256; },
     r => { r.steps = [r.steps[1]]; },
+    r => { r.format = 2; },
+    r => { r.coveragePolicyVersion = "9".repeat(64); },
+    r => { r.requestId = "bad id"; },
+    r => { r.projectId = ""; },
+    r => { r.outputVersion = "E".repeat(64); },
+    r => { r.steps[0].previousBodySha256 = "x"; },
+    r => { r.steps[0].path = ""; },
+    r => { r.steps[0].path = "../code.js"; },
+    r => { r.steps[0].path = "/code.js"; },
+    r => { r.steps[0].fenceId = "1\0"; },
+    r => { r.steps[0].fenceId = 1; },
   ];
   for (const forge of forgeries) {
     const copy = structuredClone(record);
@@ -192,14 +255,38 @@ linuxTest("a forged record with a recomputed digest still needs a continuous cha
   }
 });
 
-linuxTest("the mock evidence reader answers only for its exact request IDs", t => {
+linuxTest("the mock evidence reader answers only for the request bound in each record", t => {
   const captures = chain(t);
   const record = createStrictCompletionRecord(input(captures));
-  const read = createMockFinalOutputEvidenceReader([["request-1", record]]);
+  const other = createStrictCompletionRecord(input(captures, { requestId: "request-2" }));
+  assert.notEqual(other.completionEvidenceVersion, record.completionEvidenceVersion);
+  const read = createMockFinalOutputEvidenceReader([record, other]);
   assert.deepEqual(read("request-1"), finalOutputEvidence(record));
-  for (const requestId of ["request-2", "", "Request-1", undefined]) assert.equal(read(requestId), null);
-  assert.throws(() => createMockFinalOutputEvidenceReader([["request-1", record], ["request-1", record]]),
-    { code: "COMPLETION_INPUT" });
-  const edited = { ...JSON.parse(JSON.stringify(record)), outputVersion: "e".repeat(64) };
-  assert.throws(() => createMockFinalOutputEvidenceReader([["request-1", edited]]), { code: "COMPLETION_RECORD" });
+  assert.equal(read("request-2").requestId, "request-2");
+  for (const requestId of ["request-3", "", "Request-1", undefined]) assert.equal(read(requestId), null);
+  assert.throws(() => createMockFinalOutputEvidenceReader([record, record]), { code: "COMPLETION_INPUT" });
+  const edited = { ...JSON.parse(JSON.stringify(record)), requestId: "request-9" };
+  assert.throws(() => createMockFinalOutputEvidenceReader([edited]), { code: "COMPLETION_RECORD" });
+});
+
+linuxTest("work is bounded: steps are counted first and captures rebuilt against a chain budget", t => {
+  const captures = chain(t);
+  let asked = false;
+  const watched = overrides => input(captures, { readStopEvidence: v => { asked = true; return stopFor(captures.final)(v); }, ...overrides });
+  // Too many steps refuses before any capture is rebuilt: the invalid captures are never examined.
+  const junk = [{}, {}, {}];
+  assert.throws(() => createStrictCompletionRecord(watched({ captures: junk }),
+    { limits: { maxSteps: 1, maxBytes: 1 << 20, maxLines: 1 << 16 } }), { code: "COMPLETION_FILLS" });
+  // A chain over the byte or line budget refuses before stop evidence is consulted.
+  const bytes = captures.approved.files.reduce((n, file) => n + file.byteLength, 0);
+  const lines = captures.approved.files.reduce((n, file) => n + file.display.length, 0);
+  for (const limits of [{ maxSteps: 64, maxBytes: bytes * 2, maxLines: 524288 },
+    { maxSteps: 64, maxBytes: 1 << 20, maxLines: lines * 2 }]) {
+    assert.throws(() => createStrictCompletionRecord(watched(), { limits }), { code: "COMPLETION_BUDGET" });
+  }
+  assert.equal(asked, false);
+  // Exactly enough budget succeeds.
+  const record = createStrictCompletionRecord(watched(), { limits: { maxSteps: 2, maxBytes: bytes * 3 + 64, maxLines: lines * 3 } });
+  assert.equal(asked, true);
+  assert.equal(record.steps.length, 2);
 });
