@@ -27,10 +27,10 @@ const COPY = {
     "Run recovery from the launcher's control window to finish it."],
   "already-published": ["Already published",
     "This exact request was already published as version bbbbbbbbbbbb (sequence 4). Nothing new was recorded.",
-    "Nothing to do. Readers get this version through the host until a later publication replaces it."],
+    "Nothing to do. A later publication may since have replaced it; check the current version."],
   "outcome-unknown": ["Publication outcome unknown",
     "The host can't confirm whether this request was recorded. It may have been. Another publication may also be unfinished.",
-    "Retry this exact request, with the same request ID, once the cause is fixed: the host then returns what it recorded for it. Recovery finishes whichever publication is recorded, which may be an earlier request rather than this one."],
+    "Retry this exact request, with the same request ID, once the cause is fixed. If it was recorded, the retry returns that. If the retry keeps failing, the request may have been refused for good; check the status before preparing a new request. Recovery finishes whichever publication is recorded, which may be an earlier request rather than this one."],
   "open-lock-held": ["Publication store busy",
     "The store's lock is held, so it couldn't be opened. Another host operation may still be using the store. Try again shortly.",
     "If no host operation is running, the lock may be left from a crash; that needs inspection from outside the session. Don't delete the lock from here."],
@@ -61,9 +61,9 @@ const COPY = {
   "open-unreadable": ["Publication store unreadable",
     "The host couldn't read the publication store, so no version is shown as current.",
     "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
-  "enroll-lock-held": ["Publication store busy",
-    "The store's lock is held, so enrollment couldn't start. Another host operation may still be using the store. Try again shortly.",
-    "If no host operation is running, the lock may be left from a crash; that needs inspection from outside the session. Don't delete the lock from here."],
+  "enroll-lock-held": ["Enrollment interrupted",
+    "Another host operation took the store's lock while enrollment was creating the store, so the store directory now exists but enrollment didn't finish.",
+    "Open the store to see its status before trying anything else. Don't delete the lock from here."],
   "enroll-store-exists": ["Store already exists",
     "A publication store directory already exists for this project. It may be a complete enrollment, a partial one, or an empty directory. Enrollment never replaces it.",
     "Open the existing store: its status says whether it can be used. Anything beyond that is an outside-host inspection, never done from this window."],
@@ -146,16 +146,23 @@ test("an unknown or unavailable outcome is never reported as absent", () => {
   for (const c of ALL) {
     const s = statusOf(c);
     if (!UNKNOWN.includes(s.state)) continue;
-    assert.doesNotMatch(text(s), /\b(nothing (was |has been )?(published|recorded|created)|no publication (was|has been)|(not|never|wasn't|weren't|didn't|hasn't) (been )?(created|recorded|published|record|publish))\b/i, s.state);
+    assert.doesNotMatch(text(s), /\b(nothing (was |has been )?(published|recorded|created)|no (publication|version) (was|has been|exists)|absent|(doesn't|does not) exist|(not|never|wasn't|weren't|didn't|hasn't) (been )?(created|recorded|published|record|publish))\b/i, s.state);
   }
   assert.match(publicationStatus(PROJECT, "begin", { kind: "unavailable" }).next, /same request ID/);
+  const unknown = publicationStatus(PROJECT, "begin", { kind: "unavailable" });
+  for (const clause of clauses(unknown.next)) {
+    if (/^check the status before preparing a new request/i.test(clause)) continue;
+    assert.doesNotMatch(clause, /\b(new|fresh|different|another) (publication|request)( ID)?\b/i, clause);
+  }
+  assert.match(unknown.next, /may have been refused for good/);
+  assert.match(publicationStatus(PROJECT, "begin", { kind: "completed", next: pointer() }).next, /A later publication may since have replaced it/);
   assert.match(publicationStatus(PROJECT, "recover", { kind: "unavailable" }).summary, /may have partly progressed/);
 });
 
 test("a pending publication refuses new reads; it doesn't queue them or finish by itself", () => {
   const s = publicationStatus(PROJECT, "begin", { kind: "pending", next: pointer(4, "b") });
   assert.match(s.summary, /New reads are refused until recovery finishes it\./);
-  assert.doesNotMatch(text(s), /\b(wait|queued?|meanwhile|automatically|in the background)\b/i);
+  assert.doesNotMatch(text(s), /\b(wait|queued?|meanwhile|automatically|in the background|on its own|by itself)\b/i);
   assert.match(s.next, /Run recovery/);
 });
 
@@ -167,14 +174,15 @@ test("copy never claims containment, safety, review, delivery or durability", ()
 });
 
 // Each instruction clause: split on sentence ends and on ", and" / ";" / ":".
-const clauses = (t) => t.split(/(?<=[.;:])\s+|,\s+and\s+/).map((x) => x.trim()).filter(Boolean);
-const negated = (clause) => /^(Don't|don't|Never|never)\b/.test(clause) || /\bnever done\b/.test(clause);
+// A negation covers only its own clause: "Don't wait, then delete the key" splits at ", then".
+const clauses = (t) => t.split(/(?<=[.;:])\s+|,\s+(?:and|then|or|but)\s+|\s+then\s+/).map((x) => x.trim()).filter(Boolean);
+const negated = (clause) => /^(Don't|don't|Never|never)\b[^,]*$/.test(clause) || /\bnever done\b/.test(clause);
 test("no clause tells the person to re-enroll an existing store, delete the key or lock, edit records or restore a backup", () => {
   for (const c of ALL) {
     const s = statusOf(c);
     for (const clause of clauses(`${s.summary} ${s.next}`)) {
       if (negated(clause)) continue;
-      assert.doesNotMatch(clause, /\b(delete|remove|regenerate|rotate|replace|reset|discard|clear)\b.*\b(key|lock|journal|current\.json|store)\b/i, `${s.state}: ${clause}`);
+      assert.doesNotMatch(clause, /\b(delete|remove|regenerate|rotate|replace|reset|discard|clear|break|force|unlock)\b.*\b(key|lock|journal|current\.json|store)\b/i, `${s.state}: ${clause}`);
       assert.doesNotMatch(clause, /\b(edit|change|rewrite)\b.*\b(current\.json|journal)\b/i, `${s.state}: ${clause}`);
       assert.doesNotMatch(clause, /\b(restore|recover) (it|the key)|from (a |the )?backup/i, `${s.state}: ${clause}`);
       if (s.state !== "open-not-found") assert.doesNotMatch(clause, /\b(re-?enroll|enroll (it|this project)( again)?)\b/i, `${s.state}: ${clause}`);

@@ -197,9 +197,10 @@ directory can be a full enrollment, a partial one or an empty one, and
 | resolve: unavailable | `unavailable` | busy, unfinished, failed check or disagreement; retry, then recover |
 | recover: unavailable | `recovery-incomplete` | may have partly progressed; recheck, then retry |
 | begin: pending | `pending` | new reads are refused until recovery finishes it |
-| begin: completed (exact retry) | `already-published` | nothing to do |
-| begin: unavailable | `outcome-unknown` | retry the exact request ID; recovery may finish an earlier request instead |
-| open/enroll: lock held | `*-lock-held` | retry; a crash-left lock needs outside inspection, never deletion here |
+| begin: completed (exact retry) | `already-published` | nothing to do; a later publication may since have replaced it |
+| begin: unavailable | `outcome-unknown` | retry the exact request ID; if it keeps failing it may be refused for good; recovery may finish an earlier request instead |
+| open: lock held | `open-lock-held` | retry; a crash-left lock needs outside inspection, never deletion here |
+| enroll: lock taken mid-enrollment | `enroll-lock-held` | the directory now exists; open it to see its status |
 | open: not found | `open-not-found` | check whether it was ever enrolled; enroll only if never |
 | open: key missing | `open-key-missing` | permanent loss; don't enroll again |
 | open: key invalid | `open-key-invalid` | size, links, owner/mode or change while reading; keep for inspection |
@@ -219,7 +220,8 @@ or restore a backup (there is none). Removing a store is left to an outside-host
 procedure, and no paths are shown. Pointers are checked with
 `parseStrictPublicationPointer` for the exact project; anything else shows as
 unreadable. `test/strict-publication-status.test.mjs` pins the exact copy of
-every state and checks these rules clause by clause.
+every state; that snapshot is the main guard. Rule checks over each
+instruction clause are a backstop for the rules above.
 
 ## Trust and acceptance
 
