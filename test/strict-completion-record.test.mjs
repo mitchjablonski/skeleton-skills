@@ -1,0 +1,205 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createHash } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
+import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
+import {
+  FINAL_OUTPUT_EVIDENCE_FIELDS, createMockFinalOutputEvidenceReader, createStrictCompletionRecord,
+  finalOutputEvidence, parseStrictCompletionRecord,
+} from "../lib/strict-completion-record.mjs";
+
+const linuxTest = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
+const policy = STRICT_ENUMERATION_POLICY_IDENTITY;
+const context = { projectId: "example-project", sessionId: "session-1", reviewRoundId: "round-1" };
+const stopDigest = "c".repeat(64);
+const TODO = "throw Error('SKEL_TODO');";
+const source = (one, two) => `export function a() {\n// SKEL[1] first\n${one}\n// /SKEL[1]\n}\n` +
+  `export function b() {\n// SKEL[2] second\n${two}\n// /SKEL[2]\n}\n`;
+
+function chain(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-completion-record-"));
+  const root = path.join(base, "root");
+  fs.mkdirSync(root);
+  const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  t.after(() => { fs.closeSync(fd); fs.rmSync(base, { recursive: true, force: true }); });
+  fs.writeFileSync(path.join(root, "README.txt"), "unchanged\n");
+  const capture = (one, two) => {
+    fs.writeFileSync(path.join(root, "code.js"), source(one, two));
+    return captureStrictManifest(fd, [{ path: "code.js", mode: "fenced" }, { path: "README.txt", mode: "whole" }]);
+  };
+  const approved = capture(TODO, TODO);
+  const middle = capture("return 1;", TODO);
+  const final = capture("return 1;", "return 2;");
+  return { approved, middle, final, capture };
+}
+
+const stopFor = final => version => ({ finalCaptureVersion: final.captureVersion, stopEvidenceVersion: stopDigest });
+const input = ({ approved, middle, final }, overrides = {}) => ({
+  context, captures: [approved, middle, final],
+  fills: [{ path: "code.js", fenceId: "1" }, { path: "code.js", fenceId: "2" }],
+  coveragePolicyVersion: policy, readStopEvidence: stopFor(final), ...overrides,
+});
+const refuses = (value, code) => assert.throws(() => createStrictCompletionRecord(value), { code });
+
+linuxTest("a completed fill chain yields a record bound to exact captures, output and stop evidence", t => {
+  const captures = chain(t);
+  const { approved, middle, final } = captures;
+  let asked = null;
+  const record = createStrictCompletionRecord(input(captures, {
+    readStopEvidence: version => { asked = version; return stopFor(final)(version); },
+  }));
+  assert.equal(asked, final.captureVersion);
+  assert.equal(record.approvedVersion, approved.shapeVersion);
+  assert.equal(record.approvedCaptureVersion, approved.captureVersion);
+  assert.equal(record.finalCaptureVersion, final.captureVersion);
+  assert.equal(record.outputVersion, createStrictOutputManifest(final, policy).outputVersion);
+  assert.equal(record.stopEvidenceVersion, stopDigest);
+  assert.deepEqual(record.steps.map(step => [step.fenceId, step.previousCaptureVersion, step.nextCaptureVersion]),
+    [["1", approved.captureVersion, middle.captureVersion], ["2", middle.captureVersion, final.captureVersion]]);
+  assert.match(record.completionEvidenceVersion, /^[a-f0-9]{64}$/);
+  assert.ok(Object.isFrozen(record) && Object.isFrozen(record.steps) && record.steps.every(Object.isFrozen));
+
+  // Deterministic, and it survives a JSON round trip through host storage.
+  assert.deepEqual(createStrictCompletionRecord(input(captures)), record);
+  assert.deepEqual(parseStrictCompletionRecord(JSON.parse(JSON.stringify(record))), record);
+
+  // Different stop evidence is a different completion record.
+  const other = createStrictCompletionRecord(input(captures, {
+    readStopEvidence: () => ({ finalCaptureVersion: final.captureVersion, stopEvidenceVersion: "d".repeat(64) }),
+  }));
+  assert.notEqual(other.completionEvidenceVersion, record.completionEvidenceVersion);
+
+  const evidence = finalOutputEvidence(record);
+  assert.deepEqual(Object.keys(evidence), FINAL_OUTPUT_EVIDENCE_FIELDS);
+  assert.deepEqual(evidence, { ...context, approvedVersion: approved.shapeVersion,
+    approvedCaptureVersion: approved.captureVersion, finalCaptureVersion: final.captureVersion,
+    outputVersion: record.outputVersion, coveragePolicyVersion: policy,
+    completionEvidenceVersion: record.completionEvidenceVersion });
+});
+
+linuxTest("an incomplete chain, an unselected change or a broken chain refuses", t => {
+  const captures = chain(t);
+  const { approved, middle, final, capture } = captures;
+  // A fence still pending in the final capture.
+  refuses(input(captures, { captures: [approved, middle], fills: [{ path: "code.js", fenceId: "1" }],
+    readStopEvidence: stopFor(middle) }), "COMPLETION_PENDING");
+  // SKEL_TODO anywhere in a body counts, not only a bare throw.
+  const hidden = capture("return 1;", "return 2; // SKEL_TODO later");
+  refuses(input(captures, { captures: [approved, middle, hidden], readStopEvidence: stopFor(hidden) }), "COMPLETION_PENDING");
+  // One step filling both fences is not one host-selected change.
+  refuses(input(captures, { captures: [approved, final], fills: [{ path: "code.js", fenceId: "1" }] }), "FILL_OTHER_FENCE");
+  // The selection must name the fence that actually changed.
+  refuses(input(captures, { fills: [{ path: "code.js", fenceId: "2" }, { path: "code.js", fenceId: "1" }] }), "FILL_OTHER_FENCE");
+  // Steps and selections must line up one to one.
+  refuses(input(captures, { fills: [{ path: "code.js", fenceId: "1" }] }), "COMPLETION_FILLS");
+  refuses(input(captures, { captures: [final] }), "COMPLETION_CAPTURES");
+  refuses(input(captures, { captures: [] }), "COMPLETION_CAPTURES");
+  // A step that changes nothing is refused by the transition verifier.
+  refuses(input(captures, { captures: [approved, middle, middle, final],
+    fills: [{ path: "code.js", fenceId: "1" }, { path: "code.js", fenceId: "1" }, { path: "code.js", fenceId: "2" }] }),
+  "FILL_SELECTED_UNCHANGED");
+  // A capture that doesn't validate never becomes a step.
+  assert.throws(() => createStrictCompletionRecord(input(captures, {
+    captures: [approved, { ...middle, captureVersion: approved.captureVersion }, final] })), { code: "CAPTURE_VALIDATION" });
+});
+
+linuxTest("stop evidence must be an exact record naming the final capture", t => {
+  const captures = chain(t);
+  const { middle, final } = captures;
+  for (const stop of [
+    true,
+    { writersStopped: true },
+    { finalCaptureVersion: middle.captureVersion, stopEvidenceVersion: stopDigest },
+    { finalCaptureVersion: final.captureVersion, stopEvidenceVersion: "C".repeat(64) },
+    { finalCaptureVersion: final.captureVersion, stopEvidenceVersion: stopDigest, extra: 1 },
+    { finalCaptureVersion: final.captureVersion },
+    Object.defineProperty({ finalCaptureVersion: final.captureVersion }, "stopEvidenceVersion",
+      { enumerable: true, get: () => stopDigest }),
+    null,
+  ]) refuses(input(captures, { readStopEvidence: () => stop }), "COMPLETION_STOP");
+  refuses(input(captures, { readStopEvidence: stopDigest }), "COMPLETION_STOP");
+  assert.throws(() => createStrictCompletionRecord(input(captures, {
+    readStopEvidence: () => { throw Error("observer unavailable"); } })), /observer unavailable/);
+});
+
+linuxTest("inputs are exact plain records under the fixed policy", t => {
+  const captures = chain(t);
+  refuses(input(captures, { coveragePolicyVersion: "9".repeat(64) }), "COMPLETION_POLICY");
+  refuses(input(captures, { context: { ...context, sessionId: "bad id" } }), "COMPLETION_CONTEXT");
+  refuses(input(captures, { context: { ...context, extra: "x" } }), "COMPLETION_CONTEXT");
+  refuses({ ...input(captures), extra: 1 }, "COMPLETION_INPUT");
+  refuses(input(captures, { fills: [{ path: "code.js", fenceId: "1", extra: 1 }, { path: "code.js", fenceId: "2" }] }),
+    "COMPLETION_FILLS");
+  const sneaky = input(captures);
+  let reads = 0;
+  Object.defineProperty(sneaky, "fills", { enumerable: true, get: () => { reads += 1; return input(captures).fills; } });
+  refuses(sneaky, "COMPLETION_INPUT");
+  assert.equal(reads, 0);
+  const sparse = [{ path: "code.js", fenceId: "1" }];
+  sparse.length = 2;
+  refuses(input(captures, { fills: sparse }), "COMPLETION_FILLS");
+});
+
+linuxTest("an edited stored record no longer parses", t => {
+  const captures = chain(t);
+  const record = JSON.parse(JSON.stringify(createStrictCompletionRecord(input(captures))));
+  const edits = [
+    r => { r.stopEvidenceVersion = "d".repeat(64); },
+    r => { r.outputVersion = "e".repeat(64); },
+    r => { r.projectId = "other-project"; },
+    r => { r.steps[1].nextBodySha256 = "f".repeat(64); },
+    r => { r.steps.reverse(); },
+    r => { r.steps.pop(); },
+    r => { r.steps[0].previousCaptureVersion = r.steps[0].nextCaptureVersion; },
+    r => { r.coveragePolicyVersion = "9".repeat(64); },
+    r => { r.format = 2; },
+    r => { r.extra = true; },
+    r => { delete r.stopEvidenceVersion; },
+    r => { r.completionEvidenceVersion = "a".repeat(64); },
+  ];
+  for (const edit of edits) {
+    const copy = structuredClone(record);
+    edit(copy);
+    assert.throws(() => parseStrictCompletionRecord(copy), { code: "COMPLETION_RECORD" });
+    assert.throws(() => finalOutputEvidence(copy), { code: "COMPLETION_RECORD" });
+  }
+});
+
+linuxTest("a forged record with a recomputed digest still needs a continuous chain", t => {
+  // The digest is unkeyed: anyone can recompute it, so it detects edits but
+  // authenticates nothing. The chain checks must hold on their own.
+  const record = JSON.parse(JSON.stringify(createStrictCompletionRecord(input(chain(t)))));
+  const reseal = r => {
+    const { completionEvidenceVersion, ...body } = r;
+    return { ...body, completionEvidenceVersion: createHash("sha256")
+      .update("skel/strict-completion-record/v1\0" + JSON.stringify(body), "utf8").digest("hex") };
+  };
+  assert.deepEqual(parseStrictCompletionRecord(reseal(structuredClone(record))), record);
+  const forgeries = [
+    r => { r.steps[0].previousCaptureVersion = "1".repeat(64); },
+    r => { r.steps[1].nextCaptureVersion = "2".repeat(64); },
+    r => { r.steps[1].nextBodySha256 = r.steps[1].previousBodySha256; },
+    r => { r.steps = [r.steps[1]]; },
+  ];
+  for (const forge of forgeries) {
+    const copy = structuredClone(record);
+    forge(copy);
+    assert.throws(() => parseStrictCompletionRecord(reseal(copy)), { code: "COMPLETION_RECORD" });
+  }
+});
+
+linuxTest("the mock evidence reader answers only for its exact request IDs", t => {
+  const captures = chain(t);
+  const record = createStrictCompletionRecord(input(captures));
+  const read = createMockFinalOutputEvidenceReader([["request-1", record]]);
+  assert.deepEqual(read("request-1"), finalOutputEvidence(record));
+  for (const requestId of ["request-2", "", "Request-1", undefined]) assert.equal(read(requestId), null);
+  assert.throws(() => createMockFinalOutputEvidenceReader([["request-1", record], ["request-1", record]]),
+    { code: "COMPLETION_INPUT" });
+  const edited = { ...JSON.parse(JSON.stringify(record)), outputVersion: "e".repeat(64) };
+  assert.throws(() => createMockFinalOutputEvidenceReader([["request-1", edited]]), { code: "COMPLETION_RECORD" });
+});

@@ -98,6 +98,52 @@ result binds both capture IDs to the selected path, fence ID and exact before an
 after body hashes. Finalize still needs independent completion and writer teardown
 evidence.
 
+### Host completion record (mock-only design)
+
+`lib/strict-completion-record.mjs` sketches the smallest outside-host flow that
+produces the `completionEvidenceVersion` a protected intent names. It isn't
+wired into any runtime. The host passes it:
+
+- the retained captures from the approved capture to the final one;
+- one host-trusted fill selection per step;
+- the fixed coverage policy;
+- a stop-evidence reader.
+
+The record re-derives everything else:
+
+- **Every step:** the selected-fence verifier must accept it, so each step
+  changes exactly one selected fence body and nothing else.
+- **Completion:** no fence body in the final capture may still contain
+  `SKEL_TODO`.
+- **Output identity:** the `outputVersion` the final capture installs as.
+- **The approved pair:** taken from the first capture.
+
+The record binds stop evidence but doesn't prove it. The reader is called with
+the final capture's ID. It must return exactly `{ finalCaptureVersion,
+stopEvidenceVersion }` naming that capture. A bare boolean, an extra field, an
+accessor or a different capture refuses. The host must obtain that evidence
+independently: the supervisor must observe that every contained writer had died
+before the final capture was taken. Where that evidence is kept durably is
+still open.
+
+`completionEvidenceVersion` is a domain-separated SHA-256 of the record's
+canonical body, stop evidence included. That digest isn't keyed. It detects an
+edited record but authenticates nothing. The record must therefore come from
+host-private storage, and a consumer that needs proof re-derives it from the
+retained captures. `finalOutputEvidence` returns the exact nine fields that
+`openHumanFinalOutputAuthority` compares.
+
+An offline test re-derives a record from the private capture store and feeds it
+through the final-output authority into protected publication. A record over
+different stop evidence, or one for another request ID, refuses. The exact
+record finalizes, begins and selects the installed version.
+
+Still open:
+
+- a real supervisor-produced stop observation and its persistence;
+- the host process that calls this at finalize;
+- multi-round history, where only the last review round is bound.
+
 ## Commit and recovery contract
 
 A single outside host serializes publication for each project. Retained request
