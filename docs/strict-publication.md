@@ -39,8 +39,8 @@ retained for outside-host inspection. Host isolation and cooperating writers kee
 the installed tree immutable. File modes alone allow owner writes, and a later
 store read detects changes. Concurrent store operations can refuse on contention.
 A failed write can leave the outcome unknown. The host must reconcile storage
-faults outside the session before permitting a retry. The journal, pointer and
-final-output receipt still need to be wired to this store.
+faults outside the session before permitting a retry. The protected publication
+adapter uses this store to verify installed versions by their exact identity.
 
 The verifier is scoped to qualified, case-sensitive Linux filesystems. The
 manifest provides no Windows filename alias or checkout portability guarantee.
@@ -217,11 +217,16 @@ approved fill. The authority verifies the project, session, round and approved
 pair, then checks both stored captures. The final capture has a distinct digest
 and the approved shape. The host must independently observe quiescence and
 verify the final output, coverage policy and completion before recording their
-exact identities. Decision revocation supplies no process-stop evidence. The
-journal checks the retained receipt during admission and recovery and verifies
-that the successor and any predecessor still resolve to verified immutable
-versions. Neither the journal nor the operator command channel can issue a
-receipt. Project orchestration must serialize finalization and publication.
+exact identities. Decision revocation supplies no process-stop evidence. During
+admission and recovery, the adapter reads the protected final capture and derives
+its expected output identity under the fixed coverage policy. The retained
+receipt must name that identity, and the successor and any predecessor must
+reopen as verified installed versions. Keep the predecessor available until
+recovery has durably completed, including when the pointer already selects the
+successor. Settled selection and completed retries
+also verify the installed version before returning it. Neither the journal nor
+the operator command channel can issue a receipt. Project orchestration must
+serialize finalization and publication.
 
 If a pending publication loses its session authority record or the matching
 receipt after rollback, recovery and new project reads refuse until the host
@@ -229,8 +234,8 @@ reconciles the original evidence. A false result after a durable authority
 update can leave the outcome unknown. The exact retry checks the retained
 receipt before returning success.
 
-The fixture supplies the completion evidence and version verifier. A launcher
-producer for that evidence, the immutable output writer, filesystem
+The fixture uses the actual installed version store and supplies independent
+completion evidence. A launcher producer for that evidence, filesystem
 qualification and end-to-end runtime evidence remain open.
 
 ## Status and recovery copy (proposal)
