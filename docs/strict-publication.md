@@ -197,6 +197,12 @@ that the successor and any predecessor still resolve to verified immutable
 versions. Neither the journal nor the operator command channel can issue a
 receipt. Project orchestration must serialize finalization and publication.
 
+If a pending publication loses its session authority record or the matching
+receipt after rollback, recovery and new project reads refuse until the host
+reconciles the original evidence. A false result after a durable authority
+update can leave the outcome unknown. The exact retry checks the retained
+receipt before returning success.
+
 The fixture supplies the completion evidence and version verifier. A launcher
 producer for that evidence, the immutable output writer, filesystem
 qualification and end-to-end runtime evidence remain open.
