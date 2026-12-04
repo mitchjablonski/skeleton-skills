@@ -91,6 +91,13 @@ completion/check evidence, publication/request ID, predecessor publication and
 sequence. These are proposed publication fields, not additions already supported
 by V2 envelopes. A finalized V2 reply alone does not assert publication.
 
+The selected-fence verifier rebuilds both retained captures and compares file
+membership, modes, whole-file bytes, and fenced-file exterior bytes. It requires
+one unique selected fence to change and preserves every other fence body. Its
+result binds both capture IDs to the selected path, fence ID and exact before and
+after body hashes. Finalize still needs independent completion and writer teardown
+evidence.
+
 ## Commit and recovery contract
 
 A single outside host serializes publication for each project. Retained request

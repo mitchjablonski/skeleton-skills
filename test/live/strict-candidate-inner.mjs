@@ -11,6 +11,7 @@ import { captureStrictManifest, validateStoredCapture } from '../../lib/strict-c
 import { createCaptureStore, openCaptureStore } from '../../lib/strict-capture-store.mjs';
 import { createAuthorityStore, openAuthorityStore } from '../../lib/strict-authority-store.mjs';
 import { parseAuthorityRecord } from '../../lib/strict-authority.mjs';
+import { StrictFillTransitionError, verifyStrictFillTransition } from '../../lib/strict-fill-transition.mjs';
 
 export const FIXTURE_PLAN = '// fixture exterior\n// SKEL[1] selected\ninitial\n// /SKEL[1]\n// SKEL[2] other\npreserved\n// /SKEL[2]\n';
 export const FIXTURE_CONTEXT = 'controlled fixture context\n';
@@ -100,24 +101,14 @@ function bodies(file) {
   return file.fences.map(f => file.display.slice(f.openLine, f.closeLine-1).map(l => l.text+l.ending).join(''));
 }
 export function assertSelectedFill(approvedValue, candidateValue) {
-  const approved = validateStoredCapture(approvedValue), candidate = validateStoredCapture(candidateValue);
-  check(equal(candidate.files.map(f => f.path),approved.files.map(f => f.path)),'FIXTURE_MEMBERS');
-  let selectedChanged = false;
-  for (let i=0;i<approved.files.length;i++) {
-    const a=approved.files[i], b=candidate.files[i];
-    check(a.mode===b.mode && a.unixMode===b.unixMode,'FIXTURE_MODE');
-    if(a.path !== 'plan.js') { check(b.rawSha256===a.rawSha256,'FIXTURE_WHOLE'); continue; }
-    check(equal(b.exterior,a.exterior),'FIXTURE_EXTERIOR');
-    check(equal(b.fences.map(f=>[f.id,f.title]),a.fences.map(f=>[f.id,f.title])),'FIXTURE_FENCES');
-    assert.equal(a.mode,'fenced'); assert.deepEqual(a.fences.map(f=>f.id),['1','2']);
-    const oldBodies=bodies(a), newBodies=bodies(b);
-    for(let n=0;n<a.fences.length;n++) {
-      if(a.fences[n].id==='1') selectedChanged=oldBodies[n]!==newBodies[n];
-      else check(newBodies[n]===oldBodies[n],'FIXTURE_OTHER_FENCE');
-    }
+  try {
+    verifyStrictFillTransition(approvedValue, candidateValue, 'plan.js', '1');
+  } catch (error) {
+    if (!(error instanceof StrictFillTransitionError)) throw error;
+    check(false, error.code.replace(/^FILL_/, 'FIXTURE_'));
   }
-  check(selectedChanged,'FIXTURE_SELECTED_UNCHANGED');
-  check(candidate.shapeVersion===approved.shapeVersion,'FIXTURE_SHAPE');
+  const plan = approvedValue.files.find(file => file.path === 'plan.js');
+  assert.deepEqual(plan.fences.map(fence => fence.id), ['1', '2']);
   return Object.freeze({selectedPath:'plan.js',selectedFence:'1',selectedBodyChanged:true});
 }
 export function runCandidateIntegration(source) {
