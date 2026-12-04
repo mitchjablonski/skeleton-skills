@@ -28,10 +28,12 @@ class Wrapper:
         return 0
 
 
-def expect_unproven(action):
+def expect_unproven(action, reason=None):
     try:
         action()
-    except StopUnproven:
+    except StopUnproven as error:
+        if reason is not None:
+            assert error.args == (reason,)
         return
     raise AssertionError('unproven stop was accepted')
 
@@ -56,6 +58,148 @@ def setup(*, proved=True, times_out=False, wait_seconds=1):
     gate = StopHandoff(terminate, prove, 30)
     gate.own(namespace, Wrapper(events, times_out, wait_seconds))
     return gate, namespace, events, proof
+
+
+def check_duplicate_registration():
+    clock.now = 100
+    namespace = SimpleNamespace(label='owned')
+    events = []
+
+    def terminate(candidate):
+        assert candidate is namespace
+        events.append('terminate')
+        clock.now += 3
+
+    def prove(candidate, deadline):
+        assert candidate is namespace
+        events.append(('prove', deadline))
+        clock.now += 5
+        return True
+
+    gate = StopHandoff(terminate, prove, 30)
+    wrapper = Wrapper(events, False, 1)
+    gate.own(namespace, wrapper)
+
+    expect_unproven(lambda: gate.own(namespace, wrapper), 'namespace-already-owned')
+    expect_unproven(lambda: gate.own(namespace, Wrapper(events, True, 99)),
+                    'namespace-already-owned')
+    assert events == []
+
+    second = SimpleNamespace(label='second')
+    expect_unproven(lambda: gate.own(second, wrapper), 'namespace-already-owned')
+    assert events == []
+    expect_unproven(lambda: gate.stop(second), 'stop-not-available')
+    assert events == []
+
+    receipt = gate.stop(namespace)
+    assert events == ['terminate', ('prove', 130), ('wait', 22)]
+    assert gate.consume_restart(namespace, receipt, receipt.proved_at + 1)
+
+
+def check_invalid_bounds_and_deadlines():
+    calls = []
+    for bad_bound in (0, -1, True, float('nan'), float('inf'), '30'):
+        expect_unproven(
+            lambda bound=bad_bound: StopHandoff(
+                lambda *_: calls.append('terminate'),
+                lambda *_: calls.append('prove'),
+                bound,
+            ),
+            'stop-bound-invalid',
+        )
+    assert calls == []
+
+    for bad_deadline in (True, float('nan'), float('inf'), '100'):
+        gate, namespace, events, _ = setup()
+        expect_unproven(lambda deadline=bad_deadline: gate.confirm(namespace, deadline),
+                        'stop-deadline-unavailable')
+        assert events == []
+        expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+        expect_unproven(lambda: gate.confirm(namespace, 120), 'stop-not-available')
+        assert events == []
+
+        gate, namespace, events, _ = setup()
+        expect_unproven(lambda deadline=bad_deadline: gate.stop_fault(namespace, deadline),
+                        'stop-deadline-unavailable')
+        assert events == ['terminate']
+        assert not gate.consume_restart(namespace, None, 120_000_000_000)
+        expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+        assert events == ['terminate']
+
+    gate, namespace, events, _ = setup()
+    assert gate.stop_fault(namespace, 1000) is None
+    assert events == ['terminate', ('prove', 130), ('wait', 22)]
+    assert not gate.consume_restart(namespace, None, 120_000_000_000)
+
+
+def check_failure_latching_and_consume_types():
+    clock.now = 100
+    namespace = SimpleNamespace(label='owned')
+    events = []
+
+    def failing_terminate(candidate):
+        assert candidate is namespace
+        events.append('terminate')
+        raise RuntimeError('terminate-failed')
+
+    gate = StopHandoff(failing_terminate, lambda *_: True, 30)
+    gate.own(namespace, Wrapper(events, False, 1))
+    try:
+        gate.stop(namespace)
+    except RuntimeError as error:
+        assert str(error) == 'terminate-failed'
+    else:
+        raise AssertionError('expected RuntimeError from terminate')
+    assert events == ['terminate']
+    expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+    assert events == ['terminate']
+
+    gate, namespace, events, _ = setup()
+
+    def failing_planned(candidate, started, deadline):
+        assert candidate is namespace
+        events.append(('planned', started, deadline))
+        raise RuntimeError('request-stop-failed')
+
+    try:
+        gate.stop_planned(namespace, failing_planned)
+    except RuntimeError as error:
+        assert str(error) == 'request-stop-failed'
+    else:
+        raise AssertionError('expected RuntimeError from request_stop')
+    assert events == [('planned', 100, 130)]
+    expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+    assert events == [('planned', 100, 130)]
+
+    gate, namespace, events, _ = setup()
+    receipt = gate.stop(namespace)
+    assert not gate.consume_restart(namespace, receipt, True)
+    assert not gate.consume_restart(namespace, receipt, float(receipt.proved_at + 1))
+    assert gate.consume_restart(namespace, receipt, receipt.proved_at + 1)
+    assert not gate.consume_restart(namespace, receipt, receipt.proved_at + 1)
+
+    clock.now = 0
+    namespace = SimpleNamespace(label='zero-clock')
+    events = []
+
+    def zero_terminate(candidate):
+        assert candidate is namespace
+        events.append('terminate')
+
+    def zero_prove(candidate, deadline):
+        assert candidate is namespace
+        events.append(('prove', deadline))
+        return True
+
+    gate = StopHandoff(zero_terminate, zero_prove, 30)
+    gate.own(namespace, Wrapper(events, False, 0))
+    receipt = gate.stop(namespace)
+    assert events == ['terminate', ('prove', 30), ('wait', 30)]
+    assert receipt.proved_at == 0
+    assert not gate.consume_restart(namespace, receipt, True)
+    assert not gate.consume_restart(namespace, receipt, 1.0)
+    assert gate.consume_restart(namespace, receipt, 1)
+    assert not gate.consume_restart(namespace, receipt, 1)
 
 
 def check():
@@ -156,6 +300,10 @@ def check():
     expect_unproven(lambda: gate.stop_fault(namespace, 99))
     assert events == ['terminate']  # An expired proof budget still issues the physical stop.
     expect_unproven(lambda: gate.stop(namespace))
+
+    check_duplicate_registration()
+    check_invalid_bounds_and_deadlines()
+    check_failure_latching_and_consume_types()
 
     print('strict supervisor handoff checks passed')
 
