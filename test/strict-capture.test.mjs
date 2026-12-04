@@ -6,6 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { StrictCaptureError, captureStrictManifest, validateStoredCapture } from "../lib/strict-capture.mjs";
+import { verifyStrictFillTransition } from "../lib/strict-fill-transition.mjs";
 
 const linuxTest = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const entry = (name, mode = "whole") => ({ path: name, mode });
@@ -51,6 +52,90 @@ linuxTest("filled body and CRLF changes preserve shape while exact byte capture 
   write("code.js", fenced("return 2;"));
   assert.notEqual(whole.shapeVersion, capture([entry("code.js", "whole")]).shapeVersion);
   assert.notEqual(whole.shapeVersion, crlf.shapeVersion);
+});
+
+linuxTest("selected fill transition binds both captures and hashes exact body bytes", t => {
+  const { write, capture } = fixture(t);
+  const manifest = [entry("code.js", "fenced")];
+  const beforeBody = "return 'café';\r\n";
+  const afterBody = "return 'café';\n";
+  const code = body => `// SKEL[1] value\r\n${body}// /SKEL[1]\r\n`;
+  write("code.js", code(beforeBody));
+  const before = capture(manifest);
+  write("code.js", code(afterBody));
+  const after = capture(manifest);
+  const evidence = verifyStrictFillTransition(before, after, "code.js", "1");
+  const digest = text => createHash("sha256").update(text).digest("hex");
+  assert.deepEqual(evidence, {
+    previousCaptureVersion: before.captureVersion,
+    nextCaptureVersion: after.captureVersion,
+    shapeVersion: before.shapeVersion,
+    path: "code.js",
+    fenceId: "1",
+    previousBodySha256: digest(beforeBody),
+    nextBodySha256: digest(afterBody),
+  });
+  assert.ok(Object.isFrozen(evidence));
+});
+
+linuxTest("selected fill transition refuses changes outside the selected body", t => {
+  const { write, capture } = fixture(t);
+  const manifest = [entry("code.js", "fenced"), entry("context.txt"), entry("other.js", "fenced")];
+  const code = (selected, other = "return 2;") => fenced(selected) +
+    `// SKEL[2] another value\n${other}\n// /SKEL[2]\n`;
+  write("context.txt", "context\n");
+  write("other.js", fenced("return 3;"));
+  const codeFile = write("code.js", code("return 0;"));
+  fs.chmodSync(codeFile, 0o600);
+  const before = capture(manifest);
+  const verify = (next, path = "code.js", fenceId = "1") => verifyStrictFillTransition(before, next, path, fenceId);
+
+  assert.throws(() => verify(before), { code: "FILL_SELECTED_UNCHANGED" });
+  assert.throws(() => verify(before, "code.js", "3"), { code: "FILL_SELECTION" });
+  assert.throws(() => verify(before, "context.txt"), { code: "FILL_SELECTION" });
+  assert.throws(() => verify(capture(manifest.slice(0, 2))), { code: "FILL_MEMBERS" });
+  write("code.js", "// changed exterior\n" + code("return 1;"));
+  assert.throws(() => verify(capture(manifest)), { code: "FILL_EXTERIOR" });
+  write("code.js", code("return 1;", "return 4;"));
+  assert.throws(() => verify(capture(manifest)), { code: "FILL_OTHER_FENCE" });
+  write("code.js", code("return 1;"));
+  fs.chmodSync(codeFile, 0o700);
+  assert.throws(() => verify(capture(manifest)), { code: "FILL_MODE" });
+  fs.chmodSync(codeFile, 0o600);
+  assert.throws(() => verify(capture([entry("code.js"), ...manifest.slice(1)])), { code: "FILL_MODE" });
+  write("other.js", fenced("return 4;"));
+  assert.throws(() => verify(capture(manifest)), { code: "FILL_OTHER_FENCE" });
+  write("other.js", fenced("return 3;"));
+  write("context.txt", "changed context\n");
+  assert.throws(() => verify(capture(manifest)), { code: "FILL_WHOLE" });
+});
+
+linuxTest("selected fill transition refuses ambiguous fence IDs and invalid captures", t => {
+  const { write, capture } = fixture(t);
+  const manifest = [entry("code.js", "fenced")];
+  write("code.js", fenced("return 0;") + fenced("return 1;"));
+  const before = capture(manifest);
+  write("code.js", fenced("return 2;") + fenced("return 1;"));
+  const after = capture(manifest);
+  assert.throws(() => verifyStrictFillTransition(before, after, "code.js", "1"), { code: "FILL_SELECTION" });
+  assert.throws(() => verifyStrictFillTransition(before, { ...after, captureVersion: before.captureVersion }, "code.js", "1"),
+    { code: "CAPTURE_VALIDATION" });
+});
+
+linuxTest("selected fill transition preserves the controlled fixture result and refusal code", async t => {
+  const { assertSelectedFill, FIXTURE_CONTEXT, FIXTURE_PLAN } = await import("./live/strict-candidate-inner.mjs");
+  const { write, capture } = fixture(t);
+  const manifest = [entry("plan.js", "fenced"), entry("context.txt")];
+  write("context.txt", FIXTURE_CONTEXT);
+  write("plan.js", FIXTURE_PLAN);
+  const before = capture(manifest);
+  const filled = FIXTURE_PLAN.replace("initial\n", "filled\n");
+  write("plan.js", filled);
+  assert.deepEqual(assertSelectedFill(before, capture(manifest)), {
+    selectedPath: "plan.js", selectedFence: "1", selectedBodyChanged: true,
+  });
+  write("plan.js", filled.replace("fixture exterior", "changed exterior"));
+  assert.throws(() => assertSelectedFill(before, capture(manifest)), { code: "FIXTURE_EXTERIOR" });
 });
 
 linuxTest("manifest mode, paths and permission mode bind identity without concatenation ambiguity", t => {
