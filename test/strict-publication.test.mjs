@@ -48,8 +48,11 @@ test("managed output identity verifies exact paths, modes and bytes under the fi
   fs.chmodSync(file, 0o755);
 
   for (const directory of [root, src]) {
-    fs.chmodSync(directory, 0o777);
-    assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_DIRECTORY/);
+    for (const mode of [0o777, 0o755, 0o2700]) {
+      fs.chmodSync(directory, mode);
+      assert.equal(fs.statSync(directory).mode & 0o7777, mode);
+      assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_DIRECTORY/);
+    }
     fs.chmodSync(directory, 0o700);
   }
   fs.mkdirSync(path.join(root, "node_modules"), { mode: 0o700 });

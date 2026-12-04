@@ -39,6 +39,9 @@ retained for outside-host inspection. A failed write can leave the outcome
 unknown. Before retrying, reconcile any storage fault outside the session. The
 journal's selection and the runtime's quiescence checks remain separate.
 
+The verifier is scoped to qualified, case-sensitive Linux filesystems. The
+manifest provides no Windows filename alias or checkout portability guarantee.
+
 Publication selects that installed version through one atomic host-controlled
 replacement of `current`, followed by parent-directory sync. The pointer contains
 project identity, publication ID, sequence and outputVersion. Consumers resolve
