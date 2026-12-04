@@ -77,15 +77,12 @@ test("managed output identity verifies exact paths, modes and bytes under the fi
   assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
 });
 
-test("managed output install durably stages once and verifies an existing version on retry", {
-  skip: process.platform !== "linux",
-}, t => {
+function outputStoreFixture(t, text = "#!/bin/sh\r\nexit 0\r\n") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-output-store-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "source");
   fs.mkdirSync(source);
   fs.mkdirSync(path.join(source, "src"));
-  const text = "#!/bin/sh\r\nexit 0\r\n";
   const script = path.join(source, "src", "test.sh");
   fs.writeFileSync(script, text);
   fs.chmodSync(script, 0o755);
@@ -98,7 +95,13 @@ test("managed output install durably stages once and verifies an existing versio
   const versions = path.join(root, "versions");
   const destination = path.join(versions, expected.outputVersion);
   const writer = createStrictOutputStore(versions);
+  return { root, capture, policy, expected, versions, destination, writer, text };
+}
 
+test("managed output install durably stages once and verifies an existing version on retry", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { capture, policy, expected, versions, destination, writer, text } = outputStoreFixture(t);
   const interrupted = openStrictOutputStore(versions, {
     fsyncSync(fd) {
       const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
@@ -144,6 +147,31 @@ test("managed output install durably stages once and verifies an existing versio
   fs.writeFileSync(installedFile, "damaged bytes\n");
   assert.throws(() => retained.put(capture, policy), /does not match/);
   assert.equal(fs.readFileSync(installedFile, "utf8"), "damaged bytes\n");
+});
+
+test("a final capture that fails stage verification leaves no installed version", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { capture, policy, destination, writer } = outputStoreFixture(t, "// SKEL[1] incomplete\n");
+  assert.throws(() => writer.put(capture, policy), { code: "ENUM_MARKERS" });
+  assert.equal(fs.existsSync(destination), false);
+});
+
+test("a symlink at the version path is refused even when its target is a verified tree", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { root, capture, policy, expected, destination, writer } = outputStoreFixture(t);
+  const other = path.join(root, "other-versions");
+  const otherStore = createStrictOutputStore(other);
+  assert.deepEqual(otherStore.put(capture, policy), expected);
+  const target = path.join(other, expected.outputVersion);
+  fs.symlinkSync(target, destination, "dir");
+
+  const refusedDirectory = error => ["ELOOP", "ENOTDIR"].includes(error.code);
+  assert.throws(() => writer.get(expected.outputVersion), refusedDirectory);
+  assert.throws(() => writer.put(capture, policy), refusedDirectory);
+  assert.equal(fs.readlinkSync(destination), target);
+  assert.deepEqual(otherStore.get(expected.outputVersion), expected);
 });
 
 test("without an intent, only a pointer agreeing with durable completion settles", () => {
