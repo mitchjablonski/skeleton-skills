@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { publicationJournalFile } from "../lib/strict-authority-file.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completion-content.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
 import { createHumanAuthorityStore, openHumanFinalOutputAuthority } from "../lib/strict-human-authority-store.mjs";
@@ -72,7 +73,7 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
   const code = deriveHumanCode(state, "approve", key);
   assert.equal(writer.verifyAndCommit({ requestId: "approve", action: "approve", code }).kind, "committed");
   fs.writeFileSync(file, body("return 2;"));
-  const final = captures.put(capture());
+  const final = captures.put(validateStrictCaptureWithoutPlaceholders(capture()));
   const outputs = createStrictOutputStore(outputDirectory);
   const policy = STRICT_ENUMERATION_POLICY_IDENTITY;
   const finalOutput = outputs.put(final, policy);
