@@ -110,6 +110,27 @@ linuxTest("selected fill transition refuses changes outside the selected body", 
   assert.throws(() => verify(capture(manifest)), { code: "FILL_WHOLE" });
 });
 
+linuxTest("selected fill transition binds exact marker and exterior bytes", t => {
+  const { write, capture } = fixture(t);
+  const manifest = [entry("code.js", "fenced")];
+  write("code.js", fenced("return 0;"));
+  const before = capture(manifest);
+  const filled = fenced("return 1;");
+  const cases = [
+    ["marker title", filled.replace("SKEL[1] value", "SKEL[1] result")],
+    ["marker ID", filled.replaceAll("SKEL[1]", "SKEL[2]")],
+    ["marker newline", filled.replace("// /SKEL[1]\n", "// /SKEL[1]\r\n")],
+    ["exterior newline", filled.replace("{\n", "{\r\n")],
+    ["trailing newline removed", filled.slice(0, -1)],
+    ["trailing newline added", filled + "\n"],
+  ];
+  for (const [name, candidate] of cases) {
+    write("code.js", candidate);
+    assert.throws(() => verifyStrictFillTransition(before, capture(manifest), "code.js", "1"),
+      { code: "FILL_EXTERIOR" }, name);
+  }
+});
+
 linuxTest("selected fill transition refuses ambiguous fence IDs and invalid captures", t => {
   const { write, capture } = fixture(t);
   const manifest = [entry("code.js", "fenced")];
