@@ -141,7 +141,8 @@ the final capture's ID, and only after every capture check has passed. It must
 return exactly `{ finalCaptureVersion, stopEvidenceVersion }` naming that
 capture. A bare boolean, an extra field, an accessor or a different capture
 refuses. That only checks the reader names the capture it was asked about: the
-stop digest itself isn't derived from the capture. The host must obtain that evidence independently. The supervisor must
+stop digest itself isn't derived from the capture. The host must obtain that
+evidence independently. The supervisor must
 observe that every contained writer of the exact project, session, round and
 generation that owned the captured stage had died before the final capture was
 taken. Where that evidence is kept durably is still open.

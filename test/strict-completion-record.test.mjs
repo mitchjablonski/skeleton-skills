@@ -117,12 +117,16 @@ linuxTest("modes must follow the policy and only fences pending in the approved 
   write("hidden.js", "// SKEL[9] hidden\nthrow Error('SKEL_TODO');\n// /SKEL[9]\n");
   const hidden = [{ path: "hidden.js", mode: "whole" }];
   const chainWithHidden = [capture(TODO, TODO, hidden), capture("return 1;", TODO, hidden), capture("return 1;", "return 2;", hidden)];
-  refuses(input(captures, { captures: chainWithHidden, readStopEvidence: stopFor(chainWithHidden[2]) }), "COMPLETION_MODE");
+  // Stop evidence is read only after every capture check has passed.
+  let asked = false;
+  const watch = final => version => { asked = true; return stopFor(final)(version); };
+  refuses(input(captures, { captures: chainWithHidden, readStopEvidence: watch(chainWithHidden[2]) }), "COMPLETION_MODE");
   // The same file captured as the policy says (fenced) is caught as pending.
   const fencedHidden = [{ path: "hidden.js", mode: "fenced" }];
   const honest = [capture(TODO, TODO, fencedHidden), capture("return 1;", TODO, fencedHidden),
     capture("return 1;", "return 2;", fencedHidden)];
-  refuses(input(captures, { captures: honest, readStopEvidence: stopFor(honest[2]) }), "COMPLETION_PENDING");
+  refuses(input(captures, { captures: honest, readStopEvidence: watch(honest[2]) }), "COMPLETION_PENDING");
+  assert.equal(asked, false);
   // (A fenced-mode file without a marker is already refused by capture itself.)
   write("hidden.js", "plain text\n");
   assert.throws(() => capture(TODO, TODO, fencedHidden), { code: "CAPTURE_MARKERS" });
@@ -285,7 +289,12 @@ linuxTest("work is bounded: steps are counted first and captures rebuilt against
     assert.throws(() => createStrictCompletionRecord(watched(), { limits }), { code: "COMPLETION_BUDGET" });
   }
   assert.equal(asked, false);
-  // Exactly enough budget succeeds.
+  // Captures are checked against the budget one at a time: once the first is
+  // over budget, the invalid capture after it is never rebuilt.
+  assert.throws(() => createStrictCompletionRecord(watched({ captures: [captures.approved, {}, captures.final] }),
+    { limits: { maxSteps: 64, maxBytes: bytes - 1, maxLines: 524288 } }), { code: "COMPLETION_BUDGET" });
+  assert.equal(asked, false);
+  // A budget covering the three captures (with a little slack) succeeds.
   const record = createStrictCompletionRecord(watched(), { limits: { maxSteps: 2, maxBytes: bytes * 3 + 64, maxLines: lines * 3 } });
   assert.equal(asked, true);
   assert.equal(record.steps.length, 2);
