@@ -19,6 +19,21 @@ Strict state lives outside the project. The first profile omits `.git`, supplies
 dependencies separately read-only, and refuses unsupported files, links, mounts
 or metadata rather than copying unreviewed exclusions into output.
 
+The output manifest projects a validated final capture to sorted paths, raw file
+digests, byte lengths and Unix modes under the fixed enumeration policy. The
+canonical manifest hash identifies the output. The verifier enumerates and
+recaptures a host-pinned immutable tree against that identity. It refuses
+excluded content, unexpected entries such as empty directories, and files with
+unsupported modes. Files must allow owner read. Special bits and group or other
+writes are disallowed. The host owns all entries and every directory uses mode
+`0700`. Git metadata is refused regardless of case, including regular Git
+pointer files. Regular files named `node_modules` or `.skeleton` are ordinary
+content. The layout is derived from file paths. Version installation and sync
+remain separate.
+
+The verifier is scoped to qualified, case-sensitive Linux filesystems. The
+manifest provides no Windows filename alias or checkout portability guarantee.
+
 Publication selects that installed version through one atomic host-controlled
 replacement of `current`, followed by parent-directory sync. The pointer contains
 project identity, publication ID, sequence and outputVersion. Consumers resolve
