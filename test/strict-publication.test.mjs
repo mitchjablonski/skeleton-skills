@@ -22,7 +22,7 @@ test("managed output identity verifies exact paths, modes and bytes under the fi
   const src = path.join(root, "src");
   const file = path.join(src, "script.sh");
   const original = "#!/bin/sh\r\nexit 0\r\n";
-  fs.mkdirSync(src);
+  fs.mkdirSync(src, { mode: 0o700 });
   fs.writeFileSync(file, original);
   fs.chmodSync(file, 0o755);
   const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
@@ -46,15 +46,29 @@ test("managed output identity verifies exact paths, modes and bytes under the fi
   assert.throws(version, /unsupported managed output file/);
   fs.chmodSync(file, 0o755);
 
-  fs.mkdirSync(path.join(root, ".git"));
+  for (const directory of [root, src]) {
+    fs.chmodSync(directory, 0o777);
+    assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_DIRECTORY/);
+    fs.chmodSync(directory, 0o700);
+  }
+  fs.mkdirSync(path.join(root, "node_modules"), { mode: 0o700 });
   assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /excluded entries/);
-  fs.rmdirSync(path.join(root, ".git"));
-  fs.writeFileSync(path.join(root, ".git"), "fixture metadata\n");
-  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /unsupported managed output file/);
-  fs.unlinkSync(path.join(root, ".git"));
-  fs.mkdirSync(path.join(root, "empty"));
+  fs.rmdirSync(path.join(root, "node_modules"));
+  fs.mkdirSync(path.join(root, ".GIT"), { mode: 0o700 });
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_GIT/);
+  fs.rmdirSync(path.join(root, ".GIT"));
+  const gitFile = path.join(src, ".Git");
+  fs.writeFileSync(gitFile, "fixture metadata\n");
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /ENUM_OUTPUT_GIT/);
+  assert.throws(() => createStrictOutputManifest(captureStrictManifest(fd, [{ path: "src/.Git", mode: "whole" }]),
+    STRICT_ENUMERATION_POLICY_IDENTITY), /unsupported managed output file/);
+  fs.unlinkSync(gitFile);
+  fs.mkdirSync(path.join(root, "empty"), { mode: 0o700 });
   assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
   fs.rmdirSync(path.join(root, "empty"));
+  fs.writeFileSync(path.join(root, "zz-extra.txt"), "unlisted file\n");
+  assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
+  fs.unlinkSync(path.join(root, "zz-extra.txt"));
   fs.renameSync(file, path.join(src, "other.sh"));
   assert.throws(() => verifyStrictOutputTree(fd, expected.outputVersion), /does not match/);
 });

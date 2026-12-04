@@ -25,9 +25,11 @@ canonical manifest hash identifies the output. The verifier enumerates and
 recaptures a host-pinned immutable tree against that identity. It refuses
 excluded content, unexpected entries such as empty directories, and files with
 unsupported modes. Files must allow owner read. Special bits and group or other
-writes are disallowed. The verifier also refuses regular `.git` files, which can
-point Git at a separate checkout. Directory layout is derived from file paths.
-The installation and sync of a new version remain separate.
+writes are disallowed. The host owns all entries and every directory uses mode
+`0700`. Git metadata is refused regardless of case, including regular Git
+pointer files. Regular files named `node_modules` or `.skeleton` are ordinary
+content. The layout is derived from file paths. Version installation and sync
+remain separate.
 
 Publication selects that installed version through one atomic host-controlled
 replacement of `current`, followed by parent-directory sync. The pointer contains
