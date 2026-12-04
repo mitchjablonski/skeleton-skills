@@ -184,30 +184,42 @@ qualification remain open.
 
 `lib/strict-publication-status.mjs` turns one store outcome into what the
 launcher's control window shows, plus a wait-only notice for the agent's
-terminal. It is wired into nothing. Opening or enrolling a store throws today;
-a host would map those failures to a fixed reason (`key-missing`,
-`custody-unsafe`, `journal-missing`, `requires-recovery`, `already-enrolled`,
-`partial-enrollment`, `unreadable`) before showing them.
+terminal. It is wired into nothing. Opening or enrolling a store throws today.
+A host would map those failures to the fixed reasons below, and would inspect
+the store where one error means several things. For example, an existing
+directory can be a full enrollment, a partial one or an empty one, and
+`mkdir` reports `EEXIST` for all three.
 
-| Outcome | State | What the person is told to do |
+| Operation and outcome | State | What the person is told |
 | --- | --- | --- |
-| resolve/recover selection, empty | `empty` | publish when a reviewed version is ready |
-| resolve/recover selection | `published` | read through the host, not the managed directory |
-| resolve unavailable | `unavailable` | run recovery; keep the store for inspection |
-| recover unavailable | `recovery-refused` | keep the store for inspection |
-| begin pending | `pending` | run recovery to finish; new reads wait meanwhile |
-| begin completed (exact retry) | `already-published` | nothing |
-| begin unavailable | `outcome-unknown` | don't start a different publication; run recovery |
-| open: key missing | `open-key-missing` | don't enroll again; a lost key can't be recovered |
-| enroll: partial | `enroll-partial-enrollment` | inspect outside the session; only an empty, never-used store may be removed |
+| resolve/recover: empty selection | `empty` | nothing recorded yet; publish when ready |
+| resolve/recover: selection | `published` | the version as of this check; read through the host |
+| resolve: unavailable | `unavailable` | busy, unfinished, failed check or disagreement; retry, then recover |
+| recover: unavailable | `recovery-incomplete` | may have partly progressed; recheck, then retry |
+| begin: pending | `pending` | new reads are refused until recovery finishes it |
+| begin: completed (exact retry) | `already-published` | nothing to do |
+| begin: unavailable | `outcome-unknown` | retry the exact request ID; recovery may finish an earlier request instead |
+| open/enroll: lock held | `*-lock-held` | retry; a crash-left lock needs outside inspection, never deletion here |
+| open: not found | `open-not-found` | check whether it was ever enrolled; enroll only if never |
+| open: key missing | `open-key-missing` | permanent loss; don't enroll again |
+| open: key invalid | `open-key-invalid` | size, links, owner/mode or change while reading; keep for inspection |
+| open/enroll: unsafe directory | `*-directory-unsafe` | fix ownership/mode outside; an already-created store refuses re-enrollment |
+| open: journal missing | `open-journal-missing` | don't enroll again |
+| open: journal fails authentication | `open-journal-unauthenticated` | treat as untrusted |
+| open: records conflict | `open-records-conflict` | keep for inspection |
+| open/enroll: not Linux | `*-unsupported-platform` | use a supported Linux host |
+| enroll: directory exists | `enroll-store-exists` | open it to see its status; anything more is outside-host |
+| open/enroll: other failure, or a malformed outcome | `*-unreadable`, `unreadable` | keep for inspection |
 
 Every state carries a note that strict remains unverified. The copy never
-claims containment or a human decision, and never says an unknown begin
-created nothing. It never suggests re-enrolling over an existing store,
-deleting the key, editing `current.json` or the journal, or restoring from a
-backup (there is none), and it shows no paths. Pointers are checked with
+claims containment, review, delivery or durability. No unavailable or unknown
+outcome is reported as absent. No instruction tells the person to re-enroll an
+existing store, delete the key or the lock, edit `current.json` or the journal,
+or restore a backup (there is none). Removing a store is left to an outside-host
+procedure, and no paths are shown. Pointers are checked with
 `parseStrictPublicationPointer` for the exact project; anything else shows as
-unreadable. `test/strict-publication-status.test.mjs` enforces these rules.
+unreadable. `test/strict-publication-status.test.mjs` pins the exact copy of
+every state and checks these rules clause by clause.
 
 ## Trust and acceptance
 

@@ -6,17 +6,87 @@ const PROJECT = "example-project";
 const pointer = (sequence = 3, digit = "a") => ({ projectId: PROJECT, publicationId: `pub-${sequence}`, sequence, outputVersion: digit.repeat(64) });
 const WAIT = "Publication is handled outside this session. Wait for the person at the launcher.";
 const text = (s) => `${s.title} ${s.summary} ${s.next}`;
-// The copy with every negated instruction ("Don't ... .") removed: what's left is what it tells you to do.
-const positive = (s) => text(s).replace(/\b[Dd]on't [^.]*\./g, "");
-const label = (op, outcome, i) => `${op} #${i}`;
 
-// Every outcome the presenter accepts, plus malformed ones.
+// The exact copy for every state is the reviewed spec: any wording change must
+// update this table, and the rule checks below run over every state as well.
+const COPY = {
+  "empty": ["Nothing published yet",
+    "No publication has been recorded for this project.",
+    "Publish a version from the launcher's control window when one is ready."],
+  "published": ["Current version",
+    "As of this check, the current published output is version aaaaaaaaaaaa (sequence 3). It passed the host's version check.",
+    "Readers get this exact version through the host until a later publication replaces it. Don't read the managed directory directly."],
+  "unavailable": ["No verified current version",
+    "The host couldn't confirm a current version. Another operation may be using the store, a publication may be unfinished, a stored version may have failed the host's check, or the records may disagree.",
+    "Try again shortly. If it persists, run recovery from the launcher's control window. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "recovery-incomplete": ["Recovery didn't finish",
+    "Recovery stopped before the host could confirm a current version. It may have partly progressed: the current version may already have changed.",
+    "Check the status again, then retry recovery once storage has been checked. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "pending": ["Publication recorded, not finished",
+    "Publishing version bbbbbbbbbbbb (sequence 4) is recorded but not finished. New reads are refused until recovery finishes it.",
+    "Run recovery from the launcher's control window to finish it."],
+  "already-published": ["Already published",
+    "This exact request was already published as version bbbbbbbbbbbb (sequence 4). Nothing new was recorded.",
+    "Nothing to do. Readers get this version through the host until a later publication replaces it."],
+  "outcome-unknown": ["Publication outcome unknown",
+    "The host can't confirm whether this request was recorded. It may have been. Another publication may also be unfinished.",
+    "Retry this exact request, with the same request ID, once the cause is fixed: the host then returns what it recorded for it. Recovery finishes whichever publication is recorded, which may be an earlier request rather than this one."],
+  "open-lock-held": ["Publication store busy",
+    "The store's lock is held, so it couldn't be opened. Another host operation may still be using the store. Try again shortly.",
+    "If no host operation is running, the lock may be left from a crash; that needs inspection from outside the session. Don't delete the lock from here."],
+  "open-not-found": ["No publication store found",
+    "There is no publication store where this project's should be. The project may never have been enrolled, or its store may have moved.",
+    "Check from outside the session whether this project was enrolled before. Enroll it only if it never was."],
+  "open-key-missing": ["Publication key missing",
+    "This project's publication key is missing, so its publication records can't be verified. A lost key can't be recovered, and there is no backup or rotation yet.",
+    "Don't enroll this project again: that would abandon its publication history. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "open-key-invalid": ["Publication key not usable",
+    "The publication key file has the wrong size, extra links, unexpected ownership or permissions, or changed while being read, so the host refuses to use it.",
+    "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "open-directory-unsafe": ["Publication store not trusted",
+    "The store's directory, or a directory above it, has unexpected ownership or permissions, so the host refuses to use it.",
+    "Inspect the ownership and permissions from outside the session. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "open-journal-missing": ["Publication journal missing",
+    "The publication journal is missing, so the host can't tell which versions were published.",
+    "Don't enroll this project again. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "open-journal-unauthenticated": ["Publication journal failed verification",
+    "The publication journal doesn't verify with this project's key. It may have been changed or damaged, or it may belong to a different key.",
+    "Treat its contents as untrusted. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "open-records-conflict": ["Publication records disagree",
+    "The current version and the publication journal disagree in a way the host can't repair, so publishing and reading are refused.",
+    "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "open-unsupported-platform": ["Publication not supported here",
+    "Managed publication needs a Linux host filesystem, so this host can't open the store.",
+    "Open the store from a supported Linux host."],
+  "open-unreadable": ["Publication store unreadable",
+    "The host couldn't read the publication store, so no version is shown as current.",
+    "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+  "enroll-lock-held": ["Publication store busy",
+    "The store's lock is held, so enrollment couldn't start. Another host operation may still be using the store. Try again shortly.",
+    "If no host operation is running, the lock may be left from a crash; that needs inspection from outside the session. Don't delete the lock from here."],
+  "enroll-store-exists": ["Store already exists",
+    "A publication store directory already exists for this project. It may be a complete enrollment, a partial one, or an empty directory. Enrollment never replaces it.",
+    "Open the existing store: its status says whether it can be used. Anything beyond that is an outside-host inspection, never done from this window."],
+  "enroll-directory-unsafe": ["Enrollment refused",
+    "The store's directory, or a directory above it, has unexpected ownership or permissions, so the host refused to create a key there.",
+    "Fix the ownership and permissions from outside the session. If the store directory was already created, enrollment is refused from then on; open it to see its status."],
+  "enroll-unsupported-platform": ["Publication not supported here",
+    "Managed publication needs a Linux host filesystem, so this host can't enroll the project.",
+    "Enroll from a supported Linux host."],
+  "enroll-unreadable": ["Enrollment failed",
+    "Enrollment failed before the host could confirm a usable store. It may have stopped partway.",
+    "Open the store to see its status before trying anything else."],
+  "unreadable": ["Publication status unreadable",
+    "The host returned a publication outcome this page doesn't recognize, so no version is shown as current.",
+    "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."]
+};
+
+// Every outcome the presenter accepts, in COPY order, plus malformed ones.
 const CASES = [
-  ...["resolve", "recover"].flatMap((op) => [
-    [op, { kind: "selection", current: null }],
-    [op, { kind: "selection", current: pointer() }],
-    [op, { kind: "unavailable" }],
-  ]),
+  ["resolve", { kind: "selection", current: null }],
+  ["resolve", { kind: "selection", current: pointer(3, "a") }],
+  ["resolve", { kind: "unavailable" }],
+  ["recover", { kind: "unavailable" }],
   ["begin", { kind: "pending", next: pointer(4, "b") }],
   ["begin", { kind: "completed", next: pointer(4, "b") }],
   ["begin", { kind: "unavailable" }],
@@ -30,39 +100,36 @@ const MALFORMED = [
   ["recover", { kind: "selection", current: { ...pointer(), extra: 1 } }],
   ["begin", { kind: "pending", next: null }],
   ["begin", { kind: "pending", next: { ...pointer(), projectId: "other-project" } }],
-  ["begin", { kind: "completed", next: { ...pointer(), outputVersion: "z".repeat(64) } }], ["begin", { kind: "created", next: pointer() }],
-  ["begin", { kind: "selection", current: pointer() }],
-  ["open", { kind: "failed", reason: "already-enrolled" }], ["enroll", { kind: "failed", reason: "key-missing" }],
+  ["begin", { kind: "completed", next: { ...pointer(), outputVersion: "z".repeat(64) } }],
+  ["begin", { kind: "created", next: pointer() }], ["begin", { kind: "selection", current: pointer() }],
+  ["open", { kind: "failed", reason: "store-exists" }], ["enroll", { kind: "failed", reason: "key-missing" }],
   ["open", { kind: "failed", reason: "toString" }], ["open", { kind: "unavailable" }],
   ["publish", { kind: "unavailable" }], ["begin", { get kind() { throw Error("hostile"); } }],
 ];
+const ALL = [...CASES, ...MALFORMED];
+const statusOf = ([op, outcome]) => publicationStatus(PROJECT, op, outcome);
 
-test("every state carries the no-claim note and the agent sees only the wait notice", () => {
-  for (const [i, [op, outcome]] of [...CASES, ...MALFORMED].entries()) {
-    const s = publicationStatus(PROJECT, op, outcome);
-    assert.equal(s.note, NO_CLAIM, label(op, outcome, i));
-    assert.equal(s.agentNotice, WAIT);
-    assert.ok(Object.isFrozen(s));
-  }
+test("every accepted outcome shows exactly the reviewed copy", () => {
+  const shown = Object.fromEntries([...CASES, MALFORMED[0]].map((c) => { const s = statusOf(c); return [s.state, [s.title, s.summary, s.next]]; }));
+  assert.deepEqual(shown, COPY);
   assert.deepEqual(PUBLICATION_OPERATIONS, ["resolve", "recover", "begin", "open", "enroll"]);
 });
 
-test("malformed or unexpected outcomes are unreadable and show no version", () => {
-  for (const [i, [op, outcome]] of MALFORMED.entries()) {
-    const s = publicationStatus(PROJECT, op, outcome);
-    assert.equal(s.state, "unreadable", label(op, outcome, i));
-    assert.equal(s.current, null);
+test("every state carries the no-claim note and the agent sees only the wait notice", () => {
+  for (const [i, c] of ALL.entries()) {
+    const s = statusOf(c);
+    assert.equal(s.note, NO_CLAIM, `case ${i}`);
+    assert.equal(s.agentNotice, WAIT, `case ${i}`);
+    assert.ok(Object.isFrozen(s));
   }
 });
 
-test("each accepted outcome has its own state", () => {
-  const states = CASES.map(([op, o]) => publicationStatus(PROJECT, op, o).state);
-  assert.deepEqual(states, [
-    "empty", "published", "unavailable", "empty", "published", "recovery-refused",
-    "pending", "already-published", "outcome-unknown",
-    "open-key-missing", "open-custody-unsafe", "open-journal-missing", "open-requires-recovery", "open-unreadable",
-    "enroll-already-enrolled", "enroll-partial-enrollment", "enroll-custody-unsafe", "enroll-unreadable",
-  ]);
+test("malformed or unexpected outcomes are unreadable and show no version", () => {
+  for (const [i, c] of MALFORMED.entries()) {
+    const s = statusOf(c);
+    assert.equal(s.state, "unreadable", `case ${i}`);
+    assert.equal(s.current, null);
+  }
 });
 
 test("the version shown is the validated pointer's", () => {
@@ -70,54 +137,56 @@ test("the version shown is the validated pointer's", () => {
   assert.match(s.summary, /version cccccccccccc \(sequence 7\)/);
   assert.deepEqual(s.current, pointer(7, "c"));
   assert.ok(Object.isFrozen(s.current));
-  const p = publicationStatus(PROJECT, "begin", { kind: "pending", next: pointer(8, "d") });
-  assert.match(p.summary, /version dddddddddddd \(sequence 8\)/);
-  assert.match(p.summary, /New reads wait until it completes/);
+  assert.match(publicationStatus(PROJECT, "begin", { kind: "pending", next: pointer(8, "d") }).summary, /version dddddddddddd \(sequence 8\)/);
+  for (const c of CASES) if (!["published", "pending", "already-published"].includes(statusOf(c).state)) assert.equal(statusOf(c).current, null);
 });
 
-test("an unknown begin outcome never says nothing was recorded, and never suggests a different publication", () => {
-  const s = publicationStatus(PROJECT, "begin", { kind: "unavailable" });
-  assert.match(s.summary, /may have been/);
-  assert.doesNotMatch(text(s), /\b(not (created|recorded|published)|nothing was|no publication was|was not)\b/i);
-  assert.match(s.next, /Don't start a different publication/);
-  assert.match(s.next, /recovery/);
+const UNKNOWN = ["unavailable", "recovery-incomplete", "outcome-unknown", "open-unreadable", "enroll-unreadable", "unreadable"];
+test("an unknown or unavailable outcome is never reported as absent", () => {
+  for (const c of ALL) {
+    const s = statusOf(c);
+    if (!UNKNOWN.includes(s.state)) continue;
+    assert.doesNotMatch(text(s), /\b(nothing (was |has been )?(published|recorded|created)|no publication (was|has been)|(not|never|wasn't|weren't|didn't|hasn't) (been )?(created|recorded|published|record|publish))\b/i, s.state);
+  }
+  assert.match(publicationStatus(PROJECT, "begin", { kind: "unavailable" }).next, /same request ID/);
+  assert.match(publicationStatus(PROJECT, "recover", { kind: "unavailable" }).summary, /may have partly progressed/);
 });
 
-test("copy never claims containment, safety or a human decision", () => {
-  for (const [op, outcome] of [...CASES, ...MALFORMED]) {
-    const t = text(publicationStatus(PROJECT, op, outcome));
-    assert.doesNotMatch(t, /\b(safe|secure|contained|containment|protected|approved|guarantee[sd]?|delivered)\b/i, t);
+test("a pending publication refuses new reads; it doesn't queue them or finish by itself", () => {
+  const s = publicationStatus(PROJECT, "begin", { kind: "pending", next: pointer(4, "b") });
+  assert.match(s.summary, /New reads are refused until recovery finishes it\./);
+  assert.doesNotMatch(text(s), /\b(wait|queued?|meanwhile|automatically|in the background)\b/i);
+  assert.match(s.next, /Run recovery/);
+});
+
+test("copy never claims containment, safety, review, delivery or durability", () => {
+  for (const c of ALL) {
+    const t = text(statusOf(c));
+    assert.doesNotMatch(t, /\b(safe|secure|contained|containment|protected|approved|reviewed|accepted|guarantee[sd]?|delivered|durabl[ey]|committed|boundary held)\b/i, t);
   }
 });
 
-test("copy never suggests re-enrolling, deleting the key or editing records, and shows no path", () => {
-  for (const [op, outcome] of [...CASES, ...MALFORMED]) {
-    const s = publicationStatus(PROJECT, op, outcome);
-    const t = positive(s);
-    assert.doesNotMatch(t, /\b(delete|remove|regenerate|rotate|replace) (the |its )?(publication )?key\b/i, t);
-    assert.doesNotMatch(t, /\b(edit|change|fix|rewrite|delete) (current\.json|the journal)\b/i, t);
-    assert.doesNotMatch(t, /\b(restore|recover) (it|the key)|from (a |the )?backup|\bbackup (copy|of)/i, t);
-    if (!["enroll-partial-enrollment", "enroll-custody-unsafe"].includes(s.state)) assert.doesNotMatch(t, /\b(re-?enroll|enroll(ing)? (this project )?again)\b/i, t);
-    assert.doesNotMatch(text(s), /\/|\\|publication-key|\.publication-lock|publication-journal/, text(s));
+// Each instruction clause: split on sentence ends and on ", and" / ";" / ":".
+const clauses = (t) => t.split(/(?<=[.;:])\s+|,\s+and\s+/).map((x) => x.trim()).filter(Boolean);
+const negated = (clause) => /^(Don't|don't|Never|never)\b/.test(clause) || /\bnever done\b/.test(clause);
+test("no clause tells the person to re-enroll an existing store, delete the key or lock, edit records or restore a backup", () => {
+  for (const c of ALL) {
+    const s = statusOf(c);
+    for (const clause of clauses(`${s.summary} ${s.next}`)) {
+      if (negated(clause)) continue;
+      assert.doesNotMatch(clause, /\b(delete|remove|regenerate|rotate|replace|reset|discard|clear)\b.*\b(key|lock|journal|current\.json|store)\b/i, `${s.state}: ${clause}`);
+      assert.doesNotMatch(clause, /\b(edit|change|rewrite)\b.*\b(current\.json|journal)\b/i, `${s.state}: ${clause}`);
+      assert.doesNotMatch(clause, /\b(restore|recover) (it|the key)|from (a |the )?backup/i, `${s.state}: ${clause}`);
+      if (s.state !== "open-not-found") assert.doesNotMatch(clause, /\b(re-?enroll|enroll (it|this project)( again)?)\b/i, `${s.state}: ${clause}`);
+    }
+    assert.doesNotMatch(text(s), /\/|\\|publication-key|\.publication-lock|publication-journal/, s.state);
   }
 });
 
-test("key loss is permanent and the copy forbids enrolling again", () => {
-  const s = publicationStatus(PROJECT, "open", { kind: "failed", reason: "key-missing" });
-  assert.match(s.summary, /can't be recovered: there is no backup or rotation yet/);
-  assert.match(s.next, /^Don't enroll this project again/);
-  assert.match(s.next, /don't delete the key/);
-  for (const reason of ["journal-missing"]) {
+test("only a project that was never enrolled is told to enroll, and only after checking", () => {
+  const s = publicationStatus(PROJECT, "open", { kind: "failed", reason: "not-found" });
+  assert.match(s.next, /^Check from outside the session whether this project was enrolled before\. Enroll it only if it never was\.$/);
+  for (const reason of ["key-missing", "journal-missing"]) {
     assert.match(publicationStatus(PROJECT, "open", { kind: "failed", reason }).next, /^Don't enroll this project again/);
   }
-});
-
-test("only a partial enrollment or a fixed directory leads to enrolling again", () => {
-  for (const [op, outcome] of CASES) {
-    const s = publicationStatus(PROJECT, op, outcome);
-    const suggests = /\benroll(ing)? again\b/i.test(positive(s));
-    assert.equal(suggests, ["enroll-partial-enrollment", "enroll-custody-unsafe"].includes(s.state), s.state);
-  }
-  assert.match(publicationStatus(PROJECT, "enroll", { kind: "failed", reason: "partial-enrollment" }).next,
-    /Only an empty, never-used store may be removed/);
 });
