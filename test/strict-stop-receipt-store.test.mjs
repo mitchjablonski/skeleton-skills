@@ -1,11 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { fork } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_STOP_RECEIPT_BYTES, stopReceiptFile } from "../lib/strict-authority-file.mjs";
+import { randomUUID } from "node:crypto";
 import {
+  MAX_STOP_RECEIPT_BYTES,
+  inspectStopReceiptStore,
+  stopReceiptFile,
+} from "../lib/strict-authority-file.mjs";
+import {
+  MAX_SINGLE_RECEIPT_BYTES,
   MAX_STOP_MEMBERS,
   MAX_STOP_RECEIPTS,
   STOP_RECEIPT_DOMAIN,
@@ -23,6 +30,7 @@ const CONTEXT = {
   sessionId: "sess-1",
   reviewRoundId: "round-1",
 };
+const KNOWN_VECTOR_DIGEST = "95da39052e62743857c14efbb42e91cead97922b9b38200be4798602b435af9d";
 
 function makeReceiptInput(overrides = {}) {
   return {
@@ -62,10 +70,11 @@ test("non-Linux host refuses before inspecting directory or context", { skip: pr
   const dir = { toString() { touched = true; throw Error("should not inspect directory"); } };
   assert.throws(() => createStrictStopReceiptStore(dir, {}, {}), /Linux/);
   assert.throws(() => openStrictStopReceiptStore(dir, {}, {}), /Linux/);
+  assert.throws(() => inspectStopReceiptStore(dir), /Linux/);
   assert.equal(touched, false);
 });
 
-linux("parseStrictStopReceipt validates schema, computes canonical digest, and rejects bad data", () => {
+linux("parseStrictStopReceipt validates schema, known-answer vector, canonical sorting, and rejects bad data", () => {
   const input = makeReceiptInput();
   const parsed = parseStrictStopReceipt(input);
   assert.equal(Object.isFrozen(parsed), true);
@@ -74,23 +83,59 @@ linux("parseStrictStopReceipt validates schema, computes canonical digest, and r
   assert.equal(Object.isFrozen(parsed.members[0]), true);
   assert.equal(Object.isFrozen(parsed.wrapperExit), true);
   assert.equal(Object.isFrozen(parsed.provedMembersExited), true);
-  assert.match(parsed.stopEvidenceVersion, /^[a-f0-9]{64}$/);
+  assert.equal(parsed.stopEvidenceVersion, KNOWN_VECTOR_DIGEST);
   assert.equal(STOP_RECEIPT_FORMAT, 1);
   assert.equal(STOP_RECEIPT_DOMAIN, "skel/strict-stop-receipt/v1\0");
   assert.equal(MAX_STOP_RECEIPTS, 1024);
   assert.equal(MAX_STOP_MEMBERS, 64);
+  assert.equal(MAX_SINGLE_RECEIPT_BYTES, 40 * 1024);
 
-  // Round-trip with matching stopEvidenceVersion succeeds; reversed top-level key order succeeds.
+  // Domain separation and member mutation alter digest.
+  const { stopEvidenceVersion: _drop, ...canonicalBody } = parsed;
+  const unprefixed = createHash("sha256").update(JSON.stringify(canonicalBody), "utf8").digest("hex");
+  assert.notEqual(unprefixed, KNOWN_VECTOR_DIGEST);
+  const alteredMembers = parseStrictStopReceipt(makeReceiptInput({
+    members: [
+      { role: "init", pid: 1002, startTime: "12346" },
+      { role: "worker", pid: 1004, startTime: "12347" },
+    ],
+  }));
+  assert.notEqual(alteredMembers.stopEvidenceVersion, KNOWN_VECTOR_DIGEST);
+
+  // Canonical role sorting (B1): reversed member & exited arrays yield exact same digest.
+  const unsorted = parseStrictStopReceipt(makeReceiptInput({
+    members: [
+      { role: "worker", pid: 1003, startTime: "12347" },
+      { role: "init", pid: 1002, startTime: "12346" },
+    ],
+    provedMembersExited: ["worker", "init"],
+  }));
+  assert.deepEqual(unsorted, parsed);
+  assert.equal(unsorted.stopEvidenceVersion, KNOWN_VECTOR_DIGEST);
+  assert.deepEqual(unsorted.members.map(m => m.role), ["init", "worker"]);
+  assert.deepEqual(unsorted.provedMembersExited, ["init", "worker"]);
+
+  // Round-trip with matching stopEvidenceVersion and requireDigest: true succeeds.
   const entries = Object.entries(parsed).reverse();
-  assert.deepEqual(parseStrictStopReceipt(Object.fromEntries(entries)), parsed);
+  assert.deepEqual(parseStrictStopReceipt(Object.fromEntries(entries), { requireDigest: true }), parsed);
+  assert.throws(
+    () => parseStrictStopReceipt(makeReceiptInput(), { requireDigest: true }),
+    { code: "STOP_RECEIPT_INPUT" },
+  );
 
-  // Signal exit and forced stopKind are valid.
+  // Signal exit, forced stopKind, startTime "0", and reused pid with distinct startTime succeed.
   const signalReceipt = parseStrictStopReceipt(makeReceiptInput({
+    outer: { pid: 1001, startTime: "0" },
+    members: [
+      { role: "init", pid: 1002, startTime: "12346" },
+      { role: "worker", pid: 1002, startTime: "12347" },
+    ],
     wrapperExit: { reaped: true, code: null, signal: 15 },
     stopKind: "finalization-forced",
   }));
   assert.equal(signalReceipt.wrapperExit.signal, 15);
   assert.equal(signalReceipt.stopKind, "finalization-forced");
+  assert.equal(signalReceipt.outer.startTime, "0");
 
   // Tampered digest throws STOP_RECEIPT_DIGEST.
   const badDigest = `${parsed.stopEvidenceVersion[0] === "a" ? "b" : "a"}${parsed.stopEvidenceVersion.slice(1)}`;
@@ -99,7 +144,10 @@ linux("parseStrictStopReceipt validates schema, computes canonical digest, and r
     err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_DIGEST",
   );
 
-  // Reject Proxy, getter (uninvoked), non-plain prototype, symbol key, extra/missing keys, -0, booleans, non-finite.
+  // Reject bare booleans, non-object booleans, Proxy, getter (uninvoked), non-plain prototype, symbol key, extra/missing keys.
+  for (const bare of [true, false, { stopped: true }, { writersStopped: true }]) {
+    assert.throws(() => parseStrictStopReceipt(bare), { code: "STOP_RECEIPT_INPUT" });
+  }
   let getterCalled = false;
   const withGetter = makeReceiptInput();
   Object.defineProperty(withGetter, "bootId", { enumerable: true, get() { getterCalled = true; return input.bootId; } });
@@ -108,7 +156,6 @@ linux("parseStrictStopReceipt validates schema, computes canonical digest, and r
 
   assert.throws(() => parseStrictStopReceipt(new Proxy(makeReceiptInput(), {})), { code: "STOP_RECEIPT_INPUT" });
   class CustomReceipt {}
-  Object.assign(CustomReceipt.prototype, {});
   const custom = Object.assign(new CustomReceipt(), makeReceiptInput());
   assert.throws(() => parseStrictStopReceipt(custom), { code: "STOP_RECEIPT_INPUT" });
   assert.throws(() => parseStrictStopReceipt({ ...makeReceiptInput(), [Symbol("x")]: 1 }), { code: "STOP_RECEIPT_INPUT" });
@@ -117,7 +164,7 @@ linux("parseStrictStopReceipt validates schema, computes canonical digest, and r
   delete missingField.stopKind;
   assert.throws(() => parseStrictStopReceipt(missingField), { code: "STOP_RECEIPT_INPUT" });
 
-  // Bad integers, -0, booleans, non-finite.
+  // Bad integers, -0, booleans, non-finite, leading-zero startTime ("0001").
   for (const badTicks of [-0, -1, 1.5, NaN, Infinity, true, "100"]) {
     assert.throws(() => parseStrictStopReceipt(makeReceiptInput({ sinceTicks: badTicks })), { code: "STOP_RECEIPT_INPUT" });
   }
@@ -125,10 +172,21 @@ linux("parseStrictStopReceipt validates schema, computes canonical digest, and r
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({ generationSequence: 0 })), { code: "STOP_RECEIPT_INPUT" });
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({ generationSequence: 1_000_001 })), { code: "STOP_RECEIPT_INPUT" });
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({ format: 2 })), { code: "STOP_RECEIPT_INPUT" });
+  assert.throws(() => parseStrictStopReceipt(makeReceiptInput({ outer: { pid: 1001, startTime: "0001" } })), { code: "STOP_RECEIPT_INPUT" });
+  assert.throws(() => parseStrictStopReceipt(makeReceiptInput({ init: { pid: 1002, startTime: "0001" } })), { code: "STOP_RECEIPT_INPUT" });
+
+  // M8 / M9: reaped and namespaceScanEmpty must be literal boolean true.
+  for (const badBool of [1, "true", false, null]) {
+    assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
+      wrapperExit: { reaped: badBool, code: 0, signal: null },
+    })), { code: "STOP_RECEIPT_INPUT" });
+    assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
+      namespaceScanEmpty: badBool,
+    })), { code: "STOP_RECEIPT_INPUT" });
+  }
 
   // Bad wrapperExit XOR & bounds.
   for (const wrapperExit of [
-    { reaped: false, code: 0, signal: null },
     { reaped: true, code: null, signal: null },
     { reaped: true, code: 0, signal: 15 },
     { reaped: true, code: 256, signal: null },
@@ -139,7 +197,7 @@ linux("parseStrictStopReceipt validates schema, computes canonical digest, and r
     assert.throws(() => parseStrictStopReceipt(makeReceiptInput({ wrapperExit })), { code: "STOP_RECEIPT_INPUT" });
   }
 
-  // Bad members & provedMembersExited.
+  // M5 / M10: duplicate roles, duplicate (pid, startTime), missing init/worker, mismatched provedMembersExited.
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
     members: [{ role: "init", pid: 1002, startTime: "12346" }],
     provedMembersExited: ["init"],
@@ -157,30 +215,50 @@ linux("parseStrictStopReceipt validates schema, computes canonical digest, and r
     ],
     provedMembersExited: ["init", "helper"],
   })), { code: "STOP_RECEIPT_INPUT" });
+  // Duplicate role in members (M5).
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
     members: [
       { role: "init", pid: 1002, startTime: "12346" },
-      { role: "init", pid: 1003, startTime: "12347" },
+      { role: "worker", pid: 1003, startTime: "12347" },
+      { role: "worker", pid: 1004, startTime: "12348" },
+    ],
+    provedMembersExited: ["init", "worker"],
+  })), { code: "STOP_RECEIPT_INPUT" });
+  // Duplicate (pid, startTime) across distinct roles.
+  assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
+    members: [
+      { role: "init", pid: 1002, startTime: "12346" },
+      { role: "worker", pid: 1002, startTime: "12346" },
     ],
   })), { code: "STOP_RECEIPT_INPUT" });
+  // Duplicate role in provedMembersExited (M5).
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
     provedMembersExited: ["init", "init"],
   })), { code: "STOP_RECEIPT_INPUT" });
+  // Missing escapee or extra role in provedMembersExited (M10).
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
-    provedMembersExited: ["init"],
+    members: [
+      { role: "init", pid: 1002, startTime: "12346" },
+      { role: "worker", pid: 1003, startTime: "12347" },
+      { role: "escapee", pid: 1004, startTime: "12348" },
+    ],
+    provedMembersExited: ["init", "worker"],
   })), { code: "STOP_RECEIPT_INPUT" });
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
-    namespaceScanEmpty: false,
+    provedMembersExited: ["init", "worker", "extra"],
   })), { code: "STOP_RECEIPT_INPUT" });
   assert.throws(() => parseStrictStopReceipt(makeReceiptInput({
     stopKind: "restart",
   })), { code: "STOP_RECEIPT_INPUT" });
 });
 
-linux("store lifecycle, generation gating, idempotency, conflicts, and fork reopen", async t => {
+linux("store lifecycle, generation gating, idempotency, conflicts, M24/M28, and fork reopen", async t => {
   const f = fixture(t);
   const store = createStrictStopReceiptStore(f.dir, CONTEXT);
-  assert.deepEqual(Object.keys(store).sort(), ["readFinalizationReceipt", "recordStopReceipt", "registerGeneration"]);
+  assert.deepEqual(
+    Object.keys(store).sort(),
+    ["readFinalizationReceipt", "readLatestFinalizationEvidence", "recordStopReceipt", "registerGeneration"],
+  );
   assert.equal(Object.isFrozen(store), true);
   assert.equal(fs.lstatSync(f.dir).mode & 0o7777, 0o700);
   assert.equal(fs.lstatSync(f.file).mode & 0o7777, 0o600);
@@ -189,30 +267,54 @@ linux("store lifecycle, generation gating, idempotency, conflicts, and fork reop
 
   // Initially empty.
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
   assert.throws(() => store.registerGeneration(2), { code: "STOP_RECEIPT_GENERATION" });
   assert.throws(() => store.registerGeneration(0), { code: "STOP_RECEIPT_GENERATION" });
 
-  // Register generation 1; idempotent retry works; readFinalizationReceipt refuses while active.
+  // Register generation 1; idempotent retry works; read methods refuse while active.
   assert.deepEqual(store.registerGeneration(1), { generationSequence: 1, active: true });
   assert.deepEqual(store.registerGeneration(1), { generationSequence: 1, active: true });
   assert.throws(() => store.registerGeneration(2), { code: "STOP_RECEIPT_GENERATION" });
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
 
   // Context mismatch and wrong generation fail cleanly.
   assert.throws(() => store.recordStopReceipt(makeReceiptInput({ sessionId: "other" })), { code: "STOP_RECEIPT_CONTEXT" });
   assert.throws(() => store.recordStopReceipt(makeReceiptInput({ generationSequence: 2 })), { code: "STOP_RECEIPT_GENERATION" });
 
-  // Record generation 1 receipt; retry is idempotent; conflict is refused.
+  // Record generation 1 receipt; unsorted retry is idempotent; conflicts (including M24) are refused.
   const r1Input = makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a") });
   const r1 = store.recordStopReceipt(r1Input);
   assert.equal(Object.isFrozen(r1), true);
-  assert.deepEqual(store.recordStopReceipt(r1Input), r1);
-  assert.throws(
-    () => store.recordStopReceipt(makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("b") })),
-    { code: "STOP_RECEIPT_CONFLICT" },
-  );
+  assert.deepEqual(store.recordStopReceipt(makeReceiptInput({
+    generationSequence: 1,
+    finalCaptureVersion: digest("a"),
+    members: [
+      { role: "worker", pid: 1003, startTime: "12347" },
+      { role: "init", pid: 1002, startTime: "12346" },
+    ],
+    provedMembersExited: ["worker", "init"],
+  })), r1);
 
-  // Read succeeds for generation 1.
+  const beforeConflict = fs.readFileSync(f.file);
+  for (const conflicting of [
+    makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("b") }),
+    makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a"), bootId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }),
+    makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a"), provedAtBootNs: 1 }),
+    makeReceiptInput({
+      generationSequence: 1,
+      finalCaptureVersion: digest("a"),
+      members: [
+        { role: "init", pid: 1002, startTime: "12346" },
+        { role: "worker", pid: 2003, startTime: "12347" },
+      ],
+    }),
+  ]) {
+    assert.throws(() => store.recordStopReceipt(conflicting), { code: "STOP_RECEIPT_CONFLICT" });
+  }
+  assert.deepEqual(fs.readFileSync(f.file), beforeConflict);
+
+  // Read succeeds for generation 1 and never creates .stop-lock.
   const final1 = store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") });
   assert.deepEqual(final1, {
     ...CONTEXT,
@@ -222,7 +324,12 @@ linux("store lifecycle, generation gating, idempotency, conflicts, and fork reop
     receipt: r1,
   });
   assert.equal(Object.isFrozen(final1), true);
+  assert.deepEqual(store.readLatestFinalizationEvidence(digest("a")), {
+    finalCaptureVersion: digest("a"),
+    stopEvidenceVersion: r1.stopEvidenceVersion,
+  });
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("b") }), null);
+  assert.equal(fs.existsSync(f.lock), false);
 
   // Reopen in fresh child process via fork() and verify finalization receipt survives.
   const helper = path.join(f.base, "reopen-child.mjs");
@@ -231,7 +338,8 @@ linux("store lifecycle, generation gating, idempotency, conflicts, and fork reop
     process.on("message", msg => {
       const store = openStrictStopReceiptStore(msg.dir, msg.context);
       const found = store.readFinalizationReceipt(msg.query);
-      process.send({ found });
+      const latest = store.readLatestFinalizationEvidence(msg.query.finalCaptureVersion);
+      process.send({ found, latest });
       setImmediate(() => process.disconnect());
     });
   `);
@@ -245,10 +353,12 @@ linux("store lifecycle, generation gating, idempotency, conflicts, and fork reop
     child.send({ dir: f.dir, context: CONTEXT, query: { generationSequence: 1, finalCaptureVersion: digest("a") } });
   });
   assert.deepEqual(childResult.found, final1);
+  assert.deepEqual(childResult.latest, { finalCaptureVersion: digest("a"), stopEvidenceVersion: r1.stopEvidenceVersion });
 
   // Registering generation 2 invalidates generation 1 lookup and blocks while active.
   assert.deepEqual(store.registerGeneration(2), { generationSequence: 2, active: true });
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
 
   // Reusing finalCaptureVersion from generation 1 in generation 2 is refused.
   assert.throws(
@@ -256,32 +366,119 @@ linux("store lifecycle, generation gating, idempotency, conflicts, and fork reop
     { code: "STOP_RECEIPT_CONFLICT" },
   );
 
-  // Record generation 2 receipt; gen 2 resolves, gen 1 stays stale null.
+  // Record generation 2 receipt; M28 & readLatestFinalizationEvidence cross-generation binding checks.
   const r2 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 2, finalCaptureVersion: digest("b") }));
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("b") }), null);
+  assert.equal(store.readFinalizationReceipt({ generationSequence: 2, finalCaptureVersion: digest("a") }), null);
   assert.equal(store.readFinalizationReceipt({ generationSequence: 2, finalCaptureVersion: digest("b") }).stopEvidenceVersion, r2.stopEvidenceVersion);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
+  assert.deepEqual(store.readLatestFinalizationEvidence(digest("b")), {
+    finalCaptureVersion: digest("b"),
+    stopEvidenceVersion: r2.stopEvidenceVersion,
+  });
 
-  // Bad query inputs fail closed returning null.
-  for (const badQuery of [
+  // Bad query inputs and bare booleans fail closed returning null.
+  for (const badInput of [
     null,
+    true,
+    false,
+    { stopped: true },
+    { writersStopped: true },
     new Proxy({ generationSequence: 2, finalCaptureVersion: digest("b") }, {}),
     { generationSequence: -0, finalCaptureVersion: digest("b") },
     { generationSequence: 2, finalCaptureVersion: "bad" },
     { generationSequence: 2, finalCaptureVersion: digest("b"), extra: 1 },
   ]) {
-    assert.equal(store.readFinalizationReceipt(badQuery), null);
+    assert.equal(store.readFinalizationReceipt(badInput), null);
+    assert.equal(store.readLatestFinalizationEvidence(badInput), null);
   }
+  assert.equal(store.readLatestFinalizationEvidence("bad"), null);
 });
 
-linux("refuses abandoned lock, symlink, hardlink, unsafe modes, mixed namespaces, and corrupt records", t => {
-  for (const mixedName of ["authority.json", "human-authority.json", "publication-journal", "publication-key", "current.json"]) {
+linux("refuses M14-M19, non-contiguous disk state, and M29/M33 foreign store swap", t => {
+  const f = fixture(t);
+  const store = createStrictStopReceiptStore(f.dir, CONTEXT);
+  store.registerGeneration(1);
+  const r1 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a") }));
+  store.registerGeneration(2);
+  const r2 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 2, finalCaptureVersion: digest("b") }));
+  const validBytes = fs.readFileSync(f.file);
+  const baseObj = JSON.parse(validBytes.toString("utf8"));
+
+  // M14: missing stopEvidenceVersion.
+  const m14 = structuredClone(baseObj);
+  delete m14.receipts[0].stopEvidenceVersion;
+  // M15: wrong receipt context.
+  const m15 = structuredClone(baseObj);
+  m15.receipts[1].reviewRoundId = "other-round";
+  // M16: out-of-order receipts [gen2, gen1].
+  const m16 = structuredClone(baseObj);
+  m16.receipts = [m16.receipts[1], m16.receipts[0]];
+  // M17: receipt.generationSequence > highestGeneration.
+  const m17 = structuredClone(baseObj);
+  m17.highestGeneration = 1;
+  // M18: activeGeneration === receipt.generationSequence.
+  const m18 = structuredClone(baseObj);
+  m18.activeGeneration = 2;
+  // M19: activeGeneration !== highestGeneration.
+  const m19 = structuredClone(baseObj);
+  m19.highestGeneration = 3;
+  m19.activeGeneration = 2;
+  // Non-contiguous: highestGeneration: 7, activeGeneration: null, receipts: [].
+  const nonContiguous = { format: STOP_RECEIPT_FORMAT, context: CONTEXT, highestGeneration: 7, activeGeneration: null, receipts: [] };
+
+  for (const tampered of [m14, m15, m16, m17, m18, m19, nonContiguous]) {
+    fs.writeFileSync(f.file, JSON.stringify(tampered) + "\n", { mode: 0o600 });
+    assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT));
+    assert.equal(store.readFinalizationReceipt({ generationSequence: 2, finalCaptureVersion: digest("b") }), null);
+    assert.equal(store.readLatestFinalizationEvidence(digest("b")), null);
+  }
+  fs.writeFileSync(f.file, validBytes, { mode: 0o600 });
+
+  // M29 & M33: replace stop-evidence.json after open with another valid enrollment's store file.
+  const foreignDir = path.join(f.base, "foreign-stop-evidence");
+  const foreignContext = { ...CONTEXT, reviewRoundId: "round-foreign" };
+  const foreignStore = createStrictStopReceiptStore(foreignDir, foreignContext);
+  foreignStore.registerGeneration(1);
+  foreignStore.recordStopReceipt(makeReceiptInput({
+    ...foreignContext,
+    generationSequence: 1,
+    finalCaptureVersion: digest("a"),
+  }));
+  const foreignBytes = fs.readFileSync(path.join(foreignDir, "stop-evidence.json"));
+  fs.writeFileSync(f.file, foreignBytes, { mode: 0o600 });
+
+  assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
+  assert.throws(() => store.registerGeneration(2), { code: "STOP_RECEIPT_CONTEXT" });
+  assert.throws(() => store.registerGeneration(3), { code: "STOP_RECEIPT_CONTEXT" });
+  assert.throws(() => store.recordStopReceipt(makeReceiptInput({ generationSequence: 2, finalCaptureVersion: digest("c") })), { code: "STOP_RECEIPT_CONTEXT" });
+  assert.deepEqual(fs.readFileSync(f.file), foreignBytes);
+
+  // Restore original bytes and verify recovery.
+  fs.writeFileSync(f.file, validBytes, { mode: 0o600 });
+  assert.equal(store.readLatestFinalizationEvidence(digest("b")).stopEvidenceVersion, r2.stopEvidenceVersion);
+  assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.notEqual(r1.stopEvidenceVersion, r2.stopEvidenceVersion);
+});
+
+linux("lock-free reads, inspectStopReceiptStore, mixed namespaces, symlink, hardlink, and unsafe modes", t => {
+  const mixedNames = [
+    "authority.json", "human-authority.json", "publication-journal", "publication-key", "current.json",
+    ".authority-lock", ".publication-lock", ".version-lock",
+  ];
+  for (const mixedName of mixedNames) {
     const f = fixture(t);
     const store = createStrictStopReceiptStore(f.dir, CONTEXT);
     store.registerGeneration(1);
     store.recordStopReceipt(makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a") }));
-    fs.writeFileSync(path.join(f.dir, mixedName), "{}");
+    const target = path.join(f.dir, mixedName);
+    if (mixedName.startsWith(".")) fs.mkdirSync(target, { mode: 0o700 });
+    else fs.writeFileSync(target, "{}");
     assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT), /mixed stop evidence namespace/);
     assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+    assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
   }
 
   const f = fixture(t);
@@ -290,18 +487,43 @@ linux("refuses abandoned lock, symlink, hardlink, unsafe modes, mixed namespaces
   const r1 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a") }));
   const validBytes = fs.readFileSync(f.file);
 
-  // Abandoned lock never removed.
+  // inspectStopReceiptStore: absent lock + orphan temp candidate detection.
+  const orphanName = `.stop-evidence-${randomUUID()}.tmp`;
+  fs.writeFileSync(path.join(f.dir, orphanName), "partial", { mode: 0o600 });
+  const absentInfo = inspectStopReceiptStore(f.dir);
+  assert.equal(absentInfo.lock, "absent");
+  assert.equal(absentInfo.holder, null);
+  assert.deepEqual(absentInfo.orphanTemps, [orphanName]);
+  fs.unlinkSync(path.join(f.dir, orphanName));
+
+  // inspectStopReceiptStore: empty .stop-lock -> unknown, never deleted; readers fail closed.
   fs.mkdirSync(f.lock, { mode: 0o700 });
-  assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT), { code: "EEXIST" });
+  assert.equal(inspectStopReceiptStore(f.dir).lock, "unknown");
+  assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT), /stop evidence lock held/);
   assert.throws(() => store.registerGeneration(2), { code: "EEXIST" });
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
   assert.equal(fs.existsSync(f.lock), true);
+
+  // inspectStopReceiptStore: foreign bootId -> abandoned; live pid + bootId -> held.
+  const procStat = fs.readFileSync(`/proc/${process.pid}/stat`, "utf8");
+  const startTime = procStat.slice(procStat.lastIndexOf(")") + 2).split(" ")[19];
+  const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  const holderFile = path.join(f.lock, "holder.json");
+  fs.writeFileSync(holderFile, JSON.stringify({ pid: process.pid, bootId: "00000000-0000-0000-0000-000000000000", startTime }), { mode: 0o600 });
+  assert.equal(inspectStopReceiptStore(f.dir).lock, "abandoned");
+  fs.writeFileSync(holderFile, JSON.stringify({ pid: process.pid, bootId, startTime }), { mode: 0o600 });
+  assert.equal(inspectStopReceiptStore(f.dir).lock, "held");
+  assert.equal(fs.existsSync(f.lock), true);
+  fs.unlinkSync(holderFile);
   fs.rmdirSync(f.lock);
 
   // Unsafe directory mode 0o750.
   fs.chmodSync(f.dir, 0o750);
+  assert.throws(() => inspectStopReceiptStore(f.dir), /unsafe stop evidence directory/);
   assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT), /unsafe stop evidence directory/);
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")), null);
   fs.chmodSync(f.dir, 0o700);
 
   // Unsafe file mode 0o640.
@@ -336,9 +558,11 @@ linux("refuses abandoned lock, symlink, hardlink, unsafe modes, mixed namespaces
   assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT), { code: "STOP_RECEIPT_DIGEST" });
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
 
-  // Restore valid file and verify recovery.
+  // Restore valid file and verify recovery without creating .stop-lock.
   fs.writeFileSync(f.file, validBytes, { mode: 0o600 });
   assert.equal(store.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }).stopEvidenceVersion, r1.stopEvidenceVersion);
+  assert.equal(store.readLatestFinalizationEvidence(digest("a")).stopEvidenceVersion, r1.stopEvidenceVersion);
+  assert.equal(fs.existsSync(f.lock), false);
 });
 
 linux("storage fault injection preserves atomicity and durability barriers", t => {
@@ -373,7 +597,7 @@ linux("storage fault injection preserves atomicity and durability barriers", t =
     assert.deepEqual(fs.readdirSync(f.dir), ["stop-evidence.json"]);
   }
 
-  // 3. Post-rename parent-dir fsync failure: retry reconciles without rewriting.
+  // 3. Post-rename parent-dir fsync failure on registerGeneration: retry reconciles without rewriting.
   {
     const f = fixture(t);
     createStrictStopReceiptStore(f.dir, CONTEXT);
@@ -429,7 +653,7 @@ linux("storage fault injection preserves atomicity and durability barriers", t =
     assert.equal(reopened.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }).stopEvidenceVersion, retried.stopEvidenceVersion);
   }
 
-  // 5. readFinalizationReceipt returns null if file fsync fails during read.
+  // 5. readFinalizationReceipt & readLatestFinalizationEvidence return null if file fsync fails during read.
   {
     const f = fixture(t);
     const store = createStrictStopReceiptStore(f.dir, CONTEXT);
@@ -437,12 +661,12 @@ linux("storage fault injection preserves atomicity and durability barriers", t =
     store.recordStopReceipt(makeReceiptInput({ generationSequence: 1, finalCaptureVersion: digest("a") }));
     const fileStat = fs.statSync(f.file);
     let arm = false;
-    let tripped = false;
+    let tripped = 0;
     const faultyReader = openStrictStopReceiptStore(f.dir, CONTEXT, {
       fsyncSync(fd) {
         const st = fs.fstatSync(fd);
         if (arm && st.dev === fileStat.dev && st.ino === fileStat.ino) {
-          tripped = true;
+          tripped++;
           throw Error("read fsync fail");
         }
         fs.fsyncSync(fd);
@@ -450,77 +674,107 @@ linux("storage fault injection preserves atomicity and durability barriers", t =
     });
     arm = true;
     assert.equal(faultyReader.readFinalizationReceipt({ generationSequence: 1, finalCaptureVersion: digest("a") }), null);
-    assert.equal(tripped, true);
+    assert.equal(faultyReader.readLatestFinalizationEvidence(digest("a")), null);
+    assert.equal(tripped, 2);
   }
 });
 
-linux("enforces MAX_STOP_RECEIPTS capacity limit", t => {
-  const f = fixture(t);
-  createStrictStopReceiptStore(f.dir, CONTEXT);
-  const receipts = [];
-  for (let i = 1; i <= MAX_STOP_RECEIPTS; i++) {
-    const hex = i.toString(16).padStart(64, "0");
-    receipts.push(parseStrictStopReceipt(makeReceiptInput({ generationSequence: i, finalCaptureVersion: hex })));
-  }
-  fs.writeFileSync(f.file, JSON.stringify({
-    format: STOP_RECEIPT_FORMAT,
-    context: CONTEXT,
-    highestGeneration: MAX_STOP_RECEIPTS,
-    activeGeneration: null,
-    receipts,
-  }) + "\n", { mode: 0o600 });
-
-  const store = openStrictStopReceiptStore(f.dir, CONTEXT);
-  assert.deepEqual(store.registerGeneration(MAX_STOP_RECEIPTS + 1), { generationSequence: MAX_STOP_RECEIPTS + 1, active: true });
-  assert.throws(
-    () => store.recordStopReceipt(makeReceiptInput({
-      generationSequence: MAX_STOP_RECEIPTS + 1,
-      finalCaptureVersion: (MAX_STOP_RECEIPTS + 1).toString(16).padStart(64, "0"),
-    })),
-    err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_LIMIT",
-  );
-});
-
-linux("enforces MAX_STOP_RECEIPT_BYTES pre-write without bricking the store", t => {
-  const largeRole = i => `${"r".repeat(240)}-${i}`;
-  const largeMembers = [
-    { role: "init", pid: 1002, startTime: "12346" },
-    { role: "worker", pid: 1003, startTime: "12347" },
-    ...Array.from({ length: MAX_STOP_MEMBERS - 2 }, (_, idx) => ({
-      role: largeRole(idx),
-      pid: 2000 + idx,
-      startTime: String(20000 + idx),
-    })),
-  ];
-  const largeRoles = largeMembers.map(m => m.role);
-  const receipts = [];
-  let totalBytes = 0;
-  for (let i = 1; i <= MAX_STOP_RECEIPTS; i++) {
-    const receipt = parseStrictStopReceipt(makeReceiptInput({
-      generationSequence: i,
-      finalCaptureVersion: i.toString(16).padStart(64, "0"),
-      members: largeMembers,
-      provedMembersExited: largeRoles,
-    }));
-    const candidate = {
-      format: STOP_RECEIPT_FORMAT,
-      context: CONTEXT,
-      highestGeneration: i,
-      activeGeneration: null,
-      receipts: [...receipts, receipt],
-    };
-    const nextBytes = Buffer.byteLength(JSON.stringify(candidate) + "\n", "utf8");
-    if (nextBytes > MAX_STOP_RECEIPT_BYTES) break;
-    receipts.push(receipt);
-    totalBytes = nextBytes;
-  }
-  assert.ok(receipts.length > 0 && receipts.length < MAX_STOP_RECEIPTS);
-  assert.ok(totalBytes <= MAX_STOP_RECEIPT_BYTES);
-
-  // 1. recordStopReceipt refuses before modifying disk when next receipt would exceed MAX_STOP_RECEIPT_BYTES.
+linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or byte budget is exhausted", t => {
+  // 1. Count limit: 1024 contiguous receipts -> registerGeneration(1025) refuses BEFORE writing.
   {
     const f = fixture(t);
     createStrictStopReceiptStore(f.dir, CONTEXT);
+    const receipts = [];
+    for (let i = 1; i <= MAX_STOP_RECEIPTS; i++) {
+      receipts.push(parseStrictStopReceipt(makeReceiptInput({
+        generationSequence: i,
+        finalCaptureVersion: i.toString(16).padStart(64, "0"),
+      })));
+    }
+    fs.writeFileSync(f.file, JSON.stringify({
+      format: STOP_RECEIPT_FORMAT,
+      context: CONTEXT,
+      highestGeneration: MAX_STOP_RECEIPTS,
+      activeGeneration: null,
+      receipts,
+    }) + "\n", { mode: 0o600 });
+
+    const beforeBytes = fs.readFileSync(f.file);
+    const store = openStrictStopReceiptStore(f.dir, CONTEXT);
+    assert.throws(
+      () => store.registerGeneration(MAX_STOP_RECEIPTS + 1),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_LIMIT",
+    );
+    assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
+    const lastCapture = MAX_STOP_RECEIPTS.toString(16).padStart(64, "0");
+    assert.equal(store.readFinalizationReceipt({ generationSequence: MAX_STOP_RECEIPTS, finalCaptureVersion: lastCapture }).stopEvidenceVersion, receipts.at(-1).stopEvidenceVersion);
+    assert.equal(store.readLatestFinalizationEvidence(lastCapture).stopEvidenceVersion, receipts.at(-1).stopEvidenceVersion);
+  }
+
+  // 2. Byte budget: registerGeneration reserves 1 + MAX_SINGLE_RECEIPT_BYTES pre-write, and stopReceiptFile.replace rejects > MAX_STOP_RECEIPT_BYTES.
+  {
+    const f = fixture(t);
+    createStrictStopReceiptStore(f.dir, CONTEXT);
+    const largeRole = i => `${"r".repeat(240)}-${i}`;
+    const largeMembers = [
+      { role: "init", pid: 1002, startTime: "12346" },
+      { role: "worker", pid: 1003, startTime: "12347" },
+      ...Array.from({ length: MAX_STOP_MEMBERS - 2 }, (_, idx) => ({
+        role: largeRole(idx),
+        pid: 2000 + idx,
+        startTime: String(20000 + idx),
+      })),
+    ];
+    const largeRoles = largeMembers.map(m => m.role);
+    const receipts = [];
+    for (let i = 1; i <= MAX_STOP_RECEIPTS; i++) {
+      receipts.push(parseStrictStopReceipt(makeReceiptInput({
+        generationSequence: i,
+        finalCaptureVersion: i.toString(16).padStart(64, "0"),
+        members: largeMembers,
+        provedMembersExited: largeRoles,
+      })));
+      const nextCandidate = {
+        format: STOP_RECEIPT_FORMAT,
+        context: CONTEXT,
+        highestGeneration: i + 1,
+        activeGeneration: i + 1,
+        receipts,
+      };
+      if (Buffer.byteLength(JSON.stringify(nextCandidate) + "\n", "utf8") + 1 + MAX_SINGLE_RECEIPT_BYTES > MAX_STOP_RECEIPT_BYTES) {
+        break;
+      }
+    }
+    assert.ok(receipts.length > 0 && receipts.length < MAX_STOP_RECEIPTS);
+
+    // Direct stopReceiptFile.replace limit check.
+    const rawFile = stopReceiptFile(f.dir, v => v);
+    const oversizedReceipts = [...receipts];
+    while (Buffer.byteLength(JSON.stringify({
+      format: STOP_RECEIPT_FORMAT,
+      context: CONTEXT,
+      highestGeneration: oversizedReceipts.length,
+      activeGeneration: null,
+      receipts: oversizedReceipts,
+    }) + "\n", "utf8") <= MAX_STOP_RECEIPT_BYTES) {
+      const next = oversizedReceipts.length + 1;
+      oversizedReceipts.push(parseStrictStopReceipt(makeReceiptInput({
+        generationSequence: next,
+        finalCaptureVersion: next.toString(16).padStart(64, "0"),
+        members: largeMembers,
+        provedMembersExited: largeRoles,
+      })));
+    }
+    assert.throws(() => rawFile.replace({
+      format: STOP_RECEIPT_FORMAT,
+      context: CONTEXT,
+      highestGeneration: oversizedReceipts.length,
+      activeGeneration: null,
+      receipts: oversizedReceipts,
+    }), /stop evidence byte limit/);
+    assert.equal(JSON.parse(fs.readFileSync(f.file, "utf8")).highestGeneration, 0);
+
+    // Store-level reservation check: seed contiguous receipts right below budget threshold -> registerGeneration refuses cleanly.
     fs.writeFileSync(f.file, JSON.stringify({
       format: STOP_RECEIPT_FORMAT,
       context: CONTEXT,
@@ -528,139 +782,21 @@ linux("enforces MAX_STOP_RECEIPT_BYTES pre-write without bricking the store", t 
       activeGeneration: null,
       receipts,
     }) + "\n", { mode: 0o600 });
-
-    const store = openStrictStopReceiptStore(f.dir, CONTEXT);
-    const nextSeq = receipts.length + 1;
-    assert.deepEqual(store.registerGeneration(nextSeq), { generationSequence: nextSeq, active: true });
-    const before = fs.readFileSync(f.file);
-    assert.throws(
-      () => store.recordStopReceipt(makeReceiptInput({
-        generationSequence: nextSeq,
-        finalCaptureVersion: nextSeq.toString(16).padStart(64, "0"),
-        members: largeMembers,
-        provedMembersExited: largeRoles,
-      })),
-      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_LIMIT",
-    );
-    assert.deepEqual(fs.readFileSync(f.file), before);
-    assert.deepEqual(openStrictStopReceiptStore(f.dir, CONTEXT).registerGeneration(nextSeq), { generationSequence: nextSeq, active: true });
-  }
-
-  // 2. registerGeneration and stopReceiptFile.replace also refuse pre-write above MAX_STOP_RECEIPT_BYTES.
-  {
-    const f = fixture(t);
-    createStrictStopReceiptStore(f.dir, CONTEXT);
-    const rawFile = stopReceiptFile(f.dir, v => v);
-    const oversized = {
-      format: STOP_RECEIPT_FORMAT,
-      context: CONTEXT,
-      highestGeneration: receipts.length + 1,
-      activeGeneration: receipts.length + 1,
-      receipts: [...receipts, parseStrictStopReceipt(makeReceiptInput({
-        generationSequence: receipts.length + 1,
-        finalCaptureVersion: (receipts.length + 1).toString(16).padStart(64, "0"),
-        members: largeMembers,
-        provedMembersExited: largeRoles,
-      }))],
-    };
-    assert.throws(() => rawFile.replace(oversized), /stop evidence byte limit/);
-    assert.equal(JSON.parse(fs.readFileSync(f.file, "utf8")).highestGeneration, 0);
-
-    // Seed right at MAX_STOP_RECEIPT_BYTES so registerGeneration(10000) (+2 bytes) crosses the limit.
-    const exactReceipts = [];
-    let nextSeq = 1;
-    const tryAppend = receipt => {
-      const candidate = {
-        format: STOP_RECEIPT_FORMAT,
-        context: CONTEXT,
-        highestGeneration: 9999,
-        activeGeneration: null,
-        receipts: [...exactReceipts, receipt],
-      };
-      const size = Buffer.byteLength(JSON.stringify(candidate) + "\n", "utf8");
-      if (size <= MAX_STOP_RECEIPT_BYTES - 1500) {
-        exactReceipts.push(receipt);
-        return size;
-      }
-      return -1;
-    };
-    while (tryAppend(parseStrictStopReceipt(makeReceiptInput({
-      generationSequence: nextSeq,
-      finalCaptureVersion: nextSeq.toString(16).padStart(64, "0"),
-      members: largeMembers,
-      provedMembersExited: largeRoles,
-    }))) >= 0) {
-      nextSeq++;
-    }
-    while (tryAppend(parseStrictStopReceipt(makeReceiptInput({
-      generationSequence: nextSeq,
-      finalCaptureVersion: nextSeq.toString(16).padStart(64, "0"),
-    }))) >= 0) {
-      nextSeq++;
-    }
-
-    const prefixBytes = Buffer.byteLength(JSON.stringify({
-      format: STOP_RECEIPT_FORMAT,
-      context: CONTEXT,
-      highestGeneration: 9999,
-      activeGeneration: null,
-      receipts: exactReceipts,
-    }) + "\n", "utf8");
-    const targetReceiptBytes = MAX_STOP_RECEIPT_BYTES - prefixBytes - 1; // -1 for comma before last receipt
-    assert.ok(targetReceiptBytes >= 1499 && targetReceiptBytes <= 2500);
-
-    const makePaddedReceipt = (roleCount, lastRoleLen, startTimeLen) => {
-      const extra = [];
-      for (let idx = 0; idx < roleCount; idx++) {
-        extra.push({ role: `${"r".repeat(95)}-${idx}`, pid: 3000 + idx, startTime: "30000" });
-      }
-      if (lastRoleLen > 0) {
-        extra.push({ role: "x".repeat(lastRoleLen), pid: 3999, startTime: "30000" });
-      }
-      const members = [{ role: "init", pid: 1002, startTime: "12346" }, { role: "worker", pid: 1003, startTime: "12347" }, ...extra];
-      return parseStrictStopReceipt(makeReceiptInput({
-        generationSequence: 9999,
-        finalCaptureVersion: (9999).toString(16).padStart(64, "0"),
-        outer: { pid: 1001, startTime: "1".repeat(startTimeLen) },
-        members,
-        provedMembersExited: members.map(m => m.role),
-      }));
-    };
-    let roleCount = 0;
-    while (roleCount < MAX_STOP_MEMBERS - 3 &&
-      targetReceiptBytes - Buffer.byteLength(JSON.stringify(makePaddedReceipt(roleCount + 1, 0, 1)), "utf8") >= 100) {
-      roleCount++;
-    }
-    const baseFitLen = Buffer.byteLength(JSON.stringify(makePaddedReceipt(roleCount, 0, 1)), "utf8");
-    const remForRole = targetReceiptBytes - baseFitLen;
-    const lastRoleLen = Math.floor((remForRole - 45) / 2);
-    assert.ok(lastRoleLen >= 1 && lastRoleLen <= 250, `unexpected lastRoleLen=${lastRoleLen}`);
-    const afterRoleLen = Buffer.byteLength(JSON.stringify(makePaddedReceipt(roleCount, lastRoleLen, 1)), "utf8");
-    const startTimeLen = 1 + (targetReceiptBytes - afterRoleLen);
-    assert.ok(startTimeLen >= 1 && startTimeLen <= 20, `unexpected startTimeLen=${startTimeLen}`);
-    const fitReceipt = makePaddedReceipt(roleCount, lastRoleLen, startTimeLen);
-    const withFit = [...exactReceipts, fitReceipt];
-    const fitRecord = {
-      format: STOP_RECEIPT_FORMAT,
-      context: CONTEXT,
-      highestGeneration: 9999,
-      activeGeneration: null,
-      receipts: withFit,
-    };
-    const fitBytes = Buffer.byteLength(JSON.stringify(fitRecord) + "\n", "utf8");
-    assert.equal(fitBytes, MAX_STOP_RECEIPT_BYTES);
-
-    fs.writeFileSync(f.file, JSON.stringify(fitRecord) + "\n", { mode: 0o600 });
-    const nearFullStore = openStrictStopReceiptStore(f.dir, CONTEXT);
     const beforeBytes = fs.readFileSync(f.file);
+    const store = openStrictStopReceiptStore(f.dir, CONTEXT);
     assert.throws(
-      () => nearFullStore.registerGeneration(10000),
+      () => store.registerGeneration(receipts.length + 1),
       err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_LIMIT",
     );
     assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
-    assert.equal(openStrictStopReceiptStore(f.dir, CONTEXT).readFinalizationReceipt({
-      generationSequence: 9999,
-      finalCaptureVersion: fitReceipt.finalCaptureVersion,
-    }).stopEvidenceVersion, fitReceipt.stopEvidenceVersion);
+    const lastReceipt = receipts.at(-1);
+    assert.equal(
+      store.readFinalizationReceipt({ generationSequence: receipts.length, finalCaptureVersion: lastReceipt.finalCaptureVersion }).stopEvidenceVersion,
+      lastReceipt.stopEvidenceVersion,
+    );
+    assert.equal(
+      store.readLatestFinalizationEvidence(lastReceipt.finalCaptureVersion).stopEvidenceVersion,
+      lastReceipt.stopEvidenceVersion,
+    );
   }
 });
