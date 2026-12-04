@@ -194,8 +194,8 @@ directory can be a full enrollment, a partial one or an empty one, and
 | --- | --- | --- |
 | resolve/recover: empty selection | `empty` | nothing recorded yet; publish when ready |
 | resolve/recover: selection | `published` | the version as of this check; read through the host |
-| resolve: unavailable | `unavailable` | busy, unfinished, failed check or disagreement; retry, then recover |
-| recover: unavailable | `recovery-incomplete` | may have partly progressed; recheck, then retry |
+| resolve: unavailable | `unavailable` | busy, unfinished, failed check or disagreement; retry; if storage may have failed, check it outside first, then recover |
+| recover: unavailable | `recovery-incomplete` | may have partly progressed; check storage outside the session before retrying if it may be a storage error (see writeback rule above) |
 | begin: pending | `pending` | new reads are refused until recovery finishes it |
 | begin: completed (exact retry) | `already-published` | nothing to do; a later publication may since have replaced it |
 | begin: unavailable | `outcome-unknown` | retry the exact request ID; if it keeps failing it may be refused for good; recovery may finish an earlier request instead |

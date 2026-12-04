@@ -18,10 +18,10 @@ const COPY = {
     "Readers get this exact version through the host until a later publication replaces it. Don't read the managed directory directly."],
   "unavailable": ["No verified current version",
     "The host couldn't confirm a current version. Another operation may be using the store, a publication may be unfinished, a stored version may have failed the host's check, or the records may disagree.",
-    "Try again shortly. If it persists, run recovery from the launcher's control window. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+    "Try again shortly. If it persists and storage may have failed, have storage checked from outside the session first; then run recovery from the launcher's control window. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "recovery-incomplete": ["Recovery didn't finish",
     "Recovery stopped before the host could confirm a current version. It may have partly progressed: the current version may already have changed. Another operation may be using the store, a check may have failed, or the records may disagree.",
-    "Check the status again shortly, then retry recovery. If it keeps failing, the store needs inspection. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+    "If this may be a storage error, have storage checked from outside the session before retrying recovery: a later successful write doesn't prove an earlier one landed. Otherwise check the status again shortly, then retry recovery. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
   "pending": ["Publication recorded, not finished",
     "Publishing version bbbbbbbbbbbb (sequence 4) is recorded but not finished. New reads are refused until recovery finishes it.",
     "Run recovery from the launcher's control window to finish it."],
@@ -75,7 +75,7 @@ const COPY = {
     "Enroll from a supported Linux host."],
   "enroll-unreadable": ["Enrollment failed",
     "Enrollment failed before the host could confirm a usable store. It may have stopped partway.",
-    "Open the store to see its status before trying anything else. Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."],
+    "Open the store to see its status before trying anything else. If a store directory was created, leave it as it is for inspection from outside the session, and don't delete the key or the lock."],
   "unreadable": ["Publication status unreadable",
     "The host returned a publication outcome this page doesn't recognize, so no version is shown as current.",
     "Leave the store as it is for inspection from outside the session. Don't edit current.json or the journal, and don't delete the key or the lock."]
@@ -104,7 +104,7 @@ const MALFORMED = [
   ["begin", { kind: "created", next: pointer() }], ["begin", { kind: "selection", current: pointer() }],
   ["open", { kind: "failed", reason: "store-exists" }], ["enroll", { kind: "failed", reason: "key-missing" }],
   ["open", { kind: "failed", reason: "toString" }], ["open", { kind: "unavailable" }],
-  ["publish", { kind: "unavailable" }], ["begin", { get kind() { throw Error("hostile"); } }],
+  ["publish", { kind: "unavailable" }], [{ toString: () => "resolve" }, { kind: "unavailable" }], [["recover"], { kind: "unavailable" }], ["begin", { get kind() { throw Error("hostile"); } }],
   ["resolve", { kind: "unavailable", extra: 1 }], ["begin", { kind: "unavailable", next: pointer() }],
   ["resolve", Object.assign(["unavailable"], { kind: "unavailable" })],
   ["resolve", Object.assign(Object.create({ inherited: 1 }), { kind: "unavailable" })],
@@ -197,6 +197,15 @@ test("an unknown or unavailable outcome is never reported as absent", () => {
   assert.match(unknown.next, /may have been refused for good/);
   assert.match(publicationStatus(PROJECT, "begin", { kind: "completed", next: pointer() }).next, /A later publication may since have replaced it/);
   assert.match(publicationStatus(PROJECT, "recover", { kind: "unavailable" }).summary, /may have partly progressed/);
+});
+
+test("a failed recovery or unavailable read never says to retry before a possible storage error is checked", () => {
+  for (const op of ["resolve", "recover"]) {
+    const s = publicationStatus(PROJECT, op, { kind: "unavailable" });
+    assert.match(s.next, /have storage checked from outside the session (first|before retrying recovery)/, op);
+    const storage = s.next.indexOf("storage"), retry = s.next.search(/run recovery|retrying recovery/);
+    assert.ok(storage >= 0 && storage < retry, `${op}: the storage check comes before any retry`);
+  }
 });
 
 test("a pending publication refuses new reads; it doesn't queue them or finish by itself", () => {
