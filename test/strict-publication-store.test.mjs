@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { publicationJournalFile } from "../lib/strict-authority-file.mjs";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { createHumanAuthorityStore, openHumanFinalOutputAuthority } from "../lib/strict-human-authority-store.mjs";
+import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
+import { enrollStrictProtectedPublicationStore, openStrictProtectedPublicationStore } from "../lib/strict-protected-publication.mjs";
 import { createStrictPublicationJournal } from "../lib/strict-publication-journal.mjs";
 import { createStrictPublicationStore, enrollStrictPublicationHostStore, openStrictPublicationHostStore,
   openStrictPublicationStore } from "../lib/strict-publication-store.mjs";
@@ -36,6 +43,167 @@ function fixture(t) {
   const open = (operations, overrides) => openStrictPublicationStore(directory, { ...options, ...overrides }, operations);
   return { root, directory, open, create: operations => createStrictPublicationStore(directory, options, operations) };
 }
+
+function protectedFixture(t, previous = null) {
+  const { root, directory } = fixture(t);
+  const context = { projectId, sessionId: intent.sessionId };
+  const authorityDirectory = path.join(root, "authority");
+  const captureDirectory = path.join(root, "captures");
+  const stage = path.join(root, "stage");
+  const file = path.join(stage, "file.js");
+  const output = path.join(root, "verified-output.js");
+  fs.mkdirSync(stage);
+  const capture = () => {
+    const fd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { return captureStrictManifest(fd, [{ path: "file.js", mode: "fenced" }]); }
+    finally { fs.closeSync(fd); }
+  };
+  const body = work => `// SKEL[1] body\n${work}\n// /SKEL[1]\n`;
+  fs.writeFileSync(file, body("return 1;"));
+  const captures = createCaptureStore(captureDirectory);
+  const approved = captures.put(capture());
+  const state = { ...context, protocolVersion: 2, reviewRoundId: intent.reviewRoundId, phase: "skeleton", revision: 0,
+    reviewVersion: approved.shapeVersion, captureVersion: approved.captureVersion, approvedVersion: null, approvedCaptureVersion: null };
+  const key = Buffer.alloc(32, 7);
+  const writer = createHumanAuthorityStore(authorityDirectory, { state, policy: {
+    policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10,
+  } }, { captureStore: captures, observeUnderLock: capture, keyBytes: () => key });
+  const code = deriveHumanCode(state, "approve", key);
+  assert.equal(writer.verifyAndCommit({ requestId: "approve", action: "approve", code }).kind, "committed");
+  fs.writeFileSync(file, body("return 2;"));
+  const final = captures.put(capture());
+  fs.copyFileSync(file, output);
+  const outputVersion = () => createHash("sha256").update(fs.readFileSync(output)).digest("hex");
+  const request = { ...intent, approvedVersion: approved.shapeVersion, approvedCaptureVersion: approved.captureVersion,
+    finalCaptureVersion: final.captureVersion, previous,
+    next: { ...next, sequence: (previous?.sequence ?? 0) + 1, outputVersion: outputVersion() } };
+  const evidenceFor = value => ({ ...context, reviewRoundId: value.reviewRoundId, approvedVersion: value.approvedVersion,
+    approvedCaptureVersion: value.approvedCaptureVersion, finalCaptureVersion: value.finalCaptureVersion,
+    outputVersion: value.next.outputVersion, coveragePolicyVersion: value.coveragePolicyVersion,
+    completionEvidenceVersion: value.completionEvidenceVersion });
+  const evidence = { value: evidenceFor(request) };
+  const authorityFile = path.join(authorityDirectory, "human-authority.json");
+  const lock = path.join(authorityDirectory, ".authority-lock");
+  const writeTrace = [];
+  const fsync = fs.fsyncSync, rename = fs.renameSync;
+  t.mock.method(fs, "fsyncSync", fd => {
+    const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+    if (path.dirname(target) === authorityDirectory && /^\.authority-.*\.tmp$/.test(path.basename(target))) {
+      assert.equal(fs.existsSync(lock), true);
+      writeTrace.push("temp sync");
+    }
+    fsync(fd);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === authorityFile) {
+      assert.equal(fs.existsSync(lock), true);
+      writeTrace.push("install");
+    }
+    rename(from, to);
+  });
+  const finalization = openHumanFinalOutputAuthority(authorityDirectory, context, {
+    captureDirectory,
+    readFinalOutputEvidence(id) {
+      assert.equal(id, request.requestId);
+      assert.equal(fs.existsSync(lock), true);
+      return evidence.value;
+    },
+  });
+  const options = { projectId, lookupEnrollment: value => value.sessionId === context.sessionId
+    ? { authorityDirectory, captureDirectory } : null, verifyVersion: value => value.outputVersion === outputVersion() };
+  return { directory, captureDirectory, authorityFile, writeTrace, writer, finalization, request, evidence, evidenceFor,
+    options, file, output, journal: path.join(directory, "publication-journal") };
+}
+
+test("protected publication binds durable approval and final output through restart", linux, t => {
+  const { directory, authorityFile, captureDirectory, writeTrace, writer, finalization, request, evidence, evidenceFor,
+    options, file, output, journal } = protectedFixture(t);
+  const publication = enrollStrictProtectedPublicationStore(directory, options);
+  const empty = fs.readFileSync(journal);
+  assert.equal(finalization.record(request), false, "live decision admission must remain ineligible");
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  const beforeFinalization = fs.readFileSync(authorityFile);
+  for (const mismatched of [{ ...request, reviewRoundId: "other-round" },
+    { ...request, finalCaptureVersion: request.approvedCaptureVersion }]) {
+    evidence.value = evidenceFor(mismatched);
+    assert.equal(finalization.record(mismatched), false);
+  }
+  for (const field of ["completionEvidenceVersion", "coveragePolicyVersion"]) {
+    evidence.value = { ...evidenceFor(request), [field]: digest("9") };
+    assert.equal(finalization.record(request), false, `${field} must match protected evidence`);
+  }
+  assert.deepEqual(fs.readFileSync(authorityFile), beforeFinalization);
+  assert.deepEqual(publication.begin(request), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), empty);
+
+  evidence.value = evidenceFor(request);
+  assert.deepEqual(writeTrace, []);
+  assert.equal(finalization.record(request), true);
+  assert.deepEqual(writeTrace, ["temp sync", "install"]);
+  evidence.value = null;
+  assert.equal(finalization.record(request), true, "exact retries use the durable authority receipt");
+  const altered = { ...request, next: { ...request.next, publicationId: "other-publication" } };
+  assert.equal(finalization.record(altered), false);
+  assert.deepEqual(publication.begin(altered), unavailable);
+  assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
+  const recorded = fs.readFileSync(journal);
+  assert.equal(writer.endSession({ requestId: "end-again" }).kind, "admissions-revoked");
+  const retained = fs.readFileSync(authorityFile);
+  assert.equal(JSON.parse(retained).finalOutput.next.publicationId, request.next.publicationId);
+  assert.equal(writer.state().admissions, "revoked", "the normal authority handle can replay the extended record");
+  fs.unlinkSync(authorityFile);
+  const reopened = openStrictProtectedPublicationStore(directory, options);
+  assert.deepEqual(reopened.recover(), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), recorded);
+  assert.equal(fs.existsSync(path.join(directory, "current.json")), false);
+
+  const invalid = JSON.parse(retained);
+  invalid.finalOutput.reviewRoundId = "other-round";
+  fs.writeFileSync(authorityFile, JSON.stringify(invalid), { mode: 0o600 });
+  evidence.value = evidenceFor(request);
+  assert.equal(finalization.record(request), false, "corrupt final authority must not be replaced");
+  assert.deepEqual(JSON.parse(fs.readFileSync(authorityFile)), invalid);
+  assert.deepEqual(reopened.recover(), unavailable);
+
+  fs.writeFileSync(authorityFile, retained);
+  const finalCaptureFile = path.join(captureDirectory, `${request.finalCaptureVersion}.json`);
+  const finalCaptureBytes = fs.readFileSync(finalCaptureFile);
+  fs.unlinkSync(finalCaptureFile);
+  assert.deepEqual(reopened.recover(), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), recorded);
+  fs.writeFileSync(finalCaptureFile, finalCaptureBytes, { mode: 0o600 });
+  fs.writeFileSync(output, "wrong bytes");
+  assert.deepEqual(reopened.recover(), unavailable);
+  fs.copyFileSync(file, output);
+  assert.deepEqual(reopened.recover(), { kind: "selection", current: request.next });
+  assert.deepEqual(reopened.begin(request), { kind: "completed", next: request.next });
+});
+
+test("protected begin and recovery require exact predecessor verification", linux, t => {
+  const previous = { ...next, publicationId: "previous", outputVersion: digest("d") };
+  const { directory, writer, finalization, request, options, journal } = protectedFixture(t, previous);
+  const seeded = enrollStrictPublicationHostStore(directory, { projectId, verifyIntent: () => true,
+    verifyVersion: value => value.outputVersion === previous.outputVersion });
+  assert.deepEqual(seeded.begin({ ...intent, requestId: "previous", next: previous }), { kind: "pending", next: previous });
+  assert.deepEqual(seeded.recover(), { kind: "selection", current: previous });
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  assert.equal(finalization.record(request), true);
+
+  let predecessor = 1;
+  const publication = openStrictProtectedPublicationStore(directory, { ...options,
+    verifyVersion: value => value.outputVersion === previous.outputVersion ? predecessor : options.verifyVersion(value) });
+  const settled = fs.readFileSync(journal);
+  assert.deepEqual(publication.begin(request), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), settled);
+  predecessor = true;
+  assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
+  const recorded = fs.readFileSync(journal);
+  predecessor = 1;
+  assert.deepEqual(publication.recover(), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), recorded);
+  predecessor = true;
+  assert.deepEqual(publication.recover(), { kind: "selection", current: request.next });
+});
 
 test("host enrollment provisions a durable private key and reopens the same journal", linux, t => {
   const { directory } = fixture(t);
