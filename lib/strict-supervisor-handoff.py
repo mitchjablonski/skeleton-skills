@@ -20,6 +20,7 @@ class _FinalizationStopObservation:
     namespace: object = field(repr=False)
     proved_at: int
     wrapper_returncode: int
+    proved_at_boot_ns: int
 
 
 @dataclass(eq=False, frozen=True)
@@ -129,7 +130,17 @@ class StopHandoff:
         proved_at, wrapper_returncode = self._observe_stop(owned, deadline)
         if type(wrapper_returncode) is not int:
             raise StopUnproven('wrapper-exit-unproven')
-        observation = _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode)
+        # The stop deadline uses the monotonic clock. Durable Linux evidence
+        # needs a separate boot-relative time that includes system suspend.
+        try:
+            proved_at_boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        except (AttributeError, OSError) as exc:
+            raise StopUnproven('stop-boot-time-unavailable') from exc
+        if type(proved_at_boot_ns) is not int or proved_at_boot_ns <= 0:
+            raise StopUnproven('stop-boot-time-unavailable')
+        if time.monotonic_ns() / 1_000_000_000 > deadline:
+            raise StopUnproven('stop-proof-late')
+        observation = _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode, proved_at_boot_ns)
         owned.finalization_observation = observation
         return observation
 
