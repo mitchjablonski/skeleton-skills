@@ -175,10 +175,39 @@ leave the authority file byte-identical:
 The exact record finalizes, retries without evidence, begins and selects the
 installed version.
 
+### Host finalize caller (mock-only)
+
+`lib/strict-host-finalization.mjs` composes the stop-receipt store, the
+completion record and the final-output authority into one outside-host entry
+point, `openStrictHostFinalization(options)`. It is wired into nothing.
+
+- **Trusted inputs.** The outside host supplies the project, session and
+  round, the exact generation, the capture chain and fill order, and the
+  coverage policy. They are copied once, so later mutation by the caller has no
+  effect.
+- **`completion(requestId)`** reads the finalization receipt for that exact
+  generation and capture, then derives the completion record from the retained
+  captures. A missing receipt, a still-active or superseded generation, or
+  another context refuses (`COMPLETION_STOP`). The host puts the record's
+  `completionEvidenceVersion` into the publication intent and retains it.
+- **`record(intent)`** calls the authority. On first issuance the authority's
+  evidence reader re-derives the record for the intent's own request, under the
+  authority lock. Any mismatch refuses and leaves the authority unchanged.
+- **Exact retry.** Once the final output is recorded, an identical intent is
+  answered from the authority's durable record without calling the reader. The
+  stop store isn't opened, so a retry works after a later generation registers,
+  or with the stop store unavailable. A differing intent refuses.
+
+`test/strict-host-finalization.test.mjs` covers first issuance and retry, the
+missing, stale and mismatched refusals with the authority bytes unchanged, a
+newer generation stopping on the same capture bytes, and the exact option
+shapes.
+
 Still open:
 
-- a real supervisor-produced stop observation and its persistence (sts-yam2);
-- the host process that calls this at finalize;
+- a real supervisor-produced stop observation and its persistence (Codex's
+  Python observation landed in #340; transport and capture binding are
+  sts-dqcs);
 - multi-round history, where only the last review round is bound.
 
 ## Commit and recovery contract

@@ -1,0 +1,218 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completion-content.mjs";
+import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
+import { openStrictHostFinalization, StrictHostFinalizationError } from "../lib/strict-host-finalization.mjs";
+import { createHumanAuthorityStore, openHumanFinalOutputAuthority } from "../lib/strict-human-authority-store.mjs";
+import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
+import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
+import { createStrictStopReceiptStore, STOP_RECEIPT_FORMAT } from "../lib/strict-stop-receipt-store.mjs";
+
+const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
+const projectId = "host-finalize-example";
+const context = { projectId, sessionId: "session", reviewRoundId: "round" };
+const policy = STRICT_ENUMERATION_POLICY_IDENTITY;
+
+/** An approved round with a pending fence, filled once, and admissions revoked. */
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-host-finalize-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const authorityDirectory = path.join(root, "authority");
+  const captureDirectory = path.join(root, "captures");
+  const stopDirectory = path.join(root, "stop-evidence");
+  const stage = path.join(root, "stage");
+  fs.mkdirSync(stage);
+  const file = path.join(stage, "file.js");
+  const capture = () => {
+    const fd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { return captureStrictManifest(fd, [{ path: "file.js", mode: "fenced" }]); }
+    finally { fs.closeSync(fd); }
+  };
+  const body = work => `// SKEL[1] body\n${work}\n// /SKEL[1]\n`;
+  fs.writeFileSync(file, body("throw Error('SKEL_TODO');"));
+  const captures = createCaptureStore(captureDirectory);
+  const approved = captures.put(capture());
+  const state = { projectId, sessionId: context.sessionId, protocolVersion: 2, reviewRoundId: context.reviewRoundId,
+    phase: "skeleton", revision: 0, reviewVersion: approved.shapeVersion, captureVersion: approved.captureVersion,
+    approvedVersion: null, approvedCaptureVersion: null };
+  const key = Buffer.alloc(32, 7);
+  const writer = createHumanAuthorityStore(authorityDirectory, { state, policy: {
+    policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10,
+  } }, { captureStore: captures, observeUnderLock: capture, keyBytes: () => key });
+  assert.equal(writer.verifyAndCommit({ requestId: "approve", action: "approve", code: deriveHumanCode(state, "approve", key) }).kind,
+    "committed");
+  fs.writeFileSync(file, body("return 2;"));
+  const final = captures.put(validateStrictCaptureWithoutPlaceholders(capture()));
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+
+  const stops = createStrictStopReceiptStore(stopDirectory, context);
+  function recordStop(generationSequence, finalCaptureVersion = final.captureVersion) {
+    const init = { pid: 1002, startTime: "12346" };
+    return stops.recordStopReceipt({
+      format: STOP_RECEIPT_FORMAT, ...context, generationSequence, finalCaptureVersion,
+      bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[4026531836]", sinceTicks: 100,
+      outer: { pid: 1001, startTime: "12345" }, init,
+      members: [{ role: "init", ...init }, { role: "worker", pid: 1003, startTime: "12347" }],
+      wrapperExit: { reaped: true, code: 0, signal: null }, provedMembersExited: ["init", "worker"],
+      namespaceScanEmpty: true, provedAtBootNs: 987654321 + generationSequence, stopKind: "finalization-graceful",
+    });
+  }
+  const options = (overrides = {}) => ({
+    authorityDirectory, captureDirectory, stopDirectory, context: { ...context }, generationSequence: 1,
+    captureChain: [approved.captureVersion, final.captureVersion], fills: [{ path: "file.js", fenceId: "1" }],
+    coveragePolicyVersion: policy, ...overrides,
+  });
+  const intentFor = (completionEvidenceVersion, overrides = {}) => ({
+    requestId: "request-1", sessionId: context.sessionId, reviewRoundId: context.reviewRoundId,
+    approvedVersion: approved.shapeVersion, approvedCaptureVersion: approved.captureVersion,
+    finalCaptureVersion: final.captureVersion, coveragePolicyVersion: policy, completionEvidenceVersion, previous: null,
+    next: { projectId, publicationId: "pub-1", sequence: 1, outputVersion: createStrictOutputManifest(final, policy).outputVersion },
+    ...overrides,
+  });
+  const authorityFile = path.join(authorityDirectory, "human-authority.json");
+  return { root, stops, recordStop, options, intentFor, authorityFile, stopDirectory, captureDirectory, authorityDirectory,
+    approved, final };
+}
+
+const refusesWith = (fn, code) => assert.throws(fn, error => error.code === code);
+
+linux("first issuance binds the exact generation's receipt and an exact retry needs no current receipt", t => {
+  const f = fixture(t);
+  f.stops.registerGeneration(1);
+  const receipt = f.recordStop(1);
+  const host = openStrictHostFinalization(f.options());
+  const completion = host.completion("request-1");
+  assert.equal(completion.stopEvidenceVersion, receipt.stopEvidenceVersion);
+  assert.equal(completion.finalCaptureVersion, f.final.captureVersion);
+  const intent = f.intentFor(completion.completionEvidenceVersion);
+
+  const before = fs.readFileSync(f.authorityFile);
+  assert.equal(host.record(intent), true);
+  assert.notDeepEqual(fs.readFileSync(f.authorityFile), before);
+  const finalized = fs.readFileSync(f.authorityFile);
+  // The authority now reads the final capture for this intent without any reader.
+  const plain = openHumanFinalOutputAuthority(f.authorityDirectory, { projectId, sessionId: context.sessionId },
+    { captureDirectory: f.captureDirectory });
+  assert.equal(plain.readFinalCapture(intent).captureVersion, f.final.captureVersion);
+
+  // A later generation becomes active: the receipt is no longer current, so a
+  // fresh derivation refuses, but the exact retry is answered from the authority.
+  f.stops.registerGeneration(2);
+  refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
+  assert.equal(host.record(intent), true);
+  // Even with the stop store gone entirely.
+  fs.rmSync(f.stopDirectory, { recursive: true });
+  assert.equal(host.record(intent), true);
+  assert.equal(openStrictHostFinalization(f.options()).record(intent), true);
+  // A differing intent never rides on the recorded one.
+  assert.equal(host.record({ ...intent, next: { ...intent.next, publicationId: "pub-2" } }), false);
+  assert.equal(host.record(f.intentFor(intent.completionEvidenceVersion, { requestId: "request-2" })), false);
+  assert.deepEqual(fs.readFileSync(f.authorityFile), finalized);
+});
+
+linux("missing, stale or mismatched first-issuance evidence refuses without changing authority", t => {
+  const f = fixture(t);
+  const before = fs.readFileSync(f.authorityFile);
+  const unchanged = () => assert.deepEqual(fs.readFileSync(f.authorityFile), before);
+  // Derive the record a correct gen 1 receipt would give, to build a plausible intent.
+  f.stops.registerGeneration(1);
+  const host = openStrictHostFinalization(f.options());
+  // No receipt yet: generation 1 is still active.
+  refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
+  assert.equal(host.record(f.intentFor("e".repeat(64))), false);
+  unchanged();
+
+  const first = f.recordStop(1);
+  const gen1 = host.completion("request-1");
+  assert.equal(gen1.stopEvidenceVersion, first.stopEvidenceVersion);
+  const intent1 = f.intentFor(gen1.completionEvidenceVersion);
+
+  // The trusted host names the wrong generation.
+  assert.equal(openStrictHostFinalization(f.options({ generationSequence: 2 })).record(intent1), false);
+  unchanged();
+  // Another round or session in the trusted context: the stop store refuses its context.
+  assert.equal(openStrictHostFinalization(f.options({ context: { ...context, reviewRoundId: "other" } })).record(intent1), false);
+  unchanged();
+  // A capture chain that doesn't start at the approved capture.
+  assert.equal(openStrictHostFinalization(f.options({ captureChain: [f.final.captureVersion, f.final.captureVersion] }))
+    .record(intent1), false);
+  unchanged();
+  // The intent's completion digest doesn't match the derived record.
+  assert.equal(host.record(f.intentFor("e".repeat(64))), false);
+  // The intent is for another request than the record it carries.
+  assert.equal(host.record(f.intentFor(gen1.completionEvidenceVersion, { requestId: "request-2" })), false);
+  unchanged();
+
+  // A newer generation stops on the same capture bytes. The stale gen 1 host
+  // refuses, and the gen 1 intent doesn't match the gen 2 record.
+  f.stops.registerGeneration(2);
+  const second = f.recordStop(2);
+  assert.notEqual(second.stopEvidenceVersion, first.stopEvidenceVersion);
+  assert.equal(host.record(intent1), false);
+  const host2 = openStrictHostFinalization(f.options({ generationSequence: 2 }));
+  assert.equal(host2.record(intent1), false);
+  unchanged();
+  // The gen 2 record with its own intent finalizes.
+  const intent2 = f.intentFor(host2.completion("request-1").completionEvidenceVersion);
+  assert.equal(host2.record(intent2), true);
+  assert.equal(host2.record(intent2), true);
+  // The superseded gen 1 intent can't replace it.
+  assert.equal(host.record(intent1), false);
+});
+
+linux("host options are exact trusted data", t => {
+  const f = fixture(t);
+  const good = f.options();
+  const bad = value => assert.throws(() => openStrictHostFinalization(value),
+    error => error instanceof StrictHostFinalizationError && error.code === "HOST_FINALIZE_INPUT");
+  bad(null);
+  bad([]);
+  bad(new Proxy(good, {}));
+  bad(Object.create({ ...good }));
+  bad({ ...good, extra: 1 });
+  const { fills: _f, ...missing } = good;
+  bad(missing);
+  bad(Object.defineProperty({ ...good }, "generationSequence", { get: () => 1, enumerable: true }));
+  for (const generationSequence of [0, -1, 1.5, "1", 2 ** 53]) bad({ ...good, generationSequence });
+  bad({ ...good, context: { ...context, extra: "x" } });
+  bad({ ...good, context: { ...context, projectId: "" } });
+  bad({ ...good, captureChain: [good.captureChain[0]] });
+  bad({ ...good, captureChain: [good.captureChain[0], "not-a-digest"] });
+  const sparse = [good.captureChain[0]];
+  sparse[2] = good.captureChain[1];
+  bad({ ...good, captureChain: sparse, fills: [good.fills[0], good.fills[0]] });
+  bad({ ...good, captureChain: Object.assign([...good.captureChain], { tag: 1 }) });
+  bad({ ...good, fills: [] });
+  bad({ ...good, fills: [good.fills[0], good.fills[0]] });
+  bad({ ...good, fills: [{ path: "file.js", fenceId: "1", extra: 1 }] });
+  bad({ ...good, coveragePolicyVersion: "policy" });
+  bad({ ...good, authorityDirectory: "" });
+
+  // The options are copied once: later caller mutation has no effect.
+  f.stops.registerGeneration(1);
+  f.recordStop(1);
+  const options = f.options();
+  const host = openStrictHostFinalization(options);
+  options.generationSequence = 7;
+  options.context.reviewRoundId = "other";
+  options.captureChain.reverse();
+  options.fills[0].fenceId = "9";
+  const completion = host.completion("request-1");
+  assert.equal(host.record(f.intentFor(completion.completionEvidenceVersion)), true);
+});
+
+linux("the evidence reader derives the record for the intent's own request", t => {
+  const f = fixture(t);
+  f.stops.registerGeneration(1);
+  f.recordStop(1);
+  const host = openStrictHostFinalization(f.options());
+  const own = host.completion("request-7");
+  assert.notEqual(own.completionEvidenceVersion, host.completion("request-1").completionEvidenceVersion);
+  assert.equal(host.record(f.intentFor(own.completionEvidenceVersion, { requestId: "request-7" })), true);
+});
