@@ -16,7 +16,7 @@ import { createStrictStopReceiptStore, STOP_RECEIPT_FORMAT } from "../lib/strict
 
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const projectId = "host-finalize-example";
-const context = { projectId, sessionId: "session", reviewRoundId: "round" };
+const context = { projectId, sessionId: "session-3", reviewRoundId: "round-7" };
 const policy = STRICT_ENUMERATION_POLICY_IDENTITY;
 
 /** An approved round with a pending fence, filled once, and admissions revoked. */
@@ -52,10 +52,10 @@ function fixture(t) {
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
 
   const stops = createStrictStopReceiptStore(stopDirectory, context);
-  function recordStop(generationSequence, finalCaptureVersion = final.captureVersion) {
+  function recordStop(generationSequence, finalCaptureVersion = final.captureVersion, store = stops, stopContext = context) {
     const init = { pid: 1002, startTime: "12346" };
-    return stops.recordStopReceipt({
-      format: STOP_RECEIPT_FORMAT, ...context, generationSequence, finalCaptureVersion,
+    return store.recordStopReceipt({
+      format: STOP_RECEIPT_FORMAT, ...stopContext, generationSequence, finalCaptureVersion,
       bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[4026531836]", sinceTicks: 100,
       outer: { pid: 1001, startTime: "12345" }, init,
       members: [{ role: "init", ...init }, { role: "worker", pid: 1003, startTime: "12347" }],
@@ -144,9 +144,13 @@ linux("missing, stale or mismatched first-issuance evidence refuses without chan
   }
   // A stop store kept for another round, while the host context matches the
   // authority: only the stop store's context check can refuse here.
+  // It holds a complete gen 1 receipt for the same project, session and final
+  // capture, so without the round check it would feed a valid-looking record.
   const otherRound = path.join(f.root, "stop-other-round");
-  const otherStops = createStrictStopReceiptStore(otherRound, { ...context, reviewRoundId: "other" });
+  const otherContext = { ...context, reviewRoundId: "other" };
+  const otherStops = createStrictStopReceiptStore(otherRound, otherContext);
   otherStops.registerGeneration(1);
+  f.recordStop(1, f.final.captureVersion, otherStops, otherContext);
   refusesWith(() => openStrictHostFinalization(f.options({ stopDirectory: otherRound })).completion("request-1"), "COMPLETION_STOP");
   assert.equal(openStrictHostFinalization(f.options({ stopDirectory: otherRound })).record(intent1), false);
   // A missing stop store refuses the same way.
@@ -249,6 +253,14 @@ linux("host options are exact trusted data", t => {
   options.captureChain.reverse();
   options.fills[0].fenceId = "9";
   const completion = host.completion("request-1");
+  // A relative stop directory is resolved once, at open.
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  process.chdir(f.root);
+  const relative = openStrictHostFinalization(f.options({ stopDirectory: path.basename(f.stopDirectory) }));
+  process.chdir(os.tmpdir());
+  assert.equal(relative.completion("request-1").stopEvidenceVersion, completion.stopEvidenceVersion);
+  process.chdir(cwd);
   assert.equal(host.record(f.intentFor(completion.completionEvidenceVersion)), true);
 });
 
