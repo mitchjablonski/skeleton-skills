@@ -1,5 +1,5 @@
-"""Single-threaded host handoff from owned namespace stop proof to restart."""
-from dataclasses import dataclass
+"""Single-threaded host handoff for owned namespace stop proof."""
+from dataclasses import dataclass, field
 import math
 import subprocess
 import time
@@ -12,6 +12,13 @@ class StopUnproven(RuntimeError):
 @dataclass(eq=False, frozen=True)
 class _StopReceipt:
     proved_at: int
+
+
+@dataclass(eq=False, frozen=True)
+class _FinalizationStopObservation:
+    namespace: object = field(repr=False)
+    proved_at: int
+    wrapper_returncode: int
 
 
 @dataclass
@@ -51,7 +58,7 @@ class StopHandoff:
         owned.attempted = True
         return owned
 
-    def _finish(self, owned, deadline, *, restartable=True):
+    def _observe_stop(self, owned, deadline):
         if time.monotonic() >= deadline:
             raise StopUnproven('stop-deadline-unavailable')
         if self._prove(owned.namespace, deadline) is not True:
@@ -60,12 +67,16 @@ class StopHandoff:
         if remaining <= 0:
             raise StopUnproven('stop-proof-late')
         try:
-            owned.wrapper.wait(timeout=remaining)
+            wrapper_returncode = owned.wrapper.wait(timeout=remaining)
         except subprocess.TimeoutExpired as exc:
             raise StopUnproven('wrapper-wait-unproven') from exc
         proved_at = time.monotonic_ns()
         if proved_at / 1_000_000_000 > deadline:
             raise StopUnproven('stop-proof-late')
+        return proved_at, wrapper_returncode
+
+    def _finish(self, owned, deadline, *, restartable=True):
+        proved_at, _ = self._observe_stop(owned, deadline)
         if not restartable:
             return None
         owned.receipt = _StopReceipt(proved_at)
@@ -86,13 +97,31 @@ class StopHandoff:
             raise StopUnproven('stop-deadline-unavailable')
         self._finish(owned, min(deadline, bound), restartable=False)
 
-    def stop_planned(self, namespace, request_stop):
-        """Let the supervisor perform bounded graceful escalation before proving stop."""
+    def _request_planned_stop(self, namespace, request_stop):
         owned = self._begin(namespace)
         started = time.monotonic()
         deadline = started + self._stop_seconds
-        request_stop(namespace, started, deadline)
+        request_stop(owned.namespace, started, deadline)
+        return owned, deadline
+
+    def stop_planned(self, namespace, request_stop):
+        """Let the supervisor perform bounded graceful escalation before proving stop."""
+        owned, deadline = self._request_planned_stop(namespace, request_stop)
         return self._finish(owned, deadline)
+
+    def stop_for_finalization(self, namespace, request_stop):
+        """Return the supervisor's in-process stop observation for the owned stage.
+
+        The census runs before the wrapper reap, so the proof callback must
+        confirm that the namespace init has already exited.
+        The caller still owns the admission barrier, generation binding, and
+        durable capture and receipt. This path leaves restart authorization empty.
+        """
+        owned, deadline = self._request_planned_stop(namespace, request_stop)
+        proved_at, wrapper_returncode = self._observe_stop(owned, deadline)
+        if type(wrapper_returncode) is not int:
+            raise StopUnproven('wrapper-exit-unproven')
+        return _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode)
 
     def confirm(self, namespace, deadline):
         owned = self._begin(namespace)

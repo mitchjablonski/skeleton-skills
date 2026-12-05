@@ -15,17 +15,18 @@ StopHandoff.stop.__globals__['time'] = SimpleNamespace(
 
 
 class Wrapper:
-    def __init__(self, events, times_out, wait_seconds):
+    def __init__(self, events, times_out, wait_seconds, returncode=0):
         self.events = events
         self.times_out = times_out
         self.wait_seconds = wait_seconds
+        self.returncode = returncode
 
     def wait(self, *, timeout):
         self.events.append(('wait', timeout))
         if self.times_out:
             raise TimeoutExpired('fake-wrapper', timeout)
         clock.now += self.wait_seconds
-        return 0
+        return self.returncode
 
 
 def expect_unproven(action, reason=None):
@@ -38,7 +39,7 @@ def expect_unproven(action, reason=None):
     raise AssertionError('unproven stop was accepted')
 
 
-def setup(*, proved=True, times_out=False, wait_seconds=1):
+def setup(*, proved=True, times_out=False, wait_seconds=1, returncode=0):
     clock.now = 100
     namespace = SimpleNamespace(label='owned')
     proof = SimpleNamespace(result=proved)
@@ -56,8 +57,41 @@ def setup(*, proved=True, times_out=False, wait_seconds=1):
         return proof.result
 
     gate = StopHandoff(terminate, prove, 30)
-    gate.own(namespace, Wrapper(events, times_out, wait_seconds))
+    gate.own(namespace, Wrapper(events, times_out, wait_seconds, returncode))
     return gate, namespace, events, proof
+
+
+def check_finalization_stop():
+    def request_stop(candidate, started, deadline):
+        assert candidate is namespace
+        events.append(('planned', started, deadline))
+        clock.now += 3
+
+    for returncode in (0, -15):
+        gate, namespace, events, _ = setup(returncode=returncode)
+        expect_unproven(lambda: gate.stop_for_finalization(object(), request_stop), 'stop-not-available')
+        assert events == []
+        observation = gate.stop_for_finalization(namespace, request_stop)
+        assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
+        assert observation.namespace is namespace
+        assert observation.wrapper_returncode == returncode
+        assert observation.proved_at == 109_000_000_000
+        assert gate._owned[id(namespace)].receipt is None
+        assert not gate.consume_restart(namespace, observation, observation.proved_at + 1)
+        expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-not-available')
+        expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+
+    cases = [({'proved': False}, 'namespace-proof-missing'),
+             ({'proved': 1}, 'namespace-proof-missing'),
+             ({'times_out': True}, 'wrapper-wait-unproven'),
+             ({'wait_seconds': 23}, 'stop-proof-late'),
+             ({'returncode': True}, 'wrapper-exit-unproven')]
+    for options, reason in cases:
+        gate, namespace, events, _ = setup(**options)
+        expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), reason)
+        if reason == 'namespace-proof-missing':
+            assert events == [('planned', 100, 130), ('prove', 130)]
+        expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
 
 
 def check_duplicate_registration():
@@ -293,6 +327,7 @@ def check():
     assert events == []
     assert gate.stop_fault(namespace, 115) is None
     assert events == ['terminate', ('prove', 115), ('wait', 7)]
+    assert gate._owned[id(namespace)].receipt is None
     assert not gate.consume_restart(namespace, None, 120_000_000_000)
     expect_unproven(lambda: gate.confirm(namespace, 125))
 
@@ -304,6 +339,7 @@ def check():
     check_duplicate_registration()
     check_invalid_bounds_and_deadlines()
     check_failure_latching_and_consume_types()
+    check_finalization_stop()
 
     print('strict supervisor handoff checks passed')
 
