@@ -134,10 +134,11 @@ class StopHandoff:
         return observation
 
     def bind_finalization_capture(self, namespace, observation, retain_capture):
-        """Bind one issued observation to a private capture of the same stopped stage.
+        """Bind one issued observation to the trusted host capture result.
 
-        The trusted caller holds the admission barrier and supplies the host
-        capture operation. An interrupted capture cannot reuse the observation.
+        The caller holds the admission barrier. Its trusted capture callback
+        must retain the stopped stage of the exact owned namespace passed to it.
+        An interrupted capture cannot reuse the observation.
         The result remains in-process until the host binds its durable identity.
         """
         owned = self._owned.get(id(namespace))

@@ -108,7 +108,11 @@ def check_finalization_capture_binding():
                         'finalization-observation-unavailable')
         return capture_version
 
+    expect_unproven(lambda: gate.bind_finalization_capture(object(), observation, retain_capture),
+                    'finalization-observation-unavailable')
     expect_unproven(lambda: gate.bind_finalization_capture(other, observation, retain_capture),
+                    'finalization-observation-unavailable')
+    expect_unproven(lambda: gate.bind_finalization_capture(other, None, retain_capture),
                     'finalization-observation-unavailable')
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, None, retain_capture),
                     'finalization-observation-unavailable')
@@ -124,9 +128,11 @@ def check_finalization_capture_binding():
     assert not gate.consume_restart(namespace, prepared, observation.proved_at + 1)
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, retain_capture),
                     'finalization-observation-unavailable')
+    expect_unproven(lambda: gate.bind_finalization_capture(namespace, None, retain_capture),
+                    'finalization-observation-unavailable')
     assert events.count('retain') == 1
 
-    for invalid in (None, True, '', 'A' * 64):
+    for invalid in (None, True, '', 'A' * 64, 'a' * 63, 'a' * 65, 'x' + 'a' * 64, 'a' * 64 + '\n'):
         gate, namespace, _, _ = setup()
         observation = gate.stop_for_finalization(namespace, lambda *_: None)
         expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, lambda _: invalid),
