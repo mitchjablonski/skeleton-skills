@@ -187,7 +187,12 @@ point, `openStrictHostFinalization(options)`. It is wired into nothing.
   effect.
 - **`completion(requestId)`** reads the finalization receipt for that exact
   generation and capture, then derives the completion record from the retained
-  captures. The stop store is read only after every capture check passes. A
+  captures. The retained captures are loaded one at a time against the same
+  chain-wide budget as the completion record (`STRICT_COMPLETION_LIMITS`, or a
+  tighter `limits` option), so an over-budget chain refuses
+  (`COMPLETION_BUDGET`) at most one capture past the budget, before later
+  captures load. This matters because derivation runs under the authority lock
+  on first issuance. The stop store is read only after every capture check passes. A
   missing or unreadable store, a missing receipt, a still-active or superseded
   generation, or another context refuses (`COMPLETION_STOP`). The host puts the record's
   `completionEvidenceVersion` into the publication intent and retains it.

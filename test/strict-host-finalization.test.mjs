@@ -208,6 +208,46 @@ linux("the record's approved and final captures must be the intent's", t => {
   assert.equal(right.record(f.intentFor(right.completion("request-1").completionEvidenceVersion)), true);
 });
 
+linux("the capture chain is loaded against the completion budget before the stop store is read", t => {
+  const f = fixture(t);
+  const before = fs.readFileSync(f.authorityFile);
+  const tiny = { maxSteps: 64, maxBytes: 1, maxLines: 524288 };
+  // The middle capture is missing and the stop store doesn't exist: loading
+  // either would refuse differently. The first capture already exceeds the budget.
+  const overBudget = openStrictHostFinalization(f.options({
+    stopDirectory: path.join(f.root, "absent"), limits: tiny,
+    captureChain: [f.approved.captureVersion, "d".repeat(64), f.final.captureVersion],
+    fills: [{ path: "file.js", fenceId: "1" }, { path: "file.js", fenceId: "1" }],
+  }));
+  refusesWith(() => overBudget.completion("request-1"), "COMPLETION_BUDGET");
+  assert.equal(overBudget.record(f.intentFor("e".repeat(64))), false);
+  assert.deepEqual(fs.readFileSync(f.authorityFile), before);
+  // The same budget through the line limit.
+  const fewLines = openStrictHostFinalization(f.options({ stopDirectory: path.join(f.root, "absent"),
+    limits: { maxSteps: 64, maxBytes: 1 << 20, maxLines: 1 },
+    captureChain: [f.approved.captureVersion, "d".repeat(64), f.final.captureVersion],
+    fills: [{ path: "file.js", fenceId: "1" }, { path: "file.js", fenceId: "1" }] }));
+  refusesWith(() => fewLines.completion("request-1"), "COMPLETION_BUDGET");
+  // Without the budget, the missing capture is what refuses.
+  assert.throws(() => openStrictHostFinalization(f.options({ stopDirectory: path.join(f.root, "absent"),
+    captureChain: [f.approved.captureVersion, "d".repeat(64), f.final.captureVersion],
+    fills: [{ path: "file.js", fenceId: "1" }, { path: "file.js", fenceId: "1" }] })).completion("request-1"),
+  error => error.code !== "COMPLETION_BUDGET" && error.code !== "COMPLETION_STOP");
+  // maxSteps also bounds the chain length up front.
+  assert.throws(() => openStrictHostFinalization(f.options({ limits: { maxSteps: 1, maxBytes: 1 << 20, maxLines: 524288 },
+    captureChain: [f.approved.captureVersion, "d".repeat(64), f.final.captureVersion],
+    fills: [{ path: "file.js", fenceId: "1" }, { path: "file.js", fenceId: "1" }] })), { code: "HOST_FINALIZE_INPUT" });
+
+  // Finalize normally, then retry through a host whose budget can't load anything:
+  // the exact retry is answered from the authority without loading the chain.
+  f.stops.registerGeneration(1);
+  f.recordStop(1);
+  const host = openStrictHostFinalization(f.options());
+  const intent = f.intentFor(host.completion("request-1").completionEvidenceVersion);
+  assert.equal(host.record(intent), true);
+  assert.equal(openStrictHostFinalization(f.options({ limits: tiny })).record(intent), true);
+});
+
 linux("host options are exact trusted data", t => {
   const f = fixture(t);
   const good = f.options();
@@ -242,6 +282,8 @@ linux("host options are exact trusted data", t => {
   bad({ ...good, fills: [{ path: "file.js", fenceId: "1", extra: 1 }] });
   bad({ ...good, coveragePolicyVersion: "policy" });
   bad({ ...good, authorityDirectory: "" });
+  for (const limits of [null, {}, { maxSteps: 64, maxBytes: 1 }, { maxSteps: 65, maxBytes: 1, maxLines: 1 },
+    { maxSteps: 1, maxBytes: 0, maxLines: 1 }, { maxSteps: 1, maxBytes: 1, maxLines: 1, extra: 1 }]) bad({ ...good, limits });
 
   // The options are copied once: later caller mutation has no effect.
   f.stops.registerGeneration(1);
