@@ -112,6 +112,8 @@ class StopHandoff:
     def stop_for_finalization(self, namespace, request_stop):
         """Return the supervisor's in-process stop observation for the owned stage.
 
+        The census runs before the wrapper reap, so the proof callback must
+        confirm that the namespace init has already exited.
         The caller still owns the admission barrier, generation binding, and
         durable capture and receipt. This path leaves restart authorization empty.
         """

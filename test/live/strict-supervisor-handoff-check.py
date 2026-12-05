@@ -76,6 +76,7 @@ def check_finalization_stop():
         assert observation.namespace is namespace
         assert observation.wrapper_returncode == returncode
         assert observation.proved_at == 109_000_000_000
+        assert gate._owned[id(namespace)].receipt is None
         assert not gate.consume_restart(namespace, observation, observation.proved_at + 1)
         expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-not-available')
         expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
@@ -326,6 +327,7 @@ def check():
     assert events == []
     assert gate.stop_fault(namespace, 115) is None
     assert events == ['terminate', ('prove', 115), ('wait', 7)]
+    assert gate._owned[id(namespace)].receipt is None
     assert not gate.consume_restart(namespace, None, 120_000_000_000)
     expect_unproven(lambda: gate.confirm(namespace, 125))
 
