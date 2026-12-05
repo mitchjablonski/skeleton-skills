@@ -187,12 +187,17 @@ point, `openStrictHostFinalization(options)`. It is wired into nothing.
   effect.
 - **`completion(requestId)`** reads the finalization receipt for that exact
   generation and capture, then derives the completion record from the retained
-  captures. A missing receipt, a still-active or superseded generation, or
-  another context refuses (`COMPLETION_STOP`). The host puts the record's
+  captures. The stop store is read only after every capture check passes. A
+  missing or unreadable store, a missing receipt, a still-active or superseded
+  generation, or another context refuses (`COMPLETION_STOP`). The host puts the record's
   `completionEvidenceVersion` into the publication intent and retains it.
 - **`record(intent)`** calls the authority. On first issuance the authority's
   evidence reader re-derives the record for the intent's own request, under the
-  authority lock. Any mismatch refuses and leaves the authority unchanged.
+  authority lock. Any mismatch refuses and leaves the authority unchanged. The
+  project and session are bound by the authority itself: it is opened with the
+  host's project and session, refuses a file for another context, and requires
+  the intent's session to match. The round, generation and capture versions
+  are bound through the evidence comparison and the stop store's context.
 - **Exact retry.** Once the final output is recorded, an identical intent is
   answered from the authority's durable record without calling the reader. The
   stop store isn't opened, so a retry works after a later generation registers,
@@ -208,6 +213,7 @@ Still open:
 - a real supervisor-produced stop observation and its persistence (Codex's
   Python observation landed in #340; transport and capture binding are
   sts-dqcs);
+- a live host process that calls `openStrictHostFinalization` at finalize;
 - multi-round history, where only the last review round is bound.
 
 ## Commit and recovery contract

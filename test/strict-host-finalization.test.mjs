@@ -76,8 +76,9 @@ function fixture(t) {
     ...overrides,
   });
   const authorityFile = path.join(authorityDirectory, "human-authority.json");
+  const captureBody = work => { fs.writeFileSync(file, body(work)); return captures.put(capture()); };
   return { root, stops, recordStop, options, intentFor, authorityFile, stopDirectory, captureDirectory, authorityDirectory,
-    approved, final };
+    approved, final, captureBody };
 }
 
 const refusesWith = (fn, code) => assert.throws(fn, error => error.code === code);
@@ -136,12 +137,21 @@ linux("missing, stale or mismatched first-issuance evidence refuses without chan
   // The trusted host names the wrong generation.
   assert.equal(openStrictHostFinalization(f.options({ generationSequence: 2 })).record(intent1), false);
   unchanged();
-  // Another round or session in the trusted context: the stop store refuses its context.
-  assert.equal(openStrictHostFinalization(f.options({ context: { ...context, reviewRoundId: "other" } })).record(intent1), false);
-  unchanged();
-  // A capture chain that doesn't start at the approved capture.
-  assert.equal(openStrictHostFinalization(f.options({ captureChain: [f.final.captureVersion, f.final.captureVersion] }))
-    .record(intent1), false);
+  // Another round, session or project in the trusted context.
+  for (const other of [{ reviewRoundId: "other" }, { sessionId: "other" }, { projectId: "other-project" }]) {
+    assert.equal(openStrictHostFinalization(f.options({ context: { ...context, ...other } })).record(intent1), false);
+    unchanged();
+  }
+  // A stop store kept for another round, while the host context matches the
+  // authority: only the stop store's context check can refuse here.
+  const otherRound = path.join(f.root, "stop-other-round");
+  const otherStops = createStrictStopReceiptStore(otherRound, { ...context, reviewRoundId: "other" });
+  otherStops.registerGeneration(1);
+  refusesWith(() => openStrictHostFinalization(f.options({ stopDirectory: otherRound })).completion("request-1"), "COMPLETION_STOP");
+  assert.equal(openStrictHostFinalization(f.options({ stopDirectory: otherRound })).record(intent1), false);
+  // A missing stop store refuses the same way.
+  refusesWith(() => openStrictHostFinalization(f.options({ stopDirectory: path.join(f.root, "absent") })).completion("request-1"),
+    "COMPLETION_STOP");
   unchanged();
   // The intent's completion digest doesn't match the derived record.
   assert.equal(host.record(f.intentFor("e".repeat(64))), false);
@@ -166,6 +176,34 @@ linux("missing, stale or mismatched first-issuance evidence refuses without chan
   assert.equal(host.record(intent1), false);
 });
 
+linux("the record's approved and final captures must be the intent's", t => {
+  const f = fixture(t);
+  const before = fs.readFileSync(f.authorityFile);
+  // Another pending capture as the chain's start: a valid fill, but not the approved capture.
+  const otherApproved = f.captureBody("throw Error('SKEL_TODO'); /* other */");
+  // Another filled capture as the chain's end, with its own stop receipt.
+  const otherFinal = f.captureBody("return 3;");
+  f.stops.registerGeneration(1);
+  f.recordStop(1, otherFinal.captureVersion);
+  const wrongFinal = openStrictHostFinalization(f.options({ captureChain: [f.approved.captureVersion, otherFinal.captureVersion] }));
+  const derived = wrongFinal.completion("request-1");
+  assert.equal(derived.finalCaptureVersion, otherFinal.captureVersion);
+  assert.equal(wrongFinal.record(f.intentFor(derived.completionEvidenceVersion)), false);
+  assert.deepEqual(fs.readFileSync(f.authorityFile), before);
+
+  f.stops.registerGeneration(2);
+  f.recordStop(2);
+  const wrongStart = openStrictHostFinalization(f.options({ generationSequence: 2,
+    captureChain: [otherApproved.captureVersion, f.final.captureVersion] }));
+  const startDerived = wrongStart.completion("request-1");
+  assert.equal(startDerived.approvedCaptureVersion, otherApproved.captureVersion);
+  assert.equal(wrongStart.record(f.intentFor(startDerived.completionEvidenceVersion)), false);
+  assert.deepEqual(fs.readFileSync(f.authorityFile), before);
+  // The true chain for generation 2 finalizes.
+  const right = openStrictHostFinalization(f.options({ generationSequence: 2 }));
+  assert.equal(right.record(f.intentFor(right.completion("request-1").completionEvidenceVersion)), true);
+});
+
 linux("host options are exact trusted data", t => {
   const f = fixture(t);
   const good = f.options();
@@ -175,6 +213,13 @@ linux("host options are exact trusted data", t => {
   bad([]);
   bad(new Proxy(good, {}));
   bad(Object.create({ ...good }));
+  bad(Object.assign(Object.create({ inherited: true }), good));
+  bad(Object.defineProperty({ ...good }, "coveragePolicyVersion", { value: good.coveragePolicyVersion, enumerable: false }));
+  class Chain extends Array {}
+  bad({ ...good, captureChain: Chain.from(good.captureChain) });
+  const hidden = [...good.captureChain];
+  Object.defineProperty(hidden, "1", { value: good.captureChain[1], enumerable: false });
+  bad({ ...good, captureChain: hidden });
   bad({ ...good, extra: 1 });
   const { fills: _f, ...missing } = good;
   bad(missing);
