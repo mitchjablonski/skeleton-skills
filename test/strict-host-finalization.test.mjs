@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
-import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
 import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completion-content.mjs";
 import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
 import { openStrictHostFinalization, StrictHostFinalizationError } from "../lib/strict-host-finalization.mjs";
@@ -233,6 +233,19 @@ linux("the capture chain is loaded against the completion budget before the stop
     captureChain: [f.approved.captureVersion, "d".repeat(64), f.final.captureVersion],
     fills: [{ path: "file.js", fenceId: "1" }, { path: "file.js", fenceId: "1" }] })).completion("request-1"),
   error => error.code !== "COMPLETION_BUDGET" && error.code !== "COMPLETION_STOP");
+  // The budget accumulates across the chain: the first capture fits exactly,
+  // the second pushes the total over, and the missing third never loads.
+  const stored = openCaptureStore(f.captureDirectory);
+  const totals = version => stored.get(version).files.reduce((t, file) =>
+    ({ bytes: t.bytes + file.byteLength, lines: t.lines + file.display.length }), { bytes: 0, lines: 0 });
+  const first = totals(f.approved.captureVersion), second = totals(f.final.captureVersion);
+  const chain3 = { stopDirectory: path.join(f.root, "absent"),
+    captureChain: [f.approved.captureVersion, f.final.captureVersion, "d".repeat(64)],
+    fills: [{ path: "file.js", fenceId: "1" }, { path: "file.js", fenceId: "1" }] };
+  for (const limits of [{ maxSteps: 64, maxBytes: first.bytes, maxLines: 524288 },
+    { maxSteps: 64, maxBytes: 1 << 20, maxLines: first.lines }]) {
+    refusesWith(() => openStrictHostFinalization(f.options({ ...chain3, limits })).completion("request-1"), "COMPLETION_BUDGET");
+  }
   // maxSteps also bounds the chain length up front.
   assert.throws(() => openStrictHostFinalization(f.options({ limits: { maxSteps: 1, maxBytes: 1 << 20, maxLines: 524288 },
     captureChain: [f.approved.captureVersion, "d".repeat(64), f.final.captureVersion],
@@ -246,6 +259,10 @@ linux("the capture chain is loaded against the completion budget before the stop
   const intent = f.intentFor(host.completion("request-1").completionEvidenceVersion);
   assert.equal(host.record(intent), true);
   assert.equal(openStrictHostFinalization(f.options({ limits: tiny })).record(intent), true);
+  // A chain exactly at the budget is accepted.
+  const exact = { maxSteps: 1, maxBytes: first.bytes + second.bytes, maxLines: first.lines + second.lines };
+  assert.equal(openStrictHostFinalization(f.options({ limits: exact })).completion("request-1").completionEvidenceVersion,
+    intent.completionEvidenceVersion);
 });
 
 linux("host options are exact trusted data", t => {
