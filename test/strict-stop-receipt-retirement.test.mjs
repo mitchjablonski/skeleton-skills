@@ -255,6 +255,10 @@ linux("2. host-only capability separation, options validation, and context refus
     );
   }
   assert.throws(
+    () => openStrictStopReceiptRetirement(f.dir, CONTEXT, { readQuiescence: () => {}, supervisorVerified: true }),
+    err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT" && /unexpected object keys/.test(err.message),
+  );
+  assert.throws(
     () => openStrictStopReceiptRetirement(f.dir, { ...CONTEXT, reviewRoundId: "other" }, { readQuiescence: () => makeQuiescenceObservation() }),
     err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_CONTEXT",
   );
@@ -622,12 +626,29 @@ linux("6. missing proof, unverified recovery, async/bad observations, and locked
     assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
   }
 
-  // Thrown error inside readQuiescence fails with STOP_RECEIPT_QUIESCENCE.
+  // Thrown error inside readQuiescence fails with STOP_RECEIPT_QUIESCENCE without invoking message getters under lock.
   nextResult = () => { throw Error("proc scan failed"); };
   assert.throws(
     () => retirement.retireGeneration(req2),
     err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_QUIESCENCE",
   );
+  assert.equal(fs.existsSync(f.lock), false);
+  assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
+
+  let getterRan = false;
+  nextResult = () => {
+    throw {
+      get message() {
+        getterRan = true;
+        return "boom";
+      },
+    };
+  };
+  assert.throws(
+    () => retirement.retireGeneration(req2),
+    err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_QUIESCENCE",
+  );
+  assert.equal(getterRan, false);
   assert.equal(fs.existsSync(f.lock), false);
   assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
 
@@ -756,6 +777,54 @@ linux("8. tampered store parseStoreRecord rejections for retiredGenerations", t 
   const extraField = structuredClone(baseObj);
   extraField.retiredGenerations[0].supervisorVerified = true;
 
+  // Count-matched tamper fixtures (M17, M18, M19, T25, T26) -> STOP_RECEIPT_GENERATION.
+  const receipt1 = baseObj.receipts[0];
+  const receipt2 = parseStrictStopReceipt(makeReceiptInput({ generationSequence: 2, finalCaptureVersion: digest("b") }));
+  const receipt3 = parseStrictStopReceipt(makeReceiptInput({ generationSequence: 3, finalCaptureVersion: digest("c") }));
+  const tombstone1 = parseStrictGenerationRetirement(makeRetirementInput({ generationSequence: 1 }));
+  const tombstone2 = baseObj.retiredGenerations[0];
+  const tombstone3 = t3;
+  const m17 = {
+    format: STOP_RECEIPT_FORMAT,
+    context: CONTEXT,
+    highestGeneration: 2,
+    activeGeneration: null,
+    receipts: [receipt1, receipt3],
+    retiredGenerations: [],
+  };
+  const m18 = {
+    format: STOP_RECEIPT_FORMAT,
+    context: CONTEXT,
+    highestGeneration: 2,
+    activeGeneration: 2,
+    receipts: [receipt2],
+    retiredGenerations: [],
+  };
+  const m19 = {
+    format: STOP_RECEIPT_FORMAT,
+    context: CONTEXT,
+    highestGeneration: 3,
+    activeGeneration: 2,
+    receipts: [receipt1, receipt3],
+    retiredGenerations: [],
+  };
+  const t25 = {
+    format: STOP_RECEIPT_FORMAT,
+    context: CONTEXT,
+    highestGeneration: 2,
+    activeGeneration: null,
+    receipts: [],
+    retiredGenerations: [tombstone1, tombstone3],
+  };
+  const t26 = {
+    format: STOP_RECEIPT_FORMAT,
+    context: CONTEXT,
+    highestGeneration: 2,
+    activeGeneration: 2,
+    receipts: [],
+    retiredGenerations: [tombstone2],
+  };
+
   for (const [tampered, expectedCode] of [
     [missingDigest, "STOP_RECEIPT_DIGEST"],
     [badDigest, "STOP_RECEIPT_DIGEST"],
@@ -766,6 +835,11 @@ linux("8. tampered store parseStoreRecord rejections for retiredGenerations", t 
     [duplicate, "STOP_RECEIPT_GENERATION"],
     [gap, "STOP_RECEIPT_GENERATION"],
     [beyondHighest, "STOP_RECEIPT_GENERATION"],
+    [m17, "STOP_RECEIPT_GENERATION"],
+    [m18, "STOP_RECEIPT_GENERATION"],
+    [m19, "STOP_RECEIPT_GENERATION"],
+    [t25, "STOP_RECEIPT_GENERATION"],
+    [t26, "STOP_RECEIPT_GENERATION"],
     [nullRetired, "STOP_RECEIPT_INPUT"],
     [extraField, "STOP_RECEIPT_INPUT"],
   ]) {
