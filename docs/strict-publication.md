@@ -82,8 +82,10 @@ Copy the stopped stage into private storage and independently capture/validate
 that copy. Subsequent tests run against disposable clones, never that candidate.
 
 The approved skeleton remains `(approvedVersion, approvedCaptureVersion)`.
-Finalize checks its shape, all permitted step-body transitions and completion
-against that retained approved capture. Final filled bytes require a distinct
+Finalize must check its shape, all permitted step-body transitions and completion
+against that retained approved capture. Today the authority only compares the
+host-supplied completion digest; the mock record below shows how a host would
+derive it. Final filled bytes require a distinct
 `finalCaptureVersion`; they must never overwrite or masquerade as the approved
 capture. A proposed host publication record binds project/session/round,
 approved pair, finalCaptureVersion, outputVersion, coverage policy, verified
@@ -101,6 +103,83 @@ evidence.
 The host can rebuild the final capture and check that no retained fence body
 contains `SKEL_TODO`, following the existing completion predicate. Whole-file
 context, marker titles and exterior text do not contribute to this check.
+
+### Host completion record (mock-only design)
+
+`lib/strict-completion-record.mjs` sketches the smallest outside-host flow that
+produces the `completionEvidenceVersion` a protected intent names. It isn't
+wired into any runtime. The host passes it:
+
+- the intent's request ID;
+- the retained captures from the approved capture to the final one;
+- one host-trusted fill selection per step;
+- the fixed coverage policy;
+- a stop-evidence reader.
+
+The record re-derives everything else:
+
+- **Every step:** the selected-fence verifier must accept it, so each step
+  changes exactly one selected fence body and nothing else.
+- **Permitted fills:** only fences still pending (holding `SKEL_TODO`) in the
+  approved capture may be selected. A body the human approved as written is
+  never rewritten. A pending fence may be filled over several steps.
+- **Policy modes:** under the fixed policy, a file is fenced exactly when it
+  has a marker candidate. Every capture's modes must match that rule.
+  Otherwise a whole-mode file holding a pending fence would escape the
+  body-only placeholder check.
+- **Completion:** the final capture must pass the placeholder check above.
+- **Output identity:** the `outputVersion` the final capture installs as.
+- **The approved pair:** taken from the first capture.
+
+The intermediate captures and the fill selections are trusted host inputs.
+The steps prove that the approved-to-final change touches only bodies of
+fences pending at approval. They don't prove that the fills happened in that
+order, because any such change could be split into one-fence steps.
+
+The record binds stop evidence but doesn't prove it. The reader is called with
+the final capture's ID, and only after every capture check has passed. It must
+return exactly `{ finalCaptureVersion, stopEvidenceVersion }` naming that
+capture. A bare boolean, an extra field, an accessor or a different capture
+refuses. That only checks the reader names the capture it was asked about: the
+stop digest itself isn't derived from the capture. The host must obtain that
+evidence independently. The supervisor must
+observe that every contained writer of the exact project, session, round and
+generation that owned the captured stage had died before the final capture was
+taken. Where that evidence is kept durably is still open.
+
+Work is bounded. The steps are counted before any capture is rebuilt, up to 64
+steps. Captures are rebuilt one at a time against a chain-wide budget of 32 MiB
+and 524,288 display lines, so a hostile chain stops at most one capture past
+it. Each transition rebuilds its pair again, so total rebuild work stays within
+about three times the budget. A caller can tighten these limits but never raise
+them.
+
+`completionEvidenceVersion` is a domain-separated SHA-256 of the record's
+canonical body, including the request ID and the stop evidence. That digest
+isn't keyed. It detects an edited record but authenticates nothing. The record
+must therefore come from host-private storage, and a consumer that needs proof
+re-derives it from the retained captures. `finalOutputEvidence` returns the
+exact ten fields that `openHumanFinalOutputAuthority` now compares on first
+issuance. The request ID is one of them, so evidence produced for another
+request refuses even when every capture and output field matches. An exact
+retry after a durable receipt doesn't consult the evidence source again.
+
+An offline test re-derives a record from the private capture store and feeds it
+through the final-output authority into protected publication. These refuse and
+leave the authority file byte-identical:
+
+- a record over different stop evidence;
+- a record produced for another request;
+- a request with no record.
+
+The exact record finalizes, retries without evidence, begins and selects the
+installed version.
+
+Still open:
+
+- a real supervisor-produced stop observation and its persistence (sts-yam2);
+- the host process that calls this at finalize;
+- multi-round history, where only the last review round is bound.
 
 ## Commit and recovery contract
 

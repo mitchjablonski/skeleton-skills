@@ -7,6 +7,8 @@ import { publicationJournalFile } from "../lib/strict-authority-file.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completion-content.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { createMockFinalOutputEvidenceReader, createStrictCompletionRecord, finalOutputEvidence }
+  from "../lib/strict-completion-record.mjs";
 import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
 import { createHumanAuthorityStore, openHumanFinalOutputAuthority } from "../lib/strict-human-authority-store.mjs";
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
@@ -46,7 +48,7 @@ function fixture(t) {
   return { root, directory, open, create: operations => createStrictPublicationStore(directory, options, operations) };
 }
 
-function protectedFixture(t, { withPrevious = false, differentOutput = false, differentPolicy = false } = {}) {
+function protectedFixture(t, { withPrevious = false, differentOutput = false, differentPolicy = false, completionRecord = false } = {}) {
   const { root, directory } = fixture(t);
   const context = { projectId, sessionId: intent.sessionId };
   const authorityDirectory = path.join(root, "authority");
@@ -61,7 +63,7 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
     finally { fs.closeSync(fd); }
   };
   const body = work => `// SKEL[1] body\n${work}\n// /SKEL[1]\n`;
-  fs.writeFileSync(file, body("return 1;"));
+  fs.writeFileSync(file, body(completionRecord ? "throw Error('SKEL_TODO');" : "return 1;"));
   const captures = createCaptureStore(captureDirectory);
   const approved = captures.put(capture());
   const state = { ...context, protocolVersion: 2, reviewRoundId: intent.reviewRoundId, phase: "skeleton", revision: 0,
@@ -83,7 +85,15 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
   const request = { ...intent, approvedVersion: approved.shapeVersion, approvedCaptureVersion: approved.captureVersion,
     finalCaptureVersion: final.captureVersion, coveragePolicyVersion: differentPolicy ? digest("9") : policy, previous,
     next: { ...next, sequence: (previous?.sequence ?? 0) + 1, outputVersion } };
-  const evidenceFor = value => ({ ...context, reviewRoundId: value.reviewRoundId, approvedVersion: value.approvedVersion,
+  // Mock host completion record, re-derived from the retained private captures.
+  const completionFor = (stopEvidenceVersion, requestId = request.requestId) => createStrictCompletionRecord({
+    requestId, context: { projectId, sessionId: intent.sessionId, reviewRoundId: intent.reviewRoundId },
+    captures: [captures.get(approved.captureVersion), captures.get(final.captureVersion)],
+    fills: [{ path: "file.js", fenceId: "1" }], coveragePolicyVersion: policy,
+    readStopEvidence: finalCaptureVersion => ({ finalCaptureVersion, stopEvidenceVersion }),
+  });
+  if (completionRecord) request.completionEvidenceVersion = completionFor(digest("c")).completionEvidenceVersion;
+  const evidenceFor = value => ({ requestId: value.requestId, ...context, reviewRoundId: value.reviewRoundId, approvedVersion: value.approvedVersion,
     approvedCaptureVersion: value.approvedCaptureVersion, finalCaptureVersion: value.finalCaptureVersion,
     outputVersion: value.next.outputVersion, coveragePolicyVersion: value.coveragePolicyVersion,
     completionEvidenceVersion: value.completionEvidenceVersion });
@@ -117,7 +127,7 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
   });
   const options = { projectId, outputDirectory, lookupEnrollment: value => value.sessionId === context.sessionId
     ? { authorityDirectory, captureDirectory } : null };
-  return { directory, captureDirectory, authorityFile, writeTrace, writer, finalization, request, evidence, evidenceFor,
+  return { directory, captureDirectory, authorityFile, writeTrace, writer, finalization, request, evidence, evidenceFor, completionFor,
     options, file, output: path.join(outputDirectory, outputVersion, "file.js"), outputs,
     journal: path.join(directory, "publication-journal") };
 }
@@ -217,6 +227,43 @@ for (const [field, fixtureOptions] of [["output", { differentOutput: true }], ["
     assert.equal(fs.existsSync(path.join(directory, "current.json")), false);
   });
 }
+
+test("a host completion record supplies the exact protected final-output evidence", linux, t => {
+  const { directory, authorityFile, writer, finalization, request, evidence, completionFor, options, output } =
+    protectedFixture(t, { completionRecord: true });
+  const record = completionFor(digest("c"));
+  assert.equal(record.requestId, request.requestId);
+  assert.equal(record.outputVersion, request.next.outputVersion);
+  assert.equal(record.finalCaptureVersion, request.finalCaptureVersion);
+  const publication = enrollStrictProtectedPublicationStore(directory, options);
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  const before = fs.readFileSync(authorityFile);
+
+  // A record over different stop evidence is a different completion: refused.
+  evidence.value = finalOutputEvidence(completionFor(digest("d")));
+  assert.equal(finalization.record(request), false);
+  // A record produced for another request, returned for this one: refused even
+  // though every capture and output field matches.
+  const elsewhere = completionFor(digest("c"), "other-request");
+  evidence.value = { ...finalOutputEvidence(elsewhere), completionEvidenceVersion: request.completionEvidenceVersion };
+  assert.equal(finalization.record(request), false);
+  evidence.value = finalOutputEvidence(elsewhere);
+  assert.equal(finalization.record(request), false);
+  // No record for this request: refused.
+  const read = createMockFinalOutputEvidenceReader([record, elsewhere]);
+  evidence.value = read("unknown-request");
+  assert.equal(finalization.record(request), false);
+  assert.deepEqual(fs.readFileSync(authorityFile), before, "refusals leave the authority unchanged");
+  assert.deepEqual(publication.begin(request), unavailable);
+
+  evidence.value = read(request.requestId);
+  assert.equal(finalization.record(request), true);
+  evidence.value = null;
+  assert.equal(finalization.record(request), true, "an exact retry uses the durable receipt, not the evidence source");
+  assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
+  assert.deepEqual(publication.recover(), { kind: "selection", current: request.next });
+  assert.equal(fs.readFileSync(output, "utf8"), "// SKEL[1] body\nreturn 2;\n// /SKEL[1]\n");
+});
 
 test("protected begin and recovery require the installed predecessor", linux, t => {
   const { directory, writer, finalization, request, options, journal } = protectedFixture(t, { withPrevious: true });
