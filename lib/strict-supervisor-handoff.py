@@ -1,6 +1,7 @@
 """Single-threaded host handoff for owned namespace stop proof."""
 from dataclasses import dataclass, field
 import math
+import re
 import subprocess
 import time
 
@@ -21,12 +22,19 @@ class _FinalizationStopObservation:
     wrapper_returncode: int
 
 
+@dataclass(eq=False, frozen=True)
+class _FinalizationCapture:
+    stop: _FinalizationStopObservation = field(repr=False)
+    capture_version: str
+
+
 @dataclass
 class _Owned:
     namespace: object
     wrapper: object
     attempted: bool = False
     receipt: object = None
+    finalization_observation: object = None
 
 
 class StopHandoff:
@@ -121,7 +129,26 @@ class StopHandoff:
         proved_at, wrapper_returncode = self._observe_stop(owned, deadline)
         if type(wrapper_returncode) is not int:
             raise StopUnproven('wrapper-exit-unproven')
-        return _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode)
+        observation = _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode)
+        owned.finalization_observation = observation
+        return observation
+
+    def bind_finalization_capture(self, namespace, observation, retain_capture):
+        """Bind one issued observation to the trusted host capture result.
+
+        The caller holds the admission barrier. Its trusted capture callback
+        must retain the stopped stage of the exact owned namespace passed to it.
+        An interrupted capture cannot reuse the observation.
+        The result remains in-process until the host binds its durable identity.
+        """
+        owned = self._owned.get(id(namespace))
+        if owned is None or observation is None or owned.finalization_observation is not observation:
+            raise StopUnproven('finalization-observation-unavailable')
+        owned.finalization_observation = None
+        capture_version = retain_capture(owned.namespace)
+        if type(capture_version) is not str or re.fullmatch('[a-f0-9]{64}', capture_version) is None:
+            raise StopUnproven('finalization-capture-unavailable')
+        return _FinalizationCapture(observation, capture_version)
 
     def confirm(self, namespace, deadline):
         owned = self._begin(namespace)
