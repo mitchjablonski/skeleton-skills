@@ -730,6 +730,36 @@ linux("storage fault injection preserves atomicity and durability barriers", t =
   }
 });
 
+linux("unlocked stop evidence keeps its read descriptor open through the final identity check", t => {
+  const f = fixture(t);
+  createStrictStopReceiptStore(f.dir, CONTEXT);
+  const expected = fs.statSync(f.file);
+  let readFd;
+  const reader = stopReceiptFile(f.dir, record => record, {
+    fsyncSync(fd) {
+      const stat = fs.fstatSync(fd);
+      if (stat.dev === expected.dev && stat.ino === expected.ino) readFd = fd;
+      fs.fsyncSync(fd);
+    },
+  });
+
+  const lstatSync = fs.lstatSync;
+  let checkedWhileOpen = false;
+  t.mock.method(fs, "lstatSync", target => {
+    const stat = lstatSync(target);
+    if (target === f.file && readFd !== undefined) {
+      const pinned = fs.fstatSync(readFd);
+      assert.deepEqual([pinned.dev, pinned.ino], [stat.dev, stat.ino]);
+      checkedWhileOpen = true;
+    }
+    return stat;
+  });
+
+  assert.equal(reader.readUnlocked().highestGeneration, 0);
+  assert.equal(checkedWhileOpen, true);
+  assert.throws(() => fs.fstatSync(readFd), { code: "EBADF" });
+});
+
 linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or byte budget is exhausted", t => {
   // 1. Count limit: 1024 contiguous receipts -> registerGeneration(1025) refuses BEFORE writing.
   {
