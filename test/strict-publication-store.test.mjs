@@ -18,6 +18,7 @@ import { enrollStrictProtectedPublicationStore, openStrictProtectedPublicationSt
 import { createStrictPublicationJournal } from "../lib/strict-publication-journal.mjs";
 import { createStrictPublicationStore, enrollStrictPublicationHostStore, openStrictPublicationHostStore,
   openStrictPublicationStore } from "../lib/strict-publication-store.mjs";
+import { createStrictStopReceiptStore, openStrictStopReceiptStore, STOP_RECEIPT_FORMAT } from "../lib/strict-stop-receipt-store.mjs";
 
 const linux = { skip: process.platform !== "linux" };
 const projectId = "publication-example";
@@ -86,12 +87,13 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
     finalCaptureVersion: final.captureVersion, coveragePolicyVersion: differentPolicy ? digest("9") : policy, previous,
     next: { ...next, sequence: (previous?.sequence ?? 0) + 1, outputVersion } };
   // Mock host completion record, re-derived from the retained private captures.
-  const completionFor = (stopEvidenceVersion, requestId = request.requestId) => createStrictCompletionRecord({
+  const completionFrom = (readStopEvidence, requestId = request.requestId) => createStrictCompletionRecord({
     requestId, context: { projectId, sessionId: intent.sessionId, reviewRoundId: intent.reviewRoundId },
     captures: [captures.get(approved.captureVersion), captures.get(final.captureVersion)],
-    fills: [{ path: "file.js", fenceId: "1" }], coveragePolicyVersion: policy,
-    readStopEvidence: finalCaptureVersion => ({ finalCaptureVersion, stopEvidenceVersion }),
+    fills: [{ path: "file.js", fenceId: "1" }], coveragePolicyVersion: policy, readStopEvidence,
   });
+  const completionFor = (stopEvidenceVersion, requestId) =>
+    completionFrom(finalCaptureVersion => ({ finalCaptureVersion, stopEvidenceVersion }), requestId);
   if (completionRecord) request.completionEvidenceVersion = completionFor(digest("c")).completionEvidenceVersion;
   const evidenceFor = value => ({ requestId: value.requestId, ...context, reviewRoundId: value.reviewRoundId, approvedVersion: value.approvedVersion,
     approvedCaptureVersion: value.approvedCaptureVersion, finalCaptureVersion: value.finalCaptureVersion,
@@ -127,7 +129,8 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
   });
   const options = { projectId, outputDirectory, lookupEnrollment: value => value.sessionId === context.sessionId
     ? { authorityDirectory, captureDirectory } : null };
-  return { directory, captureDirectory, authorityFile, writeTrace, writer, finalization, request, evidence, evidenceFor, completionFor,
+  return { directory, captureDirectory, authorityFile, writeTrace, writer, finalization, request, evidence, evidenceFor,
+    completionFor, completionFrom,
     options, file, output: path.join(outputDirectory, outputVersion, "file.js"), outputs,
     journal: path.join(directory, "publication-journal") };
 }
@@ -263,6 +266,66 @@ test("a host completion record supplies the exact protected final-output evidenc
   assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
   assert.deepEqual(publication.recover(), { kind: "selection", current: request.next });
   assert.equal(fs.readFileSync(output, "utf8"), "// SKEL[1] body\nreturn 2;\n// /SKEL[1]\n");
+});
+
+test("reopened stop evidence binds protected publication to the exact generation", linux, t => {
+  const { directory, authorityFile, captureDirectory, writer, finalization, request, evidence, completionFrom, options, journal } =
+    protectedFixture(t, { completionRecord: true });
+  const publication = enrollStrictProtectedPublicationStore(directory, options);
+  const context = { projectId, sessionId: request.sessionId, reviewRoundId: request.reviewRoundId };
+  const stopDirectory = path.join(path.dirname(directory), "stop-evidence");
+  const stops = createStrictStopReceiptStore(stopDirectory, context);
+  let reopened = openStrictStopReceiptStore(stopDirectory, context);
+  const readStopEvidence = generationSequence => finalCaptureVersion => {
+    const stopped = reopened.readFinalizationReceipt({ generationSequence, finalCaptureVersion });
+    return stopped && { finalCaptureVersion: stopped.finalCaptureVersion, stopEvidenceVersion: stopped.stopEvidenceVersion };
+  };
+  // Deterministic offline facts stand in for a supervisor observation.
+  function recordStop(generationSequence) {
+    const init = { pid: 1002, startTime: "12346" };
+    return stops.recordStopReceipt({
+      format: STOP_RECEIPT_FORMAT, ...context, generationSequence, finalCaptureVersion: request.finalCaptureVersion,
+      bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[4026531836]", sinceTicks: 100,
+      outer: { pid: 1001, startTime: "12345" }, init,
+      members: [{ role: "init", ...init }, { role: "worker", pid: 1003, startTime: "12347" }],
+      wrapperExit: { reaped: true, code: 0, signal: null }, provedMembersExited: ["init", "worker"],
+      namespaceScanEmpty: true, provedAtBootNs: 987654321 + generationSequence, stopKind: "finalization-graceful",
+    });
+  }
+
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  const authorityBefore = fs.readFileSync(authorityFile);
+  const journalBefore = fs.readFileSync(journal);
+  stops.registerGeneration(1);
+  const first = recordStop(1);
+  assert.equal(completionFrom(readStopEvidence(1)).stopEvidenceVersion, first.stopEvidenceVersion);
+  stops.registerGeneration(2);
+  reopened = openStrictStopReceiptStore(stopDirectory, context);
+  assert.throws(() => completionFrom(readStopEvidence(1)), { code: "COMPLETION_STOP" });
+  assert.throws(() => completionFrom(readStopEvidence(2)), { code: "COMPLETION_STOP" });
+  evidence.value = null;
+  assert.equal(finalization.record(request), false);
+  assert.deepEqual(publication.begin(request), unavailable);
+  assert.deepEqual(fs.readFileSync(authorityFile), authorityBefore);
+  assert.deepEqual(fs.readFileSync(journal), journalBefore);
+  assert.equal(fs.existsSync(path.join(directory, "current.json")), false);
+
+  const second = recordStop(2);
+  reopened = openStrictStopReceiptStore(stopDirectory, context);
+  assert.throws(() => completionFrom(readStopEvidence(1)), { code: "COMPLETION_STOP" });
+  const completion = completionFrom(readStopEvidence(2));
+  assert.equal(completion.finalCaptureVersion, request.finalCaptureVersion);
+  assert.equal(completion.stopEvidenceVersion, second.stopEvidenceVersion);
+  assert.notEqual(completion.stopEvidenceVersion, first.stopEvidenceVersion);
+  request.completionEvidenceVersion = completion.completionEvidenceVersion;
+  evidence.value = finalOutputEvidence(completion);
+  assert.equal(finalization.record(request), true);
+  evidence.value = null;
+  const resumed = openHumanFinalOutputAuthority(path.dirname(authorityFile), { projectId, sessionId: request.sessionId },
+    { captureDirectory });
+  assert.equal(resumed.record(request), true);
+  assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
+  assert.deepEqual(openStrictProtectedPublicationStore(directory, options).recover(), { kind: "selection", current: request.next });
 });
 
 test("protected begin and recovery require the installed predecessor", linux, t => {
