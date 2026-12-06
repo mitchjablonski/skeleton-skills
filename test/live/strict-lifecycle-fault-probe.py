@@ -224,7 +224,10 @@ def boot_ticks():
 
 def host_boot_id():
     with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as source:
-        value = source.read(38)
+        return parse_boot_id(source.read(38))
+
+
+def parse_boot_id(value):
     boot_id = value.removesuffix("\n")
     if value != str(UUID(boot_id)) + "\n":
         raise ValueError("noncanonical host boot ID")
@@ -307,13 +310,29 @@ def scan(pid_ns, since):
     return sorted(found)
 
 
+class PinnedMember(NamedTuple):
+    role: str
+    pid: int
+    start_ticks: int
+
+
+class PinnedNamespace(NamedTuple):
+    boot_id: str
+    pid_namespace: str
+    since_ticks: int
+    outer_pid: int
+    outer_start_ticks: int
+    outer_fd: int
+    member_handles: tuple[tuple[PinnedMember, int], ...]
+
+
 def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, silent_child=False,
                     desktop_policy=False, interactive=None):
     """Start the agent namespace, directly or under a launcher stand-in."""
     boot_id = host_boot_id()
     read_end, write_end = os.pipe()
     run.fd(read_end)
-    since = boot_ticks() - 1  # one tick of margin for rounding
+    since = max(0, boot_ticks() - 1)  # one tick of margin for rounding
     try:
         if desktop_policy:
             if launcher or platform.machine() != "x86_64":
@@ -369,8 +388,8 @@ def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, s
     assert pid_ns != os.readlink("/proc/self/ns/pid")
     run.inits.append(init_fd)
     members = {"init": {"pid": init_pid, "fd": init_fd, "startTicks": init_started}}
-    namespace = {"bootId": boot_id, "pidNs": pid_ns, "members": members, "process": process, "since": since,
-                 "outer": outer, "outerFd": outer_fd, "outerStartTicks": outer_started}
+    namespace = {"pidNs": pid_ns, "members": members, "process": process, "since": since,
+                 "outer": outer, "outerFd": outer_fd}
     if interactive is not None:
         namespace["interactive"] = True
     run.namespaces.append(namespace)
@@ -432,6 +451,10 @@ def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, s
                    and all(ch in "0123456789abcdef" for ch in value)
                    for value in digests.values())
         namespace["digests"] = digests
+    namespace["pinned"] = PinnedNamespace(
+        boot_id, pid_ns, since, outer, outer_started, outer_fd,
+        tuple((PinnedMember(role, member["pid"], member["startTicks"]), member["fd"])
+              for role, member in members.items()))
     return namespace
 
 
@@ -441,12 +464,6 @@ def stop_namespace(namespace):
         signal.pidfd_send_signal(namespace["members"]["init"]["fd"], signal.SIGKILL)
     except ProcessLookupError:
         pass
-
-
-class PinnedMember(NamedTuple):
-    role: str
-    pid: int
-    start_ticks: int
 
 
 class NamespaceStopProof(NamedTuple):
@@ -460,21 +477,22 @@ class NamespaceStopProof(NamedTuple):
 
 def prove_stopped(namespace, deadline, extra=()):
     """By the deadline, every member (and any extra handle) has exited and the namespace is empty."""
+    pinned = namespace["pinned"]
     alive = []
     members = []
-    for role, member in namespace["members"].items():
-        if exited(member["fd"], max(0, deadline - time.monotonic())):
-            members.append(PinnedMember(role, member["pid"], member["startTicks"]))
+    for member, fd in pinned.member_handles:
+        if exited(fd, max(0, deadline - time.monotonic())):
+            members.append(member)
         else:
-            alive.append(role)
+            alive.append(member.role)
     for role, fd in extra:
         if not exited(fd, max(0, deadline - time.monotonic())):
             alive.append(role)
-    left = scan(namespace["pidNs"], namespace["since"])
+    left = scan(pinned.pid_namespace, pinned.since_ticks)
     if alive or left:
         raise Unproven({"alive": sorted(alive), "remaining": len(left)})
-    proof = NamespaceStopProof(namespace["bootId"], namespace["pidNs"], namespace["since"],
-                               namespace["outer"], namespace["outerStartTicks"], tuple(members))
+    proof = NamespaceStopProof(pinned.boot_id, pinned.pid_namespace, pinned.since_ticks,
+                               pinned.outer_pid, pinned.outer_start_ticks, tuple(members))
     if time.monotonic() > deadline:
         raise Unproven({"late": True})  # the proof, scan included, overran the bound
     return proof

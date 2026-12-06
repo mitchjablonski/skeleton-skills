@@ -203,20 +203,34 @@ lifecycle = runpy.run_path(sys.argv[1])
 prove = lifecycle["prove_stopped"]
 boot_id = lifecycle["host_boot_id"]()
 assert boot_id + "\n" == Path("/proc/sys/kernel/random/boot_id").read_text()
+parse_boot_id = lifecycle["parse_boot_id"]
+assert parse_boot_id("12345678-abcd-4234-8234-123456789abc\n") == "12345678-abcd-4234-8234-123456789abc"
+sample = "12345678-abcd-4234-8234-123456789abc"
+for malformed in (sample.upper() + "\n", "{" + sample + "}\n", sample.replace("-", "") + "\n",
+                  sample, sample + "\n\n"):
+    try:
+        parse_boot_id(malformed)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("noncanonical host boot ID accepted")
+member = lifecycle["PinnedMember"]
+pinned = lifecycle["PinnedNamespace"](boot_id, "pid:[123]", 90, 80, 91, 3,
+                                      ((member("init", 88, 92), 4), (member("worker", 89, 93), 5)))
 namespace = {
-    "bootId": boot_id, "pidNs": "pid:[123]", "since": 90, "outer": 80, "outerStartTicks": 91,
-    "members": {"init": {"pid": 88, "fd": 4, "startTicks": 92},
-                "worker": {"pid": 89, "fd": 5, "startTicks": 93}},
+    "pinned": pinned, "pidNs": "pid:[0]", "since": 0,
+    "members": {"init": {"pid": 400, "fd": 40, "startTicks": 800}},
 }
 
-def check_stop(*, live_fd=None, remaining=(), census_at=10, refusal=None):
+def check_stop(*, live_fds=(), remaining=(), census_at=10, first_exit_at=10, refusal=None):
     clock = SimpleNamespace(now=10)
     events = []
 
     def exited(fd, timeout):
-        assert timeout == 2
+        assert timeout == (2 if not events else max(0, 12 - first_exit_at))
+        clock.now = first_exit_at
         events.append(fd)
-        return fd != live_fd
+        return fd not in live_fds
 
     def scan(pid_namespace, since):
         events.append((pid_namespace, since))
@@ -233,15 +247,16 @@ def check_stop(*, live_fd=None, remaining=(), census_at=10, refusal=None):
         assert refusal is None
         assert (proof.boot_id, proof.pid_namespace, proof.since_ticks) == (boot_id, "pid:[123]", 90)
         assert (proof.outer_pid, proof.outer_start_ticks) == (80, 91)
+        assert type(proof.exited_members) is tuple
         assert [(m.role, m.pid, m.start_ticks) for m in proof.exited_members] == [
             ("init", 88, 92), ("worker", 89, 93)]
     assert events == [4, 5, 3, ("pid:[123]", 90)]
 
 check_stop(census_at=12)
-check_stop(live_fd=5, refusal={"alive": ["worker"], "remaining": 0})
-check_stop(live_fd=3, refusal={"alive": ["wrapper"], "remaining": 0})
+check_stop(live_fds=(4,), refusal={"alive": ["init"], "remaining": 0})
+check_stop(live_fds=(5, 3), refusal={"alive": ["worker", "wrapper"], "remaining": 0})
 check_stop(remaining=(88,), refusal={"alive": [], "remaining": 1})
-check_stop(census_at=13, refusal={"late": True})
+check_stop(first_exit_at=13, census_at=13, refusal={"late": True})
 `;
   const child = spawnSync("/usr/bin/python3", ["-I", "-c", check, probe], { encoding: "utf8", timeout: 5000 });
   assert.equal(child.status, 0, child.error?.message ?? child.stderr);
