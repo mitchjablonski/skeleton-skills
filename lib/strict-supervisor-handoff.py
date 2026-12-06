@@ -1,6 +1,7 @@
 """Single-threaded host handoff for owned namespace stop proof."""
 from dataclasses import dataclass, field
 import math
+import re
 import subprocess
 import time
 
@@ -19,6 +20,13 @@ class _FinalizationStopObservation:
     namespace: object = field(repr=False)
     proved_at: int
     wrapper_returncode: int
+    proved_at_boot_ns: int
+
+
+@dataclass(eq=False, frozen=True)
+class _FinalizationCapture:
+    stop: _FinalizationStopObservation = field(repr=False)
+    capture_version: str
 
 
 @dataclass
@@ -27,6 +35,7 @@ class _Owned:
     wrapper: object
     attempted: bool = False
     receipt: object = None
+    finalization_observation: object = None
 
 
 class StopHandoff:
@@ -121,7 +130,36 @@ class StopHandoff:
         proved_at, wrapper_returncode = self._observe_stop(owned, deadline)
         if type(wrapper_returncode) is not int:
             raise StopUnproven('wrapper-exit-unproven')
-        return _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode)
+        # The stop deadline uses the monotonic clock. Durable Linux evidence
+        # needs a separate boot-relative time that includes system suspend.
+        try:
+            proved_at_boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        except (AttributeError, OSError) as exc:
+            raise StopUnproven('stop-boot-time-unavailable') from exc
+        if type(proved_at_boot_ns) is not int or proved_at_boot_ns <= 0:
+            raise StopUnproven('stop-boot-time-unavailable')
+        if time.monotonic_ns() / 1_000_000_000 > deadline:
+            raise StopUnproven('stop-proof-late')
+        observation = _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode, proved_at_boot_ns)
+        owned.finalization_observation = observation
+        return observation
+
+    def bind_finalization_capture(self, namespace, observation, retain_capture):
+        """Bind one issued observation to the trusted host capture result.
+
+        The caller holds the admission barrier. Its trusted capture callback
+        must retain the stopped stage of the exact owned namespace passed to it.
+        An interrupted capture cannot reuse the observation.
+        The result remains in-process until the host binds its durable identity.
+        """
+        owned = self._owned.get(id(namespace))
+        if owned is None or observation is None or owned.finalization_observation is not observation:
+            raise StopUnproven('finalization-observation-unavailable')
+        owned.finalization_observation = None
+        capture_version = retain_capture(owned.namespace)
+        if type(capture_version) is not str or re.fullmatch('[a-f0-9]{64}', capture_version) is None:
+            raise StopUnproven('finalization-capture-unavailable')
+        return _FinalizationCapture(observation, capture_version)
 
     def confirm(self, namespace, deadline):
         owned = self._begin(namespace)
