@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -14,6 +16,8 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 GRACE_SECONDS = 0.5
 SCRATCH_PREFIX = "strict-graceful-stop-"
+MAX_SAFE_INTEGER = (1 << 53) - 1
+MAX_BOOT_NS = (1 << 63) - 1
 
 
 def load_lifecycle():
@@ -29,7 +33,9 @@ def request_stop(lifecycle, namespace, started, stop_deadline):
     lifecycle['alive_at_fault'](namespace)
     unproven = lifecycle['Unproven']
     exited = lifecycle['exited']
-    worker_fd = namespace["members"]["worker"]["fd"]
+    pinned = namespace["pinned"]
+    member_fds = {member.role: fd for member, fd in pinned.member_handles}
+    worker_fd = member_fds["worker"]
     grace_deadline = min(started + GRACE_SECONDS, stop_deadline)
     if time.monotonic() >= grace_deadline:
         raise unproven({"termLate": True})
@@ -40,7 +46,7 @@ def request_stop(lifecycle, namespace, started, stop_deadline):
 
     forced_at = None
     worker_alive_at_grace_end = None
-    wrapper_exited = exited(namespace["outerFd"], max(0, grace_deadline - time.monotonic()))
+    wrapper_exited = exited(pinned.outer_fd, max(0, grace_deadline - time.monotonic()))
     observed_at = time.monotonic()
     if wrapper_exited:
         if observed_at > grace_deadline:
@@ -52,7 +58,7 @@ def request_stop(lifecycle, namespace, started, stop_deadline):
         if time.monotonic() >= stop_deadline:
             raise unproven({"forceLate": True})
         try:
-            signal.pidfd_send_signal(namespace["members"]["init"]["fd"], signal.SIGKILL)
+            signal.pidfd_send_signal(member_fds["init"], signal.SIGKILL)
         except ProcessLookupError as exc:
             raise unproven({"forceNotConfirmed": True}) from exc
         forced_at = time.monotonic()
@@ -73,6 +79,84 @@ def request_stop(lifecycle, namespace, started, stop_deadline):
         observation.update(forceMs=lifecycle['ms'](forced_at - started),
                            workerAliveAtGraceEnd=worker_alive_at_grace_end)
     return observation
+
+
+def finalization_producer(lifecycle, namespace):
+    """Prepare one private writer request for an already verified fixture namespace.
+
+    The host owns the verified namespace and holds admission closed through
+    retained capture. The returned callable is single use and opens no transport.
+    Its context and generation come from the host enrollment, and its trusted
+    capture callback fixes both the stopped stage and its durable capture.
+    """
+    handoff = runpy.run_path(str(HERE.parents[1] / "lib" / "strict-supervisor-handoff.py"))
+    unproven = handoff["StopUnproven"]
+    pinned = namespace["pinned"]
+    wrapper = namespace["process"]
+    if wrapper.pid != pinned.outer_pid:
+        raise unproven("finalization-wrapper-unavailable")
+
+    proof = None
+
+    def prove(owned, deadline):
+        nonlocal proof
+        if owned["pinned"] is not pinned:
+            return False
+        proof = lifecycle.prove_stopped(owned, deadline, extra=(("wrapper", pinned.outer_fd),))
+        return isinstance(proof, lifecycle.NamespaceStopProof)
+
+    def planned(owned, started, deadline):
+        return request_stop(vars(lifecycle), owned, started, deadline)["stopPath"]
+
+    gate = handoff["StopHandoff"](lifecycle.stop_namespace, prove, lifecycle.STOP_BOUND)
+    gate.own(namespace, wrapper)
+
+    def prepare(context, generation_sequence, retain_capture):
+        context_keys = ("projectId", "sessionId", "reviewRoundId")
+        if set(context) != set(context_keys) or any(
+                type(context[key]) is not str or re.fullmatch("[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", context[key]) is None
+                for key in context_keys):
+            raise unproven("finalization-context-unavailable")
+        if type(generation_sequence) is not int or not 1 <= generation_sequence <= 1_000_000:
+            raise unproven("finalization-generation-unavailable")
+        expected_context = {key: context[key] for key in context_keys}
+        observation = gate.stop_for_finalization(namespace, planned)
+        return _encode_finalization_request(
+            unproven, observation, proof, expected_context, generation_sequence,
+            lambda: gate.bind_finalization_capture(namespace, observation, retain_capture))
+
+    return prepare
+
+
+def _encode_finalization_request(unproven, observation, proof, context, generation_sequence, bind_capture):
+    wrapper_status = observation.wrapper_returncode
+    if not -64 <= wrapper_status <= 255 or (observation.stop_kind == "finalization-graceful" and wrapper_status != 0):
+        raise unproven("finalization-wrapper-unavailable")
+    boot_ns = observation.proved_at_boot_ns
+    if boot_ns > MAX_BOOT_NS:
+        raise unproven("stop-boot-time-unavailable")
+    members = [{"role": member.role, "pid": member.pid, "startTime": str(member.start_ticks)}
+               for member in proof.exited_members]
+    init = next(({"pid": member["pid"], "startTime": member["startTime"]}
+                 for member in members if member["role"] == "init"), None)
+    if init is None or not any(member["role"] == "worker" for member in members):
+        raise unproven("namespace-proof-missing")
+
+    capture = bind_capture()
+    receipt = {
+        "format": 1, **context, "generationSequence": generation_sequence,
+        "finalCaptureVersion": capture.capture_version,
+        "bootId": proof.boot_id, "pidNs": proof.pid_namespace, "sinceTicks": proof.since_ticks,
+        "outer": {"pid": proof.outer_pid, "startTime": str(proof.outer_start_ticks)}, "init": init,
+        "members": members,
+        "wrapperExit": {"reaped": True, "code": wrapper_status if wrapper_status >= 0 else None,
+                        "signal": -wrapper_status if wrapper_status < 0 else None},
+        "provedMembersExited": [member["role"] for member in members],
+        "namespaceScanEmpty": True, "provedAtBootNs": boot_ns if boot_ns <= MAX_SAFE_INTEGER else str(boot_ns),
+        "stopKind": observation.stop_kind,
+    }
+    return json.dumps({"format": 1, "operation": "recordStopReceipt", "receipt": receipt},
+                      separators=(",", ":")).encode("ascii")
 
 
 def bounded_stop(lifecycle, namespace, *, expire_before_proof=False):

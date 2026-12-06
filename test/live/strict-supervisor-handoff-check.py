@@ -100,13 +100,18 @@ def check_finalization_stop():
         expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-not-available')
         expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
 
-    for stop_path in (None, True, 'unknown'):
+    for stop_path in (None, True, 'unknown', 'Graceful', 'FORCED'):
         gate, namespace, events, _ = setup()
         expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-disposition-unproven')
         assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
         owned = gate._owned[id(namespace)]
         assert owned.receipt is None and owned.finalization_observation is None
         expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+
+    for stop_path in ('graceful', 'forced', 'unknown'):
+        gate, namespace, events, _ = setup()
+        receipt = gate.stop_planned(namespace, request_stop)
+        assert gate.consume_restart(namespace, receipt, receipt.proved_at + 1)
 
     stop_path = 'graceful'
     cases = [({'proved': False}, 'namespace-proof-missing'),
