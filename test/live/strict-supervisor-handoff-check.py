@@ -9,6 +9,7 @@ handoff = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' /
                              'strict-supervisor-handoff.py'))
 StopHandoff = handoff['StopHandoff']
 StopUnproven = handoff['StopUnproven']
+handoff_globals = StopHandoff.stop.__globals__
 clock = SimpleNamespace(now=0, boot_available=True, boot_delay=0)
 
 
@@ -20,9 +21,10 @@ def boot_time_ns(clock_id):
     return (clock.now + 25) * 1_000_000_000
 
 
-StopHandoff.stop.__globals__['time'] = SimpleNamespace(
+handoff_time = SimpleNamespace(
     monotonic=lambda: clock.now, monotonic_ns=lambda: clock.now * 1_000_000_000,
     CLOCK_BOOTTIME=7, clock_gettime_ns=boot_time_ns)
+handoff_globals['time'] = handoff_time
 
 
 class Wrapper:
@@ -119,17 +121,27 @@ def check_finalization_stop():
             assert events == [('planned', 100, 130), ('prove', 130)]
         expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
 
-    gate, namespace, events, _ = setup()
-    clock.boot_available = False
-    expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-boot-time-unavailable')
-    assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
-    assert gate._owned[id(namespace)].finalization_observation is None
+    def check_clock_refusal(reason, configure):
+        nonlocal namespace, events
+        gate, namespace, events, _ = setup()
+        try:
+            configure()
+            expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), reason)
+        finally:
+            handoff_globals['time'] = handoff_time
+            handoff_time.clock_gettime_ns = boot_time_ns
+        assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
+        owned = gate._owned[id(namespace)]
+        assert owned.receipt is None and owned.finalization_observation is None
 
-    gate, namespace, events, _ = setup()
-    clock.boot_delay = 22
-    expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-proof-late')
-    assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
-    assert gate._owned[id(namespace)].finalization_observation is None
+    check_clock_refusal('stop-boot-time-unavailable', lambda: setattr(clock, 'boot_available', False))
+    no_boot_clock = SimpleNamespace(monotonic=handoff_time.monotonic, monotonic_ns=handoff_time.monotonic_ns,
+                                    clock_gettime_ns=boot_time_ns)
+    check_clock_refusal('stop-boot-time-unavailable', lambda: handoff_globals.update(time=no_boot_clock))
+    for invalid in (0, -1, True, 1.5):
+        check_clock_refusal('stop-boot-time-unavailable',
+                            lambda: setattr(handoff_time, 'clock_gettime_ns', lambda _: invalid))
+    check_clock_refusal('stop-proof-late', lambda: setattr(clock, 'boot_delay', 22))
 
 
 def check_finalization_capture_binding():
