@@ -399,6 +399,7 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
       selected = {authorityDirectory: paths.authority, captureDirectory: paths.captures, expectedContext: context};
     }
     serveHumanAuthorityChild(stream, selected, {observeUnderLock: forbidden});
+    if (reportFd !== undefined) writeReport(reportFd, {kind: 'authority-ready'});
   } catch {
     process.exit(23);
   }

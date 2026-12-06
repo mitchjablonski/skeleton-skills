@@ -118,7 +118,7 @@ def exercise(root, node, runtime, terminal_pin, review, capture, profile=None):
         (candidate / "plan.js").write_text("changed synthetic workspace\n", encoding="utf-8")
         generation = launcher.stage(enrollment, approved=True)
         first_dir, second_dir = root / "stage-first", root / "stage-restart"
-        require(launcher.admit_capture(enrollment, generation.report(), first_dir) == digests)
+        require(launcher.admit_capture(enrollment, launcher.initial_report(generation), first_dir) == digests)
         first = launcher.active
 
         def active(fill):

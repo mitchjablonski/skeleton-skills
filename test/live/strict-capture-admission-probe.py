@@ -63,10 +63,11 @@ class CaptureLauncher(Launcher):
         self.stopped[child] = receipt
         return receipt
 
-    def stage(self, enrollment, directory=None, *, approved=False):
+    def stage(self, enrollment, directory=None, *, approved=False, require_authority_ready=False):
         if self.admission is not None:
             self.admission.invalidate()
-        generation = super().stage(enrollment, directory, approved=approved)
+        generation = super().stage(enrollment, directory, approved=approved,
+                                   require_authority_ready=require_authority_ready)
         self.admission = LaunchAdmission(generation, enrollment.expected, self.peers_live)
         return generation
 

@@ -12,14 +12,23 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 WORKER = HERE / 'strict-launcher-binding-worker.mjs'
 protected = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-protected-generation.py'))
 stage_generation, read_json = protected['stage_generation'], protected['read_json']
+ReportTimeout = protected['ReportTimeout']
 MAX_RECOVERY_REQUEST = 1024
 TIMEOUT = 6
 UNAVAILABLE = {'kind': 'rejected', 'code': 'unavailable'}
+
+
+class AuthorityReadinessFailure(RuntimeError):
+    def __init__(self, code, started_at, child):
+        super().__init__(code)
+        self.age_ms = round((time.monotonic() - started_at) * 1000)
+        self.status = child.poll()
 
 
 def encode_request(request):
@@ -60,7 +69,7 @@ class Launcher:
             raise RuntimeError('enrollment failed')
         return Enrollment(directory, identity, json.loads((directory / 'expected.json').read_bytes()))
 
-    def stage(self, enrollment, directory=None, *, approved=False):
+    def stage(self, enrollment, directory=None, *, approved=False, require_authority_ready=False):
         if self.current is not None:
             self.current.close_reports()
         self.current = None
@@ -68,8 +77,11 @@ class Launcher:
         console_role = 'restart-console' if approved else 'console'
 
         def launch_authority(fd):
-            return self.spawn([self.node, WORKER, authority_role, directory or enrollment.directory,
-                               enrollment.identity, str(fd)], (fd,))
+            command = [self.node, WORKER, authority_role, directory or enrollment.directory,
+                       enrollment.identity, str(fd)]
+            if not require_authority_ready:
+                return self.spawn(command, (fd,))
+            return self.launch_ready_authority(command, fd)
 
         def launch_console(fds):
             return self.spawn([self.node, WORKER, console_role, enrollment.directory, enrollment.identity,
@@ -77,6 +89,26 @@ class Launcher:
 
         self.current = stage_generation(enrollment, launch_authority, launch_console, refresh=approved)
         return self.current
+
+    def launch_ready_authority(self, command, endpoint_fd):
+        read_fd, write_fd = os.pipe()
+        with ExitStack() as descriptors:
+            descriptors.callback(os.close, read_fd)
+            started_at = time.monotonic()
+            try:
+                child = self.spawn([*command, str(write_fd)], (endpoint_fd, write_fd))
+            finally:
+                os.close(write_fd)
+            try:
+                with open(read_fd, 'rb', buffering=0, closefd=False) as reader:
+                    report = read_json(reader)
+            except ReportTimeout as exc:
+                raise AuthorityReadinessFailure('authority-readiness-timeout', started_at, child) from exc
+            except (OSError, RuntimeError, ValueError, RecursionError) as exc:
+                raise AuthorityReadinessFailure('authority-readiness-invalid', started_at, child) from exc
+            if report != {'kind': 'authority-ready'} or child.poll() is not None:
+                raise AuthorityReadinessFailure('authority-readiness-invalid', started_at, child)
+            return child
 
     def recover(self, enrollment, request, *, identity=None, close_request=True, ordinary=None):
         with ExitStack() as stack:
