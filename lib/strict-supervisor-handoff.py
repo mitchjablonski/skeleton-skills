@@ -1,13 +1,67 @@
 """Single-threaded host handoff for owned namespace stop proof."""
 from dataclasses import dataclass, field
+import json
 import math
+from pathlib import Path
 import re
+import socket
 import subprocess
+import sys
 import time
+from typing import NamedTuple
+
+
+_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,255}')
+_DIGEST = re.compile(r'[a-f0-9]{64}')
+_MAX_SAFE_INTEGER = (1 << 53) - 1
+_MAX_BOOT_NS = (1 << 63) - 1
+_MAX_REQUEST = 41 * 1024
+_MAX_REPLY = 512
+_WRITER_SECONDS = 5
+_WRITER = Path(__file__).with_name('strict-stop-receipt-writer.mjs').resolve()
 
 
 class StopUnproven(RuntimeError):
     """A stop that cannot authorize restart."""
+
+
+@dataclass(frozen=True)
+class FinalizationEnrollment:
+    node_path: str
+    stop_directory: str
+    project_id: str
+    session_id: str
+    review_round_id: str
+    generation_sequence: int
+
+    def __post_init__(self):
+        paths = (self.node_path, self.stop_directory)
+        ids = (self.project_id, self.session_id, self.review_round_id)
+        generation = self.generation_sequence
+        if (any(type(path) is not str or not path.startswith('/') or len(path) > 4096 or '\0' in path
+                for path in paths)
+                or any(type(value) is not str or _ID.fullmatch(value) is None for value in ids)
+                or type(generation) is not int or not 1 <= generation <= 1_000_000):
+            raise StopUnproven('finalization-enrollment-unavailable')
+
+    def context(self):
+        return dict(projectId=self.project_id, sessionId=self.session_id, reviewRoundId=self.review_round_id)
+
+
+class FinalizationMember(NamedTuple):
+    role: str
+    pid: int
+    start_ticks: int
+
+
+class FinalizationProof(NamedTuple):
+    namespace: object
+    boot_id: str
+    pid_namespace: str
+    since_ticks: int
+    outer_pid: int
+    outer_start_ticks: int
+    exited_members: tuple[FinalizationMember, ...]
 
 
 @dataclass(eq=False, frozen=True)
@@ -34,6 +88,7 @@ class _FinalizationCapture:
 class _Owned:
     namespace: object
     wrapper: object
+    finalization: FinalizationEnrollment | None = None
     attempted: bool = False
     receipt: object = None
     finalization_observation: object = None
@@ -56,10 +111,12 @@ class StopHandoff:
         self._stop_seconds = stop_seconds
         self._owned = {}
 
-    def own(self, namespace, wrapper):
+    def own(self, namespace, wrapper, *, finalization=None):
         if id(namespace) in self._owned or any(entry.wrapper is wrapper for entry in self._owned.values()):
             raise StopUnproven('namespace-already-owned')
-        self._owned[id(namespace)] = _Owned(namespace, wrapper)
+        if finalization is not None and type(finalization) is not FinalizationEnrollment:
+            raise StopUnproven('finalization-enrollment-unavailable')
+        self._owned[id(namespace)] = _Owned(namespace, wrapper, finalization)
 
     def _begin(self, namespace):
         owned = self._owned.get(id(namespace))
@@ -68,10 +125,11 @@ class StopHandoff:
         owned.attempted = True
         return owned
 
-    def _observe_stop(self, owned, deadline):
+    def _observe_stop(self, owned, deadline, prove=None):
         if time.monotonic() >= deadline:
             raise StopUnproven('stop-deadline-unavailable')
-        if self._prove(owned.namespace, deadline) is not True:
+        check = self._prove if prove is None else prove
+        if check(owned.namespace, deadline) is not True:
             raise StopUnproven('namespace-proof-missing')
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -129,8 +187,11 @@ class StopHandoff:
         The caller still owns the admission barrier, generation binding, and
         durable capture and receipt. This path leaves restart authorization empty.
         """
+        return self._stop_for_finalization(namespace, request_stop)
+
+    def _stop_for_finalization(self, namespace, request_stop, prove=None):
         owned, deadline, stop_path = self._request_planned_stop(namespace, request_stop)
-        proved_at, wrapper_returncode = self._observe_stop(owned, deadline)
+        proved_at, wrapper_returncode = self._observe_stop(owned, deadline, prove)
         if type(stop_path) is not str or stop_path not in ('graceful', 'forced'):
             raise StopUnproven('stop-disposition-unproven')
         if type(wrapper_returncode) is not int:
@@ -163,9 +224,39 @@ class StopHandoff:
             raise StopUnproven('finalization-observation-unavailable')
         owned.finalization_observation = None
         capture_version = retain_capture(owned.namespace)
-        if type(capture_version) is not str or re.fullmatch('[a-f0-9]{64}', capture_version) is None:
+        if type(capture_version) is not str or _DIGEST.fullmatch(capture_version) is None:
             raise StopUnproven('finalization-capture-unavailable')
         return _FinalizationCapture(observation, capture_version)
+
+    def record_finalization(self, namespace, *, close_admissions, request_stop, prove_stopped, retain_capture):
+        """Record the exact owned generation's stop after irrevocable admission closure.
+
+        The trusted host callbacks close this generation's admissions, signal
+        the owned namespace, and prove its pinned members exited with an empty
+        census before returning FinalizationProof. The capture callback retains
+        that same stopped stage. This call opens a dedicated writer only after
+        the stop and capture, and never grants restart or retries a lost reply.
+        """
+        owned = self._owned.get(id(namespace))
+        if owned is None or owned.attempted or owned.finalization is None:
+            raise StopUnproven('finalization-enrollment-unavailable')
+        if sys.platform != 'linux' or close_admissions(owned.namespace) is not True:
+            raise StopUnproven('finalization-admissions-unavailable')
+
+        proof = None
+
+        def check(candidate, deadline):
+            nonlocal proof
+            proof = prove_stopped(candidate, deadline)
+            return (type(proof) is FinalizationProof and proof.namespace is candidate
+                    and proof.outer_pid == owned.wrapper.pid)
+
+        observation = self._stop_for_finalization(namespace, request_stop, check)
+        enrollment = owned.finalization
+        capture_version, request = prepare_finalization_request(
+            enrollment.context(), enrollment.generation_sequence, observation, proof,
+            lambda: self.bind_finalization_capture(namespace, observation, retain_capture))
+        return _write_finalization_receipt(enrollment, capture_version, request)
 
     def confirm(self, namespace, deadline):
         owned = self._begin(namespace)
@@ -180,3 +271,96 @@ class StopHandoff:
             return False
         owned.receipt = None
         return True
+
+
+def prepare_finalization_request(context, generation_sequence, observation, proof, bind_capture):
+    """Encode the host's verified facts after binding the stopped capture."""
+    status = observation.wrapper_returncode
+    if not -64 <= status <= 255 or (observation.stop_kind == 'finalization-graceful' and status != 0):
+        raise StopUnproven('finalization-wrapper-unavailable')
+    boot_ns = observation.proved_at_boot_ns
+    if boot_ns > _MAX_BOOT_NS:
+        raise StopUnproven('stop-boot-time-unavailable')
+    members = [dict(role=member.role, pid=member.pid, startTime=str(member.start_ticks))
+               for member in proof.exited_members]
+    init = next((dict(pid=member['pid'], startTime=member['startTime']) for member in members
+                 if member['role'] == 'init'), None)
+    if init is None or not any(member['role'] == 'worker' for member in members):
+        raise StopUnproven('namespace-proof-missing')
+    capture_version = bind_capture().capture_version
+    receipt = dict(format=1, **context, generationSequence=generation_sequence, finalCaptureVersion=capture_version,
+                   bootId=proof.boot_id, pidNs=proof.pid_namespace, sinceTicks=proof.since_ticks,
+                   outer=dict(pid=proof.outer_pid, startTime=str(proof.outer_start_ticks)), init=init, members=members,
+                   wrapperExit=dict(reaped=True, code=status if status >= 0 else None, signal=-status if status < 0 else None),
+                   provedMembersExited=[member['role'] for member in members], namespaceScanEmpty=True,
+                   provedAtBootNs=boot_ns if boot_ns <= _MAX_SAFE_INTEGER else str(boot_ns), stopKind=observation.stop_kind)
+    request = _compact(dict(format=1, operation='recordStopReceipt', receipt=receipt)).encode('ascii')
+    if len(request) > _MAX_REQUEST:
+        raise StopUnproven('stop-writer-unavailable')
+    return capture_version, request
+
+
+def _compact(value):
+    return json.dumps(value, separators=(',', ':'))
+
+
+def _remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError('stop writer deadline')
+    return seconds
+
+
+def _writer_reply(enrollment, binding, request):
+    process = None
+    deadline = time.monotonic() + _WRITER_SECONDS
+    try:
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with parent, child:
+            process = subprocess.Popen([enrollment.node_path, str(_WRITER), _compact(binding)],
+                                       stdin=child, stdout=child, stderr=subprocess.DEVNULL,
+                                       cwd=_WRITER.parent, env={}, close_fds=True)
+            child.close()
+            parent.settimeout(_remaining(deadline))
+            parent.sendall(request)
+            parent.shutdown(socket.SHUT_WR)
+            response = bytearray()
+            while len(response) <= _MAX_REPLY:
+                parent.settimeout(_remaining(deadline))
+                chunk = parent.recv(_MAX_REPLY + 1 - len(response))
+                if not chunk:
+                    if process.wait(timeout=_remaining(deadline)) != 0:
+                        raise StopUnproven('stop-writer-unavailable')
+                    return response.decode('ascii')
+                response.extend(chunk)
+            raise StopUnproven('stop-writer-unavailable')
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise StopUnproven('stop-writer-unavailable') from exc
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=1)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise StopUnproven('stop-writer-cleanup-unproven') from exc
+
+
+def _write_finalization_receipt(enrollment, capture_version, request):
+    binding = dict(stopEvidenceDirectory=enrollment.stop_directory, expectedContext=enrollment.context(),
+                   expectedGenerationSequence=enrollment.generation_sequence, expectedFinalCaptureVersion=capture_version)
+    wire = _writer_reply(enrollment, binding, request)
+    try:
+        reply = json.loads(wire)
+        if (type(reply) is dict and set(reply) == {'kind', 'generationSequence', 'finalCaptureVersion', 'stopEvidenceVersion'}
+                and reply['kind'] == 'recorded' and type(reply['generationSequence']) is int
+                and reply['generationSequence'] == enrollment.generation_sequence
+                and reply['finalCaptureVersion'] == capture_version
+                and type(reply['stopEvidenceVersion']) is str and _DIGEST.fullmatch(reply['stopEvidenceVersion'])
+                and _compact(reply) == wire):
+            return reply
+    except ValueError:
+        pass
+    raise StopUnproven('stop-writer-unavailable')

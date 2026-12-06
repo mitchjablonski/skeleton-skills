@@ -1,9 +1,11 @@
 """Deterministic checks for the supervisor stop and restart boundary."""
 from pathlib import Path
+import json
 import runpy
 from subprocess import TimeoutExpired
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 handoff = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' /
                              'strict-supervisor-handoff.py'))
@@ -210,6 +212,77 @@ def check_finalization_capture_binding():
         raise AssertionError('interrupted final capture returned an observation')
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, retain_capture),
                     'finalization-observation-unavailable')
+
+
+def check_record_finalization():
+    enrollment = handoff['FinalizationEnrollment']('/trusted/node', '/private/stop',
+                                                   'project', 'session', 'round', 3)
+    member_type = handoff['FinalizationMember']
+    members = (member_type('init', 41, 102), member_type('worker', 42, 103))
+    valid_reply = dict(kind='recorded', generationSequence=3, finalCaptureVersion='a' * 64,
+                       stopEvidenceVersion='b' * 64)
+
+    def run(*, closed=True, valid_proof=True, reply=valid_reply, refusal=None):
+        clock.now = 100
+        clock.boot_available = True
+        clock.boot_delay = 0
+        events = []
+        namespace = object()
+        wrapper = Wrapper(events, False, 1)
+        wrapper.pid = 40
+        gate = StopHandoff(lambda _: None, lambda *_: False, 30)
+        gate.own(namespace, wrapper, finalization=enrollment)
+
+        def close(candidate):
+            assert candidate is namespace
+            events.append('close')
+            return closed
+
+        def request(candidate, started, deadline):
+            assert candidate is namespace and (started, deadline) == (100, 130)
+            events.append('request')
+            return 'graceful'
+
+        def prove(candidate, deadline):
+            assert candidate is namespace and deadline == 130
+            events.append('prove')
+            return handoff['FinalizationProof'](candidate if valid_proof else object(),
+                                                '12345678-1234-4234-8234-123456789abc',
+                                                'pid:[123]', 100, 40, 101, members)
+
+        def retain(candidate):
+            assert candidate is namespace
+            events.append('retain')
+            return 'a' * 64
+
+        def writer(writer_enrollment, binding, request_bytes):
+            assert writer_enrollment is enrollment
+            assert binding['expectedGenerationSequence'] == 3 and binding['expectedFinalCaptureVersion'] == 'a' * 64
+            record = json.loads(request_bytes)['receipt']
+            assert record['generationSequence'] == 3 and record['finalCaptureVersion'] == 'a' * 64
+            assert record['provedMembersExited'] == ['init', 'worker']
+            events.append('writer')
+            return json.dumps(reply, separators=(',', ':'))
+
+        def record():
+            return gate.record_finalization(namespace, close_admissions=close, request_stop=request,
+                                            prove_stopped=prove, retain_capture=retain)
+
+        with patch.dict(handoff_globals, _writer_reply=writer):
+            if refusal:
+                expect_unproven(record, refusal)
+            else:
+                assert record() == valid_reply
+            if closed:
+                expect_unproven(record, 'finalization-enrollment-unavailable')
+        assert gate._owned[id(namespace)].receipt is None
+        return events
+
+    completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'writer']
+    assert run() == completed
+    assert run(closed=False, refusal='finalization-admissions-unavailable') == ['close']
+    assert run(valid_proof=False, refusal='namespace-proof-missing') == ['close', 'request', 'prove']
+    assert run(reply={**valid_reply, 'generationSequence': 4}, refusal='stop-writer-unavailable') == completed
 
 
 def check_duplicate_registration():
@@ -459,6 +532,7 @@ def check():
     check_failure_latching_and_consume_types()
     check_finalization_stop()
     check_finalization_capture_binding()
+    check_record_finalization()
 
     print('strict supervisor handoff checks passed')
 

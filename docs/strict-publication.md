@@ -222,11 +222,23 @@ retains the stopped stage, and sends the original Python request bytes to a
 separate Node writer through a private fixture pipe. The host checks the
 reply, reopens the durable receipt, and finalizes against the same digest.
 
+The host supervisor library also exposes `StopHandoff.record_finalization`.
+The caller attaches the verified generation's enrollment when registering its
+owned namespace and wrapper. The supervisor first closes admissions for that
+generation, then uses the pinned teardown observation and the retained stage
+capture to construct one writer request. It opens a fresh private socket only
+afterward, and sends trusted enrollment separately to the fixed Node child.
+The parent bounds the reply and process lifetime and accepts success only on
+an exact capture and generation acknowledgement. A missing or rejected reply
+can leave the write outcome unknown. The supervisor grants no restart and does
+not try another stop or write. The opt-in test exercises this library path for
+both stop modes and checks the receipt through the protected finalizer.
+
 Still open:
 
-- production transport for the supervisor's stop receipt (the host-only
-  subprocess fixture exercises the request and reply; operational transport
-  and host admission wiring are sts-dqcs);
+- adoption by a protected launcher that owns runtime enrollment and pinned
+  namespace identities, plus qualification on the supported runtime
+  (sts-dqcs);
 - a live host process that calls `openStrictHostFinalization` at finalize;
 - multi-round history, where only the last review round is bound (contract
   proposed below in "Review-round history (proposal)"; not implemented).

@@ -37,6 +37,13 @@ class LaunchAdmission:
     def invalidate(self):
         self._generation = None
 
+    def close_for_finalization(self, generation):
+        """Irrevocably close this admission gate for its exact idle generation."""
+        if self._admitting or generation is None or self._generation is not generation:
+            return False
+        self.invalidate()
+        return True
+
     def _live_generation(self, generation):
         return (self._generation is generation and self._peers_live(generation) is True
                 and self._generation is generation)

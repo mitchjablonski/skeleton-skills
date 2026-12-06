@@ -16,8 +16,6 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 GRACE_SECONDS = 0.5
 SCRATCH_PREFIX = "strict-graceful-stop-"
-MAX_SAFE_INTEGER = (1 << 53) - 1
-MAX_BOOT_NS = (1 << 63) - 1
 
 
 def load_lifecycle():
@@ -121,42 +119,12 @@ def finalization_producer(lifecycle, namespace):
             raise unproven("finalization-generation-unavailable")
         expected_context = {key: context[key] for key in context_keys}
         observation = gate.stop_for_finalization(namespace, planned)
-        return _encode_finalization_request(
-            unproven, observation, proof, expected_context, generation_sequence,
+        _, request = handoff["prepare_finalization_request"](
+            expected_context, generation_sequence, observation, proof,
             lambda: gate.bind_finalization_capture(namespace, observation, retain_capture))
+        return request
 
     return prepare
-
-
-def _encode_finalization_request(unproven, observation, proof, context, generation_sequence, bind_capture):
-    wrapper_status = observation.wrapper_returncode
-    if not -64 <= wrapper_status <= 255 or (observation.stop_kind == "finalization-graceful" and wrapper_status != 0):
-        raise unproven("finalization-wrapper-unavailable")
-    boot_ns = observation.proved_at_boot_ns
-    if boot_ns > MAX_BOOT_NS:
-        raise unproven("stop-boot-time-unavailable")
-    members = [{"role": member.role, "pid": member.pid, "startTime": str(member.start_ticks)}
-               for member in proof.exited_members]
-    init = next(({"pid": member["pid"], "startTime": member["startTime"]}
-                 for member in members if member["role"] == "init"), None)
-    if init is None or not any(member["role"] == "worker" for member in members):
-        raise unproven("namespace-proof-missing")
-
-    capture = bind_capture()
-    receipt = {
-        "format": 1, **context, "generationSequence": generation_sequence,
-        "finalCaptureVersion": capture.capture_version,
-        "bootId": proof.boot_id, "pidNs": proof.pid_namespace, "sinceTicks": proof.since_ticks,
-        "outer": {"pid": proof.outer_pid, "startTime": str(proof.outer_start_ticks)}, "init": init,
-        "members": members,
-        "wrapperExit": {"reaped": True, "code": wrapper_status if wrapper_status >= 0 else None,
-                        "signal": -wrapper_status if wrapper_status < 0 else None},
-        "provedMembersExited": [member["role"] for member in members],
-        "namespaceScanEmpty": True, "provedAtBootNs": boot_ns if boot_ns <= MAX_SAFE_INTEGER else str(boot_ns),
-        "stopKind": observation.stop_kind,
-    }
-    return json.dumps({"format": 1, "operation": "recordStopReceipt", "receipt": receipt},
-                      separators=(",", ":")).encode("ascii")
 
 
 def bounded_stop(lifecycle, namespace, *, expire_before_proof=False):
