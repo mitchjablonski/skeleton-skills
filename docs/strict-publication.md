@@ -293,12 +293,13 @@ key epoch stays private.
   `completionEvidenceVersion`.
 - **Digest only.** A worst-case history (at most 512 rounds, bounded by
   `authorityCap` and `commandCap` − 1; see vector 11) would not fit the 4 MiB publication journal at up to 1024
-  intents. A reader UI reads the full history from the authority side.
+  intents. The full history stays on the authority side (see "Private" below).
 
 **Re-derivation and retry.** `parseHumanAuthorityRecord` rebuilds the record
-without `finalOutput` and calls `bindHumanFinalOutput` again, so every parse
-(including exact retry and publication's `verifyIntent`) re-derives the history
-and compares the digest. That derivation is pure and in-memory, and it is the
+without `finalOutput` and calls `bindHumanFinalOutput` again. So every parse
+of a v3 record (including exact retry and publication's `verifyIntent`)
+re-derives the history and compares the digest. A v2 record re-binds under v2
+rules, with no derivation, because it has no digest to compare. That derivation is pure and in-memory, and it is the
 consistency check wanted. The derivation reads the same parsed snapshot that
 the bind checks, inside the authority's own lock, so no caller supplies the
 digest and the authority is not reopened.
@@ -315,14 +316,18 @@ digest and the authority is not reopened.
 - **Budget:** earlier captures are opened oldest first, one at a time, against
   an aggregate budget of the completion record's byte and line limits
   (`STRICT_COMPLETION_LIMITS`) and at most 512 rounds. Once the budget is
-  exceeded, first issuance refuses before opening the next capture.
+  exceeded, first issuance refuses before opening the next capture. As in
+  the completion record, at most one capture is read past the budget, and a
+  single capture can be up to the capture store's per-capture limit.
 - **Missing capture:** a missing or invalid earlier capture also refuses first
   issuance, the same way a missing current capture does today: resolution
   throws, `check` returns null, and `record` returns `false`, before the
   evidence reader is called.
 - **Pin lifetime:** the host must retain every approved capture of the session
-  until first issuance of its final output. After that, earlier rounds' bytes
-  are not needed by any verifier in this design. The capture store has no
+  until first issuance of its final output. After that, publication and
+  final-output retry no longer need earlier rounds' bytes. Exact retries of
+  earlier human commands and the authority history lookup still resolve them,
+  and return `unavailable` once they are gone. The capture store has no
   cleanup today, so this is a host retention rule, not new code.
 - **Private:** the history and the earlier bytes stay private to the protected
   host. The digest lets the host verify consistency. A published reader would
@@ -384,8 +389,9 @@ authority, journal and pointer bytes unchanged):
    approved pair disagrees with the last entry, refuses first issuance.
 8. An earlier round's approved capture missing from the capture store, or an
    earlier round large enough to exceed the aggregate budget, refuses first
-   issuance before any later capture is opened. Exact retry and pending
-   recovery succeed afterwards with that capture deleted.
+   issuance before any later capture is opened. Separately, after a
+   successful first issuance, deleting an earlier capture leaves exact retry
+   and pending recovery working.
 9. Exact retry after the record gained only core-free commands (`endSession`,
    `session-ended` rejections) succeeds with the same digest. A retried intent
    with a differing digest refuses.
@@ -404,7 +410,11 @@ authority, journal and pointer bytes unchanged):
     legacy entries, they replay with no history claim, and the new intent
     carries and verifies its digest. A pending format-1 intent backed by a v2
     human record is still recovered.
-14. Legacy records: a new history-required publication from a v2 record
+14. Downgrade: a format-2 journal intent carrying a digest, checked against a
+    v2 human record, refuses (the recorded `finalOutput` has no digest, so the
+    exact-equality check fails). This must hold because the human record
+    itself is unauthenticated.
+15. Legacy records: a new history-required publication from a v2 record
     refuses. An exact retry of an output already recorded in a v2 record
     returns its recorded outcome without a history claim.
 
@@ -413,8 +423,8 @@ authority, journal and pointer bytes unchanged):
 - Should a completed-entry audit re-check sealed history digests against the
   authority (for example in recovery or status), or is pending-only detection
   enough for this lab?
-- Should `epochId` be published after all, for a reader UI that shows key
-  rotation?
+- Should `epochId` be included in the private history, for a future
+  authorized history view that shows key rotation?
 
 ## Commit and recovery contract
 
