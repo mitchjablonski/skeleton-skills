@@ -540,12 +540,14 @@ if mode == 'hang':
     time.sleep(10)
 elif mode == 'close-stdout-then-sleep':
     write_pid('close.pid')
+    sys.stdin.buffer.read()
     sys.stdout.buffer.write(valid_bytes)
     sys.stdout.buffer.flush()
     os.close(1)
     os.close(0)
     time.sleep(10)
 elif mode == 'non-zero-exit':
+    sys.stdin.buffer.read()
     sys.stdout.buffer.write(valid_bytes)
     sys.stdout.buffer.flush()
     raise SystemExit(1)
@@ -571,6 +573,7 @@ replies = {
 }
 
 if mode in replies:
+    sys.stdin.buffer.read()
     sys.stdout.buffer.write(replies[mode])
     sys.stdout.buffer.flush()
     raise SystemExit(0)
