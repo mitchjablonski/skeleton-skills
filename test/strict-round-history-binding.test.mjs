@@ -90,7 +90,7 @@ linux("two rounds bind the authority's own history digest into a v3 final output
   assert.deepEqual(f.history.roundHistory.map(entry => [entry.reviewRoundId, entry.closedBy]), [["r1", "reshape-1"], ["r2", null]]);
   const authority = f.open();
   const before = fs.readFileSync(f.authorityFile);
-  // A digest from another history (here: the first round alone) or none at all refuses.
+  // A digest that is not this record's own history, or none at all, refuses.
   for (const value of [f.intent({ roundHistoryVersion: digest("6") }), (({ roundHistoryVersion, ...rest }) => rest)(f.intent())]) {
     assert.equal(authority.record(value), false);
     assert.deepEqual(fs.readFileSync(f.authorityFile), before);

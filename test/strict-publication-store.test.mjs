@@ -202,6 +202,8 @@ test("protected publication binds durable approval and final output through rest
   assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
   const recorded = fs.readFileSync(journal);
   assert.equal(writer.endSession({ requestId: "end-again" }).kind, "admissions-revoked");
+  // Vector 9: after only a core-free command, the exact retry still binds the same digest.
+  assert.equal(finalization.record(request), true);
   const retained = fs.readFileSync(authorityFile);
   assert.equal(JSON.parse(retained).finalOutput.next.publicationId, request.next.publicationId);
   assert.equal(writer.state().admissions, "revoked", "the normal authority handle can replay the extended record");
