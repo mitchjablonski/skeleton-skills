@@ -11,7 +11,8 @@ import { createMockFinalOutputEvidenceReader, createStrictCompletionRecord, fina
   from "../lib/strict-completion-record.mjs";
 import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
 import { createHumanAuthorityStore, openHumanFinalOutputAuthority } from "../lib/strict-human-authority-store.mjs";
-import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
+import { HUMAN_AUTHORITY_POLICY, parseHumanAuthorityRecord } from "../lib/strict-human-authority.mjs";
+import { deriveRoundHistoryFromAuthority } from "../lib/strict-round-history.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { createStrictOutputStore } from "../lib/strict-output-store.mjs";
 import { enrollStrictProtectedPublicationStore, openStrictProtectedPublicationStore } from "../lib/strict-protected-publication.mjs";
@@ -83,8 +84,10 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
   const earlierOutput = withPrevious || differentOutput ? outputs.put(approved, policy) : null;
   const previous = withPrevious ? { ...next, publicationId: "previous", outputVersion: earlierOutput.outputVersion } : null;
   const outputVersion = differentOutput ? earlierOutput.outputVersion : finalOutput.outputVersion;
+  const authorityRecord = parseHumanAuthorityRecord(JSON.parse(fs.readFileSync(path.join(authorityDirectory, "human-authority.json"), "utf8")));
+  const { roundHistoryVersion } = deriveRoundHistoryFromAuthority(authorityRecord.authority, authorityRecord.context);
   const request = { ...intent, approvedVersion: approved.shapeVersion, approvedCaptureVersion: approved.captureVersion,
-    finalCaptureVersion: final.captureVersion, coveragePolicyVersion: differentPolicy ? digest("9") : policy, previous,
+    finalCaptureVersion: final.captureVersion, coveragePolicyVersion: differentPolicy ? digest("9") : policy, roundHistoryVersion, previous,
     next: { ...next, sequence: (previous?.sequence ?? 0) + 1, outputVersion } };
   // Mock host completion record, re-derived from the retained private captures.
   const completionFrom = (readStopEvidence, requestId = request.requestId) => createStrictCompletionRecord({
@@ -135,25 +138,28 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
     journal: path.join(directory, "publication-journal") };
 }
 
-test("until the human-record v3 slice, protected publication refuses a round-history intent", linux, t => {
+test("protected publication requires the authority's own round-history digest", linux, t => {
   const { directory, authorityFile, writer, finalization, request, options, journal } = protectedFixture(t);
   const publication = enrollStrictProtectedPublicationStore(directory, options);
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
-  // The journal codec admits this shape (format 2), but the human authority
-  // still reads intents with the default reader, which refuses it.
-  const { previous, next: nextPointer, ...fields } = request;
-  const historyIntent = { ...fields, roundHistoryVersion: digest("6"), previous, next: nextPointer };
   const before = fs.readFileSync(authorityFile), empty = fs.readFileSync(journal);
-  assert.equal(finalization.record(historyIntent), false, "first issuance refuses an unverified history digest");
-  assert.deepEqual(fs.readFileSync(authorityFile), before);
-  assert.equal(finalization.record(request), true);
-  for (const value of [historyIntent, { ...historyIntent, requestId: "other-request" }]) {
+  // A legacy intent (no digest) and a wrong digest both refuse first issuance.
+  const { roundHistoryVersion, ...legacy } = request;
+  for (const value of [legacy, { ...request, roundHistoryVersion: digest("6") }]) {
+    assert.equal(finalization.record(value), false);
+    assert.deepEqual(fs.readFileSync(authorityFile), before);
     assert.deepEqual(publication.begin(value), unavailable);
-    assert.deepEqual(fs.readFileSync(journal), empty, "no history intent becomes pending");
+    assert.deepEqual(fs.readFileSync(journal), empty);
   }
-  // The legacy intent still publishes, and the journal it writes is format 2.
+  // The exact digest records a v3 final output and publishes into a format-2 journal.
+  assert.equal(finalization.record(request), true);
+  assert.equal(JSON.parse(fs.readFileSync(authorityFile, "utf8")).format, "skel-private-human-record-v3");
   assert.equal(publication.begin(request).kind, "pending");
-  assert.equal(JSON.parse(fs.readFileSync(journal).subarray(65).toString("utf8")).format, 2);
+  const sealed = JSON.parse(fs.readFileSync(journal).subarray(65).toString("utf8"));
+  assert.equal(sealed.format, 2);
+  assert.equal(sealed.pending.roundHistoryVersion, roundHistoryVersion);
+  // Once recorded, the legacy shape of the same request still refuses.
+  assert.equal(finalization.record(legacy), false);
 });
 
 test("protected publication binds durable approval and final output through restart", linux, t => {

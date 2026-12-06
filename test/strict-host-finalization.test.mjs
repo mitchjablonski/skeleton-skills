@@ -9,7 +9,8 @@ import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completi
 import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
 import { openStrictHostFinalization, StrictHostFinalizationError } from "../lib/strict-host-finalization.mjs";
 import { createHumanAuthorityStore, openHumanFinalOutputAuthority } from "../lib/strict-human-authority-store.mjs";
-import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
+import { HUMAN_AUTHORITY_POLICY, parseHumanAuthorityRecord } from "../lib/strict-human-authority.mjs";
+import { deriveRoundHistoryFromAuthority } from "../lib/strict-round-history.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
 import { Readable } from "node:stream";
@@ -73,10 +74,13 @@ function fixture(t) {
     captureChain: [approved.captureVersion, final.captureVersion], fills: [{ path: "file.js", fenceId: "1" }],
     coveragePolicyVersion: policy, ...overrides,
   });
+  // The authority's own round-history digest (one approved round here).
+  const record = parseHumanAuthorityRecord(JSON.parse(fs.readFileSync(path.join(authorityDirectory, "human-authority.json"), "utf8")));
+  const { roundHistoryVersion } = deriveRoundHistoryFromAuthority(record.authority, record.context);
   const intentFor = (completionEvidenceVersion, overrides = {}) => ({
     requestId: "request-1", sessionId: context.sessionId, reviewRoundId: context.reviewRoundId,
     approvedVersion: approved.shapeVersion, approvedCaptureVersion: approved.captureVersion,
-    finalCaptureVersion: final.captureVersion, coveragePolicyVersion: policy, completionEvidenceVersion, previous: null,
+    finalCaptureVersion: final.captureVersion, coveragePolicyVersion: policy, completionEvidenceVersion, roundHistoryVersion, previous: null,
     next: { projectId, publicationId: "pub-1", sequence: 1, outputVersion: createStrictOutputManifest(final, policy).outputVersion },
     ...overrides,
   });
