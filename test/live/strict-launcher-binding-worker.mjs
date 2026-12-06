@@ -2,12 +2,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import {enumerateStrictManifest} from '../../lib/strict-enumeration.mjs';
+import {enumerateStrictManifest, STRICT_ENUMERATION_POLICY_IDENTITY} from '../../lib/strict-enumeration.mjs';
 import {captureStrictManifest} from '../../lib/strict-capture.mjs';
 import {createCaptureStore, openCaptureStore} from '../../lib/strict-capture-store.mjs';
 import {prepareDurableHistory} from '../../lib/strict-directories.mjs';
-import {createHumanAuthorityStore} from '../../lib/strict-human-authority-store.mjs';
+import {humanAuthorityFile} from '../../lib/strict-authority-file.mjs';
+import {createHumanAuthorityStore, openHumanAuthorityStore, openHumanFinalOutputAuthority} from '../../lib/strict-human-authority-store.mjs';
 import {HUMAN_AUTHORITY_POLICY} from '../../lib/strict-human-authority.mjs';
+import {validateStrictCaptureWithoutPlaceholders} from '../../lib/strict-completion-content.mjs';
+import {openStrictHostFinalization} from '../../lib/strict-host-finalization.mjs';
+import {createStrictOutputManifest} from '../../lib/strict-output-manifest.mjs';
+import {deriveRoundHistoryFromAuthority} from '../../lib/strict-round-history.mjs';
+import {createStrictStopReceiptStore, openStrictStopReceiptStore} from '../../lib/strict-stop-receipt-store.mjs';
 import {deriveHumanCode} from '../../lib/strict-human-command.mjs';
 import {createHumanCommandClient} from '../../lib/strict-human-channel.mjs';
 import {recoverHumanAuthorityChild, serveHumanAuthorityChild} from '../../lib/strict-authority-child.mjs';
@@ -184,13 +190,31 @@ function captureCandidate(candidate) {
   }
 }
 
-if (role === 'prepare-approved') {
+function finalizationResources() {
+  const paths = reopenFixtureHistory(directory);
+  const file = humanAuthorityFile(paths.authority);
+  const release = file.acquireLock();
+  try {
+    const record = file.read();
+    assert.deepEqual(record.context, context);
+    const state = record.authority.state;
+    assert.equal(state.phase, 'fill');
+    return {paths, record, state, stopDirectory: path.join(path.dirname(paths.root), 'stop-evidence'),
+      stopContext: {...context, reviewRoundId: state.reviewRoundId}};
+  } finally {
+    release();
+  }
+}
+
+if (role === 'prepare-approved' || role === 'prepare-finalization') {
   privateFixtureDirectory(directory);
   const paths = prepareDurableHistory(path.join(directory, 'history'), {firstEnrollment: true});
   const candidate = path.join(directory, 'candidate');
   fs.mkdirSync(candidate, {mode: 0o700});
   fs.writeFileSync(path.join(candidate, 'context.txt'), FIXTURE_CONTEXT, {mode: 0o600, flag: 'wx'});
-  fs.writeFileSync(path.join(candidate, 'plan.js'), FIXTURE_PLAN, {mode: 0o600, flag: 'wx'});
+  const plan = role === 'prepare-finalization'
+    ? FIXTURE_PLAN.replace('\ninitial\n', '\nthrow Error("SKEL_TODO");\n') : FIXTURE_PLAN;
+  fs.writeFileSync(path.join(candidate, 'plan.js'), plan, {mode: 0o600, flag: 'wx'});
   const capture = captureCandidate(candidate);
   const captureStore = createCaptureStore(paths.captures);
   captureStore.put(capture);
@@ -225,6 +249,69 @@ if (role === 'prepare-approved') {
   } catch {
     process.exit(23);
   }
+} else if (role === 'enroll-finalization') {
+  const {record, state, stopDirectory, stopContext} = finalizationResources();
+  const {reviewVersion, captureVersion} = JSON.parse(fd);
+  assert.equal(record.current.admissions, 'live');
+  assert.equal(state.approvedVersion, reviewVersion);
+  assert.equal(state.approvedCaptureVersion, captureVersion);
+  const stopStore = createStrictStopReceiptStore(stopDirectory, stopContext);
+  assert.deepEqual(stopStore.registerGeneration(1), {generationSequence: 1, active: true});
+  writeReport(reportFd, {context: stopContext, generationSequence: 1});
+} else if (role === 'revoke-finalization') {
+  const {paths, state, stopContext} = finalizationResources();
+  const {reviewRoundId, captureVersion} = JSON.parse(fd);
+  assert.equal(stopContext.reviewRoundId, reviewRoundId);
+  assert.equal(state.approvedCaptureVersion, captureVersion);
+  const store = openHumanAuthorityStore(paths.authority, context,
+    {captureStore: openCaptureStore(paths.captures), observeUnderLock: forbidden});
+  assert.equal(store.endSession({requestId: 'fixture-finalization-end'}).kind, 'admissions-revoked');
+  const closed = finalizationResources();
+  assert.equal(closed.stopContext.reviewRoundId, reviewRoundId);
+  assert.equal(closed.state.approvedCaptureVersion, captureVersion);
+  assert.equal(closed.record.current.admissions, 'revoked');
+  writeReport(reportFd, {kind: 'admissions-revoked'});
+} else if (role === 'retain-finalization-capture') {
+  const {paths, record} = finalizationResources();
+  assert.equal(record.current.admissions, 'revoked');
+  const stage = Number(fd);
+  try {
+    const {manifest} = enumerateStrictManifest(stage);
+    const capture = validateStrictCaptureWithoutPlaceholders(captureStrictManifest(stage, manifest));
+    const stored = openCaptureStore(paths.captures).put(capture);
+    writeReport(reportFd, {captureVersion: stored.captureVersion});
+  } finally {
+    fs.closeSync(stage);
+  }
+} else if (role === 'verify-finalization-receipt') {
+  const {paths, record, state, stopDirectory, stopContext} = finalizationResources();
+  assert.equal(record.current.admissions, 'revoked');
+  const {generationSequence, finalCaptureVersion, stopEvidenceVersion} = JSON.parse(fd);
+  const receipt = openStrictStopReceiptStore(stopDirectory, stopContext)
+    .readFinalizationReceipt({generationSequence, finalCaptureVersion});
+  assert.equal(receipt.stopEvidenceVersion, stopEvidenceVersion);
+  const coveragePolicyVersion = STRICT_ENUMERATION_POLICY_IDENTITY;
+  const host = openStrictHostFinalization({authorityDirectory: paths.authority,
+    captureDirectory: paths.captures, stopDirectory, context: stopContext, generationSequence,
+    captureChain: [state.approvedCaptureVersion, finalCaptureVersion], fills: [{path: 'plan.js', fenceId: '1'}],
+    coveragePolicyVersion});
+  const requestId = 'fixture-finalize';
+  const completion = host.completion(requestId);
+  assert.equal(completion.stopEvidenceVersion, stopEvidenceVersion);
+  const final = openCaptureStore(paths.captures).get(finalCaptureVersion);
+  const plan = final.files.find(file => file.path === 'plan.js');
+  assert.ok(plan.display.some(line => line.kind === 'body' && line.text === 'return 2;'));
+  const {roundHistoryVersion} = deriveRoundHistoryFromAuthority(record.authority, context);
+  const intent = {requestId, sessionId: context.sessionId, reviewRoundId: stopContext.reviewRoundId,
+    approvedVersion: state.approvedVersion, approvedCaptureVersion: state.approvedCaptureVersion, finalCaptureVersion,
+    coveragePolicyVersion, completionEvidenceVersion: completion.completionEvidenceVersion, roundHistoryVersion, previous: null,
+    next: {projectId: context.projectId, publicationId: 'fixture-output', sequence: 1,
+      outputVersion: createStrictOutputManifest(final, coveragePolicyVersion).outputVersion}};
+  assert.equal(host.record(intent), true);
+  const authority = openHumanFinalOutputAuthority(paths.authority, context, {captureDirectory: paths.captures});
+  assert.equal(authority.readFinalCapture(intent).captureVersion, finalCaptureVersion);
+  assert.equal(host.record(intent), true);
+  writeReport(reportFd, {finalCaptureVersion, stopEvidenceVersion});
 } else if (['decision-listener', 'listener-missing-selected-view',
             'protected-window-listener', 'protected-window-missing-view', 'protected-window-seat-startup-loss',
             'protected-window-seat-prelaunch-loss'].includes(role)) {

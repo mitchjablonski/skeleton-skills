@@ -105,6 +105,7 @@ class NamespaceFill:
     generation: object
     child: object
     namespace: dict
+    stage_fd: int | None = None
 
 
 @dataclass(frozen=True)
@@ -228,8 +229,10 @@ class Listener:
 
 class NamespaceLauncher(CaptureLauncher):
     def __init__(self, node, scratch, check_runtime, stop_mode=None, *, protected=False, terminal_mode='restart',
-                 chrome_pin=None, desktop_policy=False):
+                 chrome_pin=None, desktop_policy=False, finalization=False):
         super().__init__(node, scratch)
+        if finalization and (not protected or stop_mode not in ('cooperative', 'stubborn')):
+            raise ValueError('finalization requires a protected planned stop')
         self.run = lifecycle['Run'](scratch)
         self.check_runtime = check_runtime
         self.stop_mode = stop_mode
@@ -243,9 +246,14 @@ class NamespaceLauncher(CaptureLauncher):
         self.listener_scopes = []
         self.peer_fault = False
         self.peer_watch = None
+        self.finalization_enabled = finalization
+        self.finalization_enrollment = None
+        self.finalization_closed = False
         self.supervisor = StopHandoff(lifecycle['stop_namespace'], self.prove_stopped, lifecycle['STOP_BOUND'])
 
     def stage(self, enrollment, directory=None, *, approved=False):
+        if self.finalization_closed or self.finalization_enrollment is not None:
+            raise RuntimeError('finalization generation cannot be replaced')
         if self.peer_fault:
             raise RuntimeError('peer fault is latched')
         if self.listener is not None:
@@ -363,7 +371,7 @@ class NamespaceLauncher(CaptureLauncher):
             raise AssertionError(self.listener_refusal)
 
     def admit_capture(self, selected, report, stage, stop=None):
-        if self.peer_fault or report is None:
+        if self.peer_fault or self.finalization_closed or report is None:
             return None
         if self.protected and (self.current is None or self.current.enrollment is not selected):
             return None
@@ -381,25 +389,51 @@ class NamespaceLauncher(CaptureLauncher):
             self.check_runtime()
         if not self.peers_live(generation) or not self.listener_ready(generation):
             return None
+        enrollment = None
+        if self.finalization_enabled and stage is not None:
+            if self.finalization_enrollment is not None:
+                raise RuntimeError('finalization generation already enrolled')
+            selected = generation.enrollment
+            approved = {key: selected.expected[key] for key in ('reviewVersion', 'captureVersion')}
+            binding = self.finalization_worker(generation, 'enroll-finalization', json.dumps(approved))
+            context = binding['context']
+            if context['sessionId'] != selected.identity or binding['generationSequence'] != 1:
+                raise RuntimeError('finalization enrollment mismatch')
+            enrollment = handoff['FinalizationEnrollment'](
+                str(self.node), str(selected.directory.parent / 'stop-evidence'),
+                context['projectId'], context['sessionId'], context['reviewRoundId'], binding['generationSequence'])
+            self.finalization_enrollment = (generation, enrollment)
+            if self.check_runtime is not None:
+                self.check_runtime()
+            if not self.peers_live(generation) or not self.listener_ready(generation):
+                return None
         namespace = lifecycle['start_namespace'](self.run, label, stage=stage,
                                                  stop_mode=self.stop_mode if stage is not None else None,
                                                  desktop_policy=self.desktop_policy,
                                                  interactive=self.interactive_client(stage))
-        self.supervisor.own(namespace, namespace['process'])
+        self.supervisor.own(namespace, namespace['process'], finalization=enrollment)
         return namespace
 
     def interactive_client(self, stage):
         return None
 
     def start_fill(self, generation, stage):
-        namespace = self.start_owned_namespace(generation, stage.name, stage=stage)
-        if namespace is None:
-            return None
-        lifecycle['alive_at_fault'](namespace)
-        if not self.peers_live(generation) or not self.listener_ready(generation):
-            self.supervisor.stop_fault(namespace, time.monotonic() + lifecycle['STOP_BOUND'])
-            return None
-        self.active = NamespaceFill(generation, namespace['process'], namespace)
+        with ExitStack() as pending:
+            stage_fd = None
+            if self.finalization_enabled:
+                stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                pending.callback(os.close, stage_fd)
+            namespace = self.start_owned_namespace(generation, stage.name, stage=stage)
+            if namespace is None:
+                return None
+            lifecycle['alive_at_fault'](namespace)
+            if not self.peers_live(generation) or not self.listener_ready(generation):
+                self.supervisor.stop_fault(namespace, time.monotonic() + lifecycle['STOP_BOUND'])
+                return None
+            if stage_fd is not None:
+                self.run.fd(stage_fd)
+                pending.pop_all()
+        self.active = NamespaceFill(generation, namespace['process'], namespace, stage_fd)
         self.fills.append(self.active)
         return namespace['digests']
 
@@ -454,6 +488,69 @@ class NamespaceLauncher(CaptureLauncher):
 
     def restart_proved(self, previous, report, stop):
         return self.supervisor.consume_restart(previous.namespace, stop, report.requested_at)
+
+    def finalization_worker(self, generation, role, value, *, owned_fds=()):
+        selected = generation.enrollment
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, 'rb', buffering=0) as report:
+            with os.fdopen(write_fd, 'wb', buffering=0):
+                child = self.spawn([self.node, capture['WORKER'], role, selected.directory,
+                                    selected.identity, str(value), str(write_fd)], (*owned_fds, write_fd))
+            try:
+                result = capture['read_json'](report)
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise RuntimeError(f'{role} did not return a report') from exc
+            if child.wait(capture['TIMEOUT']) != 0:
+                raise RuntimeError('finalization host worker failed')
+            return result
+
+    def finalize_active(self, fill):
+        if (not self.finalization_enabled or self.finalization_closed or self.peer_watch is not None
+                or fill is None or fill is not self.active or fill.generation is not self.current
+                or self.finalization_enrollment is None or self.finalization_enrollment[0] is not fill.generation
+                or fill.stage_fd is None or not self.peers_live(fill.generation) or not self.listener_ready(fill.generation)):
+            raise StopUnproven('finalization-fill-unavailable')
+        _, enrollment = self.finalization_enrollment
+        namespace = fill.namespace
+        pinned = namespace['pinned']
+
+        def close_admissions(owned):
+            if owned is not namespace or not self.admission.close_for_finalization(fill.generation):
+                return False
+            self.finalization_closed = True
+            approved = dict(reviewRoundId=enrollment.review_round_id,
+                            captureVersion=fill.generation.enrollment.expected['captureVersion'])
+            result = self.finalization_worker(fill.generation, 'revoke-finalization', json.dumps(approved))
+            return result == {'kind': 'admissions-revoked'}
+
+        def planned(owned, started, deadline):
+            return request_stop(lifecycle, owned, started, deadline)['stopPath']
+
+        def proof(owned, deadline):
+            if owned is not namespace or owned['pinned'] is not pinned:
+                return None
+            observed = lifecycle['prove_stopped'](owned, deadline, extra=(('wrapper', pinned.outer_fd),))
+            members = tuple(handoff['FinalizationMember'](*member) for member in observed.exited_members)
+            return handoff['FinalizationProof'](owned, *observed[:5], members)
+
+        def retain_capture(owned):
+            if owned is not namespace or fill.child.returncode is None:
+                raise StopUnproven('stopped-capture-unavailable')
+            report = self.finalization_worker(fill.generation, 'retain-finalization-capture', fill.stage_fd,
+                                              owned_fds=(fill.stage_fd,))
+            return report['captureVersion']
+
+        try:
+            receipt = self.supervisor.record_finalization(namespace, close_admissions=close_admissions,
+                                                          request_stop=planned, prove_stopped=proof,
+                                                          retain_capture=retain_capture)
+        finally:
+            if self.finalization_closed:
+                self.active = None
+        result = self.finalization_worker(fill.generation, 'verify-finalization-receipt', json.dumps(receipt))
+        if result != {key: receipt[key] for key in ('finalCaptureVersion', 'stopEvidenceVersion')}:
+            raise StopUnproven('finalization-record-unavailable')
+        return receipt
 
     def stop_planned(self, namespace, *, expire_before_proof=False):
         observation = None
@@ -607,18 +704,22 @@ def exercise_active_peer(launcher, fill, case, selected, before):
     assert capture['snapshot']((selected,)) == before
 
 
+FINALIZATION_STOPS = {'graceful-finalization': 'cooperative', 'forced-finalization': 'stubborn'}
+
+
 def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome_pin=None):
     if check_runtime is not None:
         check_runtime()
-    stop_mode = PLANNED_STOPS.get(case)
+    finalization = case in FINALIZATION_STOPS
+    stop_mode = FINALIZATION_STOPS[case] if finalization else PLANNED_STOPS.get(case)
     options = {'protected': protected, 'terminal_mode': REFRESH_FAILURES.get(case, 'restart'),
-               'chrome_pin': '0' * 64 if case == 'window-wrong-pin' else chrome_pin}
+               'chrome_pin': '0' * 64 if case == 'window-wrong-pin' else chrome_pin, 'finalization': finalization}
     if case in STARTUP_FAULTS:
         launcher = StartupFaultLauncher(node, scratch, check_runtime, stop_mode, fault=case, **options)
     else:
         launcher = NamespaceLauncher(node, scratch, check_runtime, stop_mode, **options)
     try:
-        selected = launcher.prepare_approved(case, 'selected')
+        selected = launcher.prepare_approved(case, 'selected', finalization=finalization)
         directory = selected.directory.parent
         first_stage = directory / 'stage-first'
         if case in ENROLLMENT_REFUSALS:
@@ -729,6 +830,34 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
             return
         assert admitted == expected
         first = launcher.active
+        if finalization:
+            borrowed = NamespaceFill(first.generation, first.child, first.namespace, first.stage_fd)
+            try:
+                launcher.finalize_active(borrowed)
+            except StopUnproven as exc:
+                assert str(exc) == 'finalization-fill-unavailable'
+            else:
+                raise AssertionError('borrowed fill finalized')
+            assert first.child.poll() is None and capture['snapshot']((selected,)) == before
+            plan = first_stage / 'plan.js'
+            original = plan.read_bytes()
+            changed = original.replace(b'\nthrow Error("SKEL_TODO");\n', b'\nreturn 2;\n', 1)
+            assert changed != original
+            plan.write_bytes(changed)
+            receipt = launcher.finalize_active(first)
+            assert receipt['kind'] == 'recorded' and receipt['generationSequence'] == 1
+            assert receipt['finalCaptureVersion'] != selected.expected['captureVersion']
+            assert first.child.returncode is not None and launcher.active is None
+            assert not launcher.restart_proved(first, initial, receipt)
+            assert launcher.admit_capture(selected, initial, directory / 'stage-after-finalize', receipt) is None
+            assert not (directory / 'stage-after-finalize').exists()
+            try:
+                launcher.finalize_active(first)
+            except StopUnproven as exc:
+                assert str(exc) == 'finalization-fill-unavailable'
+            else:
+                raise AssertionError('finalized fill was used twice')
+            return
         if protected and (case == 'restart' or case in ACTIVE_FAULTS):
             exercise_active_peer(launcher, first, case, selected, before)
             if case in ACTIVE_FAULTS:
@@ -880,10 +1009,15 @@ def main():
     parser.add_argument('--terminal-worker-sha256', help='independently selected terminal entrypoint pin')
     parser.add_argument('--protected-launcher', action='store_true',
                         help='require a runtime receipt and also exercise enrollment and peer refusals')
+    parser.add_argument('--protected-finalization', action='store_true',
+                        help='run the protected launcher finalization cases with the same runtime pins')
     parser.add_argument('--chrome-sha256', help='exercise the protected window with a pinned Chrome ELF')
     parser.add_argument('--desktop-isolation-preflight', action='store_true',
                         help='verify the owned sandbox desktop isolation policy without opening a window')
     args = parser.parse_args()
+    if args.protected_finalization and (not args.protected_launcher or args.chrome_sha256 is not None
+                                        or args.desktop_isolation_preflight):
+        parser.error('protected finalization requires the protected launcher without a browser or preflight override')
     if (sys.platform != 'linux' or sys.flags.optimize
             or Path(sys.executable).resolve() != Path('/usr/bin/python3').resolve()
             or not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal')):
@@ -937,6 +1071,8 @@ def main():
         cases = ('restart', 'window-replaced-generation', 'listener-store-mismatch',
                  'stale-listener-generation', 'listener-exited-before-restart', *WINDOW_REFUSALS, *WINDOW_LOSSES,
                  SEAT_RESTART_LOSS)
+    if args.protected_finalization:
+        cases = tuple(FINALIZATION_STOPS)
     try:
         for case in cases:
             exercise(node, scratch, case, check_runtime, protected=args.protected_launcher, chrome_pin=chrome_pin)
@@ -961,7 +1097,9 @@ def main():
         print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
         raise
     shutil.rmtree(scratch)
-    print(json.dumps({'ok': True, 'strictState': 'unverified', 'cases': cases, 'durableBytesUnchanged': True,
+    print(json.dumps({'ok': True, 'strictState': 'unverified', 'cases': cases,
+                      **({'protectedFinalizationChecked': True} if args.protected_finalization
+                         else {'durableBytesUnchanged': True}),
                       'runtimeReceiptChecked': check_runtime is not None,
                       'terminalPinChecked': check_runtime is not None and terminal_pin is not None,
                       **({'protectedWindowChecked': True, 'x11SocketDirectory': x11_slot['socket_directory_label'](),

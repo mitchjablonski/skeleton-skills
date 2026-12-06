@@ -201,31 +201,26 @@ function publicationFixture(t) {
   function addSession({
     sessionId: sid = sessionId,
     rounds = 2,
-    initialReviewRoundId = "r1",
-    initialExtra = "",
     finalBody = "return 2;",
-    finalExtra,
     publicationId = "pub-1",
     sequence = 1,
     previous = null,
     requestId = `publish-${sequence}`,
-    directoryName = `authority-${sid}`,
-    register = true,
   } = {}) {
     const work = fs.mkdtempSync(path.join(base, `work-${sid}-`));
     const file = path.join(work, "file");
     const write = (body, extra = "") => fs.writeFileSync(file, `${extra}// SKEL[1] body\n${body}\n// /SKEL[1]\n`);
-    write("throw Error('SKEL_TODO');", initialExtra);
+    write("throw Error('SKEL_TODO');");
     const fd = fs.openSync(work, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
     const observe = () => captureStrictManifest(fd, [{ path: "file", mode: "fenced" }]);
-    const authorityDirectory = path.join(base, directoryName);
+    const authorityDirectory = path.join(base, `authority-${sid}`);
     const authorityFile = path.join(authorityDirectory, "human-authority.json");
     const raw = () => JSON.parse(fs.readFileSync(authorityFile, "utf8"));
     let approvedCaptures, final, store;
     try {
       const first = captures.put(observe());
       const state = {
-        protocolVersion: 2, projectId, sessionId: sid, reviewRoundId: initialReviewRoundId, phase: "skeleton", revision: 0,
+        protocolVersion: 2, projectId, sessionId: sid, reviewRoundId: "r1", phase: "skeleton", revision: 0,
         reviewVersion: first.shapeVersion, captureVersion: first.captureVersion, approvedVersion: null, approvedCaptureVersion: null,
       };
       let n = 0;
@@ -253,7 +248,7 @@ function publicationFixture(t) {
         approvedCaptures.push(observe());
         commit(`approve-${round}`, "approve");
       }
-      write(finalBody, finalExtra ?? (rounds > 1 ? `// round ${rounds}\n` : ""));
+      write(finalBody, rounds > 1 ? `// round ${rounds}\n` : "");
       final = captures.put(validateStrictCaptureWithoutPlaceholders(observe()));
     } finally {
       fs.closeSync(fd);
@@ -264,7 +259,7 @@ function publicationFixture(t) {
     assert.equal(store.endSession({ requestId: "end" }).kind, "admissions-revoked");
     const record = parseHumanAuthorityRecord(raw());
     const history = deriveRoundHistoryFromAuthority(record.authority, record.context);
-    if (register) enrollments.set(sid, { authorityDirectory, captureDirectory });
+    enrollments.set(sid, { authorityDirectory, captureDirectory });
     const intent = (overrides = {}) => ({
       requestId, sessionId: sid, reviewRoundId: record.authority.state.reviewRoundId,
       approvedVersion: last.shapeVersion, approvedCaptureVersion: last.captureVersion, finalCaptureVersion: final.captureVersion,
@@ -324,57 +319,7 @@ linux("vector 8: pending publication recovery succeeds after deleting an earlier
   assert.deepEqual(reopened.begin(intent), { kind: "completed", next: intent.next });
 });
 
-linux("vector 12: truncating the authority refuses pending begin and recovery, not a completed retry", t => {
-  const f = publicationFixture(t);
-  const twoRound = f.addSession({ rounds: 2 });
-  const h2 = twoRound.history.roundHistoryVersion;
-  const intent = twoRound.intent();
-  assert.equal(twoRound.finalization.record(intent), true);
-  const finalizedH2 = fs.readFileSync(twoRound.authorityFile);
-
-  const publication = enrollStrictProtectedPublicationStore(f.publicationDirectory, f.publicationOptions);
-  assert.deepEqual(publication.begin(intent), { kind: "pending", next: intent.next });
-  const pendingJournalBytes = fs.readFileSync(f.journalFile);
-  assert.equal(fs.existsSync(f.pointerFile), false);
-
-  // Overwrite the authority with a fresh 1-round authority (H1 !== H2) matching round 2's captures.
-  const truncated = f.addSession({
-    rounds: 1,
-    initialReviewRoundId: twoRound.raw().authority.state.reviewRoundId,
-    initialExtra: "// round 2\n",
-    finalExtra: "// round 2\n",
-    directoryName: "authority-truncated",
-    register: false,
-  });
-  const h1 = truncated.history.roundHistoryVersion;
-  assert.notEqual(h1, h2);
-  assert.equal(truncated.finalization.record(truncated.intent()), true);
-  const truncatedH1 = fs.readFileSync(truncated.authorityFile);
-
-  // Pending half: both begin and recovery refuse and leave journal and pointer untouched.
-  fs.writeFileSync(twoRound.authorityFile, truncatedH1, { mode: 0o600 });
-  const pendingReopened = openStrictProtectedPublicationStore(f.publicationDirectory, f.publicationOptions);
-  assert.deepEqual(pendingReopened.begin(intent), unavailable);
-  assert.deepEqual(pendingReopened.recover(), unavailable);
-  assert.deepEqual(fs.readFileSync(f.journalFile), pendingJournalBytes);
-  assert.equal(fs.existsSync(f.pointerFile), false);
-
-  // Completed half: restore H2 to complete publication, then truncate to H1 again.
-  fs.writeFileSync(twoRound.authorityFile, finalizedH2, { mode: 0o600 });
-  assert.deepEqual(pendingReopened.recover(), { kind: "selection", current: intent.next });
-  const completedJournalBytes = fs.readFileSync(f.journalFile);
-  const completedPointerBytes = fs.readFileSync(f.pointerFile);
-
-  fs.writeFileSync(twoRound.authorityFile, truncatedH1, { mode: 0o600 });
-  const completedReopened = openStrictProtectedPublicationStore(f.publicationDirectory, f.publicationOptions);
-  assert.deepEqual(completedReopened.begin(intent), { kind: "completed", next: intent.next });
-  assert.deepEqual(completedReopened.resolve(), { kind: "selection", current: intent.next });
-  assert.deepEqual(completedReopened.recover(), { kind: "selection", current: intent.next });
-  assert.deepEqual(fs.readFileSync(f.journalFile), completedJournalBytes);
-  assert.deepEqual(fs.readFileSync(f.pointerFile), completedPointerBytes);
-});
-
-linux("vector 13: pending format-1 intent backed by v2 recovers cleanly, then a v3 session reseals into format-2", t => {
+linux("vector 13: v2 store-level downgrade refusal, format-1 recovery, and second v3 session in format-2", t => {
   const f = publicationFixture(t);
   const s1 = f.addSession({ sessionId: "s1", rounds: 1, publicationId: "pub-1", sequence: 1, previous: null });
   const intent1 = s1.intent();
@@ -388,8 +333,7 @@ linux("vector 13: pending format-1 intent backed by v2 recovers cleanly, then a 
   fs.writeFileSync(s1.authorityFile, JSON.stringify(v2), { mode: 0o600 });
   const { roundHistoryVersion: _intentDigest, ...legacyIntent } = intent1;
 
-  // Enroll the publication directory: before any legacy journal entry exists, a
-  // digest-carrying intent targeting s1's v2 record reaches verifyIntent and refuses.
+  // (a) Store-level downgrade refusal before any legacy journal entry exists.
   const emptyPub = enrollStrictProtectedPublicationStore(f.publicationDirectory, f.publicationOptions);
   const emptyJournalBytes = fs.readFileSync(f.journalFile);
   assert.deepEqual(emptyPub.begin(intent1), unavailable);
@@ -407,25 +351,15 @@ linux("vector 13: pending format-1 intent backed by v2 recovers cleanly, then a 
   key.fill(0);
   assert.equal(fs.existsSync(f.pointerFile), false);
 
-  // Reopen against the v2 authority: while legacyIntent is pending, a differing shape
-  // for the same requestId is refused as reused, and pending format-1 recovery succeeds.
+  // Recover the pending format-1 legacy intent against the v2 authority.
   const reopened1 = openStrictProtectedPublicationStore(f.publicationDirectory, f.publicationOptions);
-  assert.deepEqual(reopened1.begin(intent1), unavailable);
   assert.deepEqual(reopened1.recover(), { kind: "selection", current: legacyIntent.next });
   assert.deepEqual(JSON.parse(fs.readFileSync(f.pointerFile, "utf8")), legacyIntent.next);
 
   const upgradedJournalBytes = fs.readFileSync(f.journalFile);
   const upgradedPointerBytes = fs.readFileSync(f.pointerFile);
-  const upgradedJournal = JSON.parse(upgradedJournalBytes.subarray(65).toString("utf8"));
-  assert.equal(upgradedJournal.format, 2);
-  assert.equal(upgradedJournal.pending, null);
-  assert.equal(upgradedJournal.entries.length, 1);
-  assert.equal(Object.hasOwn(upgradedJournal.entries[0], "roundHistoryVersion"), false);
-  assert.deepEqual(upgradedJournal.entries[0], legacyIntent);
 
-  // After recovery, both the digest-carrying retry and a fresh digest-carrying intent
-  // against s1's v2 authority refuse without mutating journal or pointer.
-  assert.deepEqual(reopened1.begin(intent1), unavailable);
+  // (b) A fresh digest-carrying intent against s1's v2 session refuses without mutating store/journal.
   assert.deepEqual(reopened1.begin({
     ...intent1,
     requestId: "publish-1b",
@@ -434,9 +368,8 @@ linux("vector 13: pending format-1 intent backed by v2 recovers cleanly, then a 
   }), unavailable);
   assert.deepEqual(fs.readFileSync(f.journalFile), upgradedJournalBytes);
   assert.deepEqual(fs.readFileSync(f.pointerFile), upgradedPointerBytes);
-  assert.deepEqual(reopened1.begin(legacyIntent), { kind: "completed", next: legacyIntent.next });
 
-  // Enroll and finalize a second session (2-round v3 record) against the same journal and pointer.
+  // (c) Append and publish a second two-round v3 session into the same resealed format-2 journal.
   const s2 = f.addSession({
     sessionId: "s2",
     rounds: 2,
@@ -457,6 +390,7 @@ linux("vector 13: pending format-1 intent backed by v2 recovers cleanly, then a 
 
   const reopened2 = openStrictProtectedPublicationStore(f.publicationDirectory, f.publicationOptions);
   assert.deepEqual(reopened2.resolve(), { kind: "selection", current: intent2.next });
+  assert.deepEqual(reopened2.recover(), { kind: "selection", current: intent2.next });
   assert.deepEqual(JSON.parse(fs.readFileSync(f.pointerFile, "utf8")), intent2.next);
   assert.deepEqual(reopened2.begin(legacyIntent), { kind: "completed", next: legacyIntent.next });
   assert.deepEqual(reopened2.begin(intent2), { kind: "completed", next: intent2.next });

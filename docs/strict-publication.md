@@ -260,9 +260,16 @@ accepts only its exact recorded legacy intent. At first issuance only,
 capture, oldest first, under `STRICT_COMPLETION_LIMITS`' aggregate byte and
 line budget (an optional `historyLimits` may only tighten it).
 `test/strict-round-history-binding.test.mjs` and the protected-publication
-tests cover vectors 1, 2, 7, 8, 9, 12, 13, 14 and 15 (including pending
-publication recovery in vector 8 and pending format-1 recovery against a v2
-record in vector 13). Strict remains unverified.
+tests cover vectors 1, 2, 7, 8, 9, 14 and 15, and the protected-publication
+tests cover 12 (truncation) and 13 (pending format-1 recovery against a v2
+record); `test/strict-round-history-binding.test.mjs` also covers vector 8's
+pending recovery half (store, journal and pointer recovery after deleting an
+earlier capture) and vector 13's mixed-session extension (store-level downgrade
+refusal before any legacy entry, fresh digest refusal on a v2 session without
+mutation, and a second two-round v3 session publishing into the resealed
+format-2 journal). With the derivation tests, every acceptance vector has a test
+except the binding half of 11 (a 1024-command log filled by `endSession`, then
+bound). Strict remains unverified.
 
 **What was bound before this contract.** Reshape clears approval and rotates to a never-used
 `reviewRoundId` (docs/strict-authority.md). The private human-authority record

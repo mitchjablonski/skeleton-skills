@@ -68,6 +68,24 @@ that no materialization worker or namespace starts and durable bytes stay
 unchanged. A separate case loses the console during namespace startup and
 requires full teardown and wrapper reaping before admission returns.
 
+### Protected finalization
+
+Add `--protected-finalization` to the pinned `--protected-launcher` invocation
+to run the local graceful and forced finalization cases. These cases use the
+protected console and listener without opening an operator browser window.
+Before starting the owned namespace, the launcher registers its exact
+generation in the private stop store beside the protected history. The stage
+directory descriptor stays with the host. Finalization closes the live local
+admission gate and durably revokes authority admissions. The supervisor proves
+teardown and reaps the wrapper before the host captures the stopped stage.
+Only the host capture worker receives the stage descriptor.
+
+The host reopens the acknowledged stop receipt and records the corresponding
+captured output through the finalizer. A borrowed fill or duplicate finalization
+refuses, and the receipt grants no restart. The runs report
+`protectedFinalizationChecked: true` and keep `strictState: unverified`.
+Human-observed WSLg runtime qualification remains separate.
+
 The console uses its own foreground PTY in the protected mode. The launcher
 checks its session, terminal identity and inherited command socket before
 admission. The terminal parser serves a fixture `status` command while the

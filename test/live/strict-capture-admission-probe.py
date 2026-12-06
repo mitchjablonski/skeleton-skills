@@ -46,10 +46,11 @@ class CaptureLauncher(Launcher):
         self.admission = None
         self.fills = []
 
-    def prepare_approved(self, case, identity):
+    def prepare_approved(self, case, identity, *, finalization=False):
         directory = self.scratch / case
         directory.mkdir(mode=0o700)
-        child = self.spawn([self.node, WORKER, 'prepare-approved', directory, identity])
+        role = 'prepare-finalization' if finalization else 'prepare-approved'
+        child = self.spawn([self.node, WORKER, role, directory, identity])
         assert child.wait(TIMEOUT) == 0
         expected = json.loads((directory / 'expected.json').read_bytes())
         assert expected['phase'] == 'fill' and expected['admissions'] == 'live'
