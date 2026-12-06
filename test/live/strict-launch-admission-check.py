@@ -207,6 +207,7 @@ def check():
     def canceled(review, capture):
         next_report = SimpleNamespace(origin=generation, sequence=1, state=state)
         assert gate.admit(enrollment, next_report, 1, materialize, start) is None
+        assert not gate.close_for_finalization(generation)
         gate.invalidate()
         return materialize(review, capture)
 
@@ -224,6 +225,12 @@ def check():
     assert events == ['materialize']
     check_callback_failures()
     check_presequence_and_invalid_expected()
+    gate = LaunchAdmission(generation, state, lambda _: True)
+    assert not gate.close_for_finalization(object())
+    assert gate.close_for_finalization(generation)
+    assert not gate.close_for_finalization(generation)
+    assert gate.admit(enrollment, report, 0, materialize, start) is None
+    assert events == []
     print('strict launch admission checks passed')
 
 
