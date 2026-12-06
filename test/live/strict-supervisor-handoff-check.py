@@ -9,9 +9,20 @@ handoff = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' /
                              'strict-supervisor-handoff.py'))
 StopHandoff = handoff['StopHandoff']
 StopUnproven = handoff['StopUnproven']
-clock = SimpleNamespace(now=0)
+clock = SimpleNamespace(now=0, boot_available=True, boot_delay=0)
+
+
+def boot_time_ns(clock_id):
+    assert clock_id == 7
+    if not clock.boot_available:
+        raise OSError('boot clock unavailable')
+    clock.now += clock.boot_delay
+    return (clock.now + 25) * 1_000_000_000
+
+
 StopHandoff.stop.__globals__['time'] = SimpleNamespace(
-    monotonic=lambda: clock.now, monotonic_ns=lambda: clock.now * 1_000_000_000)
+    monotonic=lambda: clock.now, monotonic_ns=lambda: clock.now * 1_000_000_000,
+    CLOCK_BOOTTIME=7, clock_gettime_ns=boot_time_ns)
 
 
 class Wrapper:
@@ -41,6 +52,8 @@ def expect_unproven(action, reason=None):
 
 def setup(*, proved=True, times_out=False, wait_seconds=1, returncode=0):
     clock.now = 100
+    clock.boot_available = True
+    clock.boot_delay = 0
     namespace = SimpleNamespace(label='owned')
     proof = SimpleNamespace(result=proved)
     events = []
@@ -76,6 +89,7 @@ def check_finalization_stop():
         assert observation.namespace is namespace
         assert observation.wrapper_returncode == returncode
         assert observation.proved_at == 109_000_000_000
+        assert observation.proved_at_boot_ns == 134_000_000_000
         assert gate._owned[id(namespace)].receipt is None
         assert not gate.consume_restart(namespace, observation, observation.proved_at + 1)
         expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-not-available')
@@ -92,6 +106,18 @@ def check_finalization_stop():
         if reason == 'namespace-proof-missing':
             assert events == [('planned', 100, 130), ('prove', 130)]
         expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+
+    gate, namespace, events, _ = setup()
+    clock.boot_available = False
+    expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-boot-time-unavailable')
+    assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
+    assert gate._owned[id(namespace)].finalization_observation is None
+
+    gate, namespace, events, _ = setup()
+    clock.boot_delay = 22
+    expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-proof-late')
+    assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
+    assert gate._owned[id(namespace)].finalization_observation is None
 
 
 def check_finalization_capture_binding():
@@ -116,7 +142,8 @@ def check_finalization_capture_binding():
                     'finalization-observation-unavailable')
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, None, retain_capture),
                     'finalization-observation-unavailable')
-    copied = type(observation)(namespace, observation.proved_at, observation.wrapper_returncode)
+    copied = type(observation)(namespace, observation.proved_at, observation.wrapper_returncode,
+                               observation.proved_at_boot_ns)
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, copied, retain_capture),
                     'finalization-observation-unavailable')
     assert events == [('prove', 130), ('wait', 25)]
