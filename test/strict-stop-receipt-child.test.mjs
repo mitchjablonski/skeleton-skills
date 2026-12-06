@@ -865,6 +865,8 @@ linux("7. refuses non-absolute stopEvidenceDirectory before opening store and st
       "stop-evidence",
       "",
       "/tmp/has\0nul",
+      "C:\\stop",
+      "\\\\server\\share",
     ];
 
     for (const dir of badDirs) {
@@ -895,5 +897,131 @@ linux("7. refuses non-absolute stopEvidenceDirectory before opening store and st
     });
   } finally {
     process.chdir(prevCwd);
+  }
+});
+
+linux("8. long-uptime provedAtBootNs child acceptance, lost-reply retry, reopen, and raw JSON refusals", async t => {
+  // Refusal cases on a fresh enrolled store leave store empty with zero store calls.
+  {
+    const f = fixture(t);
+    const store = createStrictStopReceiptStore(f.dir, CONTEXT);
+    store.registerGeneration(1);
+    const beforeBytes = fs.readFileSync(f.file);
+
+    let storeCalls = 0;
+    const spyOptions = {
+      storageOperations: {
+        get fsyncSync() {
+          storeCalls++;
+          return (...args) => {
+            storeCalls++;
+            return fs.fsyncSync(...args);
+          };
+        },
+        get renameSync() {
+          storeCalls++;
+          return (...args) => {
+            storeCalls++;
+            return fs.renameSync(...args);
+          };
+        },
+      },
+    };
+
+    const baseJson = JSON.stringify(makeRequest({ provedAtBootNs: 987654321 }));
+    const rawUnrounded = baseJson.replace('"provedAtBootNs":987654321', '"provedAtBootNs":9007199254740993');
+    assert.notEqual(rawUnrounded, baseJson);
+
+    const refusedStreams = [
+      JSON.stringify(makeRequest({ provedAtBootNs: 9007199254740992 })),
+      rawUnrounded,
+      JSON.stringify(makeRequest({ provedAtBootNs: "9007199254740991" })),
+      JSON.stringify(makeRequest({ provedAtBootNs: "1000000000000000" })),
+      JSON.stringify(makeRequest({ provedAtBootNs: "9223372036854775808" })),
+      JSON.stringify(makeRequest({ provedAtBootNs: "09007199254740992" })),
+      JSON.stringify(makeRequest({ provedAtBootNs: "+9007199254740992" })),
+    ];
+
+    for (const rawJson of refusedStreams) {
+      const input = streamFromText(rawJson, 32);
+      const reply = await receiveStopReceiptChild(input, makeEnrollment(f.dir), spyOptions);
+      assert.deepEqual(reply, UNAVAILABLE);
+      assert.equal(Object.isFrozen(reply), true);
+      assert.equal(storeCalls, 0);
+      assert.equal(input.destroyed, true);
+      assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
+      assert.equal(
+        openStrictStopReceiptStore(f.dir, CONTEXT).readFinalizationReceipt({
+          generationSequence: 1,
+          finalCaptureVersion: digest("a"),
+        }),
+        null,
+      );
+    }
+  }
+
+  // Accepted boundary values across generations: durable record, lost-reply retry, and fresh reopen.
+  {
+    const f = fixture(t);
+    const store = createStrictStopReceiptStore(f.dir, CONTEXT);
+    const accepted = [
+      9007199254740991,
+      "9007199254740992",
+      "9007199254740993",
+      "9223372036854775807",
+    ];
+
+    for (let i = 0; i < accepted.length; i++) {
+      const seq = i + 1;
+      const cap = seq.toString(16).padStart(64, "0");
+      const bootNs = accepted[i];
+      store.registerGeneration(seq);
+
+      const req = makeRequest({
+        generationSequence: seq,
+        finalCaptureVersion: cap,
+        provedAtBootNs: bootNs,
+      });
+      const canonical = parseStrictStopReceipt(req.receipt);
+      const enrollment = makeEnrollment(f.dir, {
+        expectedGenerationSequence: seq,
+        expectedFinalCaptureVersion: cap,
+      });
+
+      const firstInput = streamFromText(JSON.stringify(req), 29);
+      const firstReply = await receiveStopReceiptChild(firstInput, enrollment);
+      assert.equal(firstInput.destroyed, true);
+      assert.deepEqual(firstReply, {
+        kind: "recorded",
+        generationSequence: seq,
+        finalCaptureVersion: cap,
+        stopEvidenceVersion: canonical.stopEvidenceVersion,
+      });
+
+      const committedBytes = fs.readFileSync(f.file);
+      let retryRenames = 0;
+      const retryInput = streamFromText(JSON.stringify(req), 29);
+      const retryReply = await receiveStopReceiptChild(retryInput, enrollment, {
+        storageOperations: {
+          renameSync() { retryRenames++; },
+        },
+      });
+      assert.equal(retryInput.destroyed, true);
+      assert.equal(retryRenames, 0);
+      assert.deepEqual(retryReply, firstReply);
+      assert.deepEqual(fs.readFileSync(f.file), committedBytes);
+
+      const reopened = openStrictStopReceiptStore(f.dir, CONTEXT);
+      const final = reopened.readFinalizationReceipt({
+        generationSequence: seq,
+        finalCaptureVersion: cap,
+      });
+      assert.deepEqual(final.receipt, canonical);
+      assert.strictEqual(final.receipt.provedAtBootNs, bootNs);
+      assert.deepEqual(reopened.readLatestFinalizationEvidence(cap), {
+        finalCaptureVersion: cap,
+        stopEvidenceVersion: canonical.stopEvidenceVersion,
+      });
+    }
   }
 });

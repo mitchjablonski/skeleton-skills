@@ -910,3 +910,135 @@ linux("R2-B1: distinct generations can share finalCaptureVersion cleanly", t => 
   });
   assert.deepEqual(reopened.registerGeneration(3), { generationSequence: 3, active: true });
 });
+
+test("long-uptime provedAtBootNs canonical encoding boundaries and refusals", () => {
+  const accepted = [
+    0,
+    9007199254740991,
+    "9007199254740992",
+    "9007199254740993",
+    "9223372036854775807",
+  ];
+  const digests = new Set();
+  for (const value of accepted) {
+    const parsed = parseStrictStopReceipt(makeReceiptInput({ provedAtBootNs: value }));
+    assert.strictEqual(parsed.provedAtBootNs, value);
+    assert.deepEqual(parseStrictStopReceipt(parsed, { requireDigest: true }), parsed);
+    digests.add(parsed.stopEvidenceVersion);
+  }
+  assert.equal(digests.size, accepted.length);
+
+  const refused = [
+    9007199254740992,
+    9007199254740992n,
+    -1,
+    -0,
+    1.5,
+    NaN,
+    Infinity,
+    "0",
+    "123",
+    "1000000000000000",
+    "9007199254740991",
+    "9223372036854775808",
+    "18446744073709551615",
+    "09007199254740992",
+    "+9007199254740992",
+    "-9007199254740992",
+    " 9007199254740992",
+    "9007199254740992 ",
+    "9007199254740992.0",
+    "9007199254740992e0",
+    "",
+    null,
+    true,
+  ];
+  for (const bad of refused) {
+    assert.throws(
+      () => parseStrictStopReceipt(makeReceiptInput({ provedAtBootNs: bad })),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT",
+    );
+  }
+});
+
+linux("long-uptime provedAtBootNs durable lifecycle, conflict checks, and disk tamper refusals", t => {
+  const f = fixture(t);
+  const store = createStrictStopReceiptStore(f.dir, CONTEXT);
+  const boundaryValues = [
+    9007199254740991,
+    "9007199254740992",
+    "9007199254740993",
+    "9223372036854775807",
+  ];
+
+  for (let i = 0; i < boundaryValues.length; i++) {
+    const seq = i + 1;
+    const cap = seq.toString(16).padStart(64, "0");
+    const bootNs = boundaryValues[i];
+    store.registerGeneration(seq);
+    const recorded = store.recordStopReceipt(makeReceiptInput({
+      generationSequence: seq,
+      finalCaptureVersion: cap,
+      provedAtBootNs: bootNs,
+    }));
+    assert.strictEqual(recorded.provedAtBootNs, bootNs);
+
+    const retried = store.recordStopReceipt(makeReceiptInput({
+      generationSequence: seq,
+      finalCaptureVersion: cap,
+      provedAtBootNs: bootNs,
+    }));
+    assert.deepEqual(retried, recorded);
+
+    const conflicts = bootNs === "9007199254740992"
+      ? ["9007199254740993", 9007199254740991]
+      : ["9007199254740992"];
+    for (const conflictNs of conflicts) {
+      assert.throws(
+        () => store.recordStopReceipt(makeReceiptInput({
+          generationSequence: seq,
+          finalCaptureVersion: cap,
+          provedAtBootNs: conflictNs,
+        })),
+        err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_CONFLICT",
+      );
+    }
+
+    const reopened = openStrictStopReceiptStore(f.dir, CONTEXT);
+    const final = reopened.readFinalizationReceipt({ generationSequence: seq, finalCaptureVersion: cap });
+    assert.deepEqual(final.receipt, recorded);
+    assert.strictEqual(final.receipt.provedAtBootNs, bootNs);
+    assert.deepEqual(reopened.readLatestFinalizationEvidence(cap), {
+      finalCaptureVersion: cap,
+      stopEvidenceVersion: recorded.stopEvidenceVersion,
+    });
+  }
+
+  // Tamper tests on stop-evidence.json on disk with recomputed valid stopEvidenceVersion SHA-256.
+  const validBytes = fs.readFileSync(f.file);
+  const baseObj = JSON.parse(validBytes.toString("utf8"));
+  for (const badDiskBootNs of [
+    "9007199254740991",
+    "9223372036854775808",
+    "09007199254740992",
+    9007199254740992,
+  ]) {
+    const tampered = structuredClone(baseObj);
+    const { stopEvidenceVersion: _drop, ...body } = tampered.receipts[1];
+    body.provedAtBootNs = badDiskBootNs;
+    const resealedDigest = createHash("sha256")
+      .update(STOP_RECEIPT_DOMAIN + JSON.stringify(body), "utf8")
+      .digest("hex");
+    tampered.receipts[1] = { ...body, stopEvidenceVersion: resealedDigest };
+    fs.writeFileSync(f.file, JSON.stringify(tampered) + "\n", { mode: 0o600 });
+
+    assert.throws(
+      () => openStrictStopReceiptStore(f.dir, CONTEXT),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT",
+    );
+    assert.equal(store.readFinalizationReceipt({
+      generationSequence: 4,
+      finalCaptureVersion: "4".padStart(64, "0"),
+    }), null);
+  }
+});

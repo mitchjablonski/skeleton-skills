@@ -960,3 +960,136 @@ linux("9. bounded history: MAX_RETIRED_GENERATIONS cap and mixed receipt+tombsto
     }
   }
 });
+
+linux("10. long-uptime provedAtBootNs boundaries, quiescence refusals, durable retirements, and disk tamper refusals", t => {
+  const accepted = [
+    9007199254740991,
+    "9007199254740992",
+    "9007199254740993",
+    "9223372036854775807",
+  ];
+  const refused = [
+    9007199254740992,
+    9007199254740992n,
+    "1000000000000000",
+    "9007199254740991",
+    "9223372036854775808",
+    "09007199254740992",
+  ];
+
+  // parseStrictGenerationRetirement accepted boundaries and refused values.
+  const digests = new Set();
+  for (const bootNs of accepted) {
+    const parsed = parseStrictGenerationRetirement(makeRetirementInput({ provedAtBootNs: bootNs }));
+    assert.strictEqual(parsed.provedAtBootNs, bootNs);
+    assert.deepEqual(parseStrictGenerationRetirement(parsed, { requireDigest: true }), parsed);
+    digests.add(parsed.retirementVersion);
+  }
+  assert.equal(digests.size, accepted.length);
+
+  for (const badBootNs of refused) {
+    assert.throws(
+      () => parseStrictGenerationRetirement(makeRetirementInput({ provedAtBootNs: badBootNs })),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT",
+    );
+  }
+
+  // Full openStrictStopReceiptRetirement lifecycle across generations for all accepted values.
+  const f = fixture(t);
+  const store = createStrictStopReceiptStore(f.dir, CONTEXT);
+  let nextBootNs;
+  const retirement = openStrictStopReceiptRetirement(f.dir, CONTEXT, {
+    readQuiescence(key) {
+      return makeQuiescenceObservation({
+        generationSequence: key.generationSequence,
+        provedAtBootNs: nextBootNs,
+      });
+    },
+  });
+
+  const expectedTombstoneDigests = [];
+  for (let i = 0; i < accepted.length; i++) {
+    const seq = i + 1;
+    const bootNs = accepted[i];
+    store.registerGeneration(seq);
+    const req = makeRetirementRequest({ generationSequence: seq });
+
+    // Refused values in readQuiescence fail with STOP_RECEIPT_QUIESCENCE without retiring or mutating disk.
+    const beforeBytes = fs.readFileSync(f.file);
+    for (const badBootNs of refused) {
+      nextBootNs = badBootNs;
+      assert.throws(
+        () => retirement.retireGeneration(req),
+        err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_QUIESCENCE",
+      );
+      assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
+    }
+
+    // Valid retirement succeeds and matches parseStrictGenerationRetirement digest.
+    nextBootNs = bootNs;
+    const retired = retirement.retireGeneration(req);
+    const expectedParsed = parseStrictGenerationRetirement(makeRetirementInput({
+      generationSequence: seq,
+      provedAtBootNs: bootNs,
+    }));
+    assert.equal(retired.retired, true);
+    assert.equal(retired.generationSequence, seq);
+    assert.equal(retired.retirementVersion, expectedParsed.retirementVersion);
+    expectedTombstoneDigests.push(retired.retirementVersion);
+
+    // Durable reopen + exact retry + conflict refusal.
+    const reopenedStore = openStrictStopReceiptStore(f.dir, CONTEXT);
+    assert.equal(reopenedStore.readLatestFinalizationEvidence(digest("a")), null);
+    const reopenedRetirement = openStrictStopReceiptRetirement(f.dir, CONTEXT, {
+      readQuiescence() { assert.fail("exact retry must not call readQuiescence"); },
+      storageOperations: {
+        renameSync() { assert.fail("exact retry must not rewrite stop-evidence.json"); },
+      },
+    });
+    assert.deepEqual(reopenedRetirement.retireGeneration(req), retired);
+    assert.throws(
+      () => reopenedRetirement.retireGeneration(makeRetirementRequest({ generationSequence: seq, retirementKind: "aborted" })),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_CONFLICT",
+    );
+    assert.throws(
+      () => reopenedStore.recordStopReceipt(makeReceiptInput({ generationSequence: seq, provedAtBootNs: bootNs })),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_CONFLICT",
+    );
+  }
+
+  const stored = JSON.parse(fs.readFileSync(f.file, "utf8"));
+  assert.deepEqual(
+    stored.retiredGenerations.map(t => t.provedAtBootNs),
+    accepted,
+  );
+  assert.deepEqual(
+    stored.retiredGenerations.map(t => t.retirementVersion),
+    expectedTombstoneDigests,
+  );
+
+  // Tampered on-disk retiredGenerations tombstone (with recomputed retirementVersion) fails closed on reopen.
+  for (const badDiskBootNs of [
+    "9007199254740991",
+    "9223372036854775808",
+    "09007199254740992",
+    9007199254740992,
+  ]) {
+    const tampered = structuredClone(stored);
+    const { retirementVersion: _drop, ...body } = tampered.retiredGenerations[1];
+    body.provedAtBootNs = badDiskBootNs;
+    const resealedDigest = createHash("sha256")
+      .update(STOP_RETIREMENT_DOMAIN + JSON.stringify(body), "utf8")
+      .digest("hex");
+    tampered.retiredGenerations[1] = { ...body, retirementVersion: resealedDigest };
+    fs.writeFileSync(f.file, JSON.stringify(tampered) + "\n", { mode: 0o600 });
+
+    assert.throws(
+      () => openStrictStopReceiptStore(f.dir, CONTEXT),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT",
+    );
+    assert.throws(
+      () => openStrictStopReceiptRetirement(f.dir, CONTEXT, { readQuiescence: () => makeQuiescenceObservation() }),
+      err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_INPUT",
+    );
+  }
+});
