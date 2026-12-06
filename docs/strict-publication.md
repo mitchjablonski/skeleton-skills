@@ -211,13 +211,19 @@ point, `openStrictHostFinalization(options)`. It is wired into nothing.
 `test/strict-host-finalization.test.mjs` covers first issuance and retry, the
 missing, stale and mismatched refusals with the authority bytes unchanged, a
 newer generation stopping on the same capture bytes, and the exact option
-shapes.
+shapes. It also covers composition with the offline stop-receipt child
+(`lib/strict-stop-receipt-child.mjs`, #344): a receipt the child records under
+its enrollment is exactly the one first issuance binds. A receipt for another
+capture or a conflicting resend records nothing, and once the next generation
+registers only the exact retry succeeds. The child is still fed by an
+in-process stream; no supervisor process or transport is involved.
 
 Still open:
 
-- a real supervisor-produced stop observation and its persistence (Codex's
-  Python observation landed in #340; transport and capture binding are
-  sts-dqcs);
+- a real supervisor-produced stop observation delivered to the store (the
+  Python observation, its capture binding, boot clock and disposition landed in
+  #340, #342, #345 and #347; the Node child writer in #344; the producer's
+  remaining receipt fields, timestamp encoding and transport are sts-dqcs);
 - a live host process that calls `openStrictHostFinalization` at finalize;
 - multi-round history, where only the last review round is bound (contract
   proposed below in "Review-round history (proposal)"; not implemented).
