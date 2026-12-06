@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
 import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completion-content.mjs";
@@ -14,7 +16,9 @@ import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
 import { Readable } from "node:stream";
 import { receiveStopReceiptChild } from "../lib/strict-stop-receipt-child.mjs";
-import { createStrictStopReceiptStore, STOP_RECEIPT_FORMAT } from "../lib/strict-stop-receipt-store.mjs";
+import {
+  createStrictStopReceiptStore, openStrictStopReceiptStore, parseStrictStopReceipt, STOP_RECEIPT_FORMAT,
+} from "../lib/strict-stop-receipt-store.mjs";
 
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const projectId = "host-finalize-example";
@@ -22,7 +26,7 @@ const context = { projectId, sessionId: "session-3", reviewRoundId: "round-7" };
 const policy = STRICT_ENUMERATION_POLICY_IDENTITY;
 
 /** An approved round with a pending fence, filled once, and admissions revoked. */
-function fixture(t) {
+function fixture(t, { fileName = "file.js", deferFinalCapture = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-host-finalize-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const authorityDirectory = path.join(root, "authority");
@@ -30,10 +34,10 @@ function fixture(t) {
   const stopDirectory = path.join(root, "stop-evidence");
   const stage = path.join(root, "stage");
   fs.mkdirSync(stage);
-  const file = path.join(stage, "file.js");
+  const file = path.join(stage, fileName);
   const capture = () => {
     const fd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-    try { return captureStrictManifest(fd, [{ path: "file.js", mode: "fenced" }]); }
+    try { return captureStrictManifest(fd, [{ path: fileName, mode: "fenced" }]); }
     finally { fs.closeSync(fd); }
   };
   const body = work => `// SKEL[1] body\n${work}\n// /SKEL[1]\n`;
@@ -50,7 +54,8 @@ function fixture(t) {
   assert.equal(writer.verifyAndCommit({ requestId: "approve", action: "approve", code: deriveHumanCode(state, "approve", key) }).kind,
     "committed");
   fs.writeFileSync(file, body("return 2;"));
-  const final = captures.put(validateStrictCaptureWithoutPlaceholders(capture()));
+  const checkedFinal = validateStrictCaptureWithoutPlaceholders(capture());
+  const final = deferFinalCapture ? checkedFinal : captures.put(checkedFinal);
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
 
   const stops = createStrictStopReceiptStore(stopDirectory, context);
@@ -70,7 +75,7 @@ function fixture(t) {
   }
   const options = (overrides = {}) => ({
     authorityDirectory, captureDirectory, stopDirectory, context: { ...context }, generationSequence: 1,
-    captureChain: [approved.captureVersion, final.captureVersion], fills: [{ path: "file.js", fenceId: "1" }],
+    captureChain: [approved.captureVersion, final.captureVersion], fills: [{ path: fileName, fenceId: "1" }],
     coveragePolicyVersion: policy, ...overrides,
   });
   const intentFor = (completionEvidenceVersion, overrides = {}) => ({
@@ -82,7 +87,7 @@ function fixture(t) {
   });
   const authorityFile = path.join(authorityDirectory, "human-authority.json");
   const captureBody = work => { fs.writeFileSync(file, body(work)); return captures.put(capture()); };
-  return { root, stops, recordStop, options, intentFor, authorityFile, stopDirectory, captureDirectory, authorityDirectory,
+  return { root, stage, stops, recordStop, options, intentFor, authorityFile, stopDirectory, captureDirectory, authorityDirectory,
     approved, final, captureBody, stopReceipt };
 }
 
@@ -378,3 +383,74 @@ linux("a receipt delivered through the stop-receipt child finalizes through the 
   refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
   assert.equal(host.record(intent), true);
 });
+
+// Opt in on Linux with Bubblewrap and pidfds. Only the fixture host may run this
+// process: the stopped namespace has no access to the capture store or writer.
+const runPythonProducer = process.platform === "linux" && process.env.SKEL_TEST_PYTHON_FINALIZATION === "1";
+const producerProbe = fileURLToPath(new URL("./live/strict-python-finalization-probe.py", import.meta.url));
+const retainStage = `
+import fs from "node:fs";
+import { captureStrictManifest } from ${JSON.stringify(new URL("../lib/strict-capture.mjs", import.meta.url).href)};
+import { openCaptureStore } from ${JSON.stringify(new URL("../lib/strict-capture-store.mjs", import.meta.url).href)};
+import { validateStrictCaptureWithoutPlaceholders } from ${JSON.stringify(new URL("../lib/strict-completion-content.mjs", import.meta.url).href)};
+const [stage, captureDirectory] = process.argv.slice(1);
+const fd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+try {
+  const capture = validateStrictCaptureWithoutPlaceholders(captureStrictManifest(fd, [{ path: "plan.js", mode: "fenced" }]));
+  process.stdout.write(openCaptureStore(captureDirectory).put(capture).captureVersion);
+} finally {
+  fs.closeSync(fd);
+}
+`;
+
+for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stubborn", "finalization-forced"]]) {
+  test(`Python ${mode} stop evidence finalizes through the Node receipt writer`, { skip: !runPythonProducer }, async t => {
+    const f = fixture(t, { fileName: "plan.js", deferFinalCapture: true });
+    fs.writeFileSync(path.join(f.stage, "context.txt"), "Offline finalization fixture\n");
+    const captureVersion = f.final.captureVersion;
+    assert.throws(() => openCaptureStore(f.captureDirectory).get(captureVersion), { code: "ENOENT" });
+    f.stops.registerGeneration(1);
+    const authorityBefore = fs.readFileSync(f.authorityFile);
+    const produced = spawnSync("/usr/bin/python3", ["-I", producerProbe, process.execPath, retainStage,
+      f.root, f.stage, f.captureDirectory, JSON.stringify(context), mode], { timeout: 25000, maxBuffer: 65536, env: {} });
+    assert.equal(produced.status, 0, produced.error?.message ?? produced.stderr?.toString());
+    assert.equal(openCaptureStore(f.captureDirectory).get(captureVersion).captureVersion, captureVersion);
+
+    const host = openStrictHostFinalization(f.options());
+    refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
+    const enrollment = { stopEvidenceDirectory: f.stopDirectory, expectedContext: context,
+      expectedGenerationSequence: 1, expectedFinalCaptureVersion: captureVersion };
+    const send = expected => receiveStopReceiptChild(Readable.from([produced.stdout]), expected);
+    assert.deepEqual(await send({ ...enrollment, expectedGenerationSequence: 2 }), { kind: "rejected", code: "unavailable" });
+    assert.deepEqual(await send({ ...enrollment, expectedFinalCaptureVersion: f.approved.captureVersion }),
+      { kind: "rejected", code: "unavailable" });
+    refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
+    assert.deepEqual(fs.readFileSync(f.authorityFile), authorityBefore);
+    const reply = await send(enrollment);
+    assert.equal(reply.kind, "recorded");
+    const producedReceipt = parseStrictStopReceipt(JSON.parse(produced.stdout).receipt);
+    const receiptKey = { generationSequence: 1, finalCaptureVersion: captureVersion };
+    const reopened = openStrictStopReceiptStore(f.stopDirectory, context).readFinalizationReceipt(receiptKey);
+    assert.equal(reopened.stopEvidenceVersion, reply.stopEvidenceVersion);
+    assert.equal(reopened.stopEvidenceVersion, producedReceipt.stopEvidenceVersion);
+    assert.equal(producedReceipt.stopKind, stopKind);
+    assert.deepEqual(producedReceipt.provedMembersExited, ["child", "escapee", "init", "worker"]);
+    assert.deepEqual(await send(enrollment), reply);
+
+    const completion = host.completion("request-1");
+    assert.equal(completion.stopEvidenceVersion, reply.stopEvidenceVersion);
+    assert.equal(completion.finalCaptureVersion, captureVersion);
+    const intent = f.intentFor(completion.completionEvidenceVersion);
+    assert.deepEqual(fs.readFileSync(f.authorityFile), authorityBefore);
+    assert.equal(host.record(intent), true);
+    const finalized = fs.readFileSync(f.authorityFile);
+    assert.notDeepEqual(finalized, authorityBefore);
+    const reopenedAuthority = openHumanFinalOutputAuthority(f.authorityDirectory, { projectId, sessionId: context.sessionId },
+      { captureDirectory: f.captureDirectory });
+    assert.equal(reopenedAuthority.readFinalCapture(intent).captureVersion, captureVersion);
+    f.stops.registerGeneration(2);
+    refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
+    assert.equal(openStrictHostFinalization(f.options()).record(intent), true);
+    assert.deepEqual(fs.readFileSync(f.authorityFile), finalized);
+  });
+}
