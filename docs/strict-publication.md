@@ -297,18 +297,42 @@ key epoch stays private.
 without `finalOutput` and calls `bindHumanFinalOutput` again, so every parse
 (including exact retry and publication's `verifyIntent`) re-derives the history
 and compares the digest. That derivation is pure and in-memory, and it is the
-consistency check wanted. The I/O part, resolving earlier rounds' approved
-captures in the capture store, happens at first issuance only; every later
-check resolves only the current pair, as today. A missing earlier capture
-refuses first issuance (`openHumanFinalOutputAuthority`'s reader returns no
-evidence and `record` returns `false`).
+consistency check wanted. The derivation reads the same parsed snapshot that
+the bind checks, inside the authority's own lock, so no caller supplies the
+digest and the authority is not reopened.
+
+**Earlier-round captures.**
+
+- **First issuance only:** the I/O part, resolving earlier rounds' approved
+  captures in the capture store, happens only at first issuance of the final
+  output. Exact retry of a recorded output, `begin` on a pending intent and
+  pending recovery re-derive the digest from the record alone. As today, they
+  resolve only the current pair, so recovery never needs the old bytes, and
+  missing old bytes never cost the journal or pointer.
+- **Budget:** earlier captures are opened oldest first, one at a time, against
+  an aggregate budget of the completion record's byte and line limits
+  (`STRICT_COMPLETION_LIMITS`) and at most 512 rounds. Once the budget is
+  exceeded, first issuance refuses before opening the next capture.
+- **Missing capture:** a missing or invalid earlier capture also refuses first
+  issuance (`openHumanFinalOutputAuthority`'s reader returns no evidence, and
+  `record` returns `false`).
+- **Pin lifetime:** the host must retain every approved capture of the session
+  until first issuance of its final output. After that, earlier rounds' bytes
+  are not needed by any verifier in this design. The capture store has no
+  cleanup today, so this is a host retention rule, not new code.
+- **Private:** the history and the earlier bytes stay private to the protected
+  host. The digest lets the host verify consistency. A published reader would
+  need an explicit, authorized way to obtain history evidence, which is out of
+  scope here.
 
 **Formats.**
 
 - **Human record:** a v3 human record format, whose `finalOutput` carries the
-  digest. v2 records that already hold a `finalOutput` are refused for new
-  publications. They are never treated as single-round, because a v2 record can
-  contain many rounds and that would bind a false history.
+  digest. A history-required publication refuses a v2 record, which has no
+  digest. An absent digest is never read as single-round ancestry, because a
+  v2 record can contain many rounds and that would bind a false history. An
+  exact retry of an output already recorded in a v2 record stays governed by
+  v2: it returns that recorded outcome, with no history claim.
 - **Publication journal:** `readStrictPublicationIntent` has a fixed field list,
   and replay re-reads every entry, so adding the field is a journal format and
   domain bump (`skel/strict-publication-journal/v2`). The journal is per project
@@ -350,8 +374,10 @@ authority, journal and pointer bytes unchanged):
 7. An intent whose `roundHistoryVersion` differs from the derivation (for
    example one computed without the first round), or whose `reviewRoundId` or
    approved pair disagrees with the last entry, refuses first issuance.
-8. An earlier round's approved capture missing from the capture store refuses
-   first issuance.
+8. An earlier round's approved capture missing from the capture store, or an
+   earlier round large enough to exceed the aggregate budget, refuses first
+   issuance before any later capture is opened. Exact retry and pending
+   recovery succeed afterwards with that capture deleted.
 9. Exact retry after the record gained only core-free commands (`endSession`,
    `session-ended` rejections) succeeds with the same digest. A retried intent
    with a differing digest refuses.
@@ -366,7 +392,9 @@ authority, journal and pointer bytes unchanged):
 13. A project journal holding format-1 entries from an earlier session, then a
     format-2 intent: the legacy entries replay, and the new intent carries
     and verifies its digest.
-14. A v2 human record with `finalOutput` is refused for a new publication.
+14. Legacy records: a new history-required publication from a v2 record
+    refuses. An exact retry of an output already recorded in a v2 record
+    returns its recorded outcome without a history claim.
 
 **Open questions for review.**
 
