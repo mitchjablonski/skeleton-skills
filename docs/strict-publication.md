@@ -367,6 +367,14 @@ digest and the authority is not reopened.
   claim no history, and new intents carry the digest. The first v2 write
   reseals the legacy entries under the v2 domain. Starting a fresh journal is
   rejected, because it would drop request-ID replay for earlier sessions.
+  Implemented in `lib/strict-publication-journal.mjs` (bead `sts-uwve`), ahead
+  of the human-record slice because both read intents through
+  `readStrictPublicationIntent`. That reader admits the history shape only with
+  `{ history: "allowed" }`, which format-2 replay and `begin` pass. The human
+  authority still uses the default, so until its v3 slice lands the journal
+  codec accepts a history intent, but the store never writes it: protected
+  publication's authority check refuses it, both at first issuance and at
+  `begin`.
 
 **What this does not add.** The private record is still consistency-checked,
 not authenticated: a coherently rewritten or truncated history can't be

@@ -135,6 +135,27 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
     journal: path.join(directory, "publication-journal") };
 }
 
+test("until the human-record v3 slice, protected publication refuses a round-history intent", linux, t => {
+  const { directory, authorityFile, writer, finalization, request, options, journal } = protectedFixture(t);
+  const publication = enrollStrictProtectedPublicationStore(directory, options);
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  // The journal codec admits this shape (format 2), but the human authority
+  // still reads intents with the default reader, which refuses it.
+  const { previous, next: nextPointer, ...fields } = request;
+  const historyIntent = { ...fields, roundHistoryVersion: digest("6"), previous, next: nextPointer };
+  const before = fs.readFileSync(authorityFile), empty = fs.readFileSync(journal);
+  assert.equal(finalization.record(historyIntent), false, "first issuance refuses an unverified history digest");
+  assert.deepEqual(fs.readFileSync(authorityFile), before);
+  assert.equal(finalization.record(request), true);
+  for (const value of [historyIntent, { ...historyIntent, requestId: "other-request" }]) {
+    assert.deepEqual(publication.begin(value), unavailable);
+    assert.deepEqual(fs.readFileSync(journal), empty, "no history intent becomes pending");
+  }
+  // The legacy intent still publishes, and the journal it writes is format 2.
+  assert.equal(publication.begin(request).kind, "pending");
+  assert.equal(JSON.parse(fs.readFileSync(journal).subarray(65).toString("utf8")).format, 2);
+});
+
 test("protected publication binds durable approval and final output through restart", linux, t => {
   const { directory, authorityFile, captureDirectory, writeTrace, writer, finalization, request, evidence, evidenceFor,
     options, file, output, journal } = protectedFixture(t);
