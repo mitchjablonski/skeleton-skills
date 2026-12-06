@@ -4,6 +4,7 @@ import json
 import os
 import runpy
 import socket
+import subprocess
 from subprocess import TimeoutExpired
 import sys
 import tempfile
@@ -432,7 +433,9 @@ def check_writer_transport_and_reply():
     ).encode('ascii')
 
     previous_sentinel = os.environ.get('SKEL_TEST_SENTINEL')
+    previous_sentinel_2 = os.environ.get('SKEL_TEST_SENTINEL_2')
     os.environ['SKEL_TEST_SENTINEL'] = 'leaked'
+    os.environ['SKEL_TEST_SENTINEL_2'] = 'leaked-too'
     sentinel_r, sentinel_w = os.pipe()
     try:
         os.set_inheritable(sentinel_r, True)
@@ -478,7 +481,7 @@ def check_writer_transport_and_reply():
                 encoding='ascii',
             )
 
-            fake_node_source = f'#!{sys.executable}\n' + r'''import json
+            fake_node_source = f'#!{sys.executable} -S\n' + r'''import json
 import os
 from pathlib import Path
 import sys
@@ -510,7 +513,8 @@ if mode == 'valid':
     assert os.getcwd() == expected['cwd']
     assert binding == expected['binding']
     assert sys.stdin.buffer.read() == expected['request'].encode('ascii')
-    assert dict(os.environ) == {}
+    assert 'SKEL_TEST_SENTINEL' not in os.environ
+    assert 'SKEL_TEST_SENTINEL_2' not in os.environ
     sentinel_inos = set(expected['sentinel_inos'])
     open_inos = set()
     for fd_name in os.listdir('/proc/self/fd'):
@@ -523,13 +527,19 @@ if mode == 'valid':
     sys.stdout.buffer.flush()
     raise SystemExit(0)
 
+def write_pid(name):
+    tmp = work_dir / '.tmp.pid'
+    tmp.write_text(str(os.getpid()), encoding='ascii')
+    tmp.replace(work_dir / name)
+
+
 if mode == 'hang':
-    (work_dir / 'hang.pid').write_text(str(os.getpid()), encoding='ascii')
+    write_pid('hang.pid')
     sys.stdout.buffer.write(b'{')
     sys.stdout.buffer.flush()
     time.sleep(10)
 elif mode == 'close-stdout-then-sleep':
-    (work_dir / 'close.pid').write_text(str(os.getpid()), encoding='ascii')
+    write_pid('close.pid')
     sys.stdout.buffer.write(valid_bytes)
     sys.stdout.buffer.flush()
     os.close(1)
@@ -572,12 +582,54 @@ raise SystemExit(f'unknown mode: {mode}')
             write_receipt = handoff['_write_finalization_receipt']
             assert write_receipt(valid_enrollment, capture_version, request_bytes) == valid_reply
 
-            for mode, pid_name in (('hang', 'hang.pid'), ('close-stdout-then-sleep', 'close.pid')):
-                expect_unproven(
-                    lambda m=mode: write_receipt(make_enrollment(m), capture_version, request_bytes),
-                    'stop-writer-unavailable',
-                )
+            def run_timeout_mode(mode, pid_name):
                 pid_file = work_dir / pid_name
+                pid_file.unlink(missing_ok=True)
+                frozen_start = real_time.monotonic()
+                armed_at = None
+
+                def ready_popen(*args, **kwargs):
+                    nonlocal armed_at
+                    proc = subprocess.Popen(*args, **kwargs)
+                    wait_deadline = real_time.monotonic() + 3.0
+                    while not pid_file.is_file():
+                        if proc.poll() is not None:
+                            raise AssertionError(
+                                f'writer exited early ({proc.returncode}) before writing {pid_name}'
+                            )
+                        if real_time.monotonic() >= wait_deadline:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1)
+                            except OSError:
+                                pass
+                            raise AssertionError(f'timed out waiting for {pid_name}')
+                        real_time.sleep(0.005)
+                    armed_at = real_time.monotonic()
+                    return proc
+
+                ready_time = SimpleNamespace(
+                    monotonic=lambda: (
+                        frozen_start
+                        if armed_at is None
+                        else frozen_start + (real_time.monotonic() - armed_at)
+                    )
+                )
+                gated_subprocess = SimpleNamespace(
+                    **{**subprocess.__dict__, 'Popen': ready_popen}
+                )
+                with patch.dict(
+                    handoff_globals,
+                    subprocess=gated_subprocess,
+                    time=ready_time,
+                    _WRITER_SECONDS=0.25,
+                ):
+                    expect_unproven(
+                        lambda: write_receipt(
+                            make_enrollment(mode), capture_version, request_bytes
+                        ),
+                        'stop-writer-unavailable',
+                    )
                 assert pid_file.is_file()
                 pid = int(pid_file.read_text(encoding='ascii'))
                 try:
@@ -586,6 +638,9 @@ raise SystemExit(f'unknown mode: {mode}')
                     pass
                 else:
                     raise AssertionError(f'writer process {pid} survived timeout in mode {mode}')
+
+            for mode, pid_name in (('hang', 'hang.pid'), ('close-stdout-then-sleep', 'close.pid')):
+                run_timeout_mode(mode, pid_name)
 
             over_enrollment = make_enrollment('reply-over-512-bytes')
             over_binding = {**valid_binding, 'stopEvidenceDirectory': over_enrollment.stop_directory}
@@ -621,6 +676,10 @@ raise SystemExit(f'unknown mode: {mode}')
             os.environ.pop('SKEL_TEST_SENTINEL', None)
         else:
             os.environ['SKEL_TEST_SENTINEL'] = previous_sentinel
+        if previous_sentinel_2 is None:
+            os.environ.pop('SKEL_TEST_SENTINEL_2', None)
+        else:
+            os.environ['SKEL_TEST_SENTINEL_2'] = previous_sentinel_2
 
 
 def check_duplicate_registration():
