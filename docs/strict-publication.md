@@ -224,8 +224,14 @@ Still open:
 
 ### Review-round history (proposal)
 
-Status: contract and acceptance vectors only, for review before any code.
-Nothing below is implemented, and strict remains unverified. Bead `sts-s4ag`.
+Status: contract merged in #348 (bead `sts-s4ag`); implementation is bead
+`sts-uwve`, in slices. Slice 1, the pure derivation, is
+`lib/strict-round-history.mjs` (`deriveStrictRoundHistory`,
+`deriveRoundHistoryFromAuthority`), tested in
+`test/strict-round-history.test.mjs` for vectors 2-6, 10 and 11, plus the
+one-round case, a known-answer digest and a finalized core record. Nothing binds
+the digest yet: the v3 human record, earlier-capture resolution and the
+journal format are later slices. Strict remains unverified.
 
 **What is bound today.** Reshape clears approval and rotates to a never-used
 `reviewRoundId` (docs/strict-authority.md). The private human-authority record
@@ -299,7 +305,7 @@ key epoch stays private.
 without `finalOutput` and calls `bindHumanFinalOutput` again. So every parse
 of a v3 record (including exact retry and publication's `verifyIntent`)
 re-derives the history and compares the digest. A v2 record re-binds under v2
-rules, with no derivation, because it has no digest to compare. That derivation is pure and in-memory, and it is the
+rules, with no derivation, because it has no digest to compare. The v3 derivation is pure and in-memory, and it is the
 consistency check wanted. The derivation reads the same parsed snapshot that
 the bind checks, inside the authority's own lock, so no caller supplies the
 digest and the authority is not reopened.

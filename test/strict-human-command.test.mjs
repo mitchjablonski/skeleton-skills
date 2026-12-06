@@ -125,8 +125,9 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
   'strict-protected-publication.mjs',
   'strict-output-store.mjs',
   'strict-host-finalization.mjs',
+  'strict-round-history.mjs',
  ];
- const candidateImport = /['"][^'"]*(?:strict-human-(?:command|authority(?:-store)?|channel)|strict-authority-child|strict-protected-publication|strict-output-store|strict-host-finalization)\.mjs['"]/;
+ const candidateImport = /['"][^'"]*(?:strict-human-(?:command|authority(?:-store)?|channel)|strict-authority-child|strict-protected-publication|strict-output-store|strict-host-finalization|strict-round-history)\.mjs['"]/;
  for (const directory of ['lib', 'bin']) {
   const root = new URL(`../${directory}/`, import.meta.url);
   for (const file of readdirSync(root)) {
