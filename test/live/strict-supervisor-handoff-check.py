@@ -79,8 +79,10 @@ def check_finalization_stop():
         assert candidate is namespace
         events.append(('planned', started, deadline))
         clock.now += 3
+        return stop_path
 
-    for returncode in (0, -15):
+    # The wrapper status alone cannot distinguish the observed paths.
+    for stop_path, returncode in (('graceful', 0), ('forced', 0), ('forced', -15), ('forced', 137)):
         gate, namespace, events, _ = setup(returncode=returncode)
         expect_unproven(lambda: gate.stop_for_finalization(object(), request_stop), 'stop-not-available')
         assert events == []
@@ -90,11 +92,21 @@ def check_finalization_stop():
         assert observation.wrapper_returncode == returncode
         assert observation.proved_at == 109_000_000_000
         assert observation.proved_at_boot_ns == 134_000_000_000
+        assert observation.stop_kind == f'finalization-{stop_path}'
         assert gate._owned[id(namespace)].receipt is None
         assert not gate.consume_restart(namespace, observation, observation.proved_at + 1)
         expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-not-available')
         expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
 
+    for stop_path in (None, True, 'unknown'):
+        gate, namespace, events, _ = setup()
+        expect_unproven(lambda: gate.stop_for_finalization(namespace, request_stop), 'stop-disposition-unproven')
+        assert events == [('planned', 100, 130), ('prove', 130), ('wait', 22)]
+        owned = gate._owned[id(namespace)]
+        assert owned.receipt is None and owned.finalization_observation is None
+        expect_unproven(lambda: gate.stop(namespace), 'stop-not-available')
+
+    stop_path = 'graceful'
     cases = [({'proved': False}, 'namespace-proof-missing'),
              ({'proved': 1}, 'namespace-proof-missing'),
              ({'times_out': True}, 'wrapper-wait-unproven'),
@@ -124,7 +136,7 @@ def check_finalization_capture_binding():
     gate, namespace, events, _ = setup()
     other = SimpleNamespace(label='other')
     gate.own(other, Wrapper([], False, 1))
-    observation = gate.stop_for_finalization(namespace, lambda *_: None)
+    observation = gate.stop_for_finalization(namespace, lambda *_: 'graceful')
     capture_version = 'a' * 64
 
     def retain_capture(candidate):
@@ -143,7 +155,7 @@ def check_finalization_capture_binding():
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, None, retain_capture),
                     'finalization-observation-unavailable')
     copied = type(observation)(namespace, observation.proved_at, observation.wrapper_returncode,
-                               observation.proved_at_boot_ns)
+                               observation.proved_at_boot_ns, observation.stop_kind)
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, copied, retain_capture),
                     'finalization-observation-unavailable')
     assert events == [('prove', 130), ('wait', 25)]
@@ -161,14 +173,14 @@ def check_finalization_capture_binding():
 
     for invalid in (None, True, '', 'A' * 64, 'a' * 63, 'a' * 65, 'x' + 'a' * 64, 'a' * 64 + '\n'):
         gate, namespace, _, _ = setup()
-        observation = gate.stop_for_finalization(namespace, lambda *_: None)
+        observation = gate.stop_for_finalization(namespace, lambda *_: 'graceful')
         expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, lambda _: invalid),
                         'finalization-capture-unavailable')
         expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, retain_capture),
                         'finalization-observation-unavailable')
 
     gate, namespace, _, _ = setup()
-    observation = gate.stop_for_finalization(namespace, lambda *_: None)
+    observation = gate.stop_for_finalization(namespace, lambda *_: 'graceful')
 
     def interrupted(_):
         raise OSError('private capture interrupted')
