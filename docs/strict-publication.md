@@ -240,10 +240,11 @@ Still open:
   namespace identities, plus qualification on the supported runtime
   (sts-dqcs);
 - a live host process that calls `openStrictHostFinalization` at finalize;
-- multi-round history, where only the last review round is bound (contract
-  proposed below in "Review-round history (proposal)"; not implemented).
+- multi-round history: the derivation, journal format 2 and the v3 record
+  binding are implemented ("Review-round history" below); vectors 12 and 13
+  (pending format-1 recovery) still need tests.
 
-### Review-round history (proposal)
+### Review-round history
 
 Status: contract merged in #348 (bead `sts-s4ag`); implementation is bead
 `sts-uwve`, in slices. Slice 1, the pure derivation, is
@@ -252,11 +253,20 @@ takes an already-parsed core record and the record's own project and session,
 and imports nothing from the human authority). It is tested in
 `test/strict-round-history.test.mjs` for vectors 2-6, 10 and the derivation
 half of 11, plus the one-round case, a known-answer digest, a finalized core
-record and a v1 record. Nothing binds
-the digest yet: the v3 human record, earlier-capture resolution and the
-journal format are later slices. Strict remains unverified.
+record and a v1 record. The journal format (format 2) landed in #353. Slice
+3 binds the digest: `bindHumanFinalOutput` issues only
+`skel-private-human-record-v3`, whose `finalOutput.roundHistoryVersion` must
+equal `deriveRoundHistoryFromAuthority` over the same parsed record; a
+`skel-private-human-record-v2` record still replays under the legacy reader and
+accepts only its exact recorded legacy intent. At first issuance only,
+`openHumanFinalOutputAuthority` resolves every earlier round's approved
+capture, oldest first, under `STRICT_COMPLETION_LIMITS`' aggregate byte and
+line budget (an optional `historyLimits` may only tighten it).
+`test/strict-round-history-binding.test.mjs` and the protected-publication
+tests cover vectors 1, 2, 7, 8, 9, 14 and 15. Not yet covered by tests: 12,
+and 13's pending format-1 recovery against a v2 record. Strict remains unverified.
 
-**What is bound today.** Reshape clears approval and rotates to a never-used
+**What was bound before this contract.** Reshape clears approval and rotates to a never-used
 `reviewRoundId` (docs/strict-authority.md). The private human-authority record
 keeps every round, append-only and replayable: `epochs[]` (one per round),
 `commands[]` (each with request ID, observed round and versions, evidence and
@@ -266,7 +276,10 @@ intents name the outgoing approved pair (`lib/strict-human-authority.mjs`,
 evidence binding in `openHumanFinalOutputAuthority`, the completion record, the
 stop store (one store per round) and the publication journal intent bind only
 the last round; the pointer and the output manifest bind no round at all. No
-publication-side check reads the earlier rounds.
+publication-side check read the earlier rounds. With slice 3, `finalOutput`
+and the journal intent carry `roundHistoryVersion` over every round, and first
+issuance resolves the earlier rounds' approved captures; the evidence binding,
+completion record, stop store, pointer and output manifest are unchanged.
 
 **Gap.** A verifier of a published version cannot tell how many rounds took
 place, which pairs were approved and then reshaped away, which requests did it,
@@ -386,13 +399,14 @@ digest and the authority is not reopened.
   of the human-record slice because both read intents through
   `readStrictPublicationIntent`. That reader admits the history shape only with
   `{ history: "allowed" }`, which format-2 replay and `begin` pass. The human
-  authority still uses the default, so until its v3 slice lands the journal
-  codec accepts a history intent, but the store never writes it: protected
-  publication's authority check refuses it, both at first issuance and at
-  `begin`.
+  authority passes it for new issuance (v3) and keeps the default for a
+  legacy v2 record, so a history intent against a v2 record refuses.
 
-**What this does not add.** The private record is still consistency-checked,
-not authenticated: a coherently rewritten or truncated history can't be
+**What this does not add.** Nothing marks a project as history-required: the
+journal still accepts legacy intents, so whoever can write the authority file
+before first issuance can hand-write a v2 record whose legacy intent publishes
+with no history claim (a case of the rewrite limit below). The private record
+is still consistency-checked, not authenticated: a coherently rewritten or truncated history can't be
 detected (docs/strict-authority.md). One concrete path is
 `createHumanAuthorityStore`, which overwrites an existing authority file, so
 re-enrolling a session gives a fresh one-round history. Sealing the digest into
