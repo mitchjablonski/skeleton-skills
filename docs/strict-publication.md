@@ -231,96 +231,152 @@ Nothing below is implemented, and strict remains unverified. Bead `sts-s4ag`.
 `reviewRoundId` (docs/strict-authority.md). The private human-authority record
 keeps every round, append-only and replayable: `epochs[]` (one per round),
 `commands[]` (each with request ID, observed round and versions, evidence and
-result), and the core journal, whose reshape intents name the outgoing approved
-pair (`lib/strict-human-authority.mjs`, `lib/strict-authority.mjs`). Every
-publication-side layer binds only the last round: `finalOutput`, the evidence
-binding in `openHumanFinalOutputAuthority`, the completion record, the stop
-store (one store per round), the publication journal intent, the pointer and
-the output manifest. No publication-side check reads the earlier rounds.
+result), and the core journal (committed and rejected entries), whose reshape
+intents name the outgoing approved pair (`lib/strict-human-authority.mjs`,
+`lib/strict-authority.mjs`). On the publication side, `finalOutput`, the
+evidence binding in `openHumanFinalOutputAuthority`, the completion record, the
+stop store (one store per round) and the publication journal intent bind only
+the last round; the pointer and the output manifest bind no round at all. No
+publication-side check reads the earlier rounds.
 
 **Gap.** A verifier of a published version cannot tell how many rounds took
 place, which pairs were approved and then reshaped away, which requests did it,
 or that the final round was really the successor of those rounds rather than a
 fresh record. The history exists only inside one private file.
 
-**Proposed binding.** The authority derives one canonical round history at
-first issuance of the final output, from its own replayed record, never from
-the host intent or the agent:
+**Invariant the history relies on.** Every round in a finalized history was
+approved exactly once:
+
+- approve is accepted only in `skeleton` and moves to `fill`; reshape is
+  accepted only in `fill`, names the current approved pair, and moves to
+  `skeleton` in a never-used round (`strictIntentConflict` in
+  `lib/strict-protocol.mjs`; `decide` in `lib/strict-authority.mjs`). So no
+  round is approved twice and every reshaped round was approved;
+- binding a final output requires `fill` (`bindHumanFinalOutput`), so the last
+  round is approved too;
+- the human authority is protocol v2 only, so every approval names a capture;
+- recapture changes a round's reviewable version before approval, so the
+  history records the approved pair, not the first reviewable version.
+
+**Proposed derivation.** Defined only on a record that
+`parseHumanAuthorityRecord` accepts. From committed core entries only
+(`result.kind === "committed"`; rejected entries and core-free commands such
+as `endSession` and mismatch rejections are ignored):
 
 ```
 roundHistory = [
-  { reviewRoundId, epochId,
+  { reviewRoundId,
     approved: { approvedVersion, approvedCaptureVersion, requestId },
-    closedBy: null | { action: "reshape", requestId } }   // null only for the last round
-  ...                          // oldest first, every round, no gaps
+    closedBy: null | requestId }   // the reshape request; null only for the last round
+  ...                              // oldest first, every round, no gaps
 ]
-roundHistoryVersion = sha256(canonical JSON of { format: 1, projectId, sessionId, roundHistory })
+roundHistoryVersion = sha256("skel/strict-round-history/v1\0" +
+  canonical JSON of { projectId, sessionId, roundHistory })
 ```
 
-- `finalOutput` (a new v3 record format) stores `roundHistoryVersion` beside the
-  intent. The exact-retry path compares it as part of the recorded output, so
-  a retry neither recomputes nor needs a current derivation.
-- The completion record's body and the publication journal intent each gain
-  `roundHistoryVersion`. Protected publication re-derives it from the authority
-  and refuses on mismatch, in the same place it checks `outputVersion`.
-- Every round in a finalized history was approved: the core accepts reshape
-  only in `fill`, and its intent names the current approved pair
-  (`strictIntentConflict` in `lib/strict-protocol.mjs`). So `approved` is never
-  null. The last entry must be the current round, with its `approved` pair
-  equal to the intent's approved pair, and `closedBy: null`. Every earlier
-  entry must be closed by the committed reshape whose intent names that round's
-  approved pair.
-- Recapture can change a round's reviewable version before approval, so the
-  history records the approved pair, not the first reviewable version.
-- Earlier rounds' approved captures must still resolve in the capture store,
-  so the history refers to retained bytes, not only to digests. Missing bytes
-  refuse first issuance (`unavailable`), the same as today's current pair.
-- Rejected commands, recaptures and mismatch counters are not part of the
-  history; only committed approve and reshape results are. They stay in the
-  private record.
+`epochId` is left out: a publication-side verifier can't check it, and the
+key epoch stays private.
+
+**Where it is bound.**
+
+- **The publication intent** gains `roundHistoryVersion`. `bindHumanFinalOutput`
+  stores that intent as `finalOutput`, so the field is in `finalOutput` with no
+  separate slot. The bind requires it to equal the derivation, and the last
+  history entry to match the intent's `reviewRoundId` and approved pair.
+- **The evidence binding** in `openHumanFinalOutputAuthority` names it too, so
+  the evidence reader must agree.
+- **Not the completion record.** The record is built from host input, so a
+  history digest inside it would only echo what the host passed in. The intent
+  and the authority already bind the record through
+  `completionEvidenceVersion`.
+- **Digest only.** A worst-case history (512 rounds under the 1024-entry
+  authority cap) would not fit the 4 MiB publication journal at up to 1024
+  intents. A reader UI reads the full history from the authority side.
+
+**Re-derivation and retry.** `parseHumanAuthorityRecord` rebuilds the record
+without `finalOutput` and calls `bindHumanFinalOutput` again, so every parse
+(including exact retry and publication's `verifyIntent`) re-derives the history
+and compares the digest. That derivation is pure and in-memory, and it is the
+consistency check wanted. The I/O part, resolving earlier rounds' approved
+captures in the capture store, happens at first issuance only; every later
+check resolves only the current pair, as today. A missing earlier capture
+refuses first issuance (`openHumanFinalOutputAuthority`'s reader returns no
+evidence and `record` returns `false`).
+
+**Formats.**
+
+- **Human record:** a v3 human record format, whose `finalOutput` carries the
+  digest. v2 records that already hold a `finalOutput` are refused for new
+  publications. They are never treated as single-round, because a v2 record can
+  contain many rounds and that would bind a false history.
+- **Publication journal:** `readStrictPublicationIntent` has a fixed field list,
+  and replay re-reads every entry, so adding the field is a journal format and
+  domain bump (`skel/strict-publication-journal/v2`). The journal is per project
+  and spans sessions. Format-1 entries already sealed stay readable as legacy
+  entries that claim no history; new intents in the same journal are format 2.
+  Whether one journal may mix formats, or a v2 journal starts fresh, is an open
+  question below.
 
 **What this does not add.** The private record is still consistency-checked,
 not authenticated: a coherently rewritten or truncated history can't be
-detected (docs/strict-authority.md). Binding the digest into the HMAC-sealed
-publication journal pins the history as of publication, so a later rewrite of
-the authority file is detected at the next publication or recovery check, but
-not a rewrite before the first publication. Anti-rollback of the authority
-file remains separate work. Multiple sessions per project are out of scope.
+detected (docs/strict-authority.md). One concrete path is
+`createHumanAuthorityStore`, which overwrites an existing authority file, so
+re-enrolling a session gives a fresh one-round history. Sealing the digest into
+the HMAC-sealed journal pins the history as of publication, but
+`verifyIntent` re-checks the authority only while that intent is pending: at
+`begin` for a created or pending intent, and in recovery. A completed entry is
+returned without re-checking. So a rewrite of the authority file is detected
+only while the intent is pending, and never after completion, unless a
+completed-entry audit is added (open question below). Anti-rollback of the
+authority file is separate work. Chaining histories across sessions of one
+project is out of scope; each session's history stands alone.
 
 **Acceptance vectors** (each against an offline fixture; refusals leave the
 authority, journal and pointer bytes unchanged):
 
-1. One round (approve, fill, finalize): the history has one entry with
-   `closedBy: null`; the digest appears in `finalOutput`, the completion record
-   and the journal intent, and publication verifies.
+1. One round (approve, fill, finalize): one entry with `closedBy: null`. The
+   digest is in `finalOutput`/the intent, the evidence binding and the journal,
+   and publication verifies.
 2. Two rounds (approve, reshape, approve, finalize): two entries, the first
-   closed by the reshape request ID and naming the first approved pair.
-3. Recapture before approval in an earlier round: the entry records the pair
-   that was approved, not the first reviewable version.
-4. A host intent or completion record carrying a different
-   `roundHistoryVersion` (for example one computed without the first round)
-   refuses first issuance.
-5. An earlier round's approved capture missing from the capture store refuses
-   first issuance as `unavailable`.
-6. Exact retry after the authority file has gained no new commands returns the
-   recorded output without re-deriving; a differing `roundHistoryVersion` in a
-   retried intent refuses.
-7. Publication of a journal intent whose `roundHistoryVersion` differs from the
-   authority's derivation refuses; so does an authority whose history was
-   truncated to the last round after the journal intent was sealed.
-8. The derivation is deterministic: two replays of the same record give the
-   same digest, and reordering `epochs[]` or dropping a reshape command fails
-   record parsing before derivation runs.
+   naming the first approved pair and closed by the reshape request ID.
+3. Recapture before approval, in an earlier round and in the last round: the
+   entry records the approved pair.
+4. Rejected core entries (a stale approve, a reshape naming a used round) and
+   mismatch rejections are excluded. The digest equals the one for the same
+   history without them.
+5. Approve while in `fill` is refused, so no round has two approvals.
+6. A forged record that reuses a round ID, reorders `epochs[]` or drops a
+   reshape command fails parsing before derivation runs.
+7. An intent whose `roundHistoryVersion` differs from the derivation (for
+   example one computed without the first round), or whose `reviewRoundId` or
+   approved pair disagrees with the last entry, refuses first issuance.
+8. An earlier round's approved capture missing from the capture store refuses
+   first issuance.
+9. Exact retry after the record gained only core-free commands (`endSession`,
+   `session-ended` rejections) succeeds with the same digest. A retried intent
+   with a differing digest refuses.
+10. Cross-session: two sessions of one project with identical round IDs give
+    different digests, and session B's intent carrying A's digest refuses.
+11. At the cap: a history of 512 rounds (1024 core entries) derives
+    deterministically, and binding succeeds with the core journal full, since
+    binding appends no core entry.
+12. Truncation after the intent is sealed: with the intent pending, `begin` and
+    recovery refuse. With it completed, the retry is returned unchanged; this
+    vector documents the gap stated above.
+13. A project journal holding format-1 entries from an earlier session, then a
+    format-2 intent: the legacy entries replay, and the new intent carries
+    and verifies its digest.
+14. A v2 human record with `finalOutput` is refused for a new publication.
 
 **Open questions for review.**
 
-- Should the history live in the completion record at all, or only in
-  `finalOutput` and the journal (the completion record already binds the
-  authority through `completionEvidenceVersion`)?
-- Does publication need the history itself, or only its digest (a published
-  reader UI could show the rounds)?
-- Format migration: v2 `finalOutput` records without a history digest. Refuse
-  them for new publications, or treat them as single-round?
+- Should a completed-entry audit re-check sealed history digests against the
+  authority (for example in recovery or status), or is pending-only detection
+  enough for this lab?
+- May one publication journal mix format-1 and format-2 entries, or does a v2
+  journal start fresh for the project?
+- Should `epochId` be published after all, for a reader UI that shows key
+  rotation?
 
 ## Commit and recovery contract
 
