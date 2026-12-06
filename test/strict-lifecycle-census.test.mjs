@@ -191,3 +191,58 @@ test("the interactive census tolerates exits but refuses anything not descended 
   assert.deepEqual(live, { self: true, "other-namespace": true, child: true, zombie: true, "leader-exited-threads-run": true, "non-utf8-name": true,
     "parent-ns-self": true, "parent-ns-hidden": true, "parent-ns-gone": true, "census-reads-parent-ns": true, reaped: true });
 });
+
+test("stop proof carries the pinned members only after all handles exit and the census clears", { skip: process.platform !== "linux" }, () => {
+  const check = String.raw`
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+lifecycle = runpy.run_path(sys.argv[1])
+prove = lifecycle["prove_stopped"]
+boot_id = lifecycle["host_boot_id"]()
+assert boot_id + "\n" == Path("/proc/sys/kernel/random/boot_id").read_text()
+namespace = {
+    "bootId": boot_id, "pidNs": "pid:[123]", "since": 90, "outer": 80, "outerStartTicks": 91,
+    "members": {"init": {"pid": 88, "fd": 4, "startTicks": 92},
+                "worker": {"pid": 89, "fd": 5, "startTicks": 93}},
+}
+
+def check_stop(*, live_fd=None, remaining=(), census_at=10, refusal=None):
+    clock = SimpleNamespace(now=10)
+    events = []
+
+    def exited(fd, timeout):
+        assert timeout == 2
+        events.append(fd)
+        return fd != live_fd
+
+    def scan(pid_namespace, since):
+        events.append((pid_namespace, since))
+        clock.now = census_at
+        return remaining
+
+    prove.__globals__.update(exited=exited, scan=scan,
+                             time=SimpleNamespace(monotonic=lambda: clock.now))
+    try:
+        proof = prove(namespace, 12, extra=[("wrapper", 3)])
+    except lifecycle["Unproven"] as error:
+        assert refusal is not None and error.args == (refusal,)
+    else:
+        assert refusal is None
+        assert (proof.boot_id, proof.pid_namespace, proof.since_ticks) == (boot_id, "pid:[123]", 90)
+        assert (proof.outer_pid, proof.outer_start_ticks) == (80, 91)
+        assert [(m.role, m.pid, m.start_ticks) for m in proof.exited_members] == [
+            ("init", 88, 92), ("worker", 89, 93)]
+    assert events == [4, 5, 3, ("pid:[123]", 90)]
+
+check_stop(census_at=12)
+check_stop(live_fd=5, refusal={"alive": ["worker"], "remaining": 0})
+check_stop(live_fd=3, refusal={"alive": ["wrapper"], "remaining": 0})
+check_stop(remaining=(88,), refusal={"alive": [], "remaining": 1})
+check_stop(census_at=13, refusal={"late": True})
+`;
+  const child = spawnSync("/usr/bin/python3", ["-I", "-c", check, probe], { encoding: "utf8", timeout: 5000 });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+});
