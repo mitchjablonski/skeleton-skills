@@ -634,6 +634,7 @@ raise SystemExit(f'unknown mode: {mode}')
                         ),
                         'stop-writer-unavailable',
                     )
+                assert armed_at is not None and real_time.monotonic() - armed_at < 2.0
                 assert pid_file.is_file()
                 pid = int(pid_file.read_text(encoding='ascii'))
                 try:
