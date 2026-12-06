@@ -474,7 +474,7 @@ def check_writer_transport_and_reply():
                         request=request_bytes.decode('ascii'),
                         capture_version=capture_version,
                         stop_version=stop_version,
-                        max_reply=handoff['_MAX_REPLY'],
+                        max_reply=512,
                         sentinel_inos=sentinel_inos,
                     )
                 ),
@@ -551,6 +551,7 @@ elif mode == 'non-zero-exit':
     raise SystemExit(1)
 
 replies = {
+    'reply-512-bytes': b'x' * expected['max_reply'],
     'reply-over-512-bytes': b'x' * (expected['max_reply'] + 1),
     'partial-reply': b'{"kind":"recorded"',
     'non-canonical-whitespace': json.dumps(valid_reply).encode('ascii'),
@@ -641,6 +642,13 @@ raise SystemExit(f'unknown mode: {mode}')
 
             for mode, pid_name in (('hang', 'hang.pid'), ('close-stdout-then-sleep', 'close.pid')):
                 run_timeout_mode(mode, pid_name)
+
+            exact_enrollment = make_enrollment('reply-512-bytes')
+            exact_binding = {**valid_binding, 'stopEvidenceDirectory': exact_enrollment.stop_directory}
+            assert (
+                handoff['_writer_reply'](exact_enrollment, exact_binding, request_bytes)
+                == 'x' * 512
+            )
 
             over_enrollment = make_enrollment('reply-over-512-bytes')
             over_binding = {**valid_binding, 'stopEvidenceDirectory': over_enrollment.stop_directory}
