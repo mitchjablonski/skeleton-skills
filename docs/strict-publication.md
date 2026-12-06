@@ -215,15 +215,18 @@ shapes. It also covers composition with the offline stop-receipt child
 (`lib/strict-stop-receipt-child.mjs`, #344): a receipt the child records under
 its enrollment is exactly the one first issuance binds. A receipt for another
 capture or a conflicting resend records nothing, and once the next generation
-registers only the exact retry succeeds. The child is still fed by an
-in-process stream; no supervisor process or transport is involved.
+registers only the exact retry succeeds. The ordinary suite uses an in-process
+stream. With `SKEL_TEST_PYTHON_FINALIZATION=1` on Linux with Bubblewrap and
+pidfds, the same test file also exercises graceful and forced teardown,
+retains the stopped stage, and sends the original Python request bytes to a
+separate Node writer through a private fixture pipe. The host checks the
+reply, reopens the durable receipt, and finalizes against the same digest.
 
 Still open:
 
-- a real supervisor-produced stop observation delivered to the store (the
-  Python observation, its capture binding, boot clock and disposition landed in
-  #340, #342, #345 and #347; the Node child writer in #344; the producer's
-  remaining receipt fields, timestamp encoding and transport are sts-dqcs);
+- production transport for the supervisor's stop receipt (the host-only
+  subprocess fixture exercises the request and reply; operational transport
+  and host admission wiring are sts-dqcs);
 - a live host process that calls `openStrictHostFinalization` at finalize;
 - multi-round history, where only the last review round is bound (contract
   proposed below in "Review-round history (proposal)"; not implemented).
