@@ -26,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
+from uuid import UUID
 
 HERE = pathlib.Path(__file__).resolve().parent
 HELPER = HERE / "strict-lifecycle-fault-helper.py"
@@ -220,6 +222,15 @@ def boot_ticks():
     return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
 
 
+def host_boot_id():
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as source:
+        value = source.read(38)
+    boot_id = value.removesuffix("\n")
+    if value != str(UUID(boot_id)) + "\n":
+        raise ValueError("noncanonical host boot ID")
+    return boot_id
+
+
 def started_at(pid):
     with open("/proc/%d/stat" % pid) as source:
         data = source.read(4096)
@@ -299,6 +310,7 @@ def scan(pid_ns, since):
 def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, silent_child=False,
                     desktop_policy=False, interactive=None):
     """Start the agent namespace, directly or under a launcher stand-in."""
+    boot_id = host_boot_id()
     read_end, write_end = os.pipe()
     run.fd(read_end)
     since = boot_ticks() - 1  # one tick of margin for rounding
@@ -336,8 +348,10 @@ def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, s
         kids = [pid for pid in procs if parent_of(pid) == process.pid]
         assert len(kids) == 1, "launcher stand-in should have one child"
         outer = kids[0]
+    outer_started = started_at(outer)
     outer_fd = run.fd(os.pidfd_open(outer))
-    assert parent_of(outer) == (process.pid if launcher else os.getpid()) and not exited(outer_fd)
+    assert (parent_of(outer) == (process.pid if launcher else os.getpid())
+            and started_at(outer) == outer_started and outer_started >= since and not exited(outer_fd))
     run.extras.append(outer_fd)
     if launcher:
         run.launcher_children.append(outer_fd)
@@ -348,15 +362,15 @@ def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, s
     init_fd = os.pidfd_open(init_pid)
     run.members.append(init_fd)
     pid_ns = ns_of(init_pid)
-    assert parent_of(init_pid) == outer and started_at(init_pid) == init_started
+    assert parent_of(init_pid) == outer and started_at(init_pid) == init_started and init_started >= since
     assert not exited(outer_fd) and not exited(init_fd), "init changed while opening it"
     assert nspid_of(init_pid)[-1] == 1, "bubblewrap's child is not namespace PID 1"
     assert isinstance(pid_ns, str) and pid_ns.startswith("pid:[") and len(pid_ns) < 64
     assert pid_ns != os.readlink("/proc/self/ns/pid")
     run.inits.append(init_fd)
-    members = {"init": {"pid": init_pid, "fd": init_fd}}
-    namespace = {"pidNs": pid_ns, "members": members, "process": process, "since": since,
-                 "outer": outer, "outerFd": outer_fd}
+    members = {"init": {"pid": init_pid, "fd": init_fd, "startTicks": init_started}}
+    namespace = {"bootId": boot_id, "pidNs": pid_ns, "members": members, "process": process, "since": since,
+                 "outer": outer, "outerFd": outer_fd, "outerStartTicks": outer_started}
     if interactive is not None:
         namespace["interactive"] = True
     run.namespaces.append(namespace)
@@ -382,7 +396,7 @@ def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, s
         if role is None and silent_child:
             role = "silentChild"
         assert role and role not in members, "unexpected namespace member"
-        members[role] = {"pid": pid, "fd": fd}
+        members[role] = {"pid": pid, "fd": fd, "startTicks": started}
     assert set(members) == expected_roles, "namespace members missing"
     assert started_at(init_pid) == init_started and ns_of(init_pid) == pid_ns
     assert not exited(init_fd), "namespace init exited during the census"
@@ -429,18 +443,41 @@ def stop_namespace(namespace):
         pass
 
 
+class PinnedMember(NamedTuple):
+    role: str
+    pid: int
+    start_ticks: int
+
+
+class NamespaceStopProof(NamedTuple):
+    boot_id: str
+    pid_namespace: str
+    since_ticks: int
+    outer_pid: int
+    outer_start_ticks: int
+    exited_members: tuple[PinnedMember, ...]
+
+
 def prove_stopped(namespace, deadline, extra=()):
     """By the deadline, every member (and any extra handle) has exited and the namespace is empty."""
-    handles = [(role, m["fd"]) for role, m in namespace["members"].items()] + list(extra)
     alive = []
-    for role, fd in handles:
+    members = []
+    for role, member in namespace["members"].items():
+        if exited(member["fd"], max(0, deadline - time.monotonic())):
+            members.append(PinnedMember(role, member["pid"], member["startTicks"]))
+        else:
+            alive.append(role)
+    for role, fd in extra:
         if not exited(fd, max(0, deadline - time.monotonic())):
             alive.append(role)
     left = scan(namespace["pidNs"], namespace["since"])
     if alive or left:
         raise Unproven({"alive": sorted(alive), "remaining": len(left)})
+    proof = NamespaceStopProof(namespace["bootId"], namespace["pidNs"], namespace["since"],
+                               namespace["outer"], namespace["outerStartTicks"], tuple(members))
     if time.monotonic() > deadline:
         raise Unproven({"late": True})  # the proof, scan included, overran the bound
+    return proof
 
 
 def start_authority(run, label):
