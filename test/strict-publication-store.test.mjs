@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -160,6 +161,55 @@ test("protected publication requires the authority's own round-history digest", 
   assert.equal(sealed.pending.roundHistoryVersion, roundHistoryVersion);
   // Once recorded, the legacy shape of the same request still refuses.
   assert.equal(finalization.record(legacy), false);
+});
+
+test("round history vector 12: truncating the authority refuses pending publication, not a completed retry", linux, t => {
+  const { directory, authorityFile, writer, finalization, request, options, journal } = protectedFixture(t);
+  const publication = enrollStrictProtectedPublicationStore(directory, options);
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  const truncated = fs.readFileSync(authorityFile); // the same session, before its final output was recorded
+  assert.equal(finalization.record(request), true);
+  const finalized = fs.readFileSync(authorityFile);
+  assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
+  const sealed = fs.readFileSync(journal);
+  // Pending: begin and recovery re-check the authority, so truncation refuses both.
+  fs.writeFileSync(authorityFile, truncated);
+  const reopened = openStrictProtectedPublicationStore(directory, options);
+  assert.deepEqual(reopened.begin(request), unavailable);
+  assert.deepEqual(reopened.recover(), unavailable);
+  assert.deepEqual(fs.readFileSync(journal), sealed);
+  assert.equal(fs.existsSync(path.join(directory, "current.json")), false);
+  // Completed: the sealed outcome is returned unchanged after truncation (the documented gap).
+  fs.writeFileSync(authorityFile, finalized);
+  assert.deepEqual(reopened.recover(), { kind: "selection", current: request.next });
+  fs.writeFileSync(authorityFile, truncated);
+  assert.deepEqual(reopened.begin(request), { kind: "completed", next: request.next });
+});
+
+test("round history vector 13: a pending format-1 legacy intent backed by a v2 record still recovers", linux, t => {
+  const { directory, authorityFile, writer, finalization, request, options, journal } = protectedFixture(t);
+  enrollStrictProtectedPublicationStore(directory, options);
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  assert.equal(finalization.record(request), true);
+  // Rewrite as an older deployment left it: a v2 human record with a legacy final
+  // output, and a format-1 journal (v1 domain) holding that intent as pending.
+  const { roundHistoryVersion, ...legacy } = request;
+  const v3 = JSON.parse(fs.readFileSync(authorityFile, "utf8"));
+  const { roundHistoryVersion: _, ...legacyOutput } = v3.finalOutput;
+  fs.writeFileSync(authorityFile, JSON.stringify({ ...v3, format: "skel-private-human-record-v2", finalOutput: legacyOutput }));
+  const key = fs.readFileSync(path.join(directory, "publication-key"));
+  const canonical = createStrictPublicationJournal(projectId, key);
+  const staged = canonical.begin(canonical.createEmpty(), legacy).bytes;
+  const payload = JSON.stringify({ ...JSON.parse(staged.subarray(65).toString("utf8")), format: 1 });
+  const mac = createHmac("sha256", key).update("skel/strict-publication-journal/v1\0").update(payload).digest("hex");
+  fs.writeFileSync(journal, mac + "\n" + payload);
+  key.fill(0);
+  const reopened = openStrictProtectedPublicationStore(directory, options);
+  // The digest-carrying form of the request is refused against the v2 record.
+  assert.deepEqual(reopened.begin(request), unavailable);
+  assert.deepEqual(reopened.recover(), { kind: "selection", current: legacy.next });
+  assert.deepEqual(reopened.begin(legacy), { kind: "completed", next: legacy.next });
+  assert.equal(JSON.parse(fs.readFileSync(journal).subarray(65).toString("utf8")).format, 2, "recovery reseals as format 2");
 });
 
 test("protected publication binds durable approval and final output through restart", linux, t => {
