@@ -357,9 +357,10 @@ digest and the authority is not reopened.
   of the human-record slice because both read intents through
   `readStrictPublicationIntent`. That reader admits the history shape only with
   `{ history: "allowed" }`, which format-2 replay and `begin` pass. The human
-  authority still uses the default, so until its v3 slice lands a history
-  intent passes the journal but is refused by protected publication's
-  authority check.
+  authority still uses the default, so until its v3 slice lands the journal
+  codec accepts a history intent, but the store never writes it: protected
+  publication's authority check refuses it, both at first issuance and at
+  `begin`.
 
 **What this does not add.** The private record is still consistency-checked,
 not authenticated: a coherently rewritten or truncated history can't be
