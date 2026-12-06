@@ -823,3 +823,77 @@ test("6. non-Linux host refuses cleanly before inspecting enrollment/options and
     }
   }
 });
+
+linux("7. refuses non-absolute stopEvidenceDirectory before opening store and still accepts absolute path in same cwd", async t => {
+  const f = fixture(t);
+  const stopEvidenceDirectory = f.dir;
+  const store = createStrictStopReceiptStore(stopEvidenceDirectory, CONTEXT);
+  store.registerGeneration(1);
+
+  const prevCwd = process.cwd();
+  t.after(() => process.chdir(prevCwd));
+  process.chdir(path.dirname(stopEvidenceDirectory));
+  try {
+    let storeCalls = 0;
+    const spyOptions = {
+      storageOperations: {
+        get fsyncSync() {
+          storeCalls++;
+          return (...args) => {
+            storeCalls++;
+            return fs.fsyncSync(...args);
+          };
+        },
+        get renameSync() {
+          storeCalls++;
+          return (...args) => {
+            storeCalls++;
+            return fs.renameSync(...args);
+          };
+        },
+      },
+    };
+
+    const validJson = JSON.stringify(makeRequest());
+    const relDir = path.basename(stopEvidenceDirectory);
+    const badDirs = [
+      relDir,
+      `./${relDir}`,
+      `../${path.basename(path.dirname(stopEvidenceDirectory))}/${relDir}`,
+      ".",
+      "..",
+      "stop-evidence",
+      "",
+      "/tmp/has\0nul",
+    ];
+
+    for (const dir of badDirs) {
+      const input = streamFromText(validJson, 32);
+      const reply = await receiveStopReceiptChild(input, makeEnrollment(dir), spyOptions);
+      assert.deepEqual(reply, UNAVAILABLE);
+      assert.equal(Object.isFrozen(reply), true);
+      assert.equal(storeCalls, 0);
+      assert.equal(input.destroyed, true);
+      assert.equal(
+        openStrictStopReceiptStore(stopEvidenceDirectory, CONTEXT).readFinalizationReceipt({
+          generationSequence: 1,
+          finalCaptureVersion: digest("a"),
+        }),
+        null,
+      );
+    }
+
+    const canonical = parseStrictStopReceipt(makeReceiptInput());
+    const okInput = streamFromText(validJson, 32);
+    const okReply = await receiveStopReceiptChild(okInput, makeEnrollment(stopEvidenceDirectory));
+    assert.equal(okInput.destroyed, true);
+    assert.deepEqual(okReply, {
+      kind: "recorded",
+      generationSequence: 1,
+      finalCaptureVersion: digest("a"),
+      stopEvidenceVersion: canonical.stopEvidenceVersion,
+    });
+  } finally {
+    process.chdir(prevCwd);
+  }
+});
