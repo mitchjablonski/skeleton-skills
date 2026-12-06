@@ -15,7 +15,7 @@ import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
 import { Readable } from "node:stream";
-import { receiveStopReceiptChild } from "../lib/strict-stop-receipt-child.mjs";
+import { parseStopReceiptChildReply, receiveStopReceiptChild, STOP_RECEIPT_REPLY_MAX_BYTES } from "../lib/strict-stop-receipt-child.mjs";
 import {
   createStrictStopReceiptStore, openStrictStopReceiptStore, parseStrictStopReceipt, STOP_RECEIPT_FORMAT,
 } from "../lib/strict-stop-receipt-store.mjs";
@@ -388,6 +388,7 @@ linux("a receipt delivered through the stop-receipt child finalizes through the 
 // process: the stopped namespace has no access to the capture store or writer.
 const runPythonProducer = process.platform === "linux" && process.env.SKEL_TEST_PYTHON_FINALIZATION === "1";
 const producerProbe = fileURLToPath(new URL("./live/strict-python-finalization-probe.py", import.meta.url));
+const writerProbe = fileURLToPath(new URL("./live/strict-python-finalization-writer.mjs", import.meta.url));
 const retainStage = `
 import fs from "node:fs";
 import { captureStrictManifest } from ${JSON.stringify(new URL("../lib/strict-capture.mjs", import.meta.url).href)};
@@ -404,7 +405,7 @@ try {
 `;
 
 for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stubborn", "finalization-forced"]]) {
-  test(`Python ${mode} stop evidence finalizes through the Node receipt writer`, { skip: !runPythonProducer }, async t => {
+  test(`Python ${mode} stop evidence finalizes through the Node receipt writer subprocess`, { skip: !runPythonProducer }, t => {
     const f = fixture(t, { fileName: "plan.js", deferFinalCapture: true });
     fs.writeFileSync(path.join(f.stage, "context.txt"), "Offline finalization fixture\n");
     const captureVersion = f.final.captureVersion;
@@ -420,13 +421,23 @@ for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stub
     refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
     const enrollment = { stopEvidenceDirectory: f.stopDirectory, expectedContext: context,
       expectedGenerationSequence: 1, expectedFinalCaptureVersion: captureVersion };
-    const send = expected => receiveStopReceiptChild(Readable.from([produced.stdout]), expected);
-    assert.deepEqual(await send({ ...enrollment, expectedGenerationSequence: 2 }), { kind: "rejected", code: "unavailable" });
-    assert.deepEqual(await send({ ...enrollment, expectedFinalCaptureVersion: f.approved.captureVersion }),
+    const send = expected => {
+      const writer = spawnSync(process.execPath, [writerProbe, JSON.stringify(expected)], {
+        input: produced.stdout, timeout: 5000, killSignal: "SIGKILL", maxBuffer: STOP_RECEIPT_REPLY_MAX_BYTES, env: {},
+      });
+      assert.equal(writer.status, 0, writer.error?.message ?? writer.stderr?.toString());
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(writer.stdout);
+      const reply = parseStopReceiptChildReply(JSON.parse(text));
+      assert.ok(reply);
+      assert.equal(JSON.stringify(reply), text);
+      return reply;
+    };
+    assert.deepEqual(send({ ...enrollment, expectedGenerationSequence: 2 }), { kind: "rejected", code: "unavailable" });
+    assert.deepEqual(send({ ...enrollment, expectedFinalCaptureVersion: f.approved.captureVersion }),
       { kind: "rejected", code: "unavailable" });
     refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
     assert.deepEqual(fs.readFileSync(f.authorityFile), authorityBefore);
-    const reply = await send(enrollment);
+    const reply = send(enrollment);
     assert.equal(reply.kind, "recorded");
     const producedReceipt = parseStrictStopReceipt(JSON.parse(produced.stdout).receipt);
     const receiptKey = { generationSequence: 1, finalCaptureVersion: captureVersion };
@@ -435,7 +446,7 @@ for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stub
     assert.equal(reopened.stopEvidenceVersion, producedReceipt.stopEvidenceVersion);
     assert.equal(producedReceipt.stopKind, stopKind);
     assert.deepEqual(producedReceipt.provedMembersExited, ["child", "escapee", "init", "worker"]);
-    assert.deepEqual(await send(enrollment), reply);
+    assert.deepEqual(send(enrollment), reply);
 
     const completion = host.completion("request-1");
     assert.equal(completion.stopEvidenceVersion, reply.stopEvidenceVersion);
