@@ -12,6 +12,8 @@ import { createHumanAuthorityStore, openHumanFinalOutputAuthority } from "../lib
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
+import { Readable } from "node:stream";
+import { receiveStopReceiptChild } from "../lib/strict-stop-receipt-child.mjs";
 import { createStrictStopReceiptStore, STOP_RECEIPT_FORMAT } from "../lib/strict-stop-receipt-store.mjs";
 
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
@@ -52,16 +54,19 @@ function fixture(t) {
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
 
   const stops = createStrictStopReceiptStore(stopDirectory, context);
-  function recordStop(generationSequence, finalCaptureVersion = final.captureVersion, store = stops, stopContext = context) {
+  function stopReceipt(generationSequence, finalCaptureVersion = final.captureVersion, stopContext = context) {
     const init = { pid: 1002, startTime: "12346" };
-    return store.recordStopReceipt({
+    return {
       format: STOP_RECEIPT_FORMAT, ...stopContext, generationSequence, finalCaptureVersion,
       bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[4026531836]", sinceTicks: 100,
       outer: { pid: 1001, startTime: "12345" }, init,
       members: [{ role: "init", ...init }, { role: "worker", pid: 1003, startTime: "12347" }],
       wrapperExit: { reaped: true, code: 0, signal: null }, provedMembersExited: ["init", "worker"],
       namespaceScanEmpty: true, provedAtBootNs: 987654321 + generationSequence, stopKind: "finalization-graceful",
-    });
+    };
+  }
+  function recordStop(generationSequence, finalCaptureVersion = final.captureVersion, store = stops, stopContext = context) {
+    return store.recordStopReceipt(stopReceipt(generationSequence, finalCaptureVersion, stopContext));
   }
   const options = (overrides = {}) => ({
     authorityDirectory, captureDirectory, stopDirectory, context: { ...context }, generationSequence: 1,
@@ -78,7 +83,7 @@ function fixture(t) {
   const authorityFile = path.join(authorityDirectory, "human-authority.json");
   const captureBody = work => { fs.writeFileSync(file, body(work)); return captures.put(capture()); };
   return { root, stops, recordStop, options, intentFor, authorityFile, stopDirectory, captureDirectory, authorityDirectory,
-    approved, final, captureBody };
+    approved, final, captureBody, stopReceipt };
 }
 
 const refusesWith = (fn, code) => assert.throws(fn, error => error.code === code);
@@ -331,4 +336,45 @@ linux("the evidence reader derives the record for the intent's own request", t =
   const own = host.completion("request-7");
   assert.notEqual(own.completionEvidenceVersion, host.completion("request-1").completionEvidenceVersion);
   assert.equal(host.record(f.intentFor(own.completionEvidenceVersion, { requestId: "request-7" })), true);
+});
+
+linux("a receipt delivered through the stop-receipt child finalizes through the host caller", async t => {
+  const f = fixture(t);
+  f.stops.registerGeneration(1);
+  const send = (receipt, enrollment) => receiveStopReceiptChild(
+    Readable.from([Buffer.from(JSON.stringify({ format: STOP_RECEIPT_FORMAT, operation: "recordStopReceipt", receipt }))]),
+    enrollment);
+  const enrollment = { stopEvidenceDirectory: f.stopDirectory, expectedContext: { ...context },
+    expectedGenerationSequence: 1, expectedFinalCaptureVersion: f.final.captureVersion };
+  const unavailable = { kind: "rejected", code: "unavailable" };
+  const host = openStrictHostFinalization(f.options());
+  const before = fs.readFileSync(f.authorityFile);
+
+  // A receipt for another capture is refused by the child's enrollment, and
+  // first issuance still has no receipt to bind.
+  const other = f.captureBody("return 3;");
+  assert.deepEqual(await send(f.stopReceipt(1, other.captureVersion), enrollment), unavailable);
+  refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
+
+  // The enrolled receipt is recorded durably; an exact resend is idempotent.
+  const reply = await send(f.stopReceipt(1), enrollment);
+  assert.equal(reply.kind, "recorded");
+  assert.deepEqual(await send(f.stopReceipt(1), enrollment), reply);
+
+  // The host derives the completion record from exactly that receipt and finalizes.
+  const completion = host.completion("request-1");
+  assert.equal(completion.stopEvidenceVersion, reply.stopEvidenceVersion);
+  const intent = f.intentFor(completion.completionEvidenceVersion);
+  assert.deepEqual(fs.readFileSync(f.authorityFile), before);
+  assert.equal(host.record(intent), true);
+
+  // A differing receipt for the same generation conflicts and changes nothing.
+  assert.deepEqual(await send({ ...f.stopReceipt(1), stopKind: "finalization-forced" }, enrollment), unavailable);
+  assert.equal(host.completion("request-1").completionEvidenceVersion, completion.completionEvidenceVersion);
+
+  // Once the next generation registers, gen 1 no longer finalizes freshly, but
+  // the exact retry is still answered from the authority.
+  f.stops.registerGeneration(2);
+  refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
+  assert.equal(host.record(intent), true);
 });
