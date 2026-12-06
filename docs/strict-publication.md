@@ -226,10 +226,12 @@ Still open:
 
 Status: contract merged in #348 (bead `sts-s4ag`); implementation is bead
 `sts-uwve`, in slices. Slice 1, the pure derivation, is
-`lib/strict-round-history.mjs` (`deriveStrictRoundHistory`,
-`deriveRoundHistoryFromAuthority`), tested in
-`test/strict-round-history.test.mjs` for vectors 2-6, 10 and 11, plus the
-one-round case, a known-answer digest and a finalized core record. Nothing binds
+`lib/strict-round-history.mjs` (`deriveRoundHistoryFromAuthority`, which
+takes an already-parsed core record and the record's own project and session,
+and imports nothing from the human authority). It is tested in
+`test/strict-round-history.test.mjs` for vectors 2-6, 10 and the derivation
+half of 11, plus the one-round case, a known-answer digest, a finalized core
+record and a v1 record. Nothing binds
 the digest yet: the v3 human record, earlier-capture resolution and the
 journal format are later slices. Strict remains unverified.
 

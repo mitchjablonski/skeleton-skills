@@ -8,9 +8,15 @@ import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { createAuthorityRecord, planAuthorityTransaction, parseAuthorityRecord } from "../lib/strict-authority.mjs";
 import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
-import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
+import { HUMAN_AUTHORITY_POLICY, parseHumanAuthorityRecord } from "../lib/strict-human-authority.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
-import { deriveRoundHistoryFromAuthority, deriveStrictRoundHistory, ROUND_HISTORY_DOMAIN } from "../lib/strict-round-history.mjs";
+import { deriveRoundHistoryFromAuthority, ROUND_HISTORY_DOMAIN } from "../lib/strict-round-history.mjs";
+
+/** The slice-2 call shape: derive from a parsed human record's own core and context. */
+function deriveStrictRoundHistory(value) {
+  const record = parseHumanAuthorityRecord(value);
+  return record ? deriveRoundHistoryFromAuthority(record.authority, record.context) : null;
+}
 
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -108,8 +114,14 @@ linux("a reshape closes the approved round and the next approval opens the last"
 linux("rejected, recaptured and mismatched commands are excluded", t => {
   const steps = (f, noise) => {
     if (noise) {
-      // A wrong code is a mismatch rejection with no core entry.
-      assert.notEqual(f.store.verifyAndCommit({ ...f.command("bad-code"), code: "0".repeat(f.command("x").code.length) }).kind, "committed");
+      // A well-formed wrong code is a recorded mismatch rejection with no core entry.
+      const real = f.command("bad-code");
+      const wrong = (real.code[0] === "2" ? "3" : "2") + real.code.slice(1);
+      const mismatch = f.store.verifyAndCommit({ ...real, code: wrong });
+      assert.equal(mismatch.kind, "mismatch");
+      assert.ok(f.record().commands.some(entry => entry.command.requestId === "bad-code"), "the mismatch is recorded");
+      // An unchanged recapture journals a core `recaptured` entry.
+      assert.equal(f.store.recapture({ requestId: "recapture-noise" }).kind, "recaptured");
     }
     f.commit("approve-1");
     if (noise) {
@@ -123,8 +135,9 @@ linux("rejected, recaptured and mismatched commands are excluded", t => {
     return f.record();
   };
   const quiet = steps(fixture(t), false), noisy = steps(fixture(t), true);
-  assert.ok(noisy.authority.journal.length > quiet.authority.journal.length, "the noisy core journal holds rejections");
-  assert.ok(noisy.commands.length > quiet.commands.length);
+  const kinds = noisy.authority.journal.map(entry => entry.result.kind);
+  assert.ok(kinds.includes("rejected") && kinds.includes("recaptured"), "the noisy core journal holds a rejection and a recapture");
+  assert.equal(noisy.commands.length, quiet.commands.length + 3);
   assert.deepEqual(history(noisy), history(quiet));
 });
 
@@ -227,7 +240,17 @@ test("512 rounds at the core cap derive deterministically; a second approval is 
   assert.equal(finalized.result.kind, "committed");
   assert.equal(finalized.record.state.phase, "finalized");
   assert.equal(deriveRoundHistoryFromAuthority(finalized.record, context), null);
-  // A context is required, and only v2 fill-phase records derive.
+  // The context must be the record's own, and only v2 fill-phase records derive.
   assert.equal(deriveRoundHistoryFromAuthority(parsed, {}), null);
+  assert.equal(deriveRoundHistoryFromAuthority(parsed, { projectId: "p", sessionId: "other" }), null);
+  assert.equal(deriveRoundHistoryFromAuthority(parsed, { projectId: "other", sessionId: "s" }), null);
+  const v1 = createAuthorityRecord({ projectId: "p", sessionId: "s", reviewRoundId: "v1-round", phase: "skeleton",
+    revision: 0, reviewVersion: "shape-1", approvedVersion: null });
+  const v1Approved = planAuthorityTransaction(v1, { protocolVersion: 1, requestId: "approve-v1", action: "approve",
+    projectId: "p", sessionId: "s", reviewRoundId: "v1-round", reviewVersion: "shape-1", expectedRevision: 0 },
+  { contentVersion: "shape-1", nextReviewRoundId: null, completionVerified: false });
+  assert.equal(v1Approved.result.kind, "committed");
+  assert.equal(v1Approved.record.state.phase, "fill");
+  assert.equal(deriveRoundHistoryFromAuthority(v1Approved.record, context), null, "a v1 fill record does not derive");
   assert.equal(deriveRoundHistoryFromAuthority(null, context), null);
 });
