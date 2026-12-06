@@ -21,6 +21,7 @@ class _FinalizationStopObservation:
     proved_at: int
     wrapper_returncode: int
     proved_at_boot_ns: int
+    stop_kind: str
 
 
 @dataclass(eq=False, frozen=True)
@@ -110,24 +111,28 @@ class StopHandoff:
         owned = self._begin(namespace)
         started = time.monotonic()
         deadline = started + self._stop_seconds
-        request_stop(owned.namespace, started, deadline)
-        return owned, deadline
+        stop_path = request_stop(owned.namespace, started, deadline)
+        return owned, deadline, stop_path
 
     def stop_planned(self, namespace, request_stop):
         """Let the supervisor perform bounded graceful escalation before proving stop."""
-        owned, deadline = self._request_planned_stop(namespace, request_stop)
+        owned, deadline, _ = self._request_planned_stop(namespace, request_stop)
         return self._finish(owned, deadline)
 
     def stop_for_finalization(self, namespace, request_stop):
         """Return the supervisor's in-process stop observation for the owned stage.
 
+        The trusted request callback returns 'graceful' or 'forced' only when
+        it observed that path. A wrapper return code alone proves neither path.
         The census runs before the wrapper reap, so the proof callback must
         confirm that the namespace init has already exited.
         The caller still owns the admission barrier, generation binding, and
         durable capture and receipt. This path leaves restart authorization empty.
         """
-        owned, deadline = self._request_planned_stop(namespace, request_stop)
+        owned, deadline, stop_path = self._request_planned_stop(namespace, request_stop)
         proved_at, wrapper_returncode = self._observe_stop(owned, deadline)
+        if type(stop_path) is not str or stop_path not in ('graceful', 'forced'):
+            raise StopUnproven('stop-disposition-unproven')
         if type(wrapper_returncode) is not int:
             raise StopUnproven('wrapper-exit-unproven')
         # The stop deadline uses the monotonic clock. Durable Linux evidence
@@ -140,7 +145,8 @@ class StopHandoff:
             raise StopUnproven('stop-boot-time-unavailable')
         if time.monotonic_ns() / 1_000_000_000 > deadline:
             raise StopUnproven('stop-proof-late')
-        observation = _FinalizationStopObservation(owned.namespace, proved_at, wrapper_returncode, proved_at_boot_ns)
+        observation = _FinalizationStopObservation(
+            owned.namespace, proved_at, wrapper_returncode, proved_at_boot_ns, f'finalization-{stop_path}')
         owned.finalization_observation = observation
         return observation
 
