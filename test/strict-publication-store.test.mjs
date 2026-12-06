@@ -77,6 +77,22 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
   } }, { captureStore: captures, observeUnderLock: capture, keyBytes: () => key });
   const code = deriveHumanCode(state, "approve", key);
   assert.equal(writer.verifyAndCommit({ requestId: "approve", action: "approve", code }).kind, "committed");
+  const approvedBody = fs.readFileSync(file);
+  // A fresh history for the same session and approved pair, approved under
+  // another request ID (a rewritten history); returns its record text.
+  const reenroll = requestId => {
+    const finalBody = fs.readFileSync(file);
+    fs.writeFileSync(file, approvedBody);
+    try {
+      const otherDirectory = path.join(root, `authority-${requestId}`);
+      const other = createHumanAuthorityStore(otherDirectory, { state, policy: {
+        policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10,
+      } }, { captureStore: captures, observeUnderLock: capture, keyBytes: () => key });
+      assert.equal(other.verifyAndCommit({ requestId, action: "approve", code }).kind, "committed");
+      assert.equal(other.endSession({ requestId: "end" }).kind, "admissions-revoked");
+      return fs.readFileSync(path.join(otherDirectory, "human-authority.json"), "utf8");
+    } finally { fs.writeFileSync(file, finalBody); }
+  };
   fs.writeFileSync(file, body("return 2;"));
   const final = captures.put(validateStrictCaptureWithoutPlaceholders(capture()));
   const outputs = createStrictOutputStore(outputDirectory);
@@ -133,7 +149,7 @@ function protectedFixture(t, { withPrevious = false, differentOutput = false, di
   });
   const options = { projectId, outputDirectory, lookupEnrollment: value => value.sessionId === context.sessionId
     ? { authorityDirectory, captureDirectory } : null };
-  return { directory, captureDirectory, authorityFile, writeTrace, writer, finalization, request, evidence, evidenceFor,
+  return { directory, captureDirectory, authorityFile, writeTrace, writer, finalization, request, evidence, evidenceFor, reenroll,
     completionFor, completionFrom,
     options, file, output: path.join(outputDirectory, outputVersion, "file.js"), outputs,
     journal: path.join(directory, "publication-journal") };
@@ -163,26 +179,34 @@ test("protected publication requires the authority's own round-history digest", 
   assert.equal(finalization.record(legacy), false);
 });
 
-test("round history vector 12: truncating the authority refuses pending publication, not a completed retry", linux, t => {
-  const { directory, authorityFile, writer, finalization, request, options, journal } = protectedFixture(t);
+test("round history vector 12: a rewritten history refuses pending publication, not a completed retry", linux, t => {
+  const { directory, authorityFile, writer, finalization, request, options, journal, reenroll } = protectedFixture(t);
   const publication = enrollStrictProtectedPublicationStore(directory, options);
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
-  const truncated = fs.readFileSync(authorityFile); // the same session, before its final output was recorded
   assert.equal(finalization.record(request), true);
   const finalized = fs.readFileSync(authorityFile);
+  const { finalOutput } = JSON.parse(finalized);
   assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
   const sealed = fs.readFileSync(journal);
-  // Pending: begin and recovery re-check the authority, so truncation refuses both.
-  fs.writeFileSync(authorityFile, truncated);
+  // Same session, round and approved pair, but a different history (approved
+  // under another request ID), carrying the original final output. Only the
+  // round-history digest tells the two apart.
+  const rewritten = { ...JSON.parse(reenroll("approve-rewritten")), format: "skel-private-human-record-v3", finalOutput };
+  assert.equal(parseHumanAuthorityRecord(rewritten), null);
+  const { roundHistoryVersion: _, ...withoutHistory } = finalOutput;
+  assert.ok(parseHumanAuthorityRecord({ ...rewritten, format: "skel-private-human-record-v2", finalOutput: withoutHistory }),
+    "the rewrite is otherwise coherent");
+  fs.writeFileSync(authorityFile, JSON.stringify(rewritten));
+  // Pending: begin and recovery re-check the authority, so the rewrite refuses both.
   const reopened = openStrictProtectedPublicationStore(directory, options);
   assert.deepEqual(reopened.begin(request), unavailable);
   assert.deepEqual(reopened.recover(), unavailable);
   assert.deepEqual(fs.readFileSync(journal), sealed);
   assert.equal(fs.existsSync(path.join(directory, "current.json")), false);
-  // Completed: the sealed outcome is returned unchanged after truncation (the documented gap).
+  // Completed: the sealed outcome is returned unchanged after the rewrite (the documented gap).
   fs.writeFileSync(authorityFile, finalized);
   assert.deepEqual(reopened.recover(), { kind: "selection", current: request.next });
-  fs.writeFileSync(authorityFile, truncated);
+  fs.writeFileSync(authorityFile, JSON.stringify(rewritten));
   assert.deepEqual(reopened.begin(request), { kind: "completed", next: request.next });
 });
 
@@ -205,7 +229,9 @@ test("round history vector 13: a pending format-1 legacy intent backed by a v2 r
   fs.writeFileSync(journal, mac + "\n" + payload);
   key.fill(0);
   const reopened = openStrictProtectedPublicationStore(directory, options);
-  // The digest-carrying form of the request is refused against the v2 record.
+  // The digest-carrying form of the request: the v2 authority refuses it, and
+  // the journal refuses it as a reuse of the pending legacy request ID.
+  assert.equal(finalization.matches(request), false);
   assert.deepEqual(reopened.begin(request), unavailable);
   assert.deepEqual(reopened.recover(), { kind: "selection", current: legacy.next });
   assert.deepEqual(reopened.begin(legacy), { kind: "completed", next: legacy.next });
