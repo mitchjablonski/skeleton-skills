@@ -231,7 +231,7 @@ Nothing below is implemented, and strict remains unverified. Bead `sts-s4ag`.
 `reviewRoundId` (docs/strict-authority.md). The private human-authority record
 keeps every round, append-only and replayable: `epochs[]` (one per round),
 `commands[]` (each with request ID, observed round and versions, evidence and
-result), and the core journal (committed and rejected entries), whose reshape
+result), and the core journal (committed, recaptured and rejected entries), whose reshape
 intents name the outgoing approved pair (`lib/strict-human-authority.mjs`,
 `lib/strict-authority.mjs`). On the publication side, `finalOutput`, the
 evidence binding in `openHumanFinalOutputAuthority`, the completion record, the
@@ -281,16 +281,18 @@ key epoch stays private.
 
 - **The publication intent** gains `roundHistoryVersion`. `bindHumanFinalOutput`
   stores that intent as `finalOutput`, so the field is in `finalOutput` with no
-  separate slot. The bind requires it to equal the derivation, and the last
-  history entry to match the intent's `reviewRoundId` and approved pair.
-- **The evidence binding** in `openHumanFinalOutputAuthority` names it too, so
-  the evidence reader must agree.
+  separate slot. The bind's one new check is that it equals the derivation.
+  The last entry already matches the intent's `reviewRoundId` and approved pair,
+  because the existing bind checks require them to equal the current state.
+- **Not the evidence binding.** The evidence reader's object is projected from
+  the completion record (`finalOutputEvidence`), so naming the digest there
+  would only echo host input. The authority's own derivation is the check.
 - **Not the completion record.** The record is built from host input, so a
   history digest inside it would only echo what the host passed in. The intent
   and the authority already bind the record through
   `completionEvidenceVersion`.
-- **Digest only.** A worst-case history (512 rounds under the 1024-entry
-  authority cap) would not fit the 4 MiB publication journal at up to 1024
+- **Digest only.** A worst-case history (at most 512 rounds, bounded by
+  `authorityCap` and `commandCap` − 1; see vector 11) would not fit the 4 MiB publication journal at up to 1024
   intents. A reader UI reads the full history from the authority side.
 
 **Re-derivation and retry.** `parseHumanAuthorityRecord` rebuilds the record
@@ -307,15 +309,17 @@ digest and the authority is not reopened.
   captures in the capture store, happens only at first issuance of the final
   output. Exact retry of a recorded output, `begin` on a pending intent and
   pending recovery re-derive the digest from the record alone. As today, they
-  resolve only the current pair, so recovery never needs the old bytes, and
-  missing old bytes never cost the journal or pointer.
+  resolve only the current approved and final captures, so recovery never needs
+  earlier rounds' bytes, and missing earlier bytes never cost the journal or
+  pointer.
 - **Budget:** earlier captures are opened oldest first, one at a time, against
   an aggregate budget of the completion record's byte and line limits
   (`STRICT_COMPLETION_LIMITS`) and at most 512 rounds. Once the budget is
   exceeded, first issuance refuses before opening the next capture.
 - **Missing capture:** a missing or invalid earlier capture also refuses first
-  issuance (`openHumanFinalOutputAuthority`'s reader returns no evidence, and
-  `record` returns `false`).
+  issuance, the same way a missing current capture does today: resolution
+  throws, `check` returns null, and `record` returns `false`, before the
+  evidence reader is called.
 - **Pin lifetime:** the host must retain every approved capture of the session
   until first issuance of its final output. After that, earlier rounds' bytes
   are not needed by any verifier in this design. The capture store has no
@@ -332,14 +336,18 @@ digest and the authority is not reopened.
   digest. An absent digest is never read as single-round ancestry, because a
   v2 record can contain many rounds and that would bind a false history. An
   exact retry of an output already recorded in a v2 record stays governed by
-  v2: it returns that recorded outcome, with no history claim.
-- **Publication journal:** `readStrictPublicationIntent` has a fixed field list,
-  and replay re-reads every entry, so adding the field is a journal format and
-  domain bump (`skel/strict-publication-journal/v2`). The journal is per project
-  and spans sessions. Format-1 entries already sealed stay readable as legacy
-  entries that claim no history; new intents in the same journal are format 2.
-  Whether one journal may mix formats, or a v2 journal starts fresh, is an open
-  question below.
+  v2: it returns that recorded outcome, with no history claim. The v3 parser
+  therefore keeps parsing v2 records, so a format-1 journal intent still
+  pending against a v2 record can be recovered rather than stranded.
+- **Publication journal:** `readStrictPublicationIntent` has a fixed field
+  list, and replay re-reads every entry, so adding the field is a journal
+  format and domain bump (`skel/strict-publication-journal/v2`). The journal is
+  per project and spans sessions, and its format and MAC domain apply to the
+  whole sealed record, not to each entry. So a v2 journal record may hold both
+  intent shapes: format-1 entries already sealed stay as legacy entries that
+  claim no history, and new intents carry the digest. The first v2 write
+  reseals the legacy entries under the v2 domain. Starting a fresh journal is
+  rejected, because it would drop request-ID replay for earlier sessions.
 
 **What this does not add.** The private record is still consistency-checked,
 not authenticated: a coherently rewritten or truncated history can't be
@@ -359,8 +367,8 @@ project is out of scope; each session's history stands alone.
 authority, journal and pointer bytes unchanged):
 
 1. One round (approve, fill, finalize): one entry with `closedBy: null`. The
-   digest is in `finalOutput`/the intent, the evidence binding and the journal,
-   and publication verifies.
+   digest is in `finalOutput` (the intent) and the journal, and publication
+   verifies.
 2. Two rounds (approve, reshape, approve, finalize): two entries, the first
    naming the first approved pair and closed by the reshape request ID.
 3. Recapture before approval, in an earlier round and in the last round: the
@@ -383,15 +391,19 @@ authority, journal and pointer bytes unchanged):
    with a differing digest refuses.
 10. Cross-session: two sessions of one project with identical round IDs give
     different digests, and session B's intent carrying A's digest refuses.
-11. At the cap: a history of 512 rounds (1024 core entries) derives
-    deterministically, and binding succeeds with the core journal full, since
-    binding appends no core entry.
+11. At the cap (`commandCap` = `authorityCap` = 1024): 512 rounds is 1023
+    committed core entries, with no rejected, recapture or mismatch commands.
+    With `endSession`, the command log is full at 1024. The history derives
+    deterministically, and binding succeeds because it appends no command. A
+    record whose command log fills before `endSession` can never be bound.
 12. Truncation after the intent is sealed: with the intent pending, `begin` and
     recovery refuse. With it completed, the retry is returned unchanged; this
     vector documents the gap stated above.
 13. A project journal holding format-1 entries from an earlier session, then a
-    format-2 intent: the legacy entries replay, and the new intent carries
-    and verifies its digest.
+    new intent: the first write produces a v2 journal record that reseals the
+    legacy entries, they replay with no history claim, and the new intent
+    carries and verifies its digest. A pending format-1 intent backed by a v2
+    human record is still recovered.
 14. Legacy records: a new history-required publication from a v2 record
     refuses. An exact retry of an output already recorded in a v2 record
     returns its recorded outcome without a history claim.
@@ -401,8 +413,6 @@ authority, journal and pointer bytes unchanged):
 - Should a completed-entry audit re-check sealed history digests against the
   authority (for example in recovery or status), or is pending-only detection
   enough for this lab?
-- May one publication journal mix format-1 and format-2 entries, or does a v2
-  journal start fresh for the project?
 - Should `epochId` be published after all, for a reader UI that shows key
   rotation?
 
