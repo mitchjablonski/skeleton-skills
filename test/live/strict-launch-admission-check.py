@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import runpy
+import subprocess
 import sys
 import tempfile
 import time
@@ -61,15 +62,28 @@ def check_report_deadline():
 
 def check_authority_precedes_console():
     selected = binding['Enrollment'](Path('/unused'), 'selected', state)
-    for payload, exit_status, error in (
-        (b'{"kind":"authority-ready"}', None, None),
-        (b'{"kind":"authority-ready"}', 0, 'authority-readiness-invalid'),
-        (b'{"kind":"wrong"}', None, 'authority-readiness-invalid'),
-        (b'', None, 'authority-readiness-invalid'),
-        (None, None, 'authority-readiness-timeout'),
+    grace, reap_timeout = binding['AUTHORITY_EXIT_GRACE'], binding['TIMEOUT']
+    ready, invalid = b'{"kind":"authority-ready"}', 'authority-readiness-invalid'
+    for payload, exit_status, waits, kills, error, status in (
+        (ready, None, (), 0, None, None),
+        (ready, 0, (), 0, invalid, 0),
+        (b'', None, ((grace, 23),), 0, invalid, 23),
+        (b'{"kind":"wrong"}', None, ((grace, None), (reap_timeout, -9)), 1, invalid, -9),
+        (b'{', None, ((grace, None), (reap_timeout, -9)), 1, invalid, -9),
+        (None, None, ((reap_timeout, -9),), 1, 'authority-readiness-timeout', -9),
+        (None, None, ((reap_timeout, None),), 1, 'authority-readiness-cleanup-unproven', None),
     ):
         order = []
-        child = SimpleNamespace(poll=lambda: exit_status)
+        pending_waits = list(waits)
+
+        def wait(*, timeout):
+            expected, result = pending_waits.pop(0)
+            assert timeout == expected
+            if result is None:
+                raise subprocess.TimeoutExpired('authority', timeout)
+            return result
+
+        child = SimpleNamespace(poll=lambda: exit_status, wait=wait, kill=Mock())
         launcher = binding['Launcher']('node', selected.directory)
         readiness_pipe = None
 
@@ -102,8 +116,10 @@ def check_authority_precedes_console():
                 start().close_reports()
                 assert order == ['authority', 'observed', 'console']
             else:
-                expect_runtime_error(start, error)
+                failure = expect_runtime_error(start, error)
+                assert type(failure) is binding['AuthorityReadinessFailure'] and failure.status == status
                 assert order == ['authority', 'observed'] and launcher.current is None
+            assert child.kill.call_count == kills and not pending_waits
 
 
 def expect_runtime_error(action, message):
@@ -111,7 +127,7 @@ def expect_runtime_error(action, message):
         action()
     except RuntimeError as error:
         assert str(error) == message
-        return
+        return error
     raise AssertionError(f'expected RuntimeError({message!r})')
 
 

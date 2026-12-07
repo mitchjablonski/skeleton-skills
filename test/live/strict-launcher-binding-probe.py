@@ -21,6 +21,7 @@ stage_generation, read_json = protected['stage_generation'], protected['read_jso
 ReportTimeout = protected['ReportTimeout']
 MAX_RECOVERY_REQUEST = 1024
 TIMEOUT = 6
+AUTHORITY_EXIT_GRACE = 0.25
 UNAVAILABLE = {'kind': 'rejected', 'code': 'unavailable'}
 
 
@@ -29,6 +30,25 @@ class AuthorityReadinessFailure(RuntimeError):
         super().__init__(code)
         self.age_ms = round((time.monotonic() - started_at) * 1000)
         self.status = child.poll()
+
+
+def reap_authority_refusal(child, started_at, code):
+    failure = AuthorityReadinessFailure(code, started_at, child)
+    if failure.status is not None:
+        return failure
+    try:
+        if code != 'authority-readiness-timeout':
+            try:
+                # EOF can arrive just before an enrollment refusal becomes waitable.
+                failure.status = child.wait(timeout=AUTHORITY_EXIT_GRACE)
+                return failure
+            except subprocess.TimeoutExpired:
+                pass
+        child.kill()
+        failure.status = child.wait(timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AuthorityReadinessFailure('authority-readiness-cleanup-unproven', started_at, child) from exc
+    return failure
 
 
 def encode_request(request):
@@ -103,11 +123,11 @@ class Launcher:
                 with open(read_fd, 'rb', buffering=0, closefd=False) as reader:
                     report = read_json(reader)
             except ReportTimeout as exc:
-                raise AuthorityReadinessFailure('authority-readiness-timeout', started_at, child) from exc
+                raise reap_authority_refusal(child, started_at, 'authority-readiness-timeout') from exc
             except (OSError, RuntimeError, ValueError, RecursionError) as exc:
-                raise AuthorityReadinessFailure('authority-readiness-invalid', started_at, child) from exc
+                raise reap_authority_refusal(child, started_at, 'authority-readiness-invalid') from exc
             if report != {'kind': 'authority-ready'} or child.poll() is not None:
-                raise AuthorityReadinessFailure('authority-readiness-invalid', started_at, child)
+                raise reap_authority_refusal(child, started_at, 'authority-readiness-invalid')
             return child
 
     def recover(self, enrollment, request, *, identity=None, close_request=True, ordinary=None):
