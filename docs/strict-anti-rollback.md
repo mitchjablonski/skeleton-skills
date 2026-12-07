@@ -236,7 +236,7 @@ recovery is to enroll again.
 A refusal leaves every store and anchor byte unchanged, like every other strict
 refusal. The only way past `rollback-detected`, `anchor-missing` or
 `store-missing` is an outside-host **re-anchor**. `instance-retired` is not
-re-anchorable (see "Instance replacement"). That is an operator command run
+re-anchorable (see "Instance replacement"). A re-anchor is an operator command run
 with every writer stopped. It shows the anchored head and the found head, and
 needs the human to confirm in the control window, not the agent's terminal. It
 records a re-anchor event:
@@ -248,7 +248,7 @@ It never deletes the evidence of the mismatch.
 **Adoption.** A store created before anchoring existed has no entry, so it opens
 as `anchor-missing`. Adopting it is a first re-anchor, under the same operator
 command and human confirmation, recorded as an adoption event. That adoption
-also migrates the store to the format that carries its nonce. Until adoption,
+also migrates the store to the nonce-carrying format, where the store has one. Until adoption,
 the store refuses; it is never silently anchored at whatever state it is in.
 
 
