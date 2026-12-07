@@ -3,6 +3,8 @@ from pathlib import Path
 import os
 import runpy
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,6 +13,11 @@ LaunchAdmission = runpy.run_path(str(LIB / 'strict-launch-admission.py'))['Launc
 binding = runpy.run_path(str(Path(__file__).with_name('strict-launcher-binding-probe.py')))
 read_json = binding['read_json']
 ReportTimeout = binding['ReportTimeout']
+admission = runpy.run_path(str(Path(__file__).with_name('strict-namespace-admission-probe.py')))
+NamespaceLauncher = admission['NamespaceLauncher']
+AdmissionReportTimeout = admission['ReportTimeout']
+TerminalReadFailure = admission['terminal_host']['TerminalReadFailure']
+UNAVAILABLE = admission['capture']['UNAVAILABLE']
 state = {'phase': 'fill', 'revision': 1, 'reviewVersion': 'a' * 64,
          'captureVersion': 'b' * 64, 'admissions': 'live'}
 enrollment = object()
@@ -283,7 +290,111 @@ def check():
     assert not gate.close_for_finalization(generation)
     assert gate.admit(enrollment, report, 0, materialize, start) is None
     assert events == []
+    check_protected_stage_readiness_flag()
+    check_initial_console_report_refusals()
     print('strict launch admission checks passed')
+
+
+def check_protected_stage_readiness_flag():
+    with tempfile.TemporaryDirectory() as tmp:
+        for protected, approved in ((True, True), (True, False), (False, True), (False, False)):
+            recorded = []
+            launcher = NamespaceLauncher('node', Path(tmp), lambda *_: True, protected=protected)
+            sentinel = object()
+
+            def fake_stage(self, selected, directory=None, *, approved=False, require_authority_ready=False):
+                recorded.append((approved, require_authority_ready))
+                return sentinel
+
+            with patch.object(admission['CaptureLauncher'], 'stage', fake_stage), patch.dict(
+                admission['terminal_host'],
+                FixtureTerminal=lambda: SimpleNamespace(close=lambda: None, process=None),
+            ):
+                result = launcher.stage(enrollment, approved=approved)
+            assert result is sentinel
+            assert recorded == [(approved, protected and approved)]
+            assert recorded[0][1] is (protected and approved)
+            assert (launcher.terminal is not None) == protected
+
+
+def check_initial_console_report_refusals():
+    def fake_generation(report_fn):
+        return SimpleNamespace(enrollment=SimpleNamespace(expected=state.copy()), report=report_fn)
+
+    def expect_terminal_failure(action, code, status):
+        try:
+            action()
+        except TerminalReadFailure as exc:
+            assert type(exc) is TerminalReadFailure
+            assert str(exc) == code
+            assert exc.phase == 'initial-console-report'
+            if status is None:
+                assert exc.status is None
+            else:
+                assert exc.status == status and type(exc.status) is int
+            return
+        raise AssertionError(f'expected TerminalReadFailure({code!r}, status={status!r})')
+
+    def expect_plain_assertion(action):
+        try:
+            action()
+        except AssertionError as exc:
+            assert type(exc) is AssertionError
+            assert not isinstance(exc, TerminalReadFailure)
+            return
+        raise AssertionError('expected plain AssertionError')
+
+    def raise_error(exc):
+        def report_fn():
+            raise exc
+        return report_fn
+
+    with tempfile.TemporaryDirectory() as tmp:
+        launcher = NamespaceLauncher('node', Path(tmp), lambda *_: True, protected=True)
+        poll_status = None
+        launcher.terminal = SimpleNamespace(
+            process=SimpleNamespace(poll=lambda: poll_status),
+            started_at=time.monotonic() - 0.1,
+        )
+
+        valid_report = SimpleNamespace(state=state.copy())
+        assert launcher.initial_report(fake_generation(lambda: valid_report)) is valid_report
+
+        for report_fn, expected_code in (
+            (raise_error(AdmissionReportTimeout('missing report EOF')), 'console-report-timeout'),
+            (raise_error(OSError('io')), 'console-report-invalid'),
+            (raise_error(RuntimeError('bad')), 'console-report-invalid'),
+            (raise_error(ValueError('json')), 'console-report-invalid'),
+            (raise_error(RecursionError('deep')), 'console-report-invalid'),
+            (lambda: SimpleNamespace(state=UNAVAILABLE), 'console-state-unavailable'),
+            (lambda: SimpleNamespace(state={**state, 'admissions': 'closed'}), 'console-state-mismatch'),
+        ):
+            expect_terminal_failure(
+                lambda fn=report_fn: launcher.initial_report(fake_generation(fn)),
+                expected_code,
+                None,
+            )
+
+        timeout_gen = fake_generation(raise_error(AdmissionReportTimeout('missing report EOF')))
+        for exit_status, expected_code in (
+            (3, 'terminal-watchdog-expired'),
+            (1, 'terminal-console-exited'),
+        ):
+            poll_status = exit_status
+            expect_terminal_failure(
+                lambda: launcher.initial_report(timeout_gen),
+                expected_code,
+                exit_status,
+            )
+
+        launcher.terminal = None
+        expect_plain_assertion(lambda: launcher.initial_report(timeout_gen))
+
+        unprotected = NamespaceLauncher('node', Path(tmp), lambda *_: True, protected=False)
+        assert unprotected.terminal is None
+        assert unprotected.initial_report(fake_generation(lambda: valid_report)) is valid_report
+        mismatched = fake_generation(lambda: SimpleNamespace(state={**state, 'admissions': 'closed'}))
+        expect_plain_assertion(lambda: unprotected.initial_report(mismatched))
 
 
 if __name__ == '__main__':
