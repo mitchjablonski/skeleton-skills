@@ -525,6 +525,8 @@ test("#61: reclaiming a stale lock waits out a moment's Windows delete, never a 
     'import fs from "node:fs"; import path from "node:path"; import assert from "node:assert/strict";',
     'Object.defineProperty(process, "platform", { value: "win32" });',
     'const {claimStopNotice, stopNoticePath} = await import('+JSON.stringify(module)+');',
+    'let waits=0; const wait=Atomics.wait;',
+    'Atomics.wait=(arr,i,val,ms)=>{assert.ok(ms>0,"positive retry wait");waits++;return wait(arr,i,val,0)};',
     'const root='+JSON.stringify(f.root)+';',
     'const file=stopNoticePath(root), lock=file+".lock";',
     'fs.mkdirSync(path.dirname(file),{recursive:true});',
@@ -537,12 +539,13 @@ test("#61: reclaiming a stale lock waits out a moment's Windows delete, never a 
     'aged();',
     'assert.equal(claimStopNotice(root,snap,"a".repeat(64)),true,"reclaimed through the transient errors");',
     'assert.deepEqual([unlinks,creates],[0,0]);',
+    'assert.equal(waits,4,"waited out the transient errors");',
     'assert.equal(fs.existsSync(lock),false,"and released");',
     // A live owner's fresh lock is still busy at once, and so is one that comes back readable after a reclaim.
     'fs.writeFileSync(lock,JSON.stringify({pid:process.pid,at:Date.now()}));',
-    'let t0=Date.now(); assert.equal(claimStopNotice(root,snap,"b".repeat(64)),false); assert.ok(Date.now()-t0<150,"no wait for a live owner");',
+    'waits=0; assert.equal(claimStopNotice(root,snap,"b".repeat(64)),false); assert.equal(waits,0,"no wait for a live owner");',
     'aged(); fs.unlinkSync=(p,...a)=>{const r=unlink(p,...a); if(p===lock) fs.writeFileSync(lock,JSON.stringify({pid:process.pid,at:Date.now(),nonce:"other"})); return r};',
-    't0=Date.now(); assert.equal(claimStopNotice(root,snap,"b".repeat(64)),false,"another caller won the reclaim"); assert.ok(Date.now()-t0<150,"no wait for it");',
+    'waits=0; assert.equal(claimStopNotice(root,snap,"b".repeat(64)),false,"another caller won the reclaim"); assert.equal(waits,0,"no wait for it");',
     'assert.equal(JSON.parse(fs.readFileSync(lock,"utf8")).nonce,"other");',
   ].join("\n");
   const result = spawnSync(process.execPath,["--input-type=module","-e",code],{cwd:f.root,env:f.env,encoding:"utf8",timeout:60_000});
