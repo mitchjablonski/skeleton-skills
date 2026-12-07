@@ -152,7 +152,7 @@ def run_finalization(case):
         assert launcher.peer_fault
         admission.invalidate.assert_called_once()
         if case == 'different-pin':
-            assert events == prefix + ['planned']
+            assert events == prefix + ['planned', 'fault-stop']
         else:
             expected = prefix + ['fault-stop', 'fault-proof']
             if case != 'fault-proof-missing':

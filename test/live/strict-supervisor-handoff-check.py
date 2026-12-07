@@ -227,7 +227,8 @@ def check_record_finalization():
     valid_reply = dict(kind='recorded', generationSequence=3, finalCaptureVersion='a' * 64,
                        stopEvidenceVersion='b' * 64)
 
-    def run(*, closed=True, valid_proof=True, reply=valid_reply, refusal=None):
+    def run(*, closed=True, request_fails=False, valid_proof=True, fault_proof_available=False,
+            reply=valid_reply, refusal=None):
         clock.now = 100
         clock.boot_available = True
         clock.boot_delay = 0
@@ -235,6 +236,7 @@ def check_record_finalization():
         namespace = object()
         wrapper = Wrapper(events, False, 1)
         wrapper.pid = 40
+
         def terminate(candidate):
             assert candidate is namespace
             events.append('fault-stop')
@@ -255,12 +257,15 @@ def check_record_finalization():
         def request(candidate, started, deadline):
             assert candidate is namespace and (started, deadline) == (100, 130)
             events.append('request')
+            if request_fails:
+                raise StopUnproven('planned-stop-request-failed')
             return 'graceful'
 
         def prove(candidate, deadline):
             assert candidate is namespace and deadline == 130
             events.append('prove')
-            return handoff['FinalizationProof'](candidate if valid_proof else object(),
+            exact = valid_proof or (fault_proof_available and 'fault-stop' in events)
+            return handoff['FinalizationProof'](candidate if exact else object(),
                                                 '12345678-1234-4234-8234-123456789abc',
                                                 'pid:[123]', 100, 40, 101, members)
 
@@ -289,6 +294,8 @@ def check_record_finalization():
                 assert record() == valid_reply
             expect_unproven(record, 'finalization-enrollment-unavailable')
         assert gate._owned[id(namespace)].receipt is None
+        assert gate.stop_proved(namespace) == (('wait', 30) in events)
+        expect_unproven(lambda: gate.stop_planned(namespace, request), 'stop-not-available')
         return events
 
     completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'writer']
@@ -296,7 +303,14 @@ def check_record_finalization():
     assert run(closed=False, refusal='finalization-admissions-unavailable') == [
         'close', 'fault-stop', 'prove-fault-stop', ('wait', 30)
     ]
-    assert run(valid_proof=False, refusal='namespace-proof-missing') == ['close', 'request', 'prove']
+    assert run(request_fails=True, refusal='planned-stop-request-failed') == [
+        'close', 'request', 'fault-stop', 'prove', ('wait', 30)
+    ]
+    failed_proof = ['close', 'request', 'prove', 'fault-stop', 'prove']
+    assert run(valid_proof=False, refusal='namespace-proof-missing') == failed_proof
+    assert run(valid_proof=False, fault_proof_available=True, refusal='namespace-proof-missing') == (
+        failed_proof + [('wait', 30)]
+    )
     assert run(reply={**valid_reply, 'generationSequence': 4}, refusal='stop-writer-unavailable') == completed
 
 
@@ -372,14 +386,15 @@ def check_record_finalization_edge_guards():
         return events
 
     # F5: mismatched outer_pid refuses before wrapper wait, retain_capture, or _writer_reply.
-    assert run(outer_pid=41, refusal='namespace-proof-missing') == ['close', 'request', 'prove']
+    rejected_proof = ['close', 'request', 'prove', 'prove']
+    assert run(outer_pid=41, refusal='namespace-proof-missing') == rejected_proof
 
     # F6: strict type(proof) is FinalizationProof rejects subclass and duck-typed SimpleNamespace.
     assert run(
         proof_factory=lambda candidate, members: ProofSubclass(
             candidate, '12345678-1234-4234-8234-123456789abc', 'pid:[123]', 100, 40, 101, members),
         refusal='namespace-proof-missing',
-    ) == ['close', 'request', 'prove']
+    ) == rejected_proof
     assert run(
         proof_factory=lambda candidate, members: SimpleNamespace(
             namespace=candidate,
@@ -391,7 +406,7 @@ def check_record_finalization_edge_guards():
             exited_members=members,
         ),
         refusal='namespace-proof-missing',
-    ) == ['close', 'request', 'prove']
+    ) == rejected_proof
 
     # F18: wrapper status boundaries for forced and graceful stops.
     completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'writer']
