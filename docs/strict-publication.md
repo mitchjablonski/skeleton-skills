@@ -267,9 +267,10 @@ pending recovery half (store, journal and pointer recovery after deleting an
 earlier capture) and vector 13's mixed-session extension (store-level downgrade
 refusal before any legacy entry, fresh digest refusal on a v2 session without
 mutation, and a second two-round v3 session publishing into the resealed
-format-2 journal). With the derivation tests, every acceptance vector has a test
-except the binding half of 11 (a 1024-command log filled by `endSession`, then
-bound). Strict remains unverified.
+format-2 journal). `test/strict-round-history.test.mjs` also covers the binding
+half of 11: a 1024-command log filled by `endSession` binds without appending a
+command, and a log full before `endSession` cannot be bound. Every acceptance
+vector now has a test. Strict remains unverified.
 
 **What was bound before this contract.** Reshape clears approval and rotates to a never-used
 `reviewRoundId` (docs/strict-authority.md). The private human-authority record
