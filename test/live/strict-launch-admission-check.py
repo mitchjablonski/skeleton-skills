@@ -8,8 +8,9 @@ from unittest.mock import Mock, patch
 
 LIB = Path(__file__).resolve().parents[2] / 'lib'
 LaunchAdmission = runpy.run_path(str(LIB / 'strict-launch-admission.py'))['LaunchAdmission']
-read_json = runpy.run_path(str(LIB / 'strict-protected-generation.py'))['read_json']
 binding = runpy.run_path(str(Path(__file__).with_name('strict-launcher-binding-probe.py')))
+read_json = binding['read_json']
+ReportTimeout = binding['ReportTimeout']
 state = {'phase': 'fill', 'revision': 1, 'reviewVersion': 'a' * 64,
          'captureVersion': 'b' * 64, 'admissions': 'live'}
 enrollment = object()
@@ -43,7 +44,8 @@ def check_report_deadline():
         with patch.dict(read_json.__globals__, time=timer, select=ready, os=SimpleNamespace(read=read)):
             try:
                 result = read_json(reader, timeout=1)
-            except RuntimeError as error:
+            except ReportTimeout as error:
+                assert type(error) is ReportTimeout
                 assert str(error) == 'missing report EOF'
                 result = None
         assert result == expected
@@ -52,12 +54,15 @@ def check_report_deadline():
 
 def check_authority_precedes_console():
     selected = binding['Enrollment'](Path('/unused'), 'selected', state)
-    for payload, error in ((b'{"kind":"authority-ready"}', None),
-                           (b'{"kind":"wrong"}', 'authority-readiness-invalid'),
-                           (b'', 'authority-readiness-invalid'),
-                           (None, 'authority-readiness-timeout')):
+    for payload, exit_status, error in (
+        (b'{"kind":"authority-ready"}', None, None),
+        (b'{"kind":"authority-ready"}', 0, 'authority-readiness-invalid'),
+        (b'{"kind":"wrong"}', None, 'authority-readiness-invalid'),
+        (b'', None, 'authority-readiness-invalid'),
+        (None, None, 'authority-readiness-timeout'),
+    ):
         order = []
-        child = SimpleNamespace(poll=lambda: None)
+        child = SimpleNamespace(poll=lambda: exit_status)
         launcher = binding['Launcher']('node', selected.directory)
         readiness_pipe = None
 
@@ -80,7 +85,7 @@ def check_authority_precedes_console():
             assert os.readlink(f'/proc/self/fd/{reader.fileno()}') == readiness_pipe
             order.append('observed')
             if payload is None:
-                raise binding['ReportTimeout']('missing report EOF')
+                raise ReportTimeout('missing report EOF')
             return read_json(reader)
 
         launcher.spawn = spawn
