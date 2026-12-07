@@ -149,10 +149,8 @@ class StopHandoff:
         owned = self._owned.get(id(namespace))
         return owned is not None and owned.stopped
 
-    def _finish(self, owned, deadline, *, restartable=True):
+    def _finish(self, owned, deadline):
         proved_at, _ = self._observe_stop(owned, deadline)
-        if not restartable:
-            return None
         owned.receipt = _StopReceipt(proved_at)
         return owned.receipt
 
@@ -166,12 +164,12 @@ class StopHandoff:
         """Stop the exact owned namespace without granting restart permission."""
         self._stop_fault(self._begin(namespace), deadline)
 
-    def _stop_fault(self, owned, deadline):
+    def _stop_fault(self, owned, deadline, *, prove=None):
         bound = time.monotonic() + self._stop_seconds
         self._terminate(owned.namespace)
         if type(deadline) not in (int, float) or not math.isfinite(deadline):
             raise StopUnproven('stop-deadline-unavailable')
-        self._finish(owned, min(deadline, bound), restartable=False)
+        self._observe_stop(owned, min(deadline, bound), prove)
 
     def _request_planned_stop(self, owned, request_stop):
         started = time.monotonic()
@@ -244,6 +242,8 @@ class StopHandoff:
         census before returning FinalizationProof. The capture callback retains
         that same stopped stage. This call opens a dedicated writer only after
         the stop and capture, and never grants restart or retries a lost reply.
+        If closure or the planned stop fails before teardown is proved, the
+        supervisor force-stops the owned namespace and verifies cleanup.
         """
         owned = self._owned.get(id(namespace))
         if owned is None or owned.attempted or owned.finalization is None:
@@ -251,14 +251,6 @@ class StopHandoff:
         if sys.platform != 'linux':
             raise StopUnproven('finalization-admissions-unavailable')
         owned = self._begin(namespace)
-        try:
-            if close_admissions(owned.namespace) is not True:
-                raise StopUnproven('finalization-admissions-unavailable')
-        except Exception:
-            # The callback may already have closed admissions before durable revocation failed.
-            self._stop_fault(owned, time.monotonic() + self._stop_seconds)
-            raise
-
         proof = None
 
         def check(candidate, deadline):
@@ -267,7 +259,17 @@ class StopHandoff:
             return (type(proof) is FinalizationProof and proof.namespace is candidate
                     and proof.outer_pid == owned.wrapper.pid)
 
-        observation = self._stop_for_finalization(owned, request_stop, check)
+        fault_proof = None
+        try:
+            if close_admissions(owned.namespace) is not True:
+                raise StopUnproven('finalization-admissions-unavailable')
+            fault_proof = check
+            observation = self._stop_for_finalization(owned, request_stop, check)
+        except Exception:
+            # Closure may already be irreversible. Prove fault teardown without issuing a receipt.
+            if not owned.stopped:
+                self._stop_fault(owned, time.monotonic() + self._stop_seconds, prove=fault_proof)
+            raise
         enrollment = owned.finalization
         capture_version, request = prepare_finalization_request(
             enrollment.context(), enrollment.generation_sequence, observation, proof,
