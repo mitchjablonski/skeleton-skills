@@ -247,7 +247,10 @@ Enrollment is therefore authorized from the anchor domain:
    one. Otherwise refuse.
 
 On restart, only the exact candidate named by a pending enrollment resumes:
-- a store with that instance ID at its initial head completes step 4;
+- a store with that instance ID at its initial head is re-opened under the
+  store lock, and the durability of its record, its directory and the
+  enrollment parent directory is proved through step 3's sync before step 4
+  runs. If that sync fails, the pending entry stays and the open refuses;
 - a pending enrollment whose directory exists but holds no valid record (the
   partly created directory the creators deliberately leave) refuses and goes
   to deliberate recovery;
@@ -349,7 +352,9 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
 15. An anchor restored alone to an older state is accepted with the anchor
     rolled forward, and the stores are unchanged.
 16. A store at its initial head whose instance ID matches a pending enrollment
-    resumes to a live entry. One step beyond that with no live entry refuses.
+    resumes to a live entry after its durability is proved. If that sync
+    fails, the pending entry stays, the open refuses, and no live entry is
+    created. One step beyond that with no live entry refuses.
 17. Replacement under the same context retires the old entry, moves the old
     directory aside and enrolls a new instance. The new record opens, and the
     old record, if restored, refuses `instance-retired`. The same holds for the
