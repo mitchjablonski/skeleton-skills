@@ -673,10 +673,11 @@ def refuse_enrollment(launcher, selected, first_stage, case):
             launcher.stage(selected, source.directory, approved=True)
         except AuthorityReadinessFailure as exc:
             assert str(exc) == 'authority-readiness-invalid'
+            assert exc.status == 23
         else:
             raise AssertionError('started protection with the wrong enrollment')
         assert len(launcher.children) == owned_children + 1
-        assert launcher.children[-1].wait(capture['TIMEOUT']) == 23
+        assert launcher.children[-1].poll() == 23
         assert launcher.current is None and launcher.terminal.process is None
         assert not launcher.run.namespaces and not launcher.fills and not first_stage.exists()
         assert capture['snapshot']((selected, source)) == before
