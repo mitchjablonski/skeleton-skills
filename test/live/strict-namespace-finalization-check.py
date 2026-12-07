@@ -25,8 +25,7 @@ def expect_error(kind, message, action):
     raise AssertionError(f'expected {kind.__name__}({message!r})')
 
 
-def run_finalization(case):
-    events = []
+def make_active_launcher():
     launcher = Launcher.__new__(Launcher)
     generation = SimpleNamespace(enrollment=SimpleNamespace(expected={'captureVersion': 'a' * 64}))
     enrolled = handoff['FinalizationEnrollment']('/node', '/evidence', 'project', 'session', 'round', 1)
@@ -41,6 +40,14 @@ def run_finalization(case):
     launcher.active = fill
     launcher.peer_watch = None
     launcher.peer_fault = False
+    launcher.peers_live = lambda candidate: candidate is generation
+    launcher.listener_ready = lambda candidate: candidate is generation
+    return launcher, generation, enrolled, wrapper, namespace, fill
+
+
+def run_finalization(case):
+    events = []
+    launcher, generation, enrolled, wrapper, namespace, fill = make_active_launcher()
     launcher.peers_live = lambda candidate: candidate is generation and case != 'lost-peers'
     launcher.listener_ready = lambda candidate: candidate is generation and case != 'lost-listener'
 
@@ -53,7 +60,8 @@ def run_finalization(case):
     wrapper.wait = wait
 
     def terminate(owned):
-        assert owned is namespace and launcher.finalization_closed and launcher.active is fill
+        assert (owned is namespace and launcher.finalization_closed is (case not in ('local-close-refuses',))
+                and launcher.active is fill)
         events.append('fault-stop')
 
     def prove_fault(owned, deadline):
@@ -74,7 +82,7 @@ def run_finalization(case):
         assert candidate is generation and not launcher.finalization_closed
         assert_no_restart()
         events.append('close')
-        return True
+        return case != 'local-close-refuses'
 
     admission = SimpleNamespace(close_for_finalization=close, invalidate=Mock())
     launcher.admission = admission
@@ -94,6 +102,8 @@ def run_finalization(case):
             return {'captureVersion': CAPTURE}
         assert role == 'verify-finalization-receipt' and json.loads(value) == REPLY
         assert launcher.active is None
+        if case == 'verify-mismatch':
+            return {'finalCaptureVersion': CAPTURE, 'stopEvidenceVersion': 'e' * 64}
         return {key: REPLY[key] for key in ('finalCaptureVersion', 'stopEvidenceVersion')}
 
     launcher.finalization_worker = worker
@@ -118,10 +128,18 @@ def run_finalization(case):
         events.append('writer')
         return json.dumps(REPLY, separators=(',', ':'))
 
+    expected_active = fill
     if case == 'wrong-enrollment':
         launcher.finalization_enrollment = (object(), enrolled)
     if case == 'missing-stage':
         fill.stage_fd = None
+    if case == 'borrowed-fill':
+        expected_active = probe['NamespaceFill'](generation, wrapper, namespace, 23)
+        launcher.active = expected_active
+    if case == 'stale-current':
+        launcher.current = object()
+    if case == 'pre-close-refusal':
+        launcher.supervisor._owned[id(namespace)].attempted = True
 
     with patch.dict(Launcher.finalize_active.__globals__, request_stop=planned), \
          patch.dict(probe['lifecycle'], prove_stopped=prove), \
@@ -133,18 +151,24 @@ def run_finalization(case):
             expect_error(OSError, 'revocation unavailable', action)
         else:
             errors = {'revoke-refuses': 'finalization-admissions-unavailable',
-                      'fault-proof-missing': 'namespace-proof-missing', 'different-pin': 'namespace-proof-missing'}
+                      'local-close-refuses': 'finalization-admissions-unavailable',
+                      'verify-mismatch': 'finalization-record-unavailable',
+                      'fault-proof-missing': 'namespace-proof-missing', 'different-pin': 'namespace-proof-missing',
+                      'pre-close-refusal': 'finalization-enrollment-unavailable'}
             expect_error(StopUnproven, errors.get(case, 'finalization-fill-unavailable'), action)
 
-    if case in ('wrong-enrollment', 'missing-stage', 'lost-peers', 'lost-listener'):
-        assert not events and launcher.active is fill and not launcher.finalization_closed
+    if case in ('wrong-enrollment', 'missing-stage', 'lost-peers', 'lost-listener',
+                'borrowed-fill', 'stale-current', 'pre-close-refusal'):
+        assert not events and launcher.active is expected_active and not launcher.finalization_closed
+        assert not launcher.peer_fault and not launcher.supervisor.stop_proved(namespace)
         admission.invalidate.assert_not_called()
         return
 
-    assert launcher.finalization_closed
+    assert launcher.finalization_closed is (case != 'local-close-refuses')
     assert_no_restart()
-    prefix = ['close', 'revoke-finalization']
-    if case == 'success':
+    prefix = ['close'] if case == 'local-close-refuses' else ['close', 'revoke-finalization']
+    if case in ('success', 'verify-mismatch'):
+        assert not launcher.peer_fault
         assert events == prefix + ['planned', 'proof', 'reap', 'retain-finalization-capture',
                                    'writer', 'verify-finalization-receipt']
         admission.invalidate.assert_not_called()
@@ -164,31 +188,66 @@ def run_finalization(case):
     assert launcher.active is (None if proved else fill)
 
 
+def check_wrong_close_namespace():
+    launcher, _, _, _, namespace, fill = make_active_launcher()
+    admission = SimpleNamespace(close_for_finalization=Mock(), invalidate=Mock())
+    launcher.admission = admission
+
+    def fake_record(ns, *, close_admissions, **_):
+        assert ns is namespace
+        assert close_admissions(object()) is False
+        raise StopUnproven('finalization-admissions-unavailable')
+
+    launcher.supervisor = SimpleNamespace(record_finalization=fake_record, stop_proved=lambda _: False)
+    expect_error(StopUnproven, 'finalization-admissions-unavailable', lambda: launcher.finalize_active(fill))
+    admission.close_for_finalization.assert_not_called()
+    assert not launcher.finalization_closed
+    assert launcher.peer_fault is True
+    admission.invalidate.assert_called_once()
+    assert launcher.active is fill
+
+
 def check_worker_cleanup():
     launcher = Launcher.__new__(Launcher)
     launcher.node = 'node'
     generation = SimpleNamespace(enrollment=SimpleNamespace(directory='/private', identity='id'))
-    for read_error, wait_error, message in (
-        (ValueError('malformed'), None, 'worker did not return a report'),
-        (RuntimeError('missing EOF'), None, 'worker did not return a report'),
-        (None, subprocess.TimeoutExpired('worker', 1), 'finalization host worker exit unproven'),
+    for read_error, exit_status, wait_error, message in (
+        (ValueError('malformed'), 0, None, 'worker did not return a report'),
+        (RuntimeError('missing EOF'), 0, None, 'worker did not return a report'),
+        (None, 0, subprocess.TimeoutExpired('worker', 1), 'finalization host worker exit unproven'),
+        (None, 1, None, 'finalization host worker failed'),
     ):
         child = Mock()
-        child.poll.return_value = None
-        child.wait.side_effect = [0] if wait_error is None else [wait_error, -9]
+        child.poll.return_value = None if exit_status == 0 else exit_status
+        child.wait.side_effect = [exit_status] if wait_error is None else [wait_error, -9]
         launcher.spawn = Mock(return_value=child)
-        read_json = Mock(return_value={}, side_effect=read_error)
+        read_json = Mock(return_value={'kind': 'admissions-revoked'}, side_effect=read_error)
         with patch.dict(probe['capture'], read_json=read_json):
             expect_error(RuntimeError, message, lambda: launcher.finalization_worker(generation, 'worker', 1))
-        child.kill.assert_called_once()
+        if exit_status == 0:
+            child.kill.assert_called_once()
+        else:
+            child.kill.assert_not_called()
         assert child.wait.call_count == (1 if wait_error is None else 2)
+
+    child = Mock()
+    child.poll.return_value = 0
+    child.wait.return_value = 0
+    launcher.spawn = Mock(return_value=child)
+    read_json = Mock(return_value={'kind': 'admissions-revoked'})
+    with patch.dict(probe['capture'], read_json=read_json):
+        assert launcher.finalization_worker(generation, 'worker', 1) == {'kind': 'admissions-revoked'}
+    child.kill.assert_not_called()
+    assert child.wait.call_count == 1
 
 
 if __name__ == '__main__':
     if sys.flags.optimize:
         raise SystemExit(2)
-    for case in ('success', 'revoke-refuses', 'revoke-raises', 'fault-proof-missing',
-                 'wrong-enrollment', 'missing-stage', 'lost-peers', 'lost-listener', 'different-pin'):
+    for case in ('success', 'verify-mismatch', 'local-close-refuses', 'revoke-refuses', 'revoke-raises',
+                 'fault-proof-missing', 'wrong-enrollment', 'missing-stage', 'lost-peers', 'lost-listener',
+                 'different-pin', 'borrowed-fill', 'stale-current', 'pre-close-refusal'):
         run_finalization(case)
+    check_wrong_close_namespace()
     check_worker_cleanup()
     print('strict namespace finalization checks passed')

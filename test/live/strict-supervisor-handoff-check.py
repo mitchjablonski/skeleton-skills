@@ -227,8 +227,8 @@ def check_record_finalization():
     valid_reply = dict(kind='recorded', generationSequence=3, finalCaptureVersion='a' * 64,
                        stopEvidenceVersion='b' * 64)
 
-    def run(*, closed=True, request_fails=False, valid_proof=True, fault_proof_available=False,
-            reply=valid_reply, refusal=None):
+    def run(*, closed=True, request_fails=False, stop_path='graceful', valid_proof=True,
+            fault_proof_available=False, reply=valid_reply, refusal=None):
         clock.now = 100
         clock.boot_available = True
         clock.boot_delay = 0
@@ -259,7 +259,7 @@ def check_record_finalization():
             events.append('request')
             if request_fails:
                 raise StopUnproven('planned-stop-request-failed')
-            return 'graceful'
+            return stop_path
 
         def prove(candidate, deadline):
             assert candidate is namespace and deadline == 130
@@ -311,6 +311,12 @@ def check_record_finalization():
     assert run(valid_proof=False, fault_proof_available=True, refusal='namespace-proof-missing') == (
         failed_proof + [('wait', 30)]
     )
+    assert run(stop_path='unknown', refusal='stop-disposition-unproven') == [
+        'close', 'request', 'prove', ('wait', 30)
+    ]
+    assert run(request_fails=True, valid_proof=False, refusal='namespace-proof-missing') == [
+        'close', 'request', 'fault-stop', 'prove'
+    ]
     assert run(reply={**valid_reply, 'generationSequence': 4}, refusal='stop-writer-unavailable') == completed
 
 
