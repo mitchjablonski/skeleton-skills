@@ -224,15 +224,22 @@ reply, reopens the durable receipt, and finalizes against the same digest.
 
 The host supervisor library also exposes `StopHandoff.record_finalization`.
 The caller attaches the verified generation's enrollment when registering its
-owned namespace and wrapper. The supervisor first closes admissions for that
-generation, then uses the pinned teardown observation and the retained stage
-capture to construct one writer request. It opens a fresh private socket only
-afterward, and sends trusted enrollment separately to the fixed Node child.
+owned namespace and wrapper. The supervisor reserves that generation's stop
+before closing admissions. If the close refuses or raises, the supervisor
+force-stops the owned namespace and checks teardown without issuing a restart
+receipt. If closure succeeds, it uses the pinned teardown observation and the
+retained stage capture to construct one writer request. It opens a fresh
+private socket afterward and sends trusted enrollment separately to the fixed
+Node child.
 The parent bounds the reply and process lifetime and accepts success only on
 an exact capture and generation acknowledgement. A missing or rejected reply
 can leave the write outcome unknown. The supervisor grants no restart and does
 not try another stop or write. The opt-in test exercises this library path for
 both stop modes and checks the receipt through the protected finalizer.
+
+The protected fixture opens the staging directory on the host and retains the
+descriptor for capture. Bubblewrap binds the stage by path during launch, so
+the host owns and controls that path from the initial open through the mount.
 
 Still open:
 

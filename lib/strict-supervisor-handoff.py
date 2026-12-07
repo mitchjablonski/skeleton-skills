@@ -90,6 +90,7 @@ class _Owned:
     wrapper: object
     finalization: FinalizationEnrollment | None = None
     attempted: bool = False
+    stopped: bool = False
     receipt: object = None
     finalization_observation: object = None
 
@@ -141,7 +142,12 @@ class StopHandoff:
         proved_at = time.monotonic_ns()
         if proved_at / 1_000_000_000 > deadline:
             raise StopUnproven('stop-proof-late')
+        owned.stopped = True
         return proved_at, wrapper_returncode
+
+    def stop_proved(self, namespace):
+        owned = self._owned.get(id(namespace))
+        return owned is not None and owned.stopped
 
     def _finish(self, owned, deadline, *, restartable=True):
         proved_at, _ = self._observe_stop(owned, deadline)
@@ -158,23 +164,25 @@ class StopHandoff:
 
     def stop_fault(self, namespace, deadline):
         """Stop the exact owned namespace without granting restart permission."""
-        owned = self._begin(namespace)
+        self._stop_fault(self._begin(namespace), deadline)
+
+    def _stop_fault(self, owned, deadline):
         bound = time.monotonic() + self._stop_seconds
-        self._terminate(namespace)
+        self._terminate(owned.namespace)
         if type(deadline) not in (int, float) or not math.isfinite(deadline):
             raise StopUnproven('stop-deadline-unavailable')
         self._finish(owned, min(deadline, bound), restartable=False)
 
-    def _request_planned_stop(self, namespace, request_stop):
-        owned = self._begin(namespace)
+    def _request_planned_stop(self, owned, request_stop):
         started = time.monotonic()
         deadline = started + self._stop_seconds
         stop_path = request_stop(owned.namespace, started, deadline)
-        return owned, deadline, stop_path
+        return deadline, stop_path
 
     def stop_planned(self, namespace, request_stop):
         """Let the supervisor perform bounded graceful escalation before proving stop."""
-        owned, deadline, _ = self._request_planned_stop(namespace, request_stop)
+        owned = self._begin(namespace)
+        deadline, _ = self._request_planned_stop(owned, request_stop)
         return self._finish(owned, deadline)
 
     def stop_for_finalization(self, namespace, request_stop):
@@ -187,10 +195,10 @@ class StopHandoff:
         The caller still owns the admission barrier, generation binding, and
         durable capture and receipt. This path leaves restart authorization empty.
         """
-        return self._stop_for_finalization(namespace, request_stop)
+        return self._stop_for_finalization(self._begin(namespace), request_stop)
 
-    def _stop_for_finalization(self, namespace, request_stop, prove=None):
-        owned, deadline, stop_path = self._request_planned_stop(namespace, request_stop)
+    def _stop_for_finalization(self, owned, request_stop, prove=None):
+        deadline, stop_path = self._request_planned_stop(owned, request_stop)
         proved_at, wrapper_returncode = self._observe_stop(owned, deadline, prove)
         if type(stop_path) is not str or stop_path not in ('graceful', 'forced'):
             raise StopUnproven('stop-disposition-unproven')
@@ -240,8 +248,16 @@ class StopHandoff:
         owned = self._owned.get(id(namespace))
         if owned is None or owned.attempted or owned.finalization is None:
             raise StopUnproven('finalization-enrollment-unavailable')
-        if sys.platform != 'linux' or close_admissions(owned.namespace) is not True:
+        if sys.platform != 'linux':
             raise StopUnproven('finalization-admissions-unavailable')
+        owned = self._begin(namespace)
+        try:
+            if close_admissions(owned.namespace) is not True:
+                raise StopUnproven('finalization-admissions-unavailable')
+        except Exception:
+            # The callback may already have closed admissions before durable revocation failed.
+            self._stop_fault(owned, time.monotonic() + self._stop_seconds)
+            raise
 
         proof = None
 
@@ -251,7 +267,7 @@ class StopHandoff:
             return (type(proof) is FinalizationProof and proof.namespace is candidate
                     and proof.outer_pid == owned.wrapper.pid)
 
-        observation = self._stop_for_finalization(namespace, request_stop, check)
+        observation = self._stop_for_finalization(owned, request_stop, check)
         enrollment = owned.finalization
         capture_version, request = prepare_finalization_request(
             enrollment.context(), enrollment.generation_sequence, observation, proof,

@@ -27,6 +27,15 @@ test('supervisor handoff requires an exact, fresh, one-use stop receipt', {skip:
  assert.match(run.stdout,/strict supervisor handoff checks passed/);
 });
 
+test('protected finalization keeps the exact fill owned until its stop is proved', {
+  skip: process.platform !== 'linux',
+}, () => {
+  const check = fileURLToPath(new URL('./live/strict-namespace-finalization-check.py', import.meta.url));
+  const run = spawnSync('/usr/bin/python3', ['-I', check], { encoding: 'utf8', timeout: 10000, env: {} });
+  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  assert.match(run.stdout, /strict namespace finalization checks passed/);
+});
+
 test('the Python finalization producer maps a pinned stop and retained capture to the Node receipt schema', {
   skip: process.platform !== 'linux',
 }, () => {
