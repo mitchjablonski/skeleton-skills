@@ -12,6 +12,8 @@ import {HUMAN_AUTHORITY_POLICY} from '../../lib/strict-human-authority.mjs';
 import {validateStrictCaptureWithoutPlaceholders} from '../../lib/strict-completion-content.mjs';
 import {openStrictHostFinalization} from '../../lib/strict-host-finalization.mjs';
 import {createStrictOutputManifest} from '../../lib/strict-output-manifest.mjs';
+import {createStrictOutputStore, openStrictOutputStore} from '../../lib/strict-output-store.mjs';
+import {enrollStrictProtectedPublicationStore, openStrictProtectedPublicationStore} from '../../lib/strict-protected-publication.mjs';
 import {deriveRoundHistoryFromAuthority} from '../../lib/strict-round-history.mjs';
 import {createStrictStopReceiptStore, openStrictStopReceiptStore} from '../../lib/strict-stop-receipt-store.mjs';
 import {deriveHumanCode} from '../../lib/strict-human-command.mjs';
@@ -307,10 +309,33 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
     coveragePolicyVersion, completionEvidenceVersion: completion.completionEvidenceVersion, roundHistoryVersion, previous: null,
     next: {projectId: context.projectId, publicationId: 'fixture-output', sequence: 1,
       outputVersion: createStrictOutputManifest(final, coveragePolicyVersion).outputVersion}};
+  // These host-owned siblings are created after the contained fill has stopped.
+  const hostDirectory = path.dirname(paths.root);
+  const outputDirectory = path.join(hostDirectory, 'managed-outputs');
+  const publicationDirectory = path.join(hostDirectory, 'managed-publication');
+  const outputs = createStrictOutputStore(outputDirectory);
+  assert.equal(outputs.put(final, coveragePolicyVersion).outputVersion, intent.next.outputVersion);
+  const publicationOptions = {projectId: context.projectId, outputDirectory,
+    lookupEnrollment: binding => binding.projectId === context.projectId && binding.sessionId === context.sessionId
+      ? {authorityDirectory: paths.authority, captureDirectory: paths.captures} : null};
+  const publication = enrollStrictProtectedPublicationStore(publicationDirectory, publicationOptions);
+  assert.deepEqual(publication.begin(intent), {kind: 'unavailable'});
+  assert.deepEqual(publication.resolve(), {kind: 'selection', current: null});
+
   assert.equal(host.record(intent), true);
   const authority = openHumanFinalOutputAuthority(paths.authority, context, {captureDirectory: paths.captures});
   assert.equal(authority.readFinalCapture(intent).captureVersion, finalCaptureVersion);
   assert.equal(host.record(intent), true);
+  assert.deepEqual(publication.begin(intent), {kind: 'pending', next: intent.next});
+  const reopenPublication = () => openStrictProtectedPublicationStore(publicationDirectory, publicationOptions);
+  const selection = {kind: 'selection', current: intent.next};
+  assert.deepEqual(reopenPublication().recover(), selection);
+  const reopened = reopenPublication();
+  assert.deepEqual(reopened.resolve(), selection);
+  assert.deepEqual(reopened.begin(intent), {kind: 'completed', next: intent.next});
+  const selected = openStrictOutputStore(outputDirectory).get(intent.next.outputVersion);
+  assert.equal(selected.outputVersion, intent.next.outputVersion);
+  assert.equal(fs.readFileSync(path.join(outputDirectory, selected.outputVersion, 'plan.js'), 'utf8'), plan.text);
   writeReport(reportFd, {finalCaptureVersion, stopEvidenceVersion});
 } else if (['decision-listener', 'listener-missing-selected-view',
             'protected-window-listener', 'protected-window-missing-view', 'protected-window-seat-startup-loss',
