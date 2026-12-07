@@ -117,14 +117,20 @@ plus `sessionId` where the store has one) is kept alongside it for lookup only.
 | Human authority record | the digest of `initial`, which contains the first epoch's random key and `epochId` |
 | Authority record (standalone) | the digest of `initialState`, plus a random enrollment nonce (a new field written at creation) |
 | Stop receipt store | the digest of its creation `context`, plus a random enrollment nonce (a new field written at creation) |
-| Publication journal | the HMAC tag of the empty journal written at enrollment (keyed by the per-project `publication-key`) |
+| Publication journal | `HMAC(publication-key, "skel/strict-anti-rollback/journal-instance/v1\0" + projectId)`: format-independent, so stable across the format-1-to-2 reseal, and new with each per-project key (the key is created exclusively) |
+
+The two nonce fields need format bumps: `parseAuthorityRecord` accepts exactly
+`protocolVersion`, `initialState`, `state` and `journal`, and the stop store's
+fields are fixed. The new formats are read alongside the old ones; an old-format
+store is adopted as described under "Recovery".
 
 `reviewRoundId` is not part of any identity, because reshape changes it.
 Re-enrolling a session under the same context produces a new instance ID, so
 the old and new records can't be confused.
 
-**Head.** A head is a point in a **linearly ordered** state space with two
-components:
+**Head.** A head is a point in an **ordered** state space with two components.
+For the records and the journal the order is linear. For the stop store it is
+componentwise (see below).
 - **A prefix:** the count of append-only units and a domain-separated SHA-256
   over exactly those units in canonical form. An extended prefix is later; a
   shorter or different one is not.
@@ -137,8 +143,17 @@ components:
 | Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
 | Authority record | journal entries | none |
 | Stop receipt store | receipts, then retirements, as two prefixes | `highestGeneration`, which never decreases; `activeGeneration` is derived from it |
-| Publication journal | completed `entries` | `pending`: `(n, none) < (n, pending P) < (n + 1 with entry[n] completing P, none)` |
+| Publication journal | completed `entries` | `pending`: `(n, none) < (n, pending P) < (n + 1 with entry[n] exactly P, none)`. The anchor binds the digest of the whole canonical `P`, not only its request ID. |
 | Publication pointer | none of its own: pinned through the journal, as today | |
+
+After `(n, pending P)`, a later point requires `entry[n]` to be exactly `P` (the
+same canonical intent, not only its request ID). Otherwise the two are
+incomparable and refuse; that also applies to stores at `n + 1` and beyond.
+
+For the stop store, later means at or after in every component (receipts,
+retirements, `highestGeneration`) and strictly after in at least one. Anything
+else is incomparable and refuses, including a store that is ahead on receipts
+but behind on retirements.
 
 The human record's `current` and the authority's `state` are fully derived by
 replay, so the commands or journal prefix covers them.
@@ -147,7 +162,8 @@ Pinning the human record's prefix at every open also closes the gap the
 round-history contract left open: a rewrite of that record after its intent
 completed ([strict-publication.md](strict-publication.md), "Review-round
 history") is now detected at the next open, not only while the intent is
-pending.
+pending, within the tier's threat model. A same-uid writer could rewrite the
+anchor too (D1).
 
 ## Verification
 
@@ -204,20 +220,23 @@ enrollment; anything beyond the initial head without an entry refuses.
 **Instance replacement.** Re-enrolling a session overwrites the human record
 (`createHumanAuthorityStore`), and `createAuthorityStore` overwrites the
 standalone authority record. The replacement:
-1. marks the old instance's anchor entry retired, with its final head;
+1. looks up the live anchor entries for the context and marks each retired,
+   with its final head. It never reads the old record, which may be corrupt;
 2. writes the new record;
 3. creates the new instance's entry.
 
 After a crash between steps 1 and 2, the next open of the old record refuses
-`instance-retired`. Re-running enrollment overwrites it, as long as enrollment
-never opens the old record first. Restoring the old record later always refuses
-`instance-retired`.
+`instance-retired`. Re-running enrollment overwrites it, and it never opens the
+old record. Restoring the old record later always refuses `instance-retired`.
+That refusal is permanent: a retired instance cannot be re-anchored. The
+recovery is to enroll again.
 
 ## Recovery
 
 A refusal leaves every store and anchor byte unchanged, like every other strict
 refusal. The only way past `rollback-detected`, `anchor-missing` or
-`store-missing` is an outside-host **re-anchor**. That is an operator command run
+`store-missing` is an outside-host **re-anchor**. `instance-retired` is not
+re-anchorable (see "Instance replacement"). That is an operator command run
 with every writer stopped. It shows the anchored head and the found head, and
 needs the human to confirm in the control window, not the agent's terminal. It
 records a re-anchor event:
@@ -225,6 +244,12 @@ records a re-anchor event:
 - under Tier B, the counter value.
 
 It never deletes the evidence of the mismatch.
+
+**Adoption.** A store created before anchoring existed has no entry, so it opens
+as `anchor-missing`. Adopting it is a first re-anchor, under the same operator
+command and human confirmation, recorded as an adoption event. That adoption
+also migrates the store to the format that carries its nonce. Until adoption,
+the store refuses; it is never silently anchored at whatever state it is in.
 
 
 Re-anchoring accepts that request IDs or generations after the restored point
@@ -286,7 +311,16 @@ refusal leaves the store and anchor bytes unchanged.
     reference checks, unchanged by the anchor.
 22. Status reports a refusing anchor through `authority-refusing`, with the store
     and code in the operator detail.
-23. If D3 chooses checkpoint-only anchoring: a restore to a point after the last
+23. A journal enrolled under format 1 and resealed as format 2 keeps its
+    instance ID and opens.
+24. A journal anchored at `(n, pending P)` refuses a store at `n + 1` whose
+    `entry[n]` differs from `P`, even with the same request ID.
+25. A stop store ahead on receipts but behind on retirements refuses as
+    incomparable.
+26. A pre-anchor store refuses `anchor-missing` until it is adopted through the
+    confirmed re-anchor. After adoption it opens and records the adoption
+    event. A retired instance cannot be re-anchored.
+27. If D3 chooses checkpoint-only anchoring: a restore to a point after the last
     checkpoint is accepted, a restore to before it refuses, and that limit is
     recorded.
 
@@ -303,7 +337,7 @@ refusal leaves the store and anchor bytes unchanged.
   measuring before adoption, and it decides whether the anchor updates on every
   commit or only at checkpoints (approve, reshape, finalize, publish). Updating
   only at checkpoints means restores to a point after the last checkpoint are
-  accepted; only restores to before it are detected (vector 23).
+  accepted; only restores to before it are detected (vector 27).
 - **D4, re-anchor confirmation.** Whether the control window is enough, or
   re-anchoring also needs a typed code like the human command protocol
   ([strict-human-authority.md](strict-human-authority.md)).
