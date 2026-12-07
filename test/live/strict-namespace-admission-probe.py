@@ -521,12 +521,21 @@ class NamespaceLauncher(CaptureLauncher):
                 child = self.spawn([self.node, capture['WORKER'], role, selected.directory,
                                     selected.identity, str(value), str(write_fd)], (*owned_fds, write_fd))
             try:
-                result = capture['read_json'](report)
-            except (ValueError, RuntimeError, OSError) as exc:
-                raise RuntimeError(f'{role} did not return a report') from exc
-            if child.wait(capture['TIMEOUT']) != 0:
-                raise RuntimeError('finalization host worker failed')
-            return result
+                try:
+                    result = capture['read_json'](report)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    raise RuntimeError(f'{role} did not return a report') from exc
+                try:
+                    status = child.wait(capture['TIMEOUT'])
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError('finalization host worker exit unproven') from exc
+                if status != 0:
+                    raise RuntimeError('finalization host worker failed')
+                return result
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(capture['TIMEOUT'])
 
     def finalize_active(self, fill):
         if (not self.finalization_enabled or self.finalization_closed or self.peer_watch is not None
@@ -537,8 +546,11 @@ class NamespaceLauncher(CaptureLauncher):
         _, enrollment = self.finalization_enrollment
         namespace = fill.namespace
         pinned = namespace['pinned']
+        closure_attempted = False
 
         def close_admissions(owned):
+            nonlocal closure_attempted
+            closure_attempted = True
             if owned is not namespace or not self.admission.close_for_finalization(fill.generation):
                 return False
             self.finalization_closed = True
@@ -568,8 +580,13 @@ class NamespaceLauncher(CaptureLauncher):
             receipt = self.supervisor.record_finalization(namespace, close_admissions=close_admissions,
                                                           request_stop=planned, prove_stopped=proof,
                                                           retain_capture=retain_capture)
+        except Exception:
+            if closure_attempted:
+                self.peer_fault = True
+                self.admission.invalidate()
+            raise
         finally:
-            if self.finalization_closed:
+            if self.supervisor.stop_proved(namespace):
                 self.active = None
         result = self.finalization_worker(fill.generation, 'verify-finalization-receipt', json.dumps(receipt))
         if result != {key: receipt[key] for key in ('finalCaptureVersion', 'stopEvidenceVersion')}:

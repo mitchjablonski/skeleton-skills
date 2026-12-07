@@ -235,7 +235,16 @@ def check_record_finalization():
         namespace = object()
         wrapper = Wrapper(events, False, 1)
         wrapper.pid = 40
-        gate = StopHandoff(lambda _: None, lambda *_: False, 30)
+        def terminate(candidate):
+            assert candidate is namespace
+            events.append('fault-stop')
+
+        def prove_fault(candidate, deadline):
+            assert candidate is namespace and deadline == 130
+            events.append('prove-fault-stop')
+            return True
+
+        gate = StopHandoff(terminate, prove_fault, 30)
         gate.own(namespace, wrapper, finalization=enrollment)
 
         def close(candidate):
@@ -278,14 +287,15 @@ def check_record_finalization():
                 expect_unproven(record, refusal)
             else:
                 assert record() == valid_reply
-            if closed:
-                expect_unproven(record, 'finalization-enrollment-unavailable')
+            expect_unproven(record, 'finalization-enrollment-unavailable')
         assert gate._owned[id(namespace)].receipt is None
         return events
 
     completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'writer']
     assert run() == completed
-    assert run(closed=False, refusal='finalization-admissions-unavailable') == ['close']
+    assert run(closed=False, refusal='finalization-admissions-unavailable') == [
+        'close', 'fault-stop', 'prove-fault-stop', ('wait', 30)
+    ]
     assert run(valid_proof=False, refusal='namespace-proof-missing') == ['close', 'request', 'prove']
     assert run(reply={**valid_reply, 'generationSequence': 4}, refusal='stop-writer-unavailable') == completed
 
