@@ -167,8 +167,11 @@ anchor too (D1).
 
 ## Verification
 
-When a store is opened, after its existing validation and before anything is
+When a store is read, after its existing validation and before anything is
 returned, its head is compared with the anchored head of the same instance.
+That happens at every read under the store's lock, not only at open: handles
+are long-lived, and each command re-reads the record under the lock
+(`lib/strict-human-authority-store.mjs`).
 
 | Store compared with its anchor | Result |
 | --- | --- |
@@ -176,7 +179,7 @@ returned, its head is compared with the anchored head of the same instance.
 | A later point: the anchored prefix is a prefix of the store's, and the state component is at or after the anchored one | accept, then roll the anchor forward (an interrupted commit) |
 | An earlier point: a shorter prefix, or an earlier state (for example `finalOutput` unset, or `pending` gone, when the anchor has them) | refuse `rollback-detected` |
 | Incomparable: the anchored prefix differs, or a different `F` or pending `P` at the same count | refuse `rollback-detected` (a rewritten history, or an old copy that has since diverged) |
-| No anchor entry for an existing instance | refuse `anchor-missing` |
+| No live entry for an existing instance, and no pending enrollment naming it | refuse `anchor-missing` (this covers a legacy store in its initial shape and an unknown initial instance under a live context) |
 | An instance whose anchor entry is retired | refuse `instance-retired` |
 | An anchor entry but no store | refuse `store-missing` (this is not a fresh enrollment) |
 
@@ -192,14 +195,28 @@ lock order is publication, then authority, then version, each taken separately,
 and host finalization also takes the stop-store lock. The anchor lock goes
 inside all of them.
 
-**Roll-forward on read paths.** Opens such as `matches`, `readFinalCapture` or
-`inspect` may now write the anchor. A roll-forward:
-- takes the anchor lock;
-- re-reads the anchor;
-- only advances it, so two openers rolling forward at once are idempotent.
+**Roll-forward on read paths.** Reads such as `matches`, `readFinalCapture` or
+`inspect` may now write the anchor. Seeing newer bytes is not enough: a valid
+newer record can be visible after its rename but before the directory sync, or
+after that sync failed. A roll-forward therefore:
+1. pins one store snapshot under the store's own lock and serialization rules;
+2. establishes the file and directory durability of that snapshot, through the
+   store's existing sync. If the sync fails, it refuses and leaves the store
+   under the existing writeback-error quarantine rules, without advancing;
+3. takes the anchor lock, re-reads the anchor, and compares again;
+4. advances only if the snapshot is still at a later point, so two readers
+   rolling forward at once are idempotent.
 
-Every refusal leaves the store and anchor bytes unchanged, as every strict
-refusal does today.
+A read that does not hold the store's lock, such as the stop receipt store's
+current unlocked finalization read, verifies but never advances. It accepts a
+later point without rolling forward and refuses an earlier or incomparable one.
+
+**What a refusal leaves unchanged.** An anchor-verification refusal leaves the
+store and anchor bytes unchanged, as every strict refusal does today. That is a
+property of the verification step, not of the whole operation: an operation
+whose earlier read rolled a durable head forward and which then refuses for an
+unrelated reason keeps that roll-forward. That is safe, because the anchor only
+ever records a state the store durably reached.
 
 **An older anchor.** In Tier A, a Windows-side restore of the anchor alone makes
 it older than the stores, which are then at later points. They are accepted and
@@ -212,29 +229,50 @@ directory, rather than one file for the host. That limits the blast radius of a
 torn write and the lock contention between projects. Retired entries are kept,
 bounded, until an outside-host cleanup.
 
-**Enrollment.** Creating a store creates its anchor entry at the store's
-initial head, in the same ordering. A crash between them leaves a store with
-only its enrollment state and no entry. That one shape is accepted as resumable
-enrollment; anything beyond the initial head without an entry refuses.
+**Enrollment.** An initial-shaped store is not proof of an interrupted
+enrollment: the human record and the journal keep their existing initial
+formats, so a legacy store, or an unknown instance, can look exactly like one.
+Enrollment is therefore authorized from the anchor domain:
+1. Build the initial record in memory, which fixes its instance ID.
+2. Write and sync a **pending enrollment** in the anchor domain, bound to the
+   context and that exact instance ID.
+3. Create the store, using the existing exclusive directory creation, and sync.
+4. Convert the pending enrollment into the live entry at the initial head.
 
-**Instance replacement.** Re-enrolling a session overwrites the human record
-(`createHumanAuthorityStore`), and `createAuthorityStore` overwrites the
-standalone authority record. The replacement:
-1. looks up the live anchor entries for the context and marks each retired,
-   with its final head. It never reads the old record, which may be corrupt;
-2. writes the new record;
-3. creates the new instance's entry.
+On restart, only the exact candidate named by a pending enrollment resumes:
+- a store with that instance ID at its initial head completes step 4;
+- a pending enrollment with no store directory may be cancelled, with a
+  recorded cancellation, by the next enrollment for that context;
+- a store with any other instance ID refuses `anchor-missing`.
 
-After a crash between steps 1 and 2, the next open of the old record refuses
-`instance-retired`. Re-running enrollment overwrites it, and it never opens the
-old record. Restoring the old record later always refuses `instance-retired`.
-That refusal is permanent: a retired instance cannot be re-anchored. The
-recovery is to enroll again.
+A store with no live entry and no matching pending enrollment refuses, however
+initial it looks. A pre-anchor store goes through adoption (see "Recovery").
+
+**Instance replacement.** The creators never overwrite: `createAuthorityStore`
+and `createHumanAuthorityStore` create their directory exclusively, refuse an
+existing one, and leave a partly created directory for deliberate recovery
+(`lib/strict-authority-file.mjs`, `lib/strict-authority-store.mjs`,
+`lib/strict-human-authority-store.mjs`). Replacement is therefore an explicit
+outside-host operation, run with every writer stopped:
+1. Look up the live anchor entries for the context and mark each retired, with
+   its final head, durably. It never reads the old record, which may be
+   corrupt.
+2. Move the old store directory aside, through the existing deliberate
+   cleanup and recovery procedure. The retired tombstone stays.
+3. Enroll the new instance through the pending-enrollment steps above, with the
+   unchanged exclusive creation.
+
+A restart after step 1 finds the old record refusing `instance-retired`, and
+the operation continues from step 2. A restart after step 2 continues with
+enrollment, which resumes or cancels its own pending enrollment as above.
+Restoring the old record later always refuses `instance-retired`. That refusal
+is permanent: a retired instance cannot be re-anchored. The recovery is to
+enroll again.
 
 ## Recovery
 
-A refusal leaves every store and anchor byte unchanged, like every other strict
-refusal. The only way past `rollback-detected`, `anchor-missing` or
+An anchor-verification refusal leaves every store and anchor byte unchanged,
+like every other strict refusal. The only way past `rollback-detected`, `anchor-missing` or
 `store-missing` is an outside-host **re-anchor**. `instance-retired` is not
 re-anchorable (see "Instance replacement"). A re-anchor is an operator command run
 with every writer stopped. It shows the anchored head and the found head, and
@@ -264,7 +302,7 @@ code (`rollback-detected`, `anchor-missing`, `instance-retired` or
 ## Acceptance vectors
 
 Each runs against an offline fixture with an injected anchor location. Every
-refusal leaves the store and anchor bytes unchanged.
+anchor-verification refusal leaves the store and anchor bytes unchanged.
 
 1. An authority record restored to a shorter journal refuses `rollback-detected`.
 2. A same-length authority record with a rewritten earlier entry refuses
@@ -296,11 +334,13 @@ refusal leaves the store and anchor bytes unchanged.
 14. An anchor entry whose store directory is missing refuses `store-missing`.
 15. An anchor restored alone to an older state is accepted with the anchor
     rolled forward, and the stores are unchanged.
-16. A store holding only its enrollment state with no entry is accepted as
-    resumable enrollment. One step beyond that with no entry refuses.
-17. A session re-enrolled under the same context gets a new instance. Its
-    record opens, and the old record, if restored, refuses `instance-retired`.
-    The same holds for the standalone authority record.
+16. A store at its initial head whose instance ID matches a pending enrollment
+    resumes to a live entry. One step beyond that with no live entry refuses.
+17. Replacement under the same context retires the old entry, moves the old
+    directory aside and enrolls a new instance. The new record opens, and the
+    old record, if restored, refuses `instance-retired`. The same holds for the
+    standalone authority record. Neither creator ever overwrites an existing
+    directory.
 18. Two projects, or two sessions of one project, have independent entries.
     Rolling back one does not affect the other.
 19. Two openers rolling the same instance forward at once leave one advanced,
@@ -320,7 +360,26 @@ refusal leaves the store and anchor bytes unchanged.
 26. A pre-anchor store refuses `anchor-missing` until it is adopted through the
     confirmed re-anchor. After adoption it opens and records the adoption
     event. A retired instance cannot be re-anchored.
-27. If D3 chooses checkpoint-only anchoring: a restore to a point after the last
+27. A legacy store in its initial shape, with no entry and no pending
+    enrollment, refuses `anchor-missing` instead of being enrolled.
+28. An unknown initial-shaped instance under a context with a live entry
+    refuses `anchor-missing`.
+29. A restart after each replacement step (after retirement, after the old
+    directory moved aside, after the new store was created, after the new live
+    entry) ends in either the completed replacement or a refusal, never in the
+    old instance accepted.
+30. A newer record that is readable but whose directory sync fails is not
+    rolled forward. The read refuses under the writeback-error quarantine and
+    the anchor is unchanged.
+31. A read racing a write on the same store either sees the old durable point or
+    rolls forward to the new durable one, never to an unsynced state.
+32. An operation whose first read rolled a head forward and which then refuses
+    for an unrelated reason keeps the roll-forward, and the anchor matches a
+    durable store state.
+33. A command on a long-lived handle re-verifies under the lock. A store
+    restored behind the anchor while the handle is open refuses at the next
+    command.
+34. If D3 chooses checkpoint-only anchoring: a restore to a point after the last
     checkpoint is accepted, a restore to before it refuses, and that limit is
     recorded.
 
@@ -337,7 +396,7 @@ refusal leaves the store and anchor bytes unchanged.
   measuring before adoption, and it decides whether the anchor updates on every
   commit or only at checkpoints (approve, reshape, finalize, publish). Updating
   only at checkpoints means restores to a point after the last checkpoint are
-  accepted; only restores to before it are detected (vector 27).
+  accepted; only restores to before it are detected (vector 34).
 - **D4, re-anchor confirmation.** Whether the control window is enough, or
   re-anchoring also needs a typed code like the human command protocol
   ([strict-human-authority.md](strict-human-authority.md)).

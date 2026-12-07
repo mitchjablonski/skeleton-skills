@@ -421,8 +421,9 @@ before first issuance can hand-write a v2 record whose legacy intent publishes
 with no history claim (a case of the rewrite limit below). The private record
 is still consistency-checked, not authenticated: a coherently rewritten or truncated history can't be
 detected (docs/strict-authority.md). One concrete path is
-`createHumanAuthorityStore`, which overwrites an existing authority file, so
-re-enrolling a session gives a fresh one-round history. Sealing the digest into
+`createHumanAuthorityStore` after the old session directory is removed (the
+creator itself refuses an existing directory), so re-enrolling a session gives
+a fresh one-round history. Sealing the digest into
 the HMAC-sealed journal pins the history as of publication, but
 `verifyIntent` re-checks the authority only while that intent is pending: at
 `begin` for a created or pending intent, and in recovery. A completed entry is
