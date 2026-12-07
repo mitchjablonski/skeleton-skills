@@ -210,8 +210,8 @@ after that sync failed. A roll-forward therefore:
 A read that does not hold the store's lock, such as the stop receipt store's
 unlocked finalization reads (`readFinalizationReceipt`,
 `readLatestFinalizationEvidence`), verifies but never advances:
-- it accepts only a point at or before the anchored head, and refuses an
-  earlier or incomparable one as above;
+- it accepts only the anchored head itself, and refuses an earlier or
+  incomparable point as above;
 - for a later point it returns its existing null ("retry"), so the caller first
   does a locked, durable roll-forward. Finalization therefore never binds a
   receipt that is visible but not yet durable.
