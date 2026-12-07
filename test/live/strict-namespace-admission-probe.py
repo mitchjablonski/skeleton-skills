@@ -520,6 +520,7 @@ class NamespaceLauncher(CaptureLauncher):
             with os.fdopen(write_fd, 'wb', buffering=0):
                 child = self.spawn([self.node, capture['WORKER'], role, selected.directory,
                                     selected.identity, str(value), str(write_fd)], (*owned_fds, write_fd))
+            original = None
             try:
                 try:
                     result = capture['read_json'](report)
@@ -532,10 +533,22 @@ class NamespaceLauncher(CaptureLauncher):
                 if status != 0:
                     raise RuntimeError('finalization host worker failed')
                 return result
+            except Exception as exc:
+                original = exc
+                raise
             finally:
                 if child.poll() is None:
-                    child.kill()
-                    child.wait(capture['TIMEOUT'])
+                    try:
+                        child.kill()
+                        child.wait(capture['TIMEOUT'])
+                    except (OSError, subprocess.TimeoutExpired) as cleanup_exc:
+                        if original is None:
+                            raise RuntimeError('finalization host worker cleanup unproven') from cleanup_exc
+                        original.cleanup_error = cleanup_exc
+                        if hasattr(original, 'add_note'):
+                            original.add_note(
+                                f'finalization host worker cleanup unproven: {type(cleanup_exc).__name__}'
+                            )
 
     def finalize_active(self, fill):
         if (not self.finalization_enabled or self.finalization_closed or self.peer_watch is not None
