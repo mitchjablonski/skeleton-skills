@@ -27,6 +27,8 @@ terminal_host = runpy.run_path(str(HERE / 'strict-terminal-host-probe.py'))
 lifecycle = runpy.run_path(str(HERE / 'strict-lifecycle-fault-probe.py'))
 request_stop = runpy.run_path(str(HERE / 'strict-graceful-stop-probe.py'))['request_stop']
 CaptureLauncher = capture['CaptureLauncher']
+AuthorityReadinessFailure = capture['binding']['AuthorityReadinessFailure']
+ReportTimeout = capture['binding']['ReportTimeout']
 handoff = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-supervisor-handoff.py'))
 x11_slot = runpy.run_path(str(HERE / 'strict-x11-slot.py'))
 StopHandoff, StopUnproven = handoff['StopHandoff'], handoff['StopUnproven']
@@ -264,7 +266,8 @@ class NamespaceLauncher(CaptureLauncher):
             self.terminal = None
         if self.protected:
             self.terminal = terminal_host['FixtureTerminal']()
-        return super().stage(enrollment, directory, approved=approved)
+        return super().stage(enrollment, directory, approved=approved,
+                             require_authority_ready=self.protected and approved)
 
     def spawn(self, command, fds=()):
         if self.protected and command[1:3] == [capture['WORKER'], 'restart-console']:
@@ -280,6 +283,27 @@ class NamespaceLauncher(CaptureLauncher):
     def peers_live(self, generation):
         return not self.peer_fault and super().peers_live(generation) and (
             not self.protected or (self.terminal is not None and self.terminal.owns(generation)))
+
+    def initial_report(self, generation):
+        if not self.protected:
+            report = generation.report()
+            assert report.state == generation.enrollment.expected
+            return report
+
+        def refuse(code):
+            terminal_host['terminal_failure'](self.terminal, 'initial-console-report', code, code)
+
+        try:
+            report = generation.report()
+        except ReportTimeout:
+            refuse('console-report-timeout')
+        except (OSError, RuntimeError, ValueError, RecursionError):
+            refuse('console-report-invalid')
+        if report.state == capture['UNAVAILABLE']:
+            refuse('console-state-unavailable')
+        if report.state != generation.enrollment.expected:
+            refuse('console-state-mismatch')
+        return report
 
     def refresh(self, generation):
         if not self.peers_live(generation):
@@ -626,6 +650,20 @@ def refuse_enrollment(launcher, selected, first_stage, case):
         source = launcher.prepare_approved(case + '-other', 'other')
         assert source.expected == selected.expected
     before = capture['snapshot']((selected, source))
+    if launcher.protected and case == 'wrong-enrollment':
+        owned_children = len(launcher.children)
+        try:
+            launcher.stage(selected, source.directory, approved=True)
+        except AuthorityReadinessFailure as exc:
+            assert str(exc) == 'authority-readiness-invalid'
+        else:
+            raise AssertionError('started protection with the wrong enrollment')
+        assert len(launcher.children) == owned_children + 1
+        assert launcher.children[-1].wait(capture['TIMEOUT']) == 23
+        assert launcher.current is None and launcher.terminal.process is None
+        assert not launcher.run.namespaces and not launcher.fills and not first_stage.exists()
+        assert capture['snapshot']((selected, source)) == before
+        return
     generation = launcher.stage(selected, source.directory, approved=True)
     report = generation.report()
     if case == 'wrong-enrollment':
@@ -731,8 +769,7 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
         (candidate / 'plan.js').write_bytes(b'changed live workspace\n')
         before = capture['snapshot']((selected,))
         generation = launcher.stage(selected, approved=True)
-        initial = generation.report()
-        assert initial.state == selected.expected
+        initial = launcher.initial_report(generation)
         if protected:
             terminal = launcher.terminal
             terminal_host['check_terminal'](terminal.master, terminal.slave, generation)
@@ -780,7 +817,7 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
                 old = launcher.listener.scope.window
                 generation = launcher.stage(selected, approved=True)
                 terminal = launcher.terminal
-                initial = generation.report()
+                initial = launcher.initial_report(generation)
                 terminal_host['check_terminal'](terminal.master, terminal.slave, generation)
                 terminal_host['expect_terminal'](terminal.master, b'SKELETON STRICT CONTROL\r\n',
                                                 terminal=terminal, phase='replacement-banner')
@@ -798,8 +835,8 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
             launcher.listener = None
             generation = launcher.stage(selected, approved=True)
             launcher.listener = stale_listener
-            initial = generation.report()
-            assert initial.state == selected.expected and launcher.peers_live(generation)
+            initial = launcher.initial_report(generation)
+            assert launcher.peers_live(generation)
             assert stale_listener.responds()
         if case in (*LISTENER_REFUSALS, *WINDOW_REFUSALS):
             children = len(launcher.children)
@@ -1076,6 +1113,12 @@ def main():
     try:
         for case in cases:
             exercise(node, scratch, case, check_runtime, protected=args.protected_launcher, chrome_pin=chrome_pin)
+    except AuthorityReadinessFailure as exc:
+        print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': 'authority-startup', 'authorityAgeMs': exc.age_ms,
+                          'authorityExitStatus': exc.status}))
+        raise SystemExit(1)
     except terminal_host['TerminalReadFailure'] as exc:
         print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
         print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,

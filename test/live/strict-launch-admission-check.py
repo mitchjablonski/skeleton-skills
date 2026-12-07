@@ -1,5 +1,6 @@
 """Deterministic checks for the launcher admission boundary."""
 from pathlib import Path
+import os
 import runpy
 import sys
 from types import SimpleNamespace
@@ -7,7 +8,9 @@ from unittest.mock import Mock, patch
 
 LIB = Path(__file__).resolve().parents[2] / 'lib'
 LaunchAdmission = runpy.run_path(str(LIB / 'strict-launch-admission.py'))['LaunchAdmission']
-read_json = runpy.run_path(str(LIB / 'strict-protected-generation.py'))['read_json']
+binding = runpy.run_path(str(Path(__file__).with_name('strict-launcher-binding-probe.py')))
+read_json = binding['read_json']
+ReportTimeout = binding['ReportTimeout']
 state = {'phase': 'fill', 'revision': 1, 'reviewVersion': 'a' * 64,
          'captureVersion': 'b' * 64, 'admissions': 'live'}
 enrollment = object()
@@ -41,11 +44,59 @@ def check_report_deadline():
         with patch.dict(read_json.__globals__, time=timer, select=ready, os=SimpleNamespace(read=read)):
             try:
                 result = read_json(reader, timeout=1)
-            except RuntimeError as error:
+            except ReportTimeout as error:
+                assert type(error) is ReportTimeout
                 assert str(error) == 'missing report EOF'
                 result = None
         assert result == expected
         assert read.call_count == reads
+
+
+def check_authority_precedes_console():
+    selected = binding['Enrollment'](Path('/unused'), 'selected', state)
+    for payload, exit_status, error in (
+        (b'{"kind":"authority-ready"}', None, None),
+        (b'{"kind":"authority-ready"}', 0, 'authority-readiness-invalid'),
+        (b'{"kind":"wrong"}', None, 'authority-readiness-invalid'),
+        (b'', None, 'authority-readiness-invalid'),
+        (None, None, 'authority-readiness-timeout'),
+    ):
+        order = []
+        child = SimpleNamespace(poll=lambda: exit_status)
+        launcher = binding['Launcher']('node', selected.directory)
+        readiness_pipe = None
+
+        def spawn(command, fds):
+            nonlocal readiness_pipe
+            if command[2] == 'managed-authority':
+                assert len(fds) == 2 and int(command[-1]) == fds[-1]
+                readiness_pipe = os.readlink(f'/proc/self/fd/{fds[-1]}')
+                if payload is not None:
+                    os.write(fds[-1], payload)
+                order.append('authority')
+            else:
+                assert command[2] == 'restart-console'
+                assert all(os.readlink(f'/proc/self/fd/{fd}') != readiness_pipe for fd in fds)
+                order.append('console')
+            return child
+
+        def observe(reader):
+            assert order == ['authority']
+            assert os.readlink(f'/proc/self/fd/{reader.fileno()}') == readiness_pipe
+            order.append('observed')
+            if payload is None:
+                raise ReportTimeout('missing report EOF')
+            return read_json(reader)
+
+        launcher.spawn = spawn
+        with patch.dict(binding['Launcher'].stage.__globals__, read_json=observe):
+            start = lambda: launcher.stage(selected, approved=True, require_authority_ready=True)
+            if error is None:
+                start().close_reports()
+                assert order == ['authority', 'observed', 'console']
+            else:
+                expect_runtime_error(start, error)
+                assert order == ['authority', 'observed'] and launcher.current is None
 
 
 def expect_runtime_error(action, message):
@@ -223,6 +274,7 @@ def check():
     gate = LaunchAdmission(generation, state, peer_check)
     assert gate.admit(enrollment, report, 0, materialize, start) is None
     assert events == ['materialize']
+    check_authority_precedes_console()
     check_callback_failures()
     check_presequence_and_invalid_expected()
     gate = LaunchAdmission(generation, state, lambda _: True)
