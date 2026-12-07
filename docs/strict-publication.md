@@ -175,11 +175,13 @@ leave the authority file byte-identical:
 The exact record finalizes, retries without evidence, begins and selects the
 installed version.
 
-### Host finalize caller (mock-only)
+### Host finalize caller
 
 `lib/strict-host-finalization.mjs` composes the stop-receipt store, the
 completion record and the final-output authority into one outside-host entry
-point, `openStrictHostFinalization(options)`. It is wired into nothing.
+point, `openStrictHostFinalization(options)`. The opt-in protected launcher
+fixture exercises it after real namespace teardown. Production adoption
+remains open.
 
 - **Trusted inputs.** The outside host supplies the project, session and
   round, the exact generation, the capture chain and fill order, and the
@@ -235,7 +237,10 @@ The parent bounds the reply and process lifetime and accepts success only on
 an exact capture and generation acknowledgement. A missing or rejected reply
 can leave the write outcome unknown. The supervisor grants no restart and does
 not try another stop or write. The opt-in test exercises this library path for
-both stop modes and checks the receipt through the protected finalizer.
+both stop modes and checks the receipt through the protected finalizer. It
+installs the retained capture as a managed output, proves publication refuses
+before the authority records the intent, and then reopens the authenticated
+journal to recover the selected pointer and verify the completed retry.
 
 The protected fixture opens the staging directory on the host and retains the
 descriptor for capture. Bubblewrap binds the stage by path during launch, so
@@ -246,7 +251,8 @@ Still open:
 - adoption by a protected launcher that owns runtime enrollment and pinned
   namespace identities, plus qualification on the supported runtime
   (sts-dqcs);
-- a live host process that calls `openStrictHostFinalization` at finalize;
+- integration of the finalization and managed selection entry points into the
+  supported production host;
 
 ### Review-round history
 
