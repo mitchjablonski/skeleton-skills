@@ -17,11 +17,11 @@ copy is indistinguishable from never having moved on.
 
 | Store | What makes it grow today | Integrity today | Pinned from outside |
 | --- | --- | --- | --- |
-| Authority record (`authority.json`) | `state.revision`; an append-only journal of up to 1024 entries | replay consistency only | only through the human record |
-| Human authority record (`human-authority.json`) | append-only `commands` and `epochs`; write-once `finalOutput` | none (the epoch keys are stored in it) | `roundHistoryVersion` in a journal intent, re-checked only while that intent is pending |
-| Stop receipt store (`stop-evidence.json`) | `highestGeneration + 1`; contiguous receipt and retirement sequences | unkeyed per-item digests (corruption only) | `stopEvidenceVersion` reaches the completion record; `highestGeneration` is not pinned |
+| Authority record (`authority.json`, the standalone store) | `state.revision`; an append-only journal of up to 1024 entries | replay consistency only | nothing |
+| Human authority record (`human-authority.json`) | append-only `commands` and `epochs`; write-once `finalOutput` | none (the epoch keys are stored in it) | a pending journal intent's exact match with `finalOutput` and its `roundHistoryVersion`, both re-checked only while that intent is pending |
+| Stop receipt store (`stop-evidence.json`) | `highestGeneration + 1`; contiguous receipt and retirement sequences | unkeyed per-item digests (corruption only) | `stopEvidenceVersion` reaches the completion record; `highestGeneration` is not pinned (`activeGeneration` is derived: null or equal to it) |
 | Publication journal | append-only `entries` of up to 1024; one `pending` | HMAC with `publication-key`, held **in the same directory** | nothing |
-| Publication pointer (`current.json`) | `sequence` is previous + 1 | none; cross-checked against the journal | the journal |
+| Publication pointer (`current.json`) | `sequence` is previous + 1 | none; cross-checked against the journal | the journal (a pointer restored alone already refuses) |
 | Capture store, output store | content-addressed, immutable | the version recomputes from the content | referenced by version from the records and intents |
 
 So restoring an older backup of any of these directories gives a store that is
@@ -69,23 +69,30 @@ be a private file under the user's local application data, reached through
 - **Detects:** a restore of one store directory, a whole-distribution
   restore, and a VHDX copy. None of these reaches the Windows-side file.
 - **Does not detect:**
-  - a coordinated restore of both domains to the same moment;
-  - a Windows-side restore of the anchor alone, which can only make the
-    anchor *older* than the stores (see "Verification");
+  - a restore of both domains in which the restored store is at or ahead of
+    the restored anchor (for example, anchor and store backups taken at
+    different times);
   - a same-uid writer.
-- **Cost:** one extra write and sync on drvfs per commit. The `/mnt/c`
-  durability and rename semantics need the same profile qualification that the
-  [capture benchmark](strict-capture-benchmark.md) did for timings.
+- **A Windows-side restore of the anchor alone** can only make the anchor
+  *older* than the stores. That is accepted (see "Verification").
+- **Cost:** one extra write and sync on drvfs per commit. A torn or corrupt
+  anchor refuses every store it covers, so the anchor write needs atomic
+  temp-and-rename on drvfs. Its durability and rename semantics need the same
+  profile qualification that the [capture benchmark](strict-capture-benchmark.md)
+  did for timings.
 
 **Tier B: a platform monotonic counter.** This is a TPM 2.0 NV counter, or an
 equivalent such as an OS-provided monotonic counter, bound into the anchor.
 - **Strengths:** a counter value can't be rolled back by restoring files, so
-  even a coordinated restore of both domains is detected.
+  any restore, coordinated or not, is detected.
 - **Availability:** WSL2 has no TPM device by default. On this platform it
   would need a Windows-side helper using the host TPM through TBS, and that
-  helper becomes part of the trusted host code.
-- **What a same-uid process can still do:** advance the counter, which denies
-  service but does not roll anything back. It cannot move the counter backwards.
+  helper becomes part of the trusted host code. Creating NV counters through
+  TBS may need elevated, owner-authorized setup.
+- **Against a same-uid writer, a counter alone is not enough:** the writer can
+  forge an anchor that names the current counter value with old heads. Tier B
+  defends against that only if the anchor is also authenticated by a key the
+  writer cannot use, such as a TPM-bound key behind a policy.
 
 **Tier C: an external witness.** The anchor heads are sent to a service the
 host doesn't control, or to an append-only remote log. This tier detects
@@ -101,64 +108,110 @@ for completeness.
 
 ## What is anchored
 
-For each store instance the anchor keeps a **head**, a pair `(length,
-prefixDigest)`:
-- `length` counts the store's append-only units;
-- `prefixDigest` is a domain-separated SHA-256 over the canonical encoding of
-  exactly those first `length` units, plus any write-once fields already set.
+**Identity.** Each anchor entry is keyed by a store **instance ID**, which is
+fixed at enrollment and differs between enrollments. The context (`projectId`,
+plus `sessionId` where the store has one) is kept alongside it for lookup only.
 
-| Store | Units counted in `length` | Also bound into the digest |
+| Store | Instance ID |
+| --- | --- |
+| Human authority record | the digest of `initial`, which contains the first epoch's random key and `epochId` |
+| Authority record (standalone) | the digest of `initialState`, plus a random enrollment nonce (a new field written at creation) |
+| Stop receipt store | the digest of its creation `context`, plus a random enrollment nonce (a new field written at creation) |
+| Publication journal | the HMAC tag of the empty journal written at enrollment (keyed by the per-project `publication-key`) |
+
+`reviewRoundId` is not part of any identity, because reshape changes it.
+Re-enrolling a session under the same context produces a new instance ID, so
+the old and new records can't be confused.
+
+**Head.** A head is a point in a **linearly ordered** state space with two
+components:
+- **A prefix:** the count of append-only units and a domain-separated SHA-256
+  over exactly those units in canonical form. An extended prefix is later; a
+  shorter or different one is not.
+- **A small state machine** for the fields that are set once or pass through a
+  transient state, compared by its own order rather than folded into the
+  digest.
+
+| Store | Prefix units | State component and its order |
 | --- | --- | --- |
-| Authority record | journal entries | `initialState`; `protocolVersion` |
-| Human authority record | `commands`, `epochs` and the embedded authority journal (three counts) | `context`, `policy`, `initial`; `finalOutput` once present |
-| Stop receipt store | receipts and retirements (two counts); `highestGeneration` | `context` |
-| Publication journal | completed `entries` | `projectId`; the `pending` intent's request ID while one exists |
-| Publication pointer | none of its own: pinned through the journal as today | |
+| Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
+| Authority record | journal entries | none |
+| Stop receipt store | receipts, then retirements, as two prefixes | `highestGeneration`, which never decreases; `activeGeneration` is derived from it |
+| Publication journal | completed `entries` | `pending`: `(n, none) < (n, pending P) < (n + 1 with entry[n] completing P, none)` |
+| Publication pointer | none of its own: pinned through the journal, as today | |
 
-**Prefix, not snapshot.** A store may legitimately be *ahead* of its anchor,
-for instance after a crash between the store commit and the anchor update, but
-never behind it and never different within the anchored prefix. Each store is
-identified by kind plus its existing context: `projectId`, plus `sessionId` and
-`reviewRoundId` where the store has them. One anchor serves all projects on the
-host.
+The human record's `current` and the authority's `state` are fully derived by
+replay, so the commands or journal prefix covers them.
+
+Pinning the human record's prefix at every open also closes the gap the
+round-history contract left open: a rewrite of that record after its intent
+completed ([strict-publication.md](strict-publication.md), "Review-round
+history") is now detected at the next open, not only while the intent is
+pending.
 
 ## Verification
 
 When a store is opened, after its existing validation and before anything is
-returned, the store's head is checked against the anchor.
+returned, its head is compared with the anchored head of the same instance.
 
 | Store compared with its anchor | Result |
 | --- | --- |
-| Same length, same digest | accept |
-| Longer, and the first `length` units hash to the anchored digest | accept, then roll the anchor forward (an interrupted commit) |
-| Shorter | refuse `rollback-detected` |
-| Same or longer, but the anchored prefix differs | refuse `rollback-detected` (a rewritten history, or an old copy that has since diverged) |
-| No anchor entry for an existing store | refuse `anchor-missing` |
-| Anchor entry but no store | refuse `store-missing` (this is not a fresh enrollment) |
+| The same point | accept |
+| A later point: the anchored prefix is a prefix of the store's, and the state component is at or after the anchored one | accept, then roll the anchor forward (an interrupted commit) |
+| An earlier point: a shorter prefix, or an earlier state (for example `finalOutput` unset, or `pending` gone, when the anchor has them) | refuse `rollback-detected` |
+| Incomparable: the anchored prefix differs, or a different `F` or pending `P` at the same count | refuse `rollback-detected` (a rewritten history, or an old copy that has since diverged) |
+| No anchor entry for an existing instance | refuse `anchor-missing` |
+| An instance whose anchor entry is retired | refuse `instance-retired` |
+| An anchor entry but no store | refuse `store-missing` (this is not a fresh enrollment) |
+
+A different pending `P` at the same count refusing is correct, because a pending
+intent is never aborted, only completed.
 
 **Ordering on commit.** The store commit is synced first, then the anchor
 update is synced, and only then does the caller get its reply. The anchor
-therefore never claims more than a durable store holds, and a crash between the
-two leaves the store ahead (accept and roll forward), never behind. The anchor
-lock is taken last and held only for the update. The current lock order is
-publication, then authority, then version, each taken separately; the anchor
-lock goes inside all of them.
+therefore never claims more than a durable store holds. A crash between the two
+leaves the store at a later point (accept and roll forward), never an earlier
+one. The anchor lock is taken last and held only for the update. The current
+lock order is publication, then authority, then version, each taken separately,
+and host finalization also takes the stop-store lock. The anchor lock goes
+inside all of them.
+
+**Roll-forward on read paths.** Opens such as `matches`, `readFinalCapture` or
+`inspect` may now write the anchor. A roll-forward:
+- takes the anchor lock;
+- re-reads the anchor;
+- only advances it, so two openers rolling forward at once are idempotent.
+
+Every refusal leaves the store and anchor bytes unchanged, as every strict
+refusal does today.
 
 **An older anchor.** In Tier A, a Windows-side restore of the anchor alone makes
-it older than the stores, which then look ahead. They are accepted and the
-anchor rolls forward. That is safe: the stores did not roll back. It is also the
-reason Tier A cannot detect a coordinated restore of both domains to the same
-moment.
+it older than the stores, which are then at later points. They are accepted and
+the anchor rolls forward. That is safe, because stores only move forward. It is
+also why Tier A cannot detect a restore of both domains in which the store is
+not behind the anchor.
+
+**Anchor layout.** The anchor is one file per instance inside a private anchor
+directory, rather than one file for the host. That limits the blast radius of a
+torn write and the lock contention between projects. Retired entries are kept,
+bounded, until an outside-host cleanup.
 
 **Enrollment.** Creating a store creates its anchor entry at the store's
 initial head, in the same ordering. A crash between them leaves a store with
 only its enrollment state and no entry. That one shape is accepted as resumable
 enrollment; anything beyond the initial head without an entry refuses.
 
-**Session replacement.** Re-enrolling a session currently overwrites the human
-record (`createHumanAuthorityStore`). The old session's anchor entry is marked
-retired, with its final head, before the new record is written. Restoring the
-old record afterwards refuses, because its context names a retired entry.
+**Instance replacement.** Re-enrolling a session overwrites the human record
+(`createHumanAuthorityStore`), and `createAuthorityStore` overwrites the
+standalone authority record. The replacement:
+1. marks the old instance's anchor entry retired, with its final head;
+2. writes the new record;
+3. creates the new instance's entry.
+
+After a crash between steps 1 and 2, the next open of the old record refuses
+`instance-retired`. Re-running enrollment overwrites it, as long as enrollment
+never opens the old record first. Restoring the old record later always refuses
+`instance-retired`.
 
 ## Recovery
 
@@ -173,11 +226,15 @@ records a re-anchor event:
 
 It never deletes the evidence of the mismatch.
 
+
 Re-anchoring accepts that request IDs or generations after the restored point
-may be reused, so the copy must say so plainly. `skel status`
-(`lib/strict-status.mjs`, [strict-operator-guide.md](strict-operator-guide.md))
-reports a refusing anchor as `authority-refusing`, never as an ended or
-clean session.
+may be reused, so the copy must say so plainly. `skel status` would show a
+refusing anchor through the existing `authority-refusing` evidence reason
+(`lib/strict-status.mjs`) once a verifier emits it. Who emits it is open (see
+[strict-decision-page.md](strict-decision-page.md)). The journal and stop-store
+refusals use the same reason, and the operator detail names the store and the
+code (`rollback-detected`, `anchor-missing`, `instance-retired` or
+`store-missing`).
 
 ## Acceptance vectors
 
@@ -187,31 +244,51 @@ refusal leaves the store and anchor bytes unchanged.
 1. An authority record restored to a shorter journal refuses `rollback-detected`.
 2. A same-length authority record with a rewritten earlier entry refuses
    `rollback-detected`.
-3. A crash after the store commit but before the anchor update: reopen accepts,
-   rolls the anchor forward, and an exact retry returns the recorded result.
-4. An old copy restored and then advanced past the anchored length refuses (the
+3. A crash after the store commit but before the anchor update, for an
+   ordinary command: reopen accepts, rolls the anchor forward, and an exact
+   retry returns the recorded result.
+4. The same crash for recording a human `finalOutput`, which adds no command:
+   it rolls forward.
+5. The same crash for a journal `begin` (a pending intent set), and for
+   `complete` (the pending intent becomes entry `n`): each rolls forward.
+6. An old copy restored and then advanced past the anchored count refuses (the
    prefix differs).
-5. A publication journal restored to an older, validly HMAC-sealed snapshot
+7. A publication journal restored to an older, validly HMAC-sealed snapshot
    refuses. This closes the "whole authenticated snapshot" limit.
-6. A human record restored to before `finalOutput` was recorded refuses.
-7. A stop store whose `highestGeneration` was rolled back refuses, so a used
-   generation is never reissued.
-8. An anchor file that is missing while the stores exist refuses
-   `anchor-missing`. Re-anchoring needs the operator command plus the human's
-   confirmation and records the event.
-9. An anchor entry whose store directory is missing refuses `store-missing`.
-10. An anchor restored alone to an older state is accepted with the anchor
+8. A journal restored to before `begin` (its pending intent gone) refuses. A
+   different pending intent at the same count refuses.
+9. A pointer restored alone refuses, as it does today. A pointer and journal
+   restored together refuse through the journal's anchor.
+10. A human record restored to before `finalOutput` was recorded refuses, and so
+    does one carrying a different `finalOutput`.
+11. A human record rewritten after its publication intent completed refuses at
+    the next open.
+12. A stop store whose `highestGeneration` was rolled back refuses, so a used
+    generation is never reissued.
+13. An anchor that is missing while the stores exist refuses `anchor-missing`.
+    Re-anchoring needs the operator command plus the human's confirmation and
+    records the event.
+14. An anchor entry whose store directory is missing refuses `store-missing`.
+15. An anchor restored alone to an older state is accepted with the anchor
     rolled forward, and the stores are unchanged.
-11. A store holding only its enrollment state with no entry is accepted as
+16. A store holding only its enrollment state with no entry is accepted as
     resumable enrollment. One step beyond that with no entry refuses.
-12. After a session is replaced, restoring the old human record refuses
-    because its entry is retired.
-13. Two projects, or two sessions of one project, have independent entries.
+17. A session re-enrolled under the same context gets a new instance. Its
+    record opens, and the old record, if restored, refuses `instance-retired`.
+    The same holds for the standalone authority record.
+18. Two projects, or two sessions of one project, have independent entries.
     Rolling back one does not affect the other.
-14. A corrupt, oversized or non-canonical anchor file refuses and is not
+19. Two openers rolling the same instance forward at once leave one advanced,
+    consistent anchor entry.
+20. A corrupt, oversized or non-canonical anchor entry refuses and is not
     rewritten.
-15. A missing capture or output blob still refuses through the existing
+21. A missing capture or output blob still refuses through the existing
     reference checks, unchanged by the anchor.
+22. Status reports a refusing anchor through `authority-refusing`, with the store
+    and code in the operator detail.
+23. If D3 chooses checkpoint-only anchoring: a restore to a point after the last
+    checkpoint is accepted, a restore to before it refuses, and that limit is
+    recorded.
 
 ## Open decisions (Mitch)
 
@@ -225,8 +302,8 @@ refusal leaves the store and anchor bytes unchanged.
 - **D3, the commit cost.** One extra synced drvfs write per commit. It needs
   measuring before adoption, and it decides whether the anchor updates on every
   commit or only at checkpoints (approve, reshape, finalize, publish). Updating
-  only at checkpoints would weaken vectors 1, 2 and 7 to "detected from the
-  last checkpoint onwards".
+  only at checkpoints means restores to a point after the last checkpoint are
+  accepted; only restores to before it are detected (vector 23).
 - **D4, re-anchor confirmation.** Whether the control window is enough, or
   re-anchoring also needs a typed code like the human command protocol
   ([strict-human-authority.md](strict-human-authority.md)).
@@ -235,7 +312,8 @@ refusal leaves the store and anchor bytes unchanged.
 
 - An implementation.
 - Host compromise.
-- A coordinated restore of both domains under Tier A.
+- Under Tier A, a restore of both domains in which the store is not behind the
+  anchor.
 - Power-loss qualification of drvfs.
 - Authenticating the stores' contents against a hostile same-uid writer.
   That is D1 and needs at least Tier B plus keys held outside the stores.
