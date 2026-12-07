@@ -55,7 +55,7 @@ def expect_unproven(action, reason=None):
     except StopUnproven as error:
         if reason is not None:
             assert error.args == (reason,)
-        return
+        return error
     raise AssertionError('unproven stop was accepted')
 
 
@@ -228,7 +228,7 @@ def check_record_finalization():
                        stopEvidenceVersion='b' * 64)
 
     def run(*, closed=True, request_fails=False, stop_path='graceful', valid_proof=True,
-            fault_proof_available=False, reply=valid_reply, refusal=None):
+            fault_proof_available=False, reply=valid_reply, refusal=None, context_refusal=None):
         clock.now = 100
         clock.boot_available = True
         clock.boot_delay = 0
@@ -289,8 +289,11 @@ def check_record_finalization():
 
         with patch.dict(handoff_globals, _writer_reply=writer):
             if refusal:
-                expect_unproven(record, refusal)
+                exc = expect_unproven(record, refusal)
+                if context_refusal is not None:
+                    assert type(exc.__context__) is StopUnproven and str(exc.__context__) == context_refusal
             else:
+                assert context_refusal is None
                 assert record() == valid_reply
             expect_unproven(record, 'finalization-enrollment-unavailable')
         assert gate._owned[id(namespace)].receipt is None
@@ -314,7 +317,8 @@ def check_record_finalization():
     assert run(stop_path='unknown', refusal='stop-disposition-unproven') == [
         'close', 'request', 'prove', ('wait', 30)
     ]
-    assert run(request_fails=True, valid_proof=False, refusal='namespace-proof-missing') == [
+    assert run(request_fails=True, valid_proof=False, refusal='namespace-proof-missing',
+               context_refusal='planned-stop-request-failed') == [
         'close', 'request', 'fault-stop', 'prove'
     ]
     assert run(reply={**valid_reply, 'generationSequence': 4}, refusal='stop-writer-unavailable') == completed

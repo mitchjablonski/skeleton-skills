@@ -21,7 +21,7 @@ def expect_error(kind, message, action):
         action()
     except kind as exc:
         assert str(exc) == message, exc
-        return
+        return exc
     raise AssertionError(f'expected {kind.__name__}({message!r})')
 
 
@@ -189,22 +189,43 @@ def run_finalization(case):
 
 
 def check_wrong_close_namespace():
-    launcher, _, _, _, namespace, fill = make_active_launcher()
+    launcher, _, enrolled, wrapper, namespace, fill = make_active_launcher()
+    events = []
+    wrong = object()
+
+    def wait(*, timeout):
+        assert timeout > 0 and launcher.active is fill
+        events.append('reap')
+        wrapper.returncode = 0
+        return 0
+
+    wrapper.wait = wait
+
+    def terminate(candidate):
+        assert candidate is wrong and not launcher.finalization_closed and launcher.active is fill
+        events.append('fault-stop')
+
+    def prove_fault(candidate, deadline):
+        assert candidate is wrong and deadline > 0 and not launcher.finalization_closed and launcher.active is fill
+        events.append('fault-proof')
+        return True
+
+    launcher.supervisor = StopHandoff(terminate, prove_fault, 30)
+    launcher.supervisor.own(namespace, wrapper, finalization=enrolled)
+    launcher.supervisor._owned[id(namespace)].namespace = wrong
     admission = SimpleNamespace(close_for_finalization=Mock(), invalidate=Mock())
     launcher.admission = admission
-
-    def fake_record(ns, *, close_admissions, **_):
-        assert ns is namespace
-        assert close_admissions(object()) is False
-        raise StopUnproven('finalization-admissions-unavailable')
-
-    launcher.supervisor = SimpleNamespace(record_finalization=fake_record, stop_proved=lambda _: False)
     expect_error(StopUnproven, 'finalization-admissions-unavailable', lambda: launcher.finalize_active(fill))
     admission.close_for_finalization.assert_not_called()
     assert not launcher.finalization_closed
+    assert events == ['fault-stop', 'fault-proof', 'reap']
     assert launcher.peer_fault is True
     admission.invalidate.assert_called_once()
-    assert launcher.active is fill
+    assert launcher.supervisor.stop_proved(namespace) is True
+    assert launcher.active is None
+    request = Mock()
+    expect_error(StopUnproven, 'stop-not-available', lambda: launcher.supervisor.stop_planned(namespace, request))
+    request.assert_not_called()
 
 
 def check_worker_cleanup():
@@ -239,6 +260,25 @@ def check_worker_cleanup():
         assert launcher.finalization_worker(generation, 'worker', 1) == {'kind': 'admissions-revoked'}
     child.kill.assert_not_called()
     assert child.wait.call_count == 1
+
+    for read_error, wait_effects, message in (
+        (ValueError('malformed'), [subprocess.TimeoutExpired('worker', 1)], 'worker did not return a report'),
+        (None, [subprocess.TimeoutExpired('worker', 1), subprocess.TimeoutExpired('worker', 1)],
+         'finalization host worker exit unproven'),
+    ):
+        child = Mock()
+        child.poll.return_value = None
+        child.wait.side_effect = wait_effects
+        launcher.spawn = Mock(return_value=child)
+        read_json = Mock(return_value={'kind': 'admissions-revoked'}, side_effect=read_error)
+        with patch.dict(probe['capture'], read_json=read_json):
+            exc = expect_error(RuntimeError, message,
+                               lambda: launcher.finalization_worker(generation, 'worker', 1))
+        child.kill.assert_called_once()
+        assert child.wait.call_count == len(wait_effects)
+        assert isinstance(exc.cleanup_error, subprocess.TimeoutExpired)
+        if hasattr(exc, 'add_note'):
+            assert 'finalization host worker cleanup unproven: TimeoutExpired' in getattr(exc, '__notes__', ())
 
 
 if __name__ == '__main__':

@@ -14,6 +14,7 @@ LaunchAdmission = runpy.run_path(str(LIB / 'strict-launch-admission.py'))['Launc
 binding = runpy.run_path(str(Path(__file__).with_name('strict-launcher-binding-probe.py')))
 read_json = binding['read_json']
 ReportTimeout = binding['ReportTimeout']
+# Loading this probe imports the full live admission-probe chain, so top-level module execution in those probes must stay side-effect free for the default suite.
 admission = runpy.run_path(str(Path(__file__).with_name('strict-namespace-admission-probe.py')))
 NamespaceLauncher = admission['NamespaceLauncher']
 AdmissionReportTimeout = admission['ReportTimeout']
