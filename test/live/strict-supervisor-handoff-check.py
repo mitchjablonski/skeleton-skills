@@ -3,7 +3,7 @@ from pathlib import Path
 import json
 import os
 import runpy
-import socket
+import socket as real_socket
 import subprocess
 from subprocess import TimeoutExpired
 import sys
@@ -443,7 +443,7 @@ def check_writer_transport_and_reply():
         sentinel_inos = [os.fstat(sentinel_r).st_ino, os.fstat(sentinel_w).st_ino]
 
         with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(
-            handoff_globals, time=real_time, _WRITER_SECONDS=0.25
+            handoff_globals, time=real_time, _WRITER_SECONDS=5.0
         ):
             work_dir = Path(tmp_dir)
             fake_node = work_dir / 'fake-node.py'
@@ -533,6 +533,12 @@ def write_pid(name):
     tmp.replace(work_dir / name)
 
 
+def write_marker(name):
+    tmp = work_dir / '.tmp.marker'
+    tmp.write_text(mode, encoding='ascii')
+    tmp.replace(work_dir / name)
+
+
 if mode == 'hang':
     write_pid('hang.pid')
     sys.stdout.buffer.write(b'{')
@@ -550,11 +556,20 @@ elif mode == 'non-zero-exit':
     sys.stdin.buffer.read()
     sys.stdout.buffer.write(valid_bytes)
     sys.stdout.buffer.flush()
+    write_marker('non-zero-exit.replied')
     raise SystemExit(1)
+
+elif mode == 'reply-over-512-bytes':
+    sys.stdin.buffer.read()
+    sys.stdout.buffer.write(b'x' * expected['max_reply'])
+    sys.stdout.buffer.flush()
+    write_marker('reply-over-512-bytes.replied')
+    sys.stdout.buffer.write(b'x')
+    sys.stdout.buffer.flush()
+    raise SystemExit(0)
 
 replies = {
     'reply-512-bytes': b'x' * expected['max_reply'],
-    'reply-over-512-bytes': b'x' * (expected['max_reply'] + 1),
     'partial-reply': b'{"kind":"recorded"',
     'non-canonical-whitespace': json.dumps(valid_reply).encode('ascii'),
     'non-canonical-duplicate-key': (
@@ -576,6 +591,7 @@ if mode in replies:
     sys.stdin.buffer.read()
     sys.stdout.buffer.write(replies[mode])
     sys.stdout.buffer.flush()
+    write_marker(f'{mode}.replied')
     raise SystemExit(0)
 
 raise SystemExit(f'unknown mode: {mode}')
@@ -591,6 +607,63 @@ raise SystemExit(f'unknown mode: {mode}')
                 pid_file.unlink(missing_ok=True)
                 frozen_start = real_time.monotonic()
                 armed_at = None
+                socket_timeouts = []
+                wait_timeouts_before_kill = []
+                kill_called = False
+
+                class _TrackedSocket:
+                    def __init__(self, sock):
+                        self._sock = sock
+
+                    def __enter__(self):
+                        self._sock.__enter__()
+                        return self
+
+                    def __exit__(self, *args):
+                        return self._sock.__exit__(*args)
+
+                    def settimeout(self, value):
+                        socket_timeouts.append(value)
+                        return self._sock.settimeout(value)
+
+                    def sendall(self, *args, **kwargs):
+                        return self._sock.sendall(*args, **kwargs)
+
+                    def shutdown(self, *args, **kwargs):
+                        return self._sock.shutdown(*args, **kwargs)
+
+                    def recv(self, *args, **kwargs):
+                        return self._sock.recv(*args, **kwargs)
+
+                    def close(self):
+                        return self._sock.close()
+
+                    def __getattr__(self, name):
+                        return getattr(self._sock, name)
+
+                def tracked_socketpair(*args, **kwargs):
+                    parent, child = real_socket.socketpair(*args, **kwargs)
+                    return _TrackedSocket(parent), child
+
+                class _TrackedProcess:
+                    def __init__(self, proc):
+                        self._proc = proc
+
+                    def wait(self, *args, **kwargs):
+                        if not kill_called:
+                            if 'timeout' in kwargs:
+                                wait_timeouts_before_kill.append(kwargs['timeout'])
+                            elif args:
+                                wait_timeouts_before_kill.append(args[0])
+                        return self._proc.wait(*args, **kwargs)
+
+                    def kill(self):
+                        nonlocal kill_called
+                        kill_called = True
+                        return self._proc.kill()
+
+                    def __getattr__(self, name):
+                        return getattr(self._proc, name)
 
                 def ready_popen(*args, **kwargs):
                     nonlocal armed_at
@@ -610,7 +683,7 @@ raise SystemExit(f'unknown mode: {mode}')
                             raise AssertionError(f'timed out waiting for {pid_name}')
                         real_time.sleep(0.005)
                     armed_at = real_time.monotonic()
-                    return proc
+                    return _TrackedProcess(proc)
 
                 ready_time = SimpleNamespace(
                     monotonic=lambda: (
@@ -619,11 +692,15 @@ raise SystemExit(f'unknown mode: {mode}')
                         else frozen_start + (real_time.monotonic() - armed_at)
                     )
                 )
+                tracked_socket = SimpleNamespace(
+                    **{**real_socket.__dict__, 'socketpair': tracked_socketpair}
+                )
                 gated_subprocess = SimpleNamespace(
                     **{**subprocess.__dict__, 'Popen': ready_popen}
                 )
                 with patch.dict(
                     handoff_globals,
+                    socket=tracked_socket,
                     subprocess=gated_subprocess,
                     time=ready_time,
                     _WRITER_SECONDS=0.25,
@@ -634,7 +711,17 @@ raise SystemExit(f'unknown mode: {mode}')
                         ),
                         'stop-writer-unavailable',
                     )
-                assert armed_at is not None and real_time.monotonic() - armed_at < 2.0
+                assert armed_at is not None
+                assert len(socket_timeouts) >= 2 and all(
+                    isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t <= 0.25
+                    for t in socket_timeouts
+                )
+                if mode == 'close-stdout-then-sleep':
+                    assert len(wait_timeouts_before_kill) >= 1 and all(
+                        isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t <= 0.25
+                        for t in wait_timeouts_before_kill
+                    )
+                assert kill_called is True
                 assert pid_file.is_file()
                 pid = int(pid_file.read_text(encoding='ascii'))
                 try:
@@ -647,18 +734,33 @@ raise SystemExit(f'unknown mode: {mode}')
             for mode, pid_name in (('hang', 'hang.pid'), ('close-stdout-then-sleep', 'close.pid')):
                 run_timeout_mode(mode, pid_name)
 
+            def check_replied(mode, action):
+                marker = work_dir / f'{mode}.replied'
+                marker.unlink(missing_ok=True)
+                result = action()
+                assert marker.is_file() and marker.read_text(encoding='ascii') == mode
+                return result
+
             exact_enrollment = make_enrollment('reply-512-bytes')
             exact_binding = {**valid_binding, 'stopEvidenceDirectory': exact_enrollment.stop_directory}
             assert (
-                handoff['_writer_reply'](exact_enrollment, exact_binding, request_bytes)
+                check_replied(
+                    'reply-512-bytes',
+                    lambda: handoff['_writer_reply'](
+                        exact_enrollment, exact_binding, request_bytes
+                    ),
+                )
                 == 'x' * 512
             )
 
             over_enrollment = make_enrollment('reply-over-512-bytes')
             over_binding = {**valid_binding, 'stopEvidenceDirectory': over_enrollment.stop_directory}
-            expect_unproven(
-                lambda: handoff['_writer_reply'](over_enrollment, over_binding, request_bytes),
-                'stop-writer-unavailable',
+            check_replied(
+                'reply-over-512-bytes',
+                lambda: expect_unproven(
+                    lambda: handoff['_writer_reply'](over_enrollment, over_binding, request_bytes),
+                    'stop-writer-unavailable',
+                ),
             )
 
             for mode in (
@@ -677,9 +779,12 @@ raise SystemExit(f'unknown mode: {mode}')
                 'extra-key',
                 'missing-key',
             ):
-                expect_unproven(
-                    lambda m=mode: write_receipt(make_enrollment(m), capture_version, request_bytes),
-                    'stop-writer-unavailable',
+                check_replied(
+                    mode,
+                    lambda m=mode: expect_unproven(
+                        lambda: write_receipt(make_enrollment(m), capture_version, request_bytes),
+                        'stop-writer-unavailable',
+                    ),
                 )
     finally:
         os.close(sentinel_r)
