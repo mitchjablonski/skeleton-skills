@@ -1,9 +1,14 @@
 """Deterministic checks for the supervisor stop and restart boundary."""
 from pathlib import Path
 import json
+import os
 import runpy
+import socket as real_socket
+import subprocess
 from subprocess import TimeoutExpired
 import sys
+import tempfile
+import time as real_time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -285,6 +290,515 @@ def check_record_finalization():
     assert run(reply={**valid_reply, 'generationSequence': 4}, refusal='stop-writer-unavailable') == completed
 
 
+def check_record_finalization_edge_guards():
+    enrollment = handoff['FinalizationEnrollment']('/trusted/node', '/private/stop',
+                                                   'project', 'session', 'round', 3)
+    member_type = handoff['FinalizationMember']
+    proof_type = handoff['FinalizationProof']
+    default_members = (member_type('init', 41, 102), member_type('worker', 42, 103))
+    valid_reply = dict(kind='recorded', generationSequence=3, finalCaptureVersion='a' * 64,
+                       stopEvidenceVersion='b' * 64)
+
+    class ProofSubclass(proof_type):
+        pass
+
+    def run(*, stop_path='graceful', returncode=0, outer_pid=40, proof_factory=None,
+            members=default_members, refusal=None):
+        clock.now = 100
+        clock.boot_available = True
+        clock.boot_delay = 0
+        events = []
+        namespace = object()
+        wrapper = Wrapper(events, False, 1, returncode=returncode)
+        wrapper.pid = 40
+        gate = StopHandoff(lambda _: None, lambda *_: False, 30)
+        gate.own(namespace, wrapper, finalization=enrollment)
+
+        def close(candidate):
+            assert candidate is namespace
+            events.append('close')
+            return True
+
+        def request(candidate, started, deadline):
+            assert candidate is namespace and (started, deadline) == (100, 130)
+            events.append('request')
+            return stop_path
+
+        def prove(candidate, deadline):
+            assert candidate is namespace and deadline == 130
+            events.append('prove')
+            if proof_factory is not None:
+                return proof_factory(candidate, members)
+            return proof_type(candidate, '12345678-1234-4234-8234-123456789abc',
+                              'pid:[123]', 100, outer_pid, 101, members)
+
+        def retain(candidate):
+            assert candidate is namespace
+            events.append('retain')
+            return 'a' * 64
+
+        def writer(writer_enrollment, binding, request_bytes):
+            assert writer_enrollment is enrollment
+            assert binding['expectedGenerationSequence'] == 3 and binding['expectedFinalCaptureVersion'] == 'a' * 64
+            record = json.loads(request_bytes)['receipt']
+            expected_exit = dict(reaped=True,
+                                 code=returncode if returncode >= 0 else None,
+                                 signal=-returncode if returncode < 0 else None)
+            assert record['wrapperExit'] == expected_exit
+            events.append('writer')
+            return json.dumps(valid_reply, separators=(',', ':'))
+
+        def record():
+            return gate.record_finalization(namespace, close_admissions=close, request_stop=request,
+                                            prove_stopped=prove, retain_capture=retain)
+
+        with patch.dict(handoff_globals, _writer_reply=writer):
+            if refusal:
+                expect_unproven(record, refusal)
+            else:
+                assert record() == valid_reply
+            expect_unproven(record, 'finalization-enrollment-unavailable')
+        assert gate._owned[id(namespace)].receipt is None
+        return events
+
+    # F5: mismatched outer_pid refuses before wrapper wait, retain_capture, or _writer_reply.
+    assert run(outer_pid=41, refusal='namespace-proof-missing') == ['close', 'request', 'prove']
+
+    # F6: strict type(proof) is FinalizationProof rejects subclass and duck-typed SimpleNamespace.
+    assert run(
+        proof_factory=lambda candidate, members: ProofSubclass(
+            candidate, '12345678-1234-4234-8234-123456789abc', 'pid:[123]', 100, 40, 101, members),
+        refusal='namespace-proof-missing',
+    ) == ['close', 'request', 'prove']
+    assert run(
+        proof_factory=lambda candidate, members: SimpleNamespace(
+            namespace=candidate,
+            boot_id='12345678-1234-4234-8234-123456789abc',
+            pid_namespace='pid:[123]',
+            since_ticks=100,
+            outer_pid=40,
+            outer_start_ticks=101,
+            exited_members=members,
+        ),
+        refusal='namespace-proof-missing',
+    ) == ['close', 'request', 'prove']
+
+    # F18: wrapper status boundaries for forced and graceful stops.
+    completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'writer']
+    before_retain = ['close', 'request', 'prove', ('wait', 30)]
+    for stop_path, returncode in (('forced', -64), ('forced', 255), ('graceful', 0)):
+        assert run(stop_path=stop_path, returncode=returncode) == completed
+    for stop_path, returncode in (('forced', -65), ('forced', 256), ('graceful', 1), ('graceful', -15)):
+        assert run(stop_path=stop_path, returncode=returncode,
+                   refusal='finalization-wrapper-unavailable') == before_retain
+
+    # F19: oversized serialized request (> 41 * 1024) refuses before calling _writer_reply.
+    oversized_members = (member_type('init', 41, 102),) + tuple(
+        member_type('worker', 1000 + i, 2000 + i) for i in range(1000)
+    )
+    assert run(members=oversized_members, refusal='stop-writer-unavailable') == [
+        'close', 'request', 'prove', ('wait', 30), 'retain'
+    ]
+
+    # F28: exited_members must include both init and worker before retain_capture.
+    assert run(members=(member_type('worker', 42, 103),),
+               refusal='namespace-proof-missing') == before_retain
+    assert run(members=(member_type('init', 41, 102),),
+               refusal='namespace-proof-missing') == before_retain
+
+
+def check_writer_transport_and_reply():
+    capture_version = 'a' * 64
+    stop_version = 'b' * 64
+    valid_reply = dict(
+        kind='recorded',
+        generationSequence=1,
+        finalCaptureVersion=capture_version,
+        stopEvidenceVersion=stop_version,
+    )
+    request_bytes = json.dumps(
+        dict(
+            format=1,
+            operation='recordStopReceipt',
+            receipt=dict(
+                format=1,
+                projectId='project',
+                sessionId='session',
+                reviewRoundId='round',
+                generationSequence=1,
+                finalCaptureVersion=capture_version,
+            ),
+        ),
+        separators=(',', ':'),
+    ).encode('ascii')
+
+    previous_sentinel = os.environ.get('SKEL_TEST_SENTINEL')
+    previous_sentinel_2 = os.environ.get('SKEL_TEST_SENTINEL_2')
+    os.environ['SKEL_TEST_SENTINEL'] = 'leaked'
+    os.environ['SKEL_TEST_SENTINEL_2'] = 'leaked-too'
+    sentinel_r, sentinel_w = os.pipe()
+    try:
+        os.set_inheritable(sentinel_r, True)
+        os.set_inheritable(sentinel_w, True)
+        sentinel_inos = [os.fstat(sentinel_r).st_ino, os.fstat(sentinel_w).st_ino]
+
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(
+            handoff_globals, time=real_time, _WRITER_SECONDS=5.0
+        ):
+            work_dir = Path(tmp_dir)
+            fake_node = work_dir / 'fake-node.py'
+
+            def make_enrollment(mode):
+                return handoff['FinalizationEnrollment'](
+                    str(fake_node),
+                    f'{tmp_dir}/mode/{mode}',
+                    'project',
+                    'session',
+                    'round',
+                    1,
+                )
+
+            valid_enrollment = make_enrollment('valid')
+            valid_binding = dict(
+                stopEvidenceDirectory=valid_enrollment.stop_directory,
+                expectedContext=valid_enrollment.context(),
+                expectedGenerationSequence=valid_enrollment.generation_sequence,
+                expectedFinalCaptureVersion=capture_version,
+            )
+            (work_dir / 'expected.json').write_text(
+                json.dumps(
+                    dict(
+                        writer=str(handoff['_WRITER']),
+                        cwd=str(handoff['_WRITER'].parent),
+                        binding=valid_binding,
+                        request=request_bytes.decode('ascii'),
+                        capture_version=capture_version,
+                        stop_version=stop_version,
+                        max_reply=512,
+                        sentinel_inos=sentinel_inos,
+                    )
+                ),
+                encoding='ascii',
+            )
+
+            fake_node_source = f'#!{sys.executable} -S\n' + r'''import json
+import os
+from pathlib import Path
+import sys
+import time
+
+binding = json.loads(sys.argv[2])
+stop_dir = Path(binding['stopEvidenceDirectory'])
+mode = stop_dir.name
+work_dir = stop_dir.parents[1]
+expected = json.loads((work_dir / 'expected.json').read_text(encoding='ascii'))
+capture_version = expected['capture_version']
+stop_version = expected['stop_version']
+valid_reply = dict(
+    kind='recorded',
+    generationSequence=1,
+    finalCaptureVersion=capture_version,
+    stopEvidenceVersion=stop_version,
+)
+
+
+def compact(value):
+    return json.dumps(value, separators=(',', ':')).encode('ascii')
+
+
+valid_bytes = compact(valid_reply)
+
+if mode == 'valid':
+    assert sys.argv[1] == expected['writer']
+    assert os.getcwd() == expected['cwd']
+    assert binding == expected['binding']
+    assert sys.stdin.buffer.read() == expected['request'].encode('ascii')
+    assert 'SKEL_TEST_SENTINEL' not in os.environ
+    assert 'SKEL_TEST_SENTINEL_2' not in os.environ
+    sentinel_inos = set(expected['sentinel_inos'])
+    open_inos = set()
+    for fd_name in os.listdir('/proc/self/fd'):
+        try:
+            open_inos.add(os.stat(f'/proc/self/fd/{fd_name}').st_ino)
+        except FileNotFoundError:
+            pass
+    assert sentinel_inos.isdisjoint(open_inos)
+    sys.stdout.buffer.write(valid_bytes)
+    sys.stdout.buffer.flush()
+    raise SystemExit(0)
+
+def write_pid(name):
+    tmp = work_dir / '.tmp.pid'
+    tmp.write_text(str(os.getpid()), encoding='ascii')
+    tmp.replace(work_dir / name)
+
+
+def write_marker(name):
+    tmp = work_dir / '.tmp.marker'
+    tmp.write_text(mode, encoding='ascii')
+    tmp.replace(work_dir / name)
+
+
+if mode == 'hang':
+    write_pid('hang.pid')
+    sys.stdout.buffer.write(b'{')
+    sys.stdout.buffer.flush()
+    time.sleep(10)
+elif mode == 'close-stdout-then-sleep':
+    write_pid('close.pid')
+    sys.stdin.buffer.read()
+    sys.stdout.buffer.write(valid_bytes)
+    sys.stdout.buffer.flush()
+    os.close(1)
+    os.close(0)
+    time.sleep(10)
+elif mode == 'non-zero-exit':
+    sys.stdin.buffer.read()
+    sys.stdout.buffer.write(valid_bytes)
+    sys.stdout.buffer.flush()
+    write_marker('non-zero-exit.replied')
+    raise SystemExit(1)
+
+elif mode == 'reply-over-512-bytes':
+    sys.stdin.buffer.read()
+    sys.stdout.buffer.write(b'x' * expected['max_reply'])
+    sys.stdout.buffer.flush()
+    write_marker('reply-over-512-bytes.replied')
+    sys.stdout.buffer.write(b'x')
+    sys.stdout.buffer.flush()
+    raise SystemExit(0)
+
+replies = {
+    'reply-512-bytes': b'x' * expected['max_reply'],
+    'partial-reply': b'{"kind":"recorded"',
+    'non-canonical-whitespace': json.dumps(valid_reply).encode('ascii'),
+    'non-canonical-duplicate-key': (
+        f'{{"kind":"other","kind":"recorded","generationSequence":1,'
+        f'"finalCaptureVersion":"{capture_version}","stopEvidenceVersion":"{stop_version}"}}'
+    ).encode('ascii'),
+    'wrong-kind': compact({**valid_reply, 'kind': 'other'}),
+    'wrong-generation-sequence': compact({**valid_reply, 'generationSequence': 2}),
+    'bool-generation-sequence': compact({**valid_reply, 'generationSequence': True}),
+    'wrong-capture-version': compact({**valid_reply, 'finalCaptureVersion': 'c' * 64}),
+    'bad-digest-upper': compact({**valid_reply, 'stopEvidenceVersion': 'B' * 64}),
+    'bad-digest-short': compact({**valid_reply, 'stopEvidenceVersion': 'b' * 63}),
+    'bad-digest-int': compact({**valid_reply, 'stopEvidenceVersion': 123}),
+    'extra-key': compact({**valid_reply, 'extra': 1}),
+    'missing-key': compact({k: v for k, v in valid_reply.items() if k != 'stopEvidenceVersion'}),
+}
+
+if mode in replies:
+    sys.stdin.buffer.read()
+    sys.stdout.buffer.write(replies[mode])
+    sys.stdout.buffer.flush()
+    write_marker(f'{mode}.replied')
+    raise SystemExit(0)
+
+raise SystemExit(f'unknown mode: {mode}')
+'''
+            fake_node.write_text(fake_node_source, encoding='ascii')
+            os.chmod(fake_node, 0o700)
+
+            write_receipt = handoff['_write_finalization_receipt']
+            assert write_receipt(valid_enrollment, capture_version, request_bytes) == valid_reply
+
+            def run_timeout_mode(mode, pid_name):
+                pid_file = work_dir / pid_name
+                pid_file.unlink(missing_ok=True)
+                frozen_start = real_time.monotonic()
+                armed_at = None
+                socket_timeouts = []
+                wait_timeouts_before_kill = []
+                kill_called = False
+
+                class _TrackedSocket:
+                    def __init__(self, sock):
+                        self._sock = sock
+
+                    def __enter__(self):
+                        self._sock.__enter__()
+                        return self
+
+                    def __exit__(self, *args):
+                        return self._sock.__exit__(*args)
+
+                    def settimeout(self, value):
+                        socket_timeouts.append(value)
+                        return self._sock.settimeout(value)
+
+                    def sendall(self, *args, **kwargs):
+                        return self._sock.sendall(*args, **kwargs)
+
+                    def shutdown(self, *args, **kwargs):
+                        return self._sock.shutdown(*args, **kwargs)
+
+                    def recv(self, *args, **kwargs):
+                        return self._sock.recv(*args, **kwargs)
+
+                    def close(self):
+                        return self._sock.close()
+
+                    def __getattr__(self, name):
+                        return getattr(self._sock, name)
+
+                def tracked_socketpair(*args, **kwargs):
+                    parent, child = real_socket.socketpair(*args, **kwargs)
+                    return _TrackedSocket(parent), child
+
+                class _TrackedProcess:
+                    def __init__(self, proc):
+                        self._proc = proc
+
+                    def wait(self, *args, **kwargs):
+                        if not kill_called:
+                            if 'timeout' in kwargs:
+                                wait_timeouts_before_kill.append(kwargs['timeout'])
+                            elif args:
+                                wait_timeouts_before_kill.append(args[0])
+                        return self._proc.wait(*args, **kwargs)
+
+                    def kill(self):
+                        nonlocal kill_called
+                        kill_called = True
+                        return self._proc.kill()
+
+                    def __getattr__(self, name):
+                        return getattr(self._proc, name)
+
+                def ready_popen(*args, **kwargs):
+                    nonlocal armed_at
+                    proc = subprocess.Popen(*args, **kwargs)
+                    wait_deadline = real_time.monotonic() + 3.0
+                    while not pid_file.is_file():
+                        if proc.poll() is not None:
+                            raise AssertionError(
+                                f'writer exited early ({proc.returncode}) before writing {pid_name}'
+                            )
+                        if real_time.monotonic() >= wait_deadline:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1)
+                            except OSError:
+                                pass
+                            raise AssertionError(f'timed out waiting for {pid_name}')
+                        real_time.sleep(0.005)
+                    armed_at = real_time.monotonic()
+                    return _TrackedProcess(proc)
+
+                ready_time = SimpleNamespace(
+                    monotonic=lambda: (
+                        frozen_start
+                        if armed_at is None
+                        else frozen_start + (real_time.monotonic() - armed_at)
+                    )
+                )
+                tracked_socket = SimpleNamespace(
+                    **{**real_socket.__dict__, 'socketpair': tracked_socketpair}
+                )
+                gated_subprocess = SimpleNamespace(
+                    **{**subprocess.__dict__, 'Popen': ready_popen}
+                )
+                with patch.dict(
+                    handoff_globals,
+                    socket=tracked_socket,
+                    subprocess=gated_subprocess,
+                    time=ready_time,
+                    _WRITER_SECONDS=0.25,
+                ):
+                    expect_unproven(
+                        lambda: write_receipt(
+                            make_enrollment(mode), capture_version, request_bytes
+                        ),
+                        'stop-writer-unavailable',
+                    )
+                assert armed_at is not None
+                assert len(socket_timeouts) >= 2 and all(
+                    isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t <= 0.25
+                    for t in socket_timeouts
+                )
+                if mode == 'close-stdout-then-sleep':
+                    assert len(wait_timeouts_before_kill) >= 1 and all(
+                        isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t <= 0.25
+                        for t in wait_timeouts_before_kill
+                    )
+                assert kill_called is True
+                assert pid_file.is_file()
+                pid = int(pid_file.read_text(encoding='ascii'))
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise AssertionError(f'writer process {pid} survived timeout in mode {mode}')
+
+            for mode, pid_name in (('hang', 'hang.pid'), ('close-stdout-then-sleep', 'close.pid')):
+                run_timeout_mode(mode, pid_name)
+
+            def check_replied(mode, action):
+                marker = work_dir / f'{mode}.replied'
+                marker.unlink(missing_ok=True)
+                result = action()
+                assert marker.is_file() and marker.read_text(encoding='ascii') == mode
+                return result
+
+            exact_enrollment = make_enrollment('reply-512-bytes')
+            exact_binding = {**valid_binding, 'stopEvidenceDirectory': exact_enrollment.stop_directory}
+            assert (
+                check_replied(
+                    'reply-512-bytes',
+                    lambda: handoff['_writer_reply'](
+                        exact_enrollment, exact_binding, request_bytes
+                    ),
+                )
+                == 'x' * 512
+            )
+
+            over_enrollment = make_enrollment('reply-over-512-bytes')
+            over_binding = {**valid_binding, 'stopEvidenceDirectory': over_enrollment.stop_directory}
+            check_replied(
+                'reply-over-512-bytes',
+                lambda: expect_unproven(
+                    lambda: handoff['_writer_reply'](over_enrollment, over_binding, request_bytes),
+                    'stop-writer-unavailable',
+                ),
+            )
+
+            for mode in (
+                'non-zero-exit',
+                'reply-over-512-bytes',
+                'partial-reply',
+                'non-canonical-whitespace',
+                'non-canonical-duplicate-key',
+                'wrong-kind',
+                'wrong-generation-sequence',
+                'bool-generation-sequence',
+                'wrong-capture-version',
+                'bad-digest-upper',
+                'bad-digest-short',
+                'bad-digest-int',
+                'extra-key',
+                'missing-key',
+            ):
+                check_replied(
+                    mode,
+                    lambda m=mode: expect_unproven(
+                        lambda: write_receipt(make_enrollment(m), capture_version, request_bytes),
+                        'stop-writer-unavailable',
+                    ),
+                )
+    finally:
+        os.close(sentinel_r)
+        os.close(sentinel_w)
+        if previous_sentinel is None:
+            os.environ.pop('SKEL_TEST_SENTINEL', None)
+        else:
+            os.environ['SKEL_TEST_SENTINEL'] = previous_sentinel
+        if previous_sentinel_2 is None:
+            os.environ.pop('SKEL_TEST_SENTINEL_2', None)
+        else:
+            os.environ['SKEL_TEST_SENTINEL_2'] = previous_sentinel_2
+
+
 def check_duplicate_registration():
     clock.now = 100
     namespace = SimpleNamespace(label='owned')
@@ -533,6 +1047,8 @@ def check():
     check_finalization_stop()
     check_finalization_capture_binding()
     check_record_finalization()
+    check_record_finalization_edge_guards()
+    check_writer_transport_and_reply()
 
     print('strict supervisor handoff checks passed')
 
