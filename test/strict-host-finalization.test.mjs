@@ -26,6 +26,18 @@ const projectId = "host-finalize-example";
 const context = { projectId, sessionId: "session-3", reviewRoundId: "round-7" };
 const policy = STRICT_ENUMERATION_POLICY_IDENTITY;
 
+function fixtureStopReceipt(generationSequence, finalCaptureVersion, stopContext) {
+  const init = { pid: 1002, startTime: "12346" };
+  return {
+    format: STOP_RECEIPT_FORMAT, ...stopContext, generationSequence, finalCaptureVersion,
+    bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[4026531836]", sinceTicks: 100,
+    outer: { pid: 1001, startTime: "12345" }, init,
+    members: [{ role: "init", ...init }, { role: "worker", pid: 1003, startTime: "12347" }],
+    wrapperExit: { reaped: true, code: 0, signal: null }, provedMembersExited: ["init", "worker"],
+    namespaceScanEmpty: true, provedAtBootNs: 987654321 + generationSequence, stopKind: "finalization-graceful",
+  };
+}
+
 /** An approved round with a pending fence, filled once, and admissions revoked. */
 function fixture(t, { fileName = "file.js", deferFinalCapture = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-host-finalize-"));
@@ -60,17 +72,8 @@ function fixture(t, { fileName = "file.js", deferFinalCapture = false } = {}) {
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
 
   const stops = createStrictStopReceiptStore(stopDirectory, context);
-  function stopReceipt(generationSequence, finalCaptureVersion = final.captureVersion, stopContext = context) {
-    const init = { pid: 1002, startTime: "12346" };
-    return {
-      format: STOP_RECEIPT_FORMAT, ...stopContext, generationSequence, finalCaptureVersion,
-      bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[4026531836]", sinceTicks: 100,
-      outer: { pid: 1001, startTime: "12345" }, init,
-      members: [{ role: "init", ...init }, { role: "worker", pid: 1003, startTime: "12347" }],
-      wrapperExit: { reaped: true, code: 0, signal: null }, provedMembersExited: ["init", "worker"],
-      namespaceScanEmpty: true, provedAtBootNs: 987654321 + generationSequence, stopKind: "finalization-graceful",
-    };
-  }
+  const stopReceipt = (generationSequence, finalCaptureVersion = final.captureVersion, stopContext = context) =>
+    fixtureStopReceipt(generationSequence, finalCaptureVersion, stopContext);
   function recordStop(generationSequence, finalCaptureVersion = final.captureVersion, store = stops, stopContext = context) {
     return store.recordStopReceipt(stopReceipt(generationSequence, finalCaptureVersion, stopContext));
   }
@@ -415,6 +418,89 @@ function productionReply(bytes) {
   assert.equal(JSON.stringify(reply), text);
   return reply;
 }
+
+const bindingWorker = fileURLToPath(new URL("./live/strict-launcher-binding-worker.mjs", import.meta.url));
+
+function stageManagedFinalization(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "skel-protected-finalize-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const identity = "offline-finalization";
+  const history = path.join(directory, "history");
+  const runWorker = (role, args = [], descriptors = [], flags = []) => spawnSync(process.execPath,
+    [...flags, bindingWorker, role, role === "prepare-finalization" ? directory : history, identity, ...args], {
+      timeout: 6000, maxBuffer: 16384, env: {}, stdio: ["ignore", "pipe", "pipe", ...descriptors],
+    });
+  const checkedWorker = (role, args, descriptors) => {
+    const child = runWorker(role, args, descriptors);
+    assert.equal(child.status, 0, child.error?.message ?? child.stderr?.toString());
+    return child.stdout;
+  };
+
+  checkedWorker("prepare-finalization");
+  const { reviewVersion, captureVersion } = JSON.parse(fs.readFileSync(path.join(directory, "expected.json"), "utf8"));
+  const enrolled = JSON.parse(checkedWorker("enroll-finalization", [JSON.stringify({ reviewVersion, captureVersion }), "1"]));
+  assert.deepEqual(JSON.parse(checkedWorker("revoke-finalization", [JSON.stringify({
+    reviewRoundId: enrolled.context.reviewRoundId, captureVersion,
+  }), "1"])), { kind: "admissions-revoked" });
+
+  const stage = path.join(directory, "stage-offline");
+  checkedWorker("materialize-approved", [stage, reviewVersion, captureVersion]);
+  const plan = path.join(stage, "plan.js");
+  const original = fs.readFileSync(plan, "utf8");
+  const completed = original.replace('\nthrow Error("SKEL_TODO");\n', "\nreturn 2;\n");
+  assert.notEqual(completed, original);
+  fs.writeFileSync(plan, completed);
+  const stageFd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  let finalCaptureVersion;
+  try {
+    ({ captureVersion: finalCaptureVersion } = JSON.parse(checkedWorker("retain-finalization-capture", ["3", "1"], [stageFd])));
+  } finally {
+    fs.closeSync(stageFd);
+  }
+  assert.notEqual(finalCaptureVersion, captureVersion);
+
+  const { context: stopContext, generationSequence } = enrolled;
+  const enrollment = { stopEvidenceDirectory: path.join(directory, "stop-evidence"), expectedContext: stopContext,
+    expectedGenerationSequence: generationSequence, expectedFinalCaptureVersion: finalCaptureVersion };
+  // The default suite supplies known fixture evidence. Kernel stop proof is covered by the opt-in run below.
+  const fixtureReceipt = fixtureStopReceipt(generationSequence, finalCaptureVersion, stopContext);
+  const request = Buffer.from(JSON.stringify({ format: STOP_RECEIPT_FORMAT, operation: "recordStopReceipt", receipt: fixtureReceipt }));
+  const writer = spawnSync(process.execPath, [writerProbe, JSON.stringify(enrollment)], {
+    input: request, timeout: 5000, maxBuffer: 16384, env: {},
+  });
+  assert.equal(writer.status, 0, writer.error?.message ?? writer.stderr?.toString());
+  const receipt = productionReply(writer.stdout);
+  assert.equal(receipt.kind, "recorded");
+  const args = [JSON.stringify({ generationSequence, finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion }), "1"];
+  return { directory, completed, receipt, args, runWorker, checkedWorker };
+}
+
+linux("the protected finalization worker selects the managed version from retained stage bytes", t => {
+  const { directory, completed, receipt, args, checkedWorker } = stageManagedFinalization(t);
+  const result = JSON.parse(checkedWorker("verify-finalization-receipt", args));
+  assert.deepEqual(result, { finalCaptureVersion: receipt.finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion });
+  const pointer = JSON.parse(fs.readFileSync(path.join(directory, "managed-publication", "current.json"), "utf8"));
+  assert.equal(fs.readFileSync(path.join(directory, "managed-outputs", pointer.outputVersion, "plan.js"), "utf8"), completed);
+});
+
+linux("the protected finalization worker refuses a mismatched final read of the selected bytes", t => {
+  const { directory, args, runWorker } = stageManagedFinalization(t);
+  const outputs = path.join(directory, "managed-outputs");
+  const mismatch = `skel-fixture-final-read-mismatch`;
+  const preload = `import fs from 'node:fs';
+    import path from 'node:path';
+    const read = fs.readFileSync;
+    fs.readFileSync = function (file, encoding) {
+      const value = read.call(this, file, encoding);
+      if (typeof file === 'string' && encoding === 'utf8' && path.basename(file) === 'plan.js'
+          && path.dirname(path.dirname(file)) === ${JSON.stringify(outputs)}) return ${JSON.stringify(mismatch)};
+      return value;
+    };`;
+  const result = runWorker("verify-finalization-receipt", args, [], ["--import", `data:text/javascript,${encodeURIComponent(preload)}`]);
+  assert.equal(result.status, 1, result.error?.message ?? result.stderr?.toString());
+  assert.match(result.stderr.toString(), /skel-fixture-final-read-mismatch/);
+  assert.equal(result.stdout.length, 0);
+});
 
 for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stubborn", "finalization-forced"]]) {
   for (const supervisorOwnsWriter of [false, true]) {
