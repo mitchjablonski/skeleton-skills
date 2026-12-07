@@ -208,8 +208,13 @@ after that sync failed. A roll-forward therefore:
    rolling forward at once are idempotent.
 
 A read that does not hold the store's lock, such as the stop receipt store's
-current unlocked finalization read, verifies but never advances. It accepts a
-later point without rolling forward and refuses an earlier or incomparable one.
+unlocked finalization reads (`readFinalizationReceipt`,
+`readLatestFinalizationEvidence`), verifies but never advances:
+- it accepts only a point at or before the anchored head, and refuses an
+  earlier or incomparable one as above;
+- for a later point it returns its existing null ("retry"), so the caller first
+  does a locked, durable roll-forward. Finalization therefore never binds a
+  receipt that is visible but not yet durable.
 
 **What a refusal leaves unchanged.** An anchor-verification refusal leaves the
 store and anchor bytes unchanged, as every strict refusal does today. That is a
@@ -237,12 +242,20 @@ Enrollment is therefore authorized from the anchor domain:
 2. Write and sync a **pending enrollment** in the anchor domain, bound to the
    context and that exact instance ID.
 3. Create the store, using the existing exclusive directory creation, and sync.
-4. Convert the pending enrollment into the live entry at the initial head.
+4. Under the anchor lock, convert the pending enrollment into the live entry
+   at the initial head, but only if the pending entry is still exactly this
+   one. Otherwise refuse.
 
 On restart, only the exact candidate named by a pending enrollment resumes:
 - a store with that instance ID at its initial head completes step 4;
-- a pending enrollment with no store directory may be cancelled, with a
-  recorded cancellation, by the next enrollment for that context;
+- a pending enrollment whose directory exists but holds no valid record (the
+  partly created directory the creators deliberately leave) refuses and goes
+  to deliberate recovery;
+- a pending enrollment with no store directory refuses the next enrollment for
+  that context. Only the outside-host operation, run with every writer
+  stopped, may cancel it, and the cancellation is recorded. An ordinary
+  enrollment never cancels, so a slow creator still between steps 2 and 3
+  can't race a second one;
 - a store with any other instance ID refuses `anchor-missing`.
 
 A store with no live entry and no matching pending enrollment refuses, however
@@ -254,9 +267,10 @@ existing one, and leave a partly created directory for deliberate recovery
 (`lib/strict-authority-file.mjs`, `lib/strict-authority-store.mjs`,
 `lib/strict-human-authority-store.mjs`). Replacement is therefore an explicit
 outside-host operation, run with every writer stopped:
-1. Look up the live anchor entries for the context and mark each retired, with
-   its final head, durably. It never reads the old record, which may be
-   corrupt.
+1. Under the anchor lock, look up the live anchor entries for the context and
+   mark each retired, with its final head, durably. Cancel any stale pending
+   enrollment for the context, and record the cancellation. It never reads the
+   old record, which may be corrupt.
 2. Move the old store directory aside, through the existing deliberate
    cleanup and recovery procedure. The retired tombstone stays.
 3. Enroll the new instance through the pending-enrollment steps above, with the
@@ -366,8 +380,9 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
     refuses `anchor-missing`.
 29. A restart after each replacement step (after retirement, after the old
     directory moved aside, after the new store was created, after the new live
-    entry) ends in either the completed replacement or a refusal, never in the
-    old instance accepted.
+    entry), including a restart with a stale pending enrollment for the
+    context, ends in either the completed replacement or a refusal, never in
+    the old instance accepted.
 30. A newer record that is readable but whose directory sync fails is not
     rolled forward. The read refuses under the writeback-error quarantine and
     the anchor is unchanged.
@@ -379,7 +394,16 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
 33. A command on a long-lived handle re-verifies under the lock. A store
     restored behind the anchor while the handle is open refuses at the next
     command.
-34. If D3 chooses checkpoint-only anchoring: a restore to a point after the last
+34. A slow creator stalled between writing its pending enrollment and creating
+    its directory: a second enrollment for the context refuses instead of
+    cancelling. If the outside-host operation cancels the stalled pending, the
+    stalled creator's step 4 refuses under the anchor lock, and its directory
+    opens as `anchor-missing`. No outcome accepts the wrong instance.
+35. A pending enrollment whose directory exists but holds no valid record
+    refuses and is not cancelled.
+36. An unlocked finalization read that finds a later receipt which is not yet
+    durable returns null, and the anchor is unchanged.
+37. If D3 chooses checkpoint-only anchoring: a restore to a point after the last
     checkpoint is accepted, a restore to before it refuses, and that limit is
     recorded.
 
@@ -396,7 +420,7 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
   measuring before adoption, and it decides whether the anchor updates on every
   commit or only at checkpoints (approve, reshape, finalize, publish). Updating
   only at checkpoints means restores to a point after the last checkpoint are
-  accepted; only restores to before it are detected (vector 34).
+  accepted; only restores to before it are detected (vector 37).
 - **D4, re-anchor confirmation.** Whether the control window is enough, or
   re-anchoring also needs a typed code like the human command protocol
   ([strict-human-authority.md](strict-human-authority.md)).
