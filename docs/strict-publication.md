@@ -262,8 +262,10 @@ line budget (an optional `historyLimits` may only tighten it).
 `test/strict-round-history-binding.test.mjs` and the protected-publication
 tests cover vectors 1, 2, 7, 8, 9, 14 and 15, and the protected-publication
 tests cover 12 (truncation) and 13 (pending format-1 recovery against a v2
-record). With the derivation tests, every acceptance vector has a test except
-the binding half of 11 (a 1024-command log filled by `endSession`, then bound). Strict remains unverified.
+record). `test/strict-round-history.test.mjs` also covers the binding half of
+11: a 1024-command log filled by `endSession` binds without appending a
+command, and a log full before `endSession` cannot be bound. Every acceptance
+vector now has a test. Strict remains unverified.
 
 **What was bound before this contract.** Reshape clears approval and rotates to a never-used
 `reviewRoundId` (docs/strict-authority.md). The private human-authority record

@@ -8,8 +8,9 @@ import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { createAuthorityRecord, planAuthorityTransaction, parseAuthorityRecord } from "../lib/strict-authority.mjs";
 import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
-import { HUMAN_AUTHORITY_POLICY, parseHumanAuthorityRecord } from "../lib/strict-human-authority.mjs";
-import { deriveHumanCode } from "../lib/strict-human-command.mjs";
+import { HUMAN_AUTHORITY_POLICY, bindHumanFinalOutput, createHumanAuthorityRecord, parseHumanAuthorityRecord,
+  planHumanAuthorityCommand } from "../lib/strict-human-authority.mjs";
+import { deriveHumanCode, humanCommandIdentity, parseHumanCommand } from "../lib/strict-human-command.mjs";
 import { deriveRoundHistoryFromAuthority, ROUND_HISTORY_DOMAIN } from "../lib/strict-round-history.mjs";
 
 /** The slice-2 call shape: derive from a parsed human record's own core and context. */
@@ -253,4 +254,92 @@ test("512 rounds at the core cap derive deterministically; a second approval is 
   assert.equal(v1Approved.record.state.phase, "fill");
   assert.equal(deriveRoundHistoryFromAuthority(v1Approved.record, context), null, "a v1 fill record does not derive");
   assert.equal(deriveRoundHistoryFromAuthority(null, context), null);
+});
+
+// Vector 11, binding half: a command log that endSession fills to the cap still
+// binds (binding appends no command); one that fills before endSession never can.
+// Built with the pure planner; the repeated core-free endSession entries are
+// cloned (they differ only in request ID and identity) and validated by one parse.
+test("vector 11 binding: a log filled by endSession binds; a log full before endSession cannot", () => {
+  const at = "2026-12-06T12:00:00.000Z", hex = n => n.toString(16).padStart(64, "0");
+  const enrollment = commandCap => ({
+    state: { protocolVersion: 2, projectId: "p", sessionId: "s", reviewRoundId: "r1", phase: "skeleton", revision: 0,
+      reviewVersion: hex(1), captureVersion: hex(2), approvedVersion: null, approvedCaptureVersion: null },
+    policy: { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 3, sessionMismatchCap: 5, commandCap, authorityCap: commandCap },
+    epoch: { epochId: "e1", reviewRoundId: "r1", keyHex: "00".repeat(32) },
+  });
+  const step = (r, command, effect) => {
+    const planned = planHumanAuthorityCommand(r, command, effect);
+    assert.equal(planned.persist, true, JSON.stringify(planned.result));
+    return planned.record;
+  };
+  const verify = (r, requestId, action) => parseHumanCommand("verifyAndCommit", { requestId, action,
+    code: deriveHumanCode(r.authority.state, action, Buffer.from(r.epochs.at(-1).keyHex, "hex")) });
+  const core = (r, c, facts = {}, nextEpoch) => {
+    const s = r.authority.state, selected = c.action !== "reshape", action = c.action;
+    return { at, evidence: { kind: nextEpoch ? "reshape" : "core",
+      intent: { protocolVersion: 2, requestId: c.requestId, action, projectId: "p", sessionId: "s", reviewRoundId: s.reviewRoundId,
+        reviewVersion: selected ? s.reviewVersion : s.approvedVersion, captureVersion: selected ? s.captureVersion : s.approvedCaptureVersion,
+        expectedRevision: s.revision },
+      facts: { contentVersion: s.reviewVersion, captureVersion: s.captureVersion, nextReviewRoundId: null, completionVerified: false, ...facts },
+      ...(nextEpoch ? { nextEpoch } : {}) } };
+  };
+  const noCore = { at, evidence: { kind: "no-core" } };
+  const end = requestId => parseHumanCommand("endSession", { requestId });
+  /** Three approved rounds through the planner. */
+  const rounds = commandCap => {
+    let r = createHumanAuthorityRecord(enrollment(commandCap));
+    for (let k = 1; k <= 3; k++) {
+      let c = verify(r, `approve-${k}`, "approve");
+      r = step(r, c, core(r, c));
+      if (k === 3) break;
+      c = verify(r, `reshape-${k}`, "reshape");
+      r = step(r, c, core(r, c, { contentVersion: hex(100 + k), captureVersion: hex(200 + k), nextReviewRoundId: `r${k + 1}` },
+        { epochId: `e${k + 1}`, reviewRoundId: `r${k + 1}`, keyHex: hex(k + 1) }));
+    }
+    return r;
+  };
+  const intentFor = (record, roundHistoryVersion) => ({
+    requestId: "publish-1", sessionId: "s", reviewRoundId: record.authority.state.reviewRoundId,
+    approvedVersion: record.authority.state.approvedVersion, approvedCaptureVersion: record.authority.state.approvedCaptureVersion,
+    finalCaptureVersion: hex(9), coveragePolicyVersion: hex(4), completionEvidenceVersion: hex(5), roundHistoryVersion,
+    previous: null, next: { projectId: "p", publicationId: "pub-1", sequence: 1, outputVersion: hex(10) },
+  });
+
+  // Filled by endSession: 5 core commands, then endSession up to exactly 1024 commands.
+  let r = rounds(1024);
+  r = step(r, end("end-1"), noCore);
+  r = step(r, end("end-2"), noCore);
+  const raw = JSON.parse(JSON.stringify(r));
+  const template = raw.commands.at(-1);
+  for (let k = 3; raw.commands.length < 1024; k++) {
+    const command = { ...template.command, requestId: `end-${k}` };
+    raw.commands.push({ ...template, command, identityHex: Buffer.from(humanCommandIdentity("endSession", { requestId: `end-${k}` })).toString("hex"),
+      result: { ...template.result, requestId: `end-${k}` } });
+  }
+  const full = parseHumanAuthorityRecord(raw);
+  assert.ok(full, "the cloned endSession entries replay");
+  assert.equal(full.commands.length, 1024);
+  assert.equal(full.current.admissions, "revoked");
+  assert.equal(planHumanAuthorityCommand(full, end("one-more"), noCore).result.kind, "journal-full");
+  const history = deriveRoundHistoryFromAuthority(full.authority, full.context);
+  assert.equal(history.roundHistory.length, 3);
+  const bound = bindHumanFinalOutput(full, intentFor(full, history.roundHistoryVersion));
+  assert.ok(bound, "binding a full log appends no command");
+  assert.equal(bound.commands.length, 1024);
+  assert.equal(bound.format, "skel-private-human-record-v3");
+  assert.ok(parseHumanAuthorityRecord(JSON.parse(JSON.stringify(bound))), "the bound full record replays");
+  assert.equal(bindHumanFinalOutput(full, intentFor(full, hex(6))), null);
+
+  // Full before endSession: refused fill-phase recaptures (recorded, core-free)
+  // fill a small cap while admissions are live.
+  let early = rounds(8);
+  for (let k = 1; early.commands.length < 8; k++) {
+    early = step(early, parseHumanCommand("recapture", { requestId: `recapture-${k}` }), noCore);
+  }
+  assert.equal(early.current.admissions, "live");
+  assert.equal(planHumanAuthorityCommand(early, end("end"), noCore).result.kind, "journal-full");
+  const earlyHistory = deriveRoundHistoryFromAuthority(early.authority, early.context);
+  assert.equal(bindHumanFinalOutput(early, intentFor(early, earlyHistory.roundHistoryVersion)), null,
+    "a record whose log filled before endSession can never be bound");
 });
