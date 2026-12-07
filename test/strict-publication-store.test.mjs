@@ -624,6 +624,47 @@ test("a pointer file sync failure prevents durable completion", linux, t => {
   assert.deepEqual(reopened.recover(), selected);
 });
 
+test("recovery refuses an installed pending pointer when its parent sync fails", linux, t => {
+  const f = fixture(t);
+  const journal = path.join(f.directory, "publication-journal");
+  const current = path.join(f.directory, "current.json");
+  assert.deepEqual(f.create().begin(intent), pending);
+  const interrupted = f.open({
+    renameSync(from, to) {
+      fs.renameSync(from, to);
+      if (to === current) throw Error("injected interruption after pointer replacement");
+    },
+  });
+  assert.deepEqual(interrupted.recover(), unavailable);
+  const pendingBytes = fs.readFileSync(journal);
+  const pointerBytes = fs.readFileSync(current);
+  const syncs = [];
+  let syncingPointer = false;
+  const broken = f.open({
+    fsyncSync(fd) {
+      const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      if (target === current) syncingPointer = true;
+      if (syncingPointer) syncs.push(target);
+      if (syncingPointer && target === f.root) {
+        syncingPointer = false;
+        throw Error("injected pointer parent sync failure");
+      }
+      fs.fsyncSync(fd);
+    },
+  });
+  assert.deepEqual(broken.recover(), unavailable);
+  assert.deepEqual(syncs, [current, f.directory, f.root]);
+  assert.deepEqual(fs.readFileSync(journal), pendingBytes);
+  assert.deepEqual(fs.readFileSync(current), pointerBytes);
+  assert.deepEqual(f.open().resolve(), unavailable);
+
+  const renamed = [];
+  const reopened = f.open({ renameSync(from, to) { renamed.push(to); fs.renameSync(from, to); } });
+  assert.deepEqual(reopened.recover(), selected);
+  assert.deepEqual(renamed, [journal]);
+  assert.deepEqual(reopened.begin(intent), { kind: "completed", next });
+});
+
 test("a lost acknowledgement after completion sync is resolved from the durable journal", linux, t => {
   const f = fixture(t);
   assert.deepEqual(f.create().begin(intent), pending);
