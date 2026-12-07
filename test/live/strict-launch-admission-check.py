@@ -335,12 +335,14 @@ def check_initial_console_report_refusals():
             return
         raise AssertionError(f'expected TerminalReadFailure({code!r}, status={status!r})')
 
-    def expect_plain_assertion(action):
+    def expect_plain_assertion(action, expected_message=None):
         try:
             action()
         except AssertionError as exc:
             assert type(exc) is AssertionError
             assert not isinstance(exc, TerminalReadFailure)
+            if expected_message is not None:
+                assert str(exc) == expected_message
             return
         raise AssertionError('expected plain AssertionError')
 
@@ -388,13 +390,25 @@ def check_initial_console_report_refusals():
             )
 
         launcher.terminal = None
-        expect_plain_assertion(lambda: launcher.initial_report(timeout_gen))
+        expect_plain_assertion(lambda: launcher.initial_report(timeout_gen), 'console-report-timeout')
 
         unprotected = NamespaceLauncher('node', Path(tmp), lambda *_: True, protected=False)
         assert unprotected.terminal is None
         assert unprotected.initial_report(fake_generation(lambda: valid_report)) is valid_report
         mismatched = fake_generation(lambda: SimpleNamespace(state={**state, 'admissions': 'closed'}))
-        expect_plain_assertion(lambda: unprotected.initial_report(mismatched))
+        expect_plain_assertion(lambda: unprotected.initial_report(mismatched), '')
+        try:
+            unprotected.initial_report(timeout_gen)
+        except AdmissionReportTimeout as exc:
+            assert type(exc) is AdmissionReportTimeout
+            assert str(exc) == 'missing report EOF'
+        else:
+            raise AssertionError('expected AdmissionReportTimeout to propagate')
+        unprotected.terminal = SimpleNamespace(
+            process=SimpleNamespace(poll=lambda: None),
+            started_at=time.monotonic() - 0.1,
+        )
+        expect_plain_assertion(lambda: unprotected.initial_report(mismatched), '')
 
 
 if __name__ == '__main__':
