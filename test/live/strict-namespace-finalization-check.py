@@ -202,20 +202,35 @@ def check_wrong_close_namespace():
     wrapper.wait = wait
 
     def terminate(candidate):
-        assert candidate is wrong and not launcher.finalization_closed and launcher.active is fill
+        assert candidate is namespace and not launcher.finalization_closed and launcher.active is fill
         events.append('fault-stop')
 
     def prove_fault(candidate, deadline):
-        assert candidate is wrong and deadline > 0 and not launcher.finalization_closed and launcher.active is fill
+        assert candidate is namespace and deadline > 0 and not launcher.finalization_closed and launcher.active is fill
         events.append('fault-proof')
         return True
 
     launcher.supervisor = StopHandoff(terminate, prove_fault, 30)
     launcher.supervisor.own(namespace, wrapper, finalization=enrolled)
-    launcher.supervisor._owned[id(namespace)].namespace = wrong
+    real_record = launcher.supervisor.record_finalization
+    saw_wrong = []
+
+    def call_with_wrong_close(ns, *, close_admissions, **kwargs):
+        assert ns is namespace
+
+        def wrapped_close(owned):
+            assert owned is namespace
+            result = close_admissions(wrong)
+            saw_wrong.append(result)
+            return result
+
+        return real_record(ns, close_admissions=wrapped_close, **kwargs)
+
+    launcher.supervisor.record_finalization = call_with_wrong_close
     admission = SimpleNamespace(close_for_finalization=Mock(), invalidate=Mock())
     launcher.admission = admission
     expect_error(StopUnproven, 'finalization-admissions-unavailable', lambda: launcher.finalize_active(fill))
+    assert saw_wrong == [False]
     admission.close_for_finalization.assert_not_called()
     assert not launcher.finalization_closed
     assert events == ['fault-stop', 'fault-proof', 'reap']
