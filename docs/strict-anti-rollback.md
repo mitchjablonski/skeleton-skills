@@ -1,6 +1,9 @@
 # Strict anti-rollback anchor (X11, proposal)
 
-Status: **design proposal for review, with no implementation.** This is the
+Status: **design proposal for review.** The only code is a mock-only core,
+[`lib/strict-anchor-head.mjs`](../lib/strict-anchor-head.mjs), wired into
+nothing: instance IDs, heads and their ordered comparison, which D1-D4 do not
+change. There is no anchor storage, enrollment or store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
@@ -432,7 +435,7 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
 
 ## Out of scope
 
-- An implementation.
+- An implementation beyond the mock-only head core.
 - Host compromise.
 - Under Tier A, a restore of both domains in which the store is not behind the
   anchor.
