@@ -80,6 +80,9 @@ test("stop store: componentwise order; vectors 12 and 25 refuse", () => {
     "incomparable"); // vector 25
   refuses(cmp("stop", base, stop({ receipts: [5], retired: [2], highest: 5 })), "receipts-diverged");
   refuses(cmp("stop", base, stop({ receipts: [], retired: [2], highest: 3 })), "receipts-behind");
+  const rewrittenRetirement = structuredClone(base); rewrittenRetirement.retiredGenerations[0].kind = "checkpoint-restart";
+  refuses(cmp("stop", base, rewrittenRetirement), "retirements-diverged");
+  refuses(cmp("stop", base, stop({ receipts: [1], retired: [], highest: 3 })), "retirements-behind");
   // A v1 store with no retiredGenerations field has an empty retirement prefix.
   assert.deepEqual(cmp("stop", stop({ receipts: [1], highest: 1 }), stop({ receipts: [1], retired: [], highest: 1 })), EQUAL);
 });
@@ -119,6 +122,15 @@ test("vector 20: corrupt, oversized or non-canonical anchored heads refuse", () 
   assert.throws(() => parseAnchorHead(canonicalAnchorJson(extra)), /invalid/);
   const wrongKind = { ...JSON.parse(text), kind: "authority" }; // journal prefixes under another kind
   assert.throws(() => parseAnchorHead(canonicalAnchorJson(wrongKind)), /invalid/);
+  const extraPrefix = JSON.parse(text); extraPrefix.prefixes.extra = { count: 0, digest: "0".repeat(64) };
+  assert.throws(() => compareAnchorHead(extraPrefix, journal(2)), /invalid/);
+  const extraState = JSON.parse(text); extraState.state.extra = null;
+  assert.throws(() => compareAnchorHead(extraState, journal(2)), /invalid/);
+  const extraPrefixField = JSON.parse(text); extraPrefixField.prefixes.entries.extra = 1;
+  assert.throws(() => compareAnchorHead(extraPrefixField, journal(2)), /invalid/);
+  const upper = JSON.parse(text); upper.prefixes.entries.digest = upper.prefixes.entries.digest.toUpperCase().replace(/^[0-9]/, "A");
+  assert.throws(() => parseAnchorHead(canonicalAnchorJson(upper)), /invalid/);
+  assert.throws(() => compareAnchorHead(upper, journal(2)), /invalid/);
   const negative = JSON.parse(text); negative.prefixes.entries.count = -1;
   assert.throws(() => compareAnchorHead(negative, journal(2)), /invalid/);
 });
@@ -129,7 +141,8 @@ test("canonical encoding ignores key order and keeps unit boundaries", () => {
   assert.throws(() => canonicalAnchorJson({ a: NaN }), /non-finite/);
   assert.throws(() => canonicalAnchorJson(new Map()), /non-plain/);
   // Same concatenated text, different unit boundaries: different heads.
-  const one = anchorHeadOf("authority", { journal: ["ab"] }), two = anchorHeadOf("authority", { journal: ["a", "b"] });
+  // [12] and [1,2] would collide on "12"/"1"+"2" without the per-unit length prefix.
+  const one = anchorHeadOf("authority", { journal: [12] }), two = anchorHeadOf("authority", { journal: [1, 2] });
   assert.notEqual(one.prefixes.journal.digest, two.prefixes.journal.digest);
   // Kinds are domain-separated even with identical units.
   assert.notEqual(anchorHeadOf("authority", { journal: [] }).prefixes.journal.digest,
