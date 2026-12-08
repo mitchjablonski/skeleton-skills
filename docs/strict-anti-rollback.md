@@ -7,7 +7,8 @@ enrollment decision tables in
 [`lib/strict-anchor-verify.mjs`](../lib/strict-anchor-verify.mjs), and a
 coordinator that orders the roll-forward and enrollment steps over an injected
 anchor store ([`lib/strict-anchor-coordinator.mjs`](../lib/strict-anchor-coordinator.mjs)),
-with replacement step 1 and the confirmed re-anchor and adoption in
+with replacement step 1 and the confirmed re-anchor and adoption (without the
+adoption format migration) in
 [`lib/strict-anchor-recovery.mjs`](../lib/strict-anchor-recovery.mjs). The
 human confirmation (D4) is an injected callback there, and re-anchoring a
 `store-missing` entry is left open.
@@ -18,8 +19,9 @@ writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
 storage/recovery additionally needs a monotonic generation outside this
 record") and [strict-publication.md](strict-publication.md) ("antirollback
-needs an independent monotonic trusted anchor") both say so. Nothing here
-changes a store, and strict remains unverified.
+needs an independent monotonic trusted anchor") both say so. The only store
+change so far is the stop store's enrollment-nonce format, which nothing
+anchors yet, and strict remains unverified.
 
 ## The gap
 
