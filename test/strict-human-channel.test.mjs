@@ -14,18 +14,26 @@ test('duplicate sequence closes without duplicate dispatch',async()=>{const [a,b
 test('public schema rejects secret extra fields and getters without reading them',async()=>{for(const result of [{...state,keyHex:'secret'},Object.defineProperty({...state},'phase',{enumerable:true,get(){throw Error('must not read');}})]){const [a,b]=pair();const auth=authority();auth.state=()=>result;const s=createHumanCommandServer(b,auth);assert.deepEqual(await createHumanCommandClient(a).state(),{kind:'rejected',code:'unavailable'});s.close();}});
 test('one in flight and transport loss return fixed unavailable',async()=>{const [a,b]=pair();const c=createHumanCommandClient(a);const first=c.state();assert.deepEqual(await c.state(),{kind:'rejected',code:'unavailable'});a.destroy();assert.deepEqual(await first,{kind:'rejected',code:'unavailable'});b.destroy();});
 test('partial frame expires with bounded timeout', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const timer = {};
+  const schedule = t.mock.method(globalThis, 'setTimeout', () => timer);
+  const cancel = t.mock.method(globalThis, 'clearTimeout', () => {});
   const [a, b] = pair();
+  t.after(() => { a.destroy(); b.destroy(); });
   let calls = 0;
   createHumanCommandServer(b, authority(() => calls++));
   a.write(Buffer.from([0, 0]));
   await new Promise(r => setImmediate(r));
-  t.mock.timers.tick(HUMAN_CHANNEL_CAPS.timeoutMs - 1);
+  assert.equal(schedule.mock.callCount(), 1);
+  const [expire, delay] = schedule.mock.calls[0].arguments;
+  assert.equal(delay, HUMAN_CHANNEL_CAPS.timeoutMs);
+  assert.equal(cancel.mock.callCount(), 0);
   assert.equal(b.destroyed, false);
-  t.mock.timers.tick(1);
+
+  expire();
   assert.equal(b.destroyed, true);
   assert.equal(calls, 0);
-  a.destroy();
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.deepEqual(cancel.mock.calls[0].arguments, [timer]);
 });
 test('lost reply after commit: new channel preserves caller request ID',async()=>{const journal=new Map();let commits=0;const auth=authority();auth.endSession=args=>{if(!journal.has(args.requestId)){commits++;journal.set(args.requestId,{kind:'admissions-revoked',requestId:args.requestId,at:'2026-11-14T00:00:00.000Z'});}return journal.get(args.requestId);};const [a,b]=pair();b._write=(chunk,encoding,cb)=>{a.destroy();cb();};createHumanCommandServer(b,auth);assert.equal((await createHumanCommandClient(a).endSession({requestId:'same'})).code,'unavailable');b.destroy();const [c,d]=pair();const s=createHumanCommandServer(d,auth);assert.equal((await createHumanCommandClient(c).endSession({requestId:'same'})).kind,'admissions-revoked');assert.equal(commits,1);s.close();});
 test('noncanonical JSON never dispatches duplicate keys or aliases',async()=>{const canonical=JSON.stringify(req());for(const raw of [canonical.replace('"sequence":1','"sequence":1,"sequence":1'),canonical.replace('"operation":"recapture"','"operation":"endSession","operation":"recapture"'),canonical+' ',canonical.replace('"sequence":1','"sequence":1e0'),canonical.replace('"sequence":1','"sequence":1.0')]){const [a,b]=pair();let calls=0;createHumanCommandServer(b,authority(()=>calls++));a.write(frame(raw));await new Promise(r=>setImmediate(r));assert.equal(calls,0);assert.equal(b.destroyed,true);a.destroy();}});
