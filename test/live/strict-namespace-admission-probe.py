@@ -533,7 +533,7 @@ class NamespaceLauncher(CaptureLauncher):
                 if status != 0:
                     raise RuntimeError('finalization host worker failed')
                 return result
-            except Exception as exc:
+            except BaseException as exc:
                 original = exc
                 raise
             finally:

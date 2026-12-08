@@ -276,24 +276,59 @@ def check_worker_cleanup():
     child.kill.assert_not_called()
     assert child.wait.call_count == 1
 
-    for read_error, wait_effects, message in (
-        (ValueError('malformed'), [subprocess.TimeoutExpired('worker', 1)], 'worker did not return a report'),
-        (None, [subprocess.TimeoutExpired('worker', 1), subprocess.TimeoutExpired('worker', 1)],
-         'finalization host worker exit unproven'),
-    ):
+    def run_worker_error(expected_kind, message, *, read_error=None, kill_error=None, wait_effects=()):
         child = Mock()
         child.poll.return_value = None
+        child.kill.side_effect = kill_error
         child.wait.side_effect = wait_effects
         launcher.spawn = Mock(return_value=child)
         read_json = Mock(return_value={'kind': 'admissions-revoked'}, side_effect=read_error)
         with patch.dict(probe['capture'], read_json=read_json):
-            exc = expect_error(RuntimeError, message,
+            exc = expect_error(expected_kind, message,
                                lambda: launcher.finalization_worker(generation, 'worker', 1))
         child.kill.assert_called_once()
         assert child.wait.call_count == len(wait_effects)
-        assert isinstance(exc.cleanup_error, subprocess.TimeoutExpired)
+        return child, exc
+
+    for read_error, kill_error, wait_effects, message, cleanup_type, cleanup_message in (
+        (ValueError('malformed'), None, [subprocess.TimeoutExpired('worker', 1)],
+         'worker did not return a report', subprocess.TimeoutExpired, None),
+        (None, None, [subprocess.TimeoutExpired('worker', 1), subprocess.TimeoutExpired('worker', 1)],
+         'finalization host worker exit unproven', subprocess.TimeoutExpired, None),
+        (ValueError('malformed'), None, [OSError('wait failed')],
+         'worker did not return a report', OSError, 'wait failed'),
+        (None, None, [subprocess.TimeoutExpired('worker', 1), OSError('wait failed')],
+         'finalization host worker exit unproven', OSError, 'wait failed'),
+        (ValueError('malformed'), OSError('kill failed'), [],
+         'worker did not return a report', OSError, 'kill failed'),
+    ):
+        child, exc = run_worker_error(RuntimeError, message, read_error=read_error,
+                                      kill_error=kill_error, wait_effects=wait_effects)
+        if not wait_effects:
+            child.wait.assert_not_called()
+        assert isinstance(exc.cleanup_error, cleanup_type)
+        if cleanup_message is not None:
+            assert str(exc.cleanup_error) == cleanup_message
         if hasattr(exc, 'add_note'):
-            assert 'finalization host worker cleanup unproven: TimeoutExpired' in getattr(exc, '__notes__', ())
+            assert (f'finalization host worker cleanup unproven: {cleanup_type.__name__}'
+                    in getattr(exc, '__notes__', ()))
+
+    for cleanup_error in (subprocess.TimeoutExpired('worker', 1), OSError('wait failed')):
+        _, exc = run_worker_error(KeyboardInterrupt, 'interrupted',
+                                  read_error=KeyboardInterrupt('interrupted'), wait_effects=[cleanup_error])
+        assert exc.cleanup_error is cleanup_error
+        if hasattr(exc, 'add_note'):
+            assert (f'finalization host worker cleanup unproven: {type(cleanup_error).__name__}'
+                    in getattr(exc, '__notes__', ()))
+
+    _, exc = run_worker_error(KeyboardInterrupt, 'wait interrupted',
+                              wait_effects=[KeyboardInterrupt('wait interrupted'), -9])
+    assert not hasattr(exc, 'cleanup_error')
+
+    for cleanup_error in (subprocess.TimeoutExpired('worker', 1), OSError('wait failed')):
+        _, exc = run_worker_error(RuntimeError, 'finalization host worker cleanup unproven',
+                                  wait_effects=[0, cleanup_error])
+        assert exc.__cause__ is cleanup_error
 
 
 if __name__ == '__main__':
