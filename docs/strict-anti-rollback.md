@@ -247,15 +247,15 @@ enrollment: the human record and the journal keep their existing initial
 formats, so a legacy store, or an unknown instance, can look exactly like one.
 Enrollment is therefore authorized from the anchor domain:
 1. Build the initial record in memory, which fixes its instance ID.
-2. Write and sync a **pending enrollment** in the anchor domain, bound to the
-   context and that exact instance ID.
+2. Write and sync a **pending enrollment** in the anchor domain with the exact
+   context, instance ID, canonical initial head and a fresh creator token.
 3. Create the store, using the existing exclusive directory creation, and sync.
 4. Under the anchor lock, convert the pending enrollment into the live entry
    at the initial head, but only if the pending entry is still exactly this
    one. Otherwise refuse.
 
 On restart, only the exact candidate named by a pending enrollment resumes:
-- a store with that instance ID at its initial head is re-opened under the
+- a store with that instance ID and exact pending initial head is re-opened under the
   store lock, and the durability of its record, its directory and the
   enrollment parent directory is proved through step 3's sync before step 4
   runs. If that sync fails, the pending entry stays and the open refuses;
