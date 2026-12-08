@@ -296,7 +296,13 @@ enroll again.
 An anchor-verification refusal leaves every store and anchor byte unchanged,
 like every other strict refusal. The only way past `rollback-detected`, `anchor-missing` or
 `store-missing` is an outside-host **re-anchor**. `instance-retired` is not
-re-anchorable (see "Instance replacement"). A re-anchor is an operator command run
+re-anchorable (see "Instance replacement"). Three further refusals come from the
+mock-only decision tables and are not re-anchorable either: `store-invalid` (the
+store's own validation refused, including a partly created directory, which
+goes to deliberate recovery), `enrollment-pending` (an enrollment met another
+pending enrollment for the context, or its own was cancelled or replaced) and
+`context-live` (an ordinary enrollment met a live instance; the path is the
+outside-host replacement). A re-anchor is an operator command run
 with every writer stopped. It shows the anchored head and the found head, and
 needs the human to confirm in the control window, not the agent's terminal. It
 records a re-anchor event:
