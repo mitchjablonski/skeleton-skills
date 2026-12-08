@@ -4,12 +4,13 @@
 // the caller's prove()/create() callbacks.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { anchorHeadOf } from "../lib/strict-anchor-head.mjs";
+import { anchorHeadOf, serializeAnchorHead } from "../lib/strict-anchor-head.mjs";
 import { createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
 
 const ID = "a".repeat(64), OTHER = "b".repeat(64), T1 = "1".repeat(64), T2 = "2".repeat(64), CTX = "proj/s1";
 const authority = n => ({ journal: Array.from({ length: n }, (_, i) => ({ intent: { requestId: `r${i}` } })) });
 const valid = record => ({ state: "valid", record });
+const INITIAL = serializeAnchorHead(anchorHeadOf("authority", authority(0)));
 
 function fakeAnchor() {
   const entries = new Map(), pending = new Map(), log = [];
@@ -124,20 +125,20 @@ test("an enrollment that fails after its pending write keeps the pending entry (
   const c = createAnchorCoordinator(anchor);
   assert.throws(() => c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
     create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
-  assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1 });
+  assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1, initialHead: INITIAL });
   assert.equal(anchor.entries.size, 0);
   // Restart: a locked read resumes the exact candidate after proving durability.
   let proofFails = true;
   const resumeAttempt = () => verify(c, { snapshot: valid(authority(0)), prove: () => { if (proofFails) throw Error("EIO"); } });
   assert.deepEqual(resumeAttempt(), { action: "refuse", code: "store-unsynced", reason: "resume-enrollment" });
-  assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1 }); // pending stays, no live entry
+  assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1, initialHead: INITIAL }); // pending stays, no live entry
   assert.equal(anchor.entries.size, 0);
   proofFails = false;
   assert.deepEqual(resumeAttempt(), { action: "accept" });
   assert.equal(anchor.entries.get(ID).status, "live");
   assert.equal(anchor.pending.size, 0);
   // One step beyond the initial head with no live entry refuses (checked before resume in a fresh context).
-  const fresh = fakeAnchor(); fresh.pending.set(CTX, { instanceId: ID, token: T1 });
+  const fresh = fakeAnchor(); fresh.pending.set(CTX, { instanceId: ID, token: T1, initialHead: INITIAL });
   assert.deepEqual(verify(createAnchorCoordinator(fresh), { snapshot: valid(authority(1)) }),
     { action: "refuse", code: "anchor-missing", reason: "pending-candidate-advanced" });
   assert.deepEqual(fresh.log, []);
