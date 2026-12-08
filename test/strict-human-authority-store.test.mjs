@@ -9,6 +9,7 @@ import {createCaptureStore} from '../lib/strict-capture-store.mjs';
 import {createHumanAuthorityStore,openHumanAuthorityStore,openHumanAuthorityHistory} from '../lib/strict-human-authority-store.mjs';
 import {HUMAN_AUTHORITY_POLICY} from '../lib/strict-human-authority.mjs';
 import {deriveHumanCode} from '../lib/strict-human-command.mjs';
+import {humanRecordInstanceId} from '../lib/strict-anchor-head.mjs';
 const linux=(name,fn)=>test(name,{skip:process.platform!=='linux'},fn);
 function fixture(t,caps={}){
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'human-writer-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
@@ -256,4 +257,30 @@ linux('sampled key bytes are snapshotted before the epoch identity callback',t=>
  assert.equal(handle.state().phase,'skeleton');
  const record=JSON.parse(fs.readFileSync(path.join(dir,'human-authority.json'),'utf8'));
  assert.equal(record.initial.epoch.keyHex,'07'.repeat(32));assert.equal(sample[0],9);
+});
+
+linux('human-authority.json remains nonce-free on disk and rejects embedded enrollmentNonce tampering',t=>{
+ const f=fixture(t),file=path.join(f.dir,'human-authority.json'),nonce='f'.repeat(64);
+ const id=humanRecordInstanceId(f.record());
+ assert.equal(f.store.verifyAndCommit(f.command('approve')).kind,'committed');
+ const clean=f.record();
+ assert.equal(Object.hasOwn(clean.initial.authority,'enrollmentNonce'),false);
+ assert.equal(Object.hasOwn(clean.authority,'enrollmentNonce'),false);
+ assert.equal(humanRecordInstanceId(clean),id);
+ assert.equal(humanRecordInstanceId(JSON.parse(fs.readFileSync(file,'utf8'))),id);
+ const afterCmd=f.command('after','reshape');
+ for(const mutate of [
+  v=>{v.initial.authority.enrollmentNonce=nonce;},
+  v=>{v.authority.enrollmentNonce=nonce;},
+  v=>{v.initial.authority.enrollmentNonce=nonce;v.authority.enrollmentNonce=nonce;},
+ ]){
+  const tampered=JSON.parse(JSON.stringify(clean));mutate(tampered);
+  const raw=JSON.stringify(tampered)+'\n';
+  fs.writeFileSync(file,raw,{mode:0o600});
+  assert.throws(()=>openHumanAuthorityStore(f.dir,f.context,f.deps));
+  assert.equal(f.store.verifyAndCommit(afterCmd).code,'unavailable');
+  assert.equal(f.store.recapture({requestId:'recap'}).code,'unavailable');
+  assert.equal(f.store.endSession({requestId:'end'}).code,'unavailable');
+  assert.equal(fs.readFileSync(file,'utf8'),raw);
+ }
 });

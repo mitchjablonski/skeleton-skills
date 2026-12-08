@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MAX_AUTHORITY_JOURNAL_ENTRIES, createAuthorityRecord, parseAuthorityRecord, planAuthorityTransaction } from "../lib/strict-authority.mjs";
+import { authorityInstanceId } from "../lib/strict-anchor-head.mjs";
 
 const initial = () => ({ projectId: "p", sessionId: "s", reviewRoundId: "round1",
   phase: "skeleton", reviewVersion: "v1", approvedVersion: null, revision: 0 });
@@ -207,4 +208,100 @@ test('recapture validates host facts, v1 refusal, shape changes and common cap',
  const record=roundtrip(fresh2());
  for(let n=0;n<MAX_AUTHORITY_JOURNAL_ENTRIES;n++){const r=intent2({action:'recapture',requestId:'cap'+n});record.journal.push({intent:r,facts:facts2(),result:{kind:'recaptured',action:'recapture',protocolVersion:2,requestId:r.requestId,reviewVersion:SHAPE2,captureVersion:RAW2,revision:0,changed:false},stateAfter:initial2()});}
  assert.ok(parseAuthorityRecord(record));assert.equal(planAuthorityTransaction(record,req,facts2()).result.code,'unavailable');assert.equal(planAuthorityTransaction(record,intent2({action:'recapture',requestId:'cap0'}),null).replayed,true);
+});
+
+const NONCE1 = "1".repeat(64), NONCE2 = "2".repeat(64);
+test("createAuthorityRecord keeps 1-arg 4-field shape and validates optional enrollmentNonce", () => {
+  for (const state of [initial(), initial2()]) {
+    const legacy = createAuthorityRecord(state);
+    assert.deepEqual(Object.keys(legacy), ["protocolVersion", "initialState", "state", "journal"]);
+    assert.equal(Object.hasOwn(legacy, "enrollmentNonce"), false);
+    const enrolled = createAuthorityRecord(state, { enrollmentNonce: NONCE1 });
+    assert.ok(Object.isFrozen(enrolled));
+    assert.deepEqual(Object.keys(enrolled), ["protocolVersion", "initialState", "state", "journal", "enrollmentNonce"]);
+    assert.equal(enrolled.enrollmentNonce, NONCE1);
+  }
+  let accessed = false;
+  const getterOpts = {};
+  Object.defineProperty(getterOpts, "enrollmentNonce", { enumerable: true, get() { accessed = true; return NONCE1; } });
+  const proxyOpts = new Proxy({ enrollmentNonce: NONCE1 }, { get() { accessed = true; return NONCE1; } });
+  for (const bad of [null, {}, { enrollmentNonce: NONCE1, extra: 1 }, getterOpts, proxyOpts,
+    { enrollmentNonce: undefined }, { enrollmentNonce: null }, { enrollmentNonce: "" },
+    { enrollmentNonce: "1".repeat(63) }, { enrollmentNonce: "1".repeat(65) },
+    { enrollmentNonce: "A".repeat(64) }, { enrollmentNonce: "g".repeat(64) }, { enrollmentNonce: `${NONCE1}\n` }]) {
+    assert.equal(createAuthorityRecord(initial(), bad), null);
+    assert.equal(createAuthorityRecord(initial2(), bad), null);
+  }
+  assert.equal(accessed, false);
+});
+
+test("parseAuthorityRecord accepts old 4-field and new 5-field records and rejects invalid nonces", () => {
+  for (const state of [initial(), initial2()]) {
+    const oldShape = createAuthorityRecord(state);
+    const parsedOld = parseAuthorityRecord(roundtrip(oldShape));
+    assert.deepEqual(parsedOld, oldShape);
+    assert.equal(Object.hasOwn(parsedOld, "enrollmentNonce"), false);
+    const enrolled = createAuthorityRecord(state, { enrollmentNonce: NONCE1 });
+    const parsedNew = parseAuthorityRecord(roundtrip(enrolled));
+    assert.deepEqual(parsedNew, enrolled);
+    assert.equal(parsedNew.enrollmentNonce, NONCE1);
+  }
+  const base = roundtrip(createAuthorityRecord(initial2(), { enrollmentNonce: NONCE1 }));
+  for (const badNonce of [undefined, null, "", "a".repeat(63), "a".repeat(65), "A".repeat(64), `${NONCE1}\n`]) {
+    assert.equal(parseAuthorityRecord({ ...base, enrollmentNonce: badNonce }), null);
+  }
+  assert.equal(parseAuthorityRecord({ ...base, extra: 1 }), null);
+  assert.equal(parseAuthorityRecord(new Proxy(base, {})), null);
+  let getterCalled = false;
+  const withGetter = { ...roundtrip(createAuthorityRecord(initial())) };
+  Object.defineProperty(withGetter, "enrollmentNonce", { enumerable: true, get() { getterCalled = true; return NONCE1; } });
+  assert.equal(parseAuthorityRecord(withGetter), null);
+  assert.equal(getterCalled, false);
+  const approved = planAuthorityTransaction(createAuthorityRecord(initial2(), { enrollmentNonce: NONCE1 }), intent2(), facts2()).record;
+  for (const mutate of [
+    v => { v.initialState.enrollmentNonce = NONCE1; },
+    v => { v.state.enrollmentNonce = NONCE1; },
+    v => { v.journal[0].intent.enrollmentNonce = NONCE1; },
+    v => { v.journal[0].stateAfter.enrollmentNonce = NONCE1; },
+  ]) {
+    const planted = roundtrip(approved); mutate(planted);
+    assert.equal(parseAuthorityRecord(planted), null);
+  }
+});
+
+test("planAuthorityTransaction preserves enrollmentNonce and keeps old records nonce-free", () => {
+  for (const hasNonce of [true, false]) {
+    const start = hasNonce ? createAuthorityRecord(initial2(), { enrollmentNonce: NONCE1 }) : fresh2();
+    const checkNonce = rec => {
+      assert.equal(Object.hasOwn(rec, "enrollmentNonce"), hasNonce);
+      if (hasNonce) assert.equal(rec.enrollmentNonce, NONCE1);
+    };
+    const rejected = planAuthorityTransaction(start, intent2(), facts2({ captureVersion: NEXT2 }));
+    assert.equal(rejected.result.code, "stale-review"); checkNonce(rejected.record);
+    const recaptured = planAuthorityTransaction(rejected.record, intent2({ requestId: "recap", action: "recapture" }), facts2({ captureVersion: NEXT2 }));
+    assert.equal(recaptured.result.kind, "recaptured"); checkNonce(recaptured.record);
+    const approved = planAuthorityTransaction(recaptured.record, intent2({ requestId: "app", expectedRevision: 1, captureVersion: NEXT2 }), facts2({ captureVersion: NEXT2 }));
+    assert.equal(approved.result.kind, "committed"); checkNonce(approved.record);
+    const replay = planAuthorityTransaction(roundtrip(approved.record), intent2({ requestId: "app", expectedRevision: 1, captureVersion: NEXT2 }), null);
+    assert.equal(replay.replayed, true); checkNonce(replay.record);
+    const reused = planAuthorityTransaction(approved.record, intent2({ requestId: "app", expectedRevision: 2, captureVersion: NEXT2 }), null);
+    assert.equal(reused.result.code, "request-reused"); checkNonce(reused.record);
+    const reshaped = planAuthorityTransaction(approved.record, intent2({ requestId: "rs", action: "reshape", captureVersion: NEXT2, expectedRevision: 2 }), facts2({ contentVersion: NEXT2, captureVersion: "d".repeat(64), nextReviewRoundId: "r2" }));
+    assert.equal(reshaped.result.kind, "committed"); checkNonce(reshaped.record);
+    const reapproved = planAuthorityTransaction(reshaped.record, intent2({ requestId: "app2", reviewRoundId: "r2", reviewVersion: NEXT2, captureVersion: "d".repeat(64), expectedRevision: 3 }), facts2({ contentVersion: NEXT2, captureVersion: "d".repeat(64) }));
+    assert.equal(reapproved.result.kind, "committed"); checkNonce(reapproved.record);
+    const finalized = planAuthorityTransaction(reapproved.record, intent2({ requestId: "fin", action: "finalize", reviewRoundId: "r2", reviewVersion: NEXT2, captureVersion: "d".repeat(64), expectedRevision: 4 }), facts2({ contentVersion: NEXT2, captureVersion: "e".repeat(64), completionVerified: true }));
+    assert.equal(finalized.result.kind, "committed"); assert.equal(finalized.record.state.phase, "finalized"); checkNonce(finalized.record);
+    assert.deepEqual(parseAuthorityRecord(roundtrip(finalized.record)), finalized.record);
+  }
+});
+
+test("authorityInstanceId distinguishes distinct enrollment nonces and stays fixed across transactions (vector 17)", () => {
+  const recA = createAuthorityRecord(initial2(), { enrollmentNonce: NONCE1 });
+  const recB = createAuthorityRecord(initial2(), { enrollmentNonce: NONCE2 });
+  const idA = authorityInstanceId(recA, recA.enrollmentNonce);
+  const idB = authorityInstanceId(recB, recB.enrollmentNonce);
+  assert.notEqual(idA, idB);
+  const afterApprove = planAuthorityTransaction(recA, intent2(), facts2()).record;
+  assert.equal(authorityInstanceId(afterApprove, afterApprove.enrollmentNonce), idA);
 });
