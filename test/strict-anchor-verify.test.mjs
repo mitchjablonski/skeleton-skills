@@ -56,8 +56,8 @@ test("pending enrollment resumes only the exact candidate at its initial head (v
 });
 
 test("initial heads per store kind", () => {
-  assert.ok(isInitialAnchorHead(anchorHeadOf("human", { commands: [] })));
-  assert.ok(!isInitialAnchorHead(anchorHeadOf("human", { commands: [], finalOutput: { x: 1 } })));
+  assert.ok(isInitialAnchorHead(anchorHeadOf("human", { policy: { commandCap: 8 }, commands: [] })));
+  assert.ok(!isInitialAnchorHead(anchorHeadOf("human", { policy: { commandCap: 8 }, commands: [], finalOutput: { x: 1 } })));
   assert.ok(isInitialAnchorHead(anchorHeadOf("stop", { receipts: [], highestGeneration: 0 })));
   assert.ok(!isInitialAnchorHead(anchorHeadOf("stop", { receipts: [], highestGeneration: 1 })));
   assert.ok(!isInitialAnchorHead(anchorHeadOf("stop", { receipts: [], retiredGenerations: [{ s: 1 }], highestGeneration: 1 })));
