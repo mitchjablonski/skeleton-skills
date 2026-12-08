@@ -517,6 +517,38 @@ test("protected recovery rechecks authority when the pending pointer is already 
   assert.deepEqual(renames, [journal]);
 });
 
+test("protected publication refuses a missing host enrollment on begin and recovery", linux, t => {
+  const { directory, writer, finalization, request, options, journal } = protectedFixture(t);
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  assert.equal(finalization.record(request), true);
+  const enrolled = enrollStrictProtectedPublicationStore(directory, options);
+  const current = path.join(directory, "current.json");
+  const lookups = [];
+  const missing = openStrictProtectedPublicationStore(directory, {
+    ...options,
+    lookupEnrollment(context) {
+      lookups.push(context);
+      return null;
+    },
+  });
+  const journalSnapshot = () => ({ bytes: fs.readFileSync(journal), inode: fs.statSync(journal).ino });
+
+  const empty = journalSnapshot();
+  assert.deepEqual(missing.begin(request), unavailable);
+  assert.deepEqual(journalSnapshot(), empty);
+  assert.equal(fs.existsSync(current), false);
+
+  assert.deepEqual(enrolled.begin(request), { kind: "pending", next: request.next });
+  const pendingJournal = journalSnapshot();
+  assert.deepEqual(missing.recover(), unavailable);
+  assert.deepEqual(journalSnapshot(), pendingJournal);
+  assert.equal(fs.existsSync(current), false);
+  const context = { projectId, sessionId: request.sessionId };
+  assert.deepEqual(lookups, [context, context]);
+
+  assert.deepEqual(enrolled.recover(), { kind: "selection", current: request.next });
+});
+
 test("host enrollment provisions a durable private key and reopens the same journal", linux, t => {
   const { directory } = fixture(t);
   assert.throws(() => enrollStrictPublicationHostStore(directory, { ...hostOptions, projectKey: null }), /supplied key/);
