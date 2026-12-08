@@ -3,6 +3,7 @@
 // these cover the ordering logic only, not anchor storage or durability.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHumanAuthorityRecord, HUMAN_AUTHORITY_POLICY, parseHumanAuthorityRecord } from "../lib/strict-human-authority.mjs";
 import {
   ANCHOR_HEAD_FORMAT, anchorHeadOf, authorityInstanceId, canonicalAnchorJson, compareAnchorHead,
   humanRecordInstanceId, journalInstanceId, parseAnchorHead, serializeAnchorHead, stopStoreInstanceId,
@@ -15,8 +16,10 @@ const deepFreeze = value => {
 const entry = i => ({ intent: { requestId: `r${i}`, action: "approve" }, result: { kind: "committed", revision: i } });
 const authority = n => deepFreeze({ protocolVersion: 2, initialState: { phase: "skeleton", revision: 0 }, state: { revision: n },
   journal: Array.from({ length: n }, (_, i) => entry(i)) });
+const policy = { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4,
+  commandCap: 16, authorityCap: 8 };
 const human = (n, finalOutput) => deepFreeze({ format: "h", initial: { epoch: { epochId: "e0", keyHex: "aa" } },
-  commands: Array.from({ length: n }, (_, i) => ({ command: { requestId: `c${i}` }, at: i })),
+  policy, commands: Array.from({ length: n }, (_, i) => ({ command: { requestId: `c${i}` }, at: i })),
   ...(finalOutput === undefined ? {} : { finalOutput }) });
 const intent = (i, next = `v${i}`) => ({ requestId: `p${i}`, previous: i ? `v${i - 1}` : null, next });
 const journal = (n, pending = null, format = 2) => deepFreeze({ format, projectId: "proj",
@@ -53,6 +56,24 @@ test("human record: finalOutput order (n,unset) < (n,F) < (m>n,F); vectors 10 an
   const rewritten = structuredClone(human(3, F)); rewritten.commands[1].at = 42;
   refuses(cmp("human", human(3, F), rewritten), "commands-diverged"); // vector 11
   refuses(cmp("human", human(3, F), human(2, F)), "commands-behind");
+});
+
+test("human record: a different admission policy refuses for the same instance", () => {
+  const state = { protocolVersion: 2, projectId: "project", sessionId: "session", reviewRoundId: "round",
+    phase: "skeleton", revision: 0, reviewVersion: "a".repeat(64), captureVersion: "b".repeat(64),
+    approvedVersion: null, approvedCaptureVersion: null };
+  const epoch = { epochId: "epoch", reviewRoundId: state.reviewRoundId, keyHex: "c".repeat(64) };
+  const original = parseHumanAuthorityRecord(createHumanAuthorityRecord({ state, epoch, policy }));
+  const changed = parseHumanAuthorityRecord(createHumanAuthorityRecord({ state, epoch,
+    policy: { ...policy, commandCap: policy.commandCap + 1 } }));
+  assert.ok(original && changed);
+  assert.equal(humanRecordInstanceId(original), humanRecordInstanceId(changed));
+  const head = parseAnchorHead(serializeAnchorHead(anchorHeadOf("human", original)));
+  assert.deepEqual(compareAnchorHead(head, original), EQUAL);
+  refuses(compareAnchorHead(head, changed), "policy-mismatch");
+  const missing = JSON.parse(serializeAnchorHead(head));
+  delete missing.state.policy;
+  assert.throws(() => parseAnchorHead(canonicalAnchorJson(missing)), /invalid/);
 });
 
 test("publication journal: pending order and vectors 5, 7, 8 and 24", () => {
