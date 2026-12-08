@@ -796,6 +796,7 @@ linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or b
   {
     const f = fixture(t);
     createStrictStopReceiptStore(f.dir, CONTEXT);
+    const initial = JSON.parse(fs.readFileSync(f.file, "utf8"));
     const largeRole = i => `${"r".repeat(240)}-${i}`;
     const largeMembers = [
       { role: "init", pid: 1002, startTime: "12346" },
@@ -816,10 +817,8 @@ linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or b
         provedMembersExited: largeRoles,
       })));
       const nextCandidate = {
-        format: STOP_RECEIPT_FORMAT,
-        context: CONTEXT,
+        ...initial,
         highestGeneration: i + 1,
-        activeGeneration: i + 1,
         receipts,
       };
       if (Buffer.byteLength(JSON.stringify(nextCandidate) + "\n", "utf8") + 1 + MAX_SINGLE_RECEIPT_BYTES > MAX_STOP_RECEIPT_BYTES) {
@@ -832,10 +831,8 @@ linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or b
     const rawFile = stopReceiptFile(f.dir, v => v);
     const oversizedReceipts = [...receipts];
     while (Buffer.byteLength(JSON.stringify({
-      format: STOP_RECEIPT_FORMAT,
-      context: CONTEXT,
+      ...initial,
       highestGeneration: oversizedReceipts.length,
-      activeGeneration: null,
       receipts: oversizedReceipts,
     }) + "\n", "utf8") <= MAX_STOP_RECEIPT_BYTES) {
       const next = oversizedReceipts.length + 1;
@@ -847,20 +844,16 @@ linux("B2: registerGeneration refuses before wedging when MAX_STOP_RECEIPTS or b
       })));
     }
     assert.throws(() => rawFile.replace({
-      format: STOP_RECEIPT_FORMAT,
-      context: CONTEXT,
+      ...initial,
       highestGeneration: oversizedReceipts.length,
-      activeGeneration: null,
       receipts: oversizedReceipts,
     }), /stop evidence byte limit/);
     assert.equal(JSON.parse(fs.readFileSync(f.file, "utf8")).highestGeneration, 0);
 
     // Store-level reservation check: seed contiguous receipts right below budget threshold -> registerGeneration refuses cleanly.
     fs.writeFileSync(f.file, JSON.stringify({
-      format: STOP_RECEIPT_FORMAT,
-      context: CONTEXT,
+      ...initial,
       highestGeneration: receipts.length,
-      activeGeneration: null,
       receipts,
     }) + "\n", { mode: 0o600 });
     const beforeBytes = fs.readFileSync(f.file);
