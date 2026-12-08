@@ -38,8 +38,8 @@ function fixtureStopReceipt(generationSequence, finalCaptureVersion, stopContext
   };
 }
 
-/** An approved round with a pending fence, filled once, and admissions revoked. */
-function fixture(t, { fileName = "file.js", deferFinalCapture = false } = {}) {
+/** One or more approved rounds with a pending fence, filled once, and admissions revoked. */
+function fixture(t, { fileName = "file.js", deferFinalCapture = false, rounds = 1 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-host-finalize-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const authorityDirectory = path.join(root, "authority");
@@ -54,19 +54,54 @@ function fixture(t, { fileName = "file.js", deferFinalCapture = false } = {}) {
     finally { fs.closeSync(fd); }
   };
   const body = work => `// SKEL[1] body\n${work}\n// /SKEL[1]\n`;
-  fs.writeFileSync(file, body("throw Error('SKEL_TODO');"));
+  const writeBody = (work, prefix = "") => fs.writeFileSync(file, `${prefix}${body(work)}`);
+  writeBody("throw Error('SKEL_TODO');");
   const captures = createCaptureStore(captureDirectory);
-  const approved = captures.put(capture());
-  const state = { projectId, sessionId: context.sessionId, protocolVersion: 2, reviewRoundId: context.reviewRoundId,
-    phase: "skeleton", revision: 0, reviewVersion: approved.shapeVersion, captureVersion: approved.captureVersion,
+  const initialApproved = captures.put(capture());
+  const authorityFile = path.join(authorityDirectory, "human-authority.json");
+  const readRaw = () => JSON.parse(fs.readFileSync(authorityFile, "utf8"));
+  const state = { projectId, sessionId: context.sessionId, protocolVersion: 2,
+    reviewRoundId: rounds > 1 ? "round-1" : context.reviewRoundId,
+    phase: "skeleton", revision: 0, reviewVersion: initialApproved.shapeVersion, captureVersion: initialApproved.captureVersion,
     approvedVersion: null, approvedCaptureVersion: null };
-  const key = Buffer.alloc(32, 7);
+  let nextKeyByte = 7;
+  let nextRound = 1;
   const writer = createHumanAuthorityStore(authorityDirectory, { state, policy: {
     policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10,
-  } }, { captureStore: captures, observeUnderLock: capture, keyBytes: () => key });
-  assert.equal(writer.verifyAndCommit({ requestId: "approve", action: "approve", code: deriveHumanCode(state, "approve", key) }).kind,
-    "committed");
-  fs.writeFileSync(file, body("return 2;"));
+  } }, {
+    captureStore: captures,
+    observeUnderLock: capture,
+    keyBytes: () => Buffer.alloc(32, nextKeyByte++),
+    roundId: () => (++nextRound === rounds ? context.reviewRoundId : `round-${nextRound}`),
+  });
+  assert.equal(writer.verifyAndCommit({
+    requestId: rounds > 1 ? "approve-1" : "approve",
+    action: "approve",
+    code: deriveHumanCode(state, "approve", Buffer.from(readRaw().epochs.at(-1).keyHex, "hex")),
+  }).kind, "committed");
+  let approved = initialApproved;
+  const approvedCaptures = [approved];
+  for (let round = 2; round <= rounds; round++) {
+    writeBody("throw Error('SKEL_TODO');", `// round ${round}\n`);
+    const beforeReshape = readRaw();
+    const reshapeKey = Buffer.from(beforeReshape.epochs.at(-1).keyHex, "hex");
+    assert.equal(writer.verifyAndCommit({
+      requestId: `reshape-${round - 1}`,
+      action: "reshape",
+      code: deriveHumanCode(beforeReshape.authority.state, "reshape", reshapeKey),
+    }).kind, "committed");
+    const afterReshape = readRaw();
+    const approveKey = Buffer.from(afterReshape.epochs.at(-1).keyHex, "hex");
+    const nextApproved = captures.get(afterReshape.authority.state.captureVersion);
+    assert.equal(writer.verifyAndCommit({
+      requestId: `approve-${round}`,
+      action: "approve",
+      code: deriveHumanCode(afterReshape.authority.state, "approve", approveKey),
+    }).kind, "committed");
+    approved = nextApproved;
+    approvedCaptures.push(nextApproved);
+  }
+  writeBody("return 2;", rounds > 1 ? `// round ${rounds}\n` : "");
   const checkedFinal = validateStrictCaptureWithoutPlaceholders(capture());
   const final = deferFinalCapture ? checkedFinal : captures.put(checkedFinal);
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
@@ -82,9 +117,10 @@ function fixture(t, { fileName = "file.js", deferFinalCapture = false } = {}) {
     captureChain: [approved.captureVersion, final.captureVersion], fills: [{ path: fileName, fenceId: "1" }],
     coveragePolicyVersion: policy, ...overrides,
   });
-  // The authority's own round-history digest (one approved round here).
-  const record = parseHumanAuthorityRecord(JSON.parse(fs.readFileSync(path.join(authorityDirectory, "human-authority.json"), "utf8")));
-  const { roundHistoryVersion } = deriveRoundHistoryFromAuthority(record.authority, record.context);
+  // The authority's own round-history digest.
+  const record = parseHumanAuthorityRecord(readRaw());
+  const history = deriveRoundHistoryFromAuthority(record.authority, record.context);
+  const { roundHistoryVersion } = history;
   const intentFor = (completionEvidenceVersion, overrides = {}) => ({
     requestId: "request-1", sessionId: context.sessionId, reviewRoundId: context.reviewRoundId,
     approvedVersion: approved.shapeVersion, approvedCaptureVersion: approved.captureVersion,
@@ -92,10 +128,10 @@ function fixture(t, { fileName = "file.js", deferFinalCapture = false } = {}) {
     next: { projectId, publicationId: "pub-1", sequence: 1, outputVersion: createStrictOutputManifest(final, policy).outputVersion },
     ...overrides,
   });
-  const authorityFile = path.join(authorityDirectory, "human-authority.json");
   const captureBody = work => { fs.writeFileSync(file, body(work)); return captures.put(capture()); };
   return { root, stage, stops, recordStop, options, intentFor, authorityFile, stopDirectory, captureDirectory, authorityDirectory,
-    approved, final, captureBody, stopReceipt };
+    approved, final, captureBody, stopReceipt, approvedCaptures, roundHistory: history.roundHistory, roundHistoryVersion,
+    captureFile: version => path.join(captureDirectory, `${version}.json`) };
 }
 
 const refusesWith = (fn, code) => assert.throws(fn, error => error.code === code);
@@ -389,6 +425,48 @@ linux("a receipt delivered through the stop-receipt child finalizes through the 
   f.stops.registerGeneration(2);
   refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
   assert.equal(host.record(intent), true);
+});
+
+linux("two approved rounds require earlier captures on first host finalization but not on exact retry", t => {
+  const f = fixture(t, { rounds: 2 });
+  assert.equal(f.approvedCaptures.length, 2);
+  assert.notEqual(f.approvedCaptures[0].captureVersion, f.approvedCaptures[1].captureVersion);
+  assert.deepEqual(f.roundHistory.map(entry => [entry.reviewRoundId, entry.closedBy]), [
+    ["round-1", "reshape-1"],
+    [context.reviewRoundId, null],
+  ]);
+
+  f.stops.registerGeneration(1);
+  const receipt = f.recordStop(1);
+  const host = openStrictHostFinalization(f.options());
+  const completion = host.completion("request-1");
+  assert.equal(completion.stopEvidenceVersion, receipt.stopEvidenceVersion);
+  assert.equal(completion.finalCaptureVersion, f.final.captureVersion);
+  const intent = f.intentFor(completion.completionEvidenceVersion);
+  const before = fs.readFileSync(f.authorityFile);
+
+  // Removing an earlier approved round's capture refuses first finalization without mutating the authority.
+  const earlierFile = f.captureFile(f.approvedCaptures[0].captureVersion);
+  const earlierBytes = fs.readFileSync(earlierFile);
+  fs.rmSync(earlierFile);
+  assert.equal(host.record(intent), false);
+  assert.deepEqual(fs.readFileSync(f.authorityFile), before);
+
+  // Restoring the exact retained capture allows first finalization to bind and record.
+  fs.writeFileSync(earlierFile, earlierBytes);
+  assert.equal(host.record(intent), true);
+  const finalized = fs.readFileSync(f.authorityFile);
+  assert.notDeepEqual(finalized, before);
+  const plain = openHumanFinalOutputAuthority(f.authorityDirectory, { projectId, sessionId: context.sessionId },
+    { captureDirectory: f.captureDirectory });
+  assert.equal(plain.readFinalCapture(intent).captureVersion, f.final.captureVersion);
+
+  // Deleting the earlier capture blob again still allows exact retry, while a fresh request refuses.
+  fs.rmSync(earlierFile);
+  assert.equal(host.record(intent), true);
+  assert.equal(openStrictHostFinalization(f.options()).record(intent), true);
+  assert.equal(host.record(f.intentFor(intent.completionEvidenceVersion, { requestId: "request-2" })), false);
+  assert.deepEqual(fs.readFileSync(f.authorityFile), finalized);
 });
 
 // Opt in on Linux with Bubblewrap and pidfds. Only the fixture host may run this
