@@ -1,9 +1,11 @@
 // Public fixture keys; this disabled candidate has no storage or auth surface.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHumanAuthorityRecord,parseHumanAuthorityRecord,prepareHumanAuthorityCommand,planHumanAuthorityCommand,HUMAN_AUTHORITY_POLICY} from '../lib/strict-human-authority.mjs';
+import {createHumanAuthorityRecord,parseHumanAuthorityRecord,prepareHumanAuthorityCommand,planHumanAuthorityCommand,bindHumanFinalOutput,HUMAN_AUTHORITY_POLICY} from '../lib/strict-human-authority.mjs';
 import {parseHumanCommand,deriveHumanCode,humanCommandIdentity} from '../lib/strict-human-command.mjs';
 import {planAuthorityTransaction,parseAuthorityRecord} from '../lib/strict-authority.mjs';
+import {humanRecordInstanceId} from '../lib/strict-anchor-head.mjs';
+import {deriveRoundHistoryFromAuthority} from '../lib/strict-round-history.mjs';
 const A='a'.repeat(64),B='b'.repeat(64),C='c'.repeat(64),D='d'.repeat(64),at='2026-11-13T12:00:00.000Z';
 const state=()=>({protocolVersion:2,projectId:'p',sessionId:'s',reviewRoundId:'r1',phase:'skeleton',revision:0,reviewVersion:A,captureVersion:B,approvedVersion:null,approvedCaptureVersion:null});
 const enrollment=(caps={})=>({state:state(),policy:{policyVersion:HUMAN_AUTHORITY_POLICY,roundMismatchCap:3,sessionMismatchCap:5,commandCap:30,authorityCap:20,...caps},epoch:{epochId:'e1',reviewRoundId:'r1',keyHex:'00'.repeat(32)}});
@@ -165,4 +167,35 @@ test('preparation exposes only exact intent or no-core and never touches host de
  assert.equal(reads,0);
  const getter=Object.defineProperty({...c},'code',{enumerable:true,get(){reads++;throw Error('code');}});
  assert.equal(prepareHumanAuthorityCommand(r,getter).result.code,'invalid-transition');assert.equal(reads,0);
+});
+
+test('embedded human authority records stay nonce-free across commits, reshapes, finalOutput and reject injected nonces',()=>{
+ const nonce='f'.repeat(64);
+ let r=fresh();const instanceId=humanRecordInstanceId(r);
+ const approve=verify(r,'approve');r=run(r,approve,coreEffect(r,approve)).record;
+ const reshape=verify(r,'reshape','reshape');
+ r=run(r,reshape,coreEffect(r,reshape,{contentVersion:C,captureVersion:D,nextReviewRoundId:'r2'},{epochId:'e2',reviewRoundId:'r2',keyHex:'11'.repeat(32)})).record;
+ const reapprove=verify(r,'reapprove');r=run(r,reapprove,coreEffect(r,reapprove)).record;
+ r=run(r,cmd('endSession','end'),no()).record;
+ const history=deriveRoundHistoryFromAuthority(r.authority,r.context);
+ const intent={requestId:'pub-1',sessionId:'s',reviewRoundId:'r2',approvedVersion:C,approvedCaptureVersion:D,finalCaptureVersion:'e'.repeat(64),coveragePolicyVersion:A,completionEvidenceVersion:B,roundHistoryVersion:history.roundHistoryVersion,previous:null,next:{projectId:'p',publicationId:'pub-1',sequence:1,outputVersion:'0'.repeat(64)}};
+ const v3=bindHumanFinalOutput(r,intent);assert.ok(v3);
+ const {roundHistoryVersion:_h,...legacyIntent}=intent;
+ const v2=bindHumanFinalOutput(r,legacyIntent,'skel-private-human-record-v2');assert.ok(v2);
+
+ for(const sample of [fresh(),r,v3,v2]){
+  const parsed=parseHumanAuthorityRecord(copy(sample));
+  assert.ok(parsed);
+  assert.equal(Object.hasOwn(parsed.initial.authority,'enrollmentNonce'),false);
+  assert.equal(Object.hasOwn(parsed.authority,'enrollmentNonce'),false);
+  assert.equal(humanRecordInstanceId(parsed),instanceId);
+  for(const mutate of [
+   v=>{v.initial.authority.enrollmentNonce=nonce;},
+   v=>{v.authority.enrollmentNonce=nonce;},
+   v=>{v.initial.authority.enrollmentNonce=nonce;v.authority.enrollmentNonce=nonce;},
+  ]){
+   const tampered=copy(sample);mutate(tampered);
+   assert.equal(parseHumanAuthorityRecord(tampered),null);
+  }
+ }
 });

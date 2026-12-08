@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { createAuthorityStore, openAuthorityStore, inspectAuthorityStore } from "../lib/strict-authority-store.mjs";
+import { authorityInstanceId } from "../lib/strict-anchor-head.mjs";
 
 const storeTest = (name, options, fn) => typeof options === "function"
   ? test(name, { skip: process.platform !== "linux" }, options)
@@ -263,4 +264,80 @@ storeTest('unchanged recapture persists and reopens before and after changed cap
  assert.deepEqual(openAuthorityStore(dir).submit(req,null),reply);
  assert.equal(openAuthorityStore(dir).submit({...req,requestId:'changed'},{...host,captureVersion:next}).changed,true);
  assert.deepEqual(openAuthorityStore(dir).submit(req,null),reply);assert.equal(record().state.revision,1);assert.equal(record().journal.length,2);
+});
+
+storeTest("createAuthorityStore persists unique 64-hex enrollmentNonce across v1/v2 transactions and reopens", t => {
+  const { root, dir, record } = fixture(t);
+  const otherDir = path.join(root, "second-authority");
+  const shape = "a".repeat(64), raw = "b".repeat(64), next = "c".repeat(64);
+  const v2State = { ...initial(), protocolVersion: 2, reviewVersion: shape, captureVersion: raw, approvedCaptureVersion: null };
+  const s1 = createAuthorityStore(dir, v2State);
+  const s2 = createAuthorityStore(otherDir, v2State);
+  const r1 = record();
+  const r2 = JSON.parse(fs.readFileSync(path.join(otherDir, "authority.json"), "utf8"));
+  assert.match(r1.enrollmentNonce, /^[a-f0-9]{64}$/);
+  assert.match(r2.enrollmentNonce, /^[a-f0-9]{64}$/);
+  assert.notEqual(r1.enrollmentNonce, r2.enrollmentNonce);
+  assert.notEqual(authorityInstanceId(r1, r1.enrollmentNonce), authorityInstanceId(r2, r2.enrollmentNonce));
+
+  const nonce = r1.enrollmentNonce;
+  const req2 = (changes = {}) => ({ ...request(), protocolVersion: 2, reviewVersion: shape, captureVersion: raw, ...changes });
+  const host2 = (changes = {}) => ({ ...facts(), contentVersion: shape, captureVersion: raw, ...changes });
+  assert.equal(s1.submit(req2({ requestId: "stale" }), host2({ captureVersion: next })).code, "stale-review");
+  assert.equal(openAuthorityStore(dir).submit(req2({ requestId: "stale" }), null).code, "stale-review");
+  assert.equal(s1.submit(req2({ requestId: "recap", action: "recapture" }), host2({ captureVersion: next })).changed, true);
+  assert.equal(s1.submit(req2({ requestId: "app", expectedRevision: 1, captureVersion: next }), host2({ captureVersion: next })).kind, "committed");
+  assert.equal(openAuthorityStore(dir).submit(req2({ requestId: "app", expectedRevision: 1, captureVersion: next }), null).kind, "committed");
+  assert.equal(s1.submit(req2({ requestId: "app", expectedRevision: 2, captureVersion: next }), null).code, "request-reused");
+  assert.equal(s1.submit(req2({ requestId: "rs", action: "reshape", captureVersion: next, expectedRevision: 2 }), host2({ contentVersion: next, captureVersion: "d".repeat(64), nextReviewRoundId: "r2" })).kind, "committed");
+  assert.equal(s1.submit(req2({ requestId: "app2", reviewRoundId: "r2", reviewVersion: next, captureVersion: "d".repeat(64), expectedRevision: 3 }), host2({ contentVersion: next, captureVersion: "d".repeat(64) })).kind, "committed");
+  assert.equal(s1.submit(req2({ requestId: "fin", action: "finalize", reviewRoundId: "r2", reviewVersion: next, captureVersion: "d".repeat(64), expectedRevision: 4 }), host2({ contentVersion: next, captureVersion: "e".repeat(64), completionVerified: true })).kind, "committed");
+  assert.equal(record().enrollmentNonce, nonce);
+
+  const v1Dir = path.join(root, "v1-authority");
+  const v1Store = createAuthorityStore(v1Dir, initial());
+  const v1Nonce = JSON.parse(fs.readFileSync(path.join(v1Dir, "authority.json"), "utf8")).enrollmentNonce;
+  assert.match(v1Nonce, /^[a-f0-9]{64}$/);
+  assert.equal(v1Store.submit(request(), facts()).kind, "committed");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(v1Dir, "authority.json"), "utf8")).enrollmentNonce, v1Nonce);
+});
+
+storeTest("old 4-field nonce-free authority.json opens, transacts, and remains nonce-free", t => {
+  const { dir, record } = fixture(t);
+  createAuthorityStore(dir, initial());
+  const legacy = record();
+  delete legacy.enrollmentNonce;
+  fs.writeFileSync(path.join(dir, "authority.json"), JSON.stringify(legacy) + "\n", { mode: 0o600 });
+  const store = openAuthorityStore(dir);
+  assert.equal(store.submit(request(), facts()).kind, "committed");
+  const updated = record();
+  assert.equal(updated.state.revision, 1);
+  assert.equal(Object.hasOwn(updated, "enrollmentNonce"), false);
+});
+
+storeTest("malformed enrollmentNonce, extra keys, and duplicate JSON enrollmentNonce keys refuse without mutating disk", t => {
+  const { dir, record } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const valid = record();
+  const cases = [
+    JSON.stringify({ ...valid, enrollmentNonce: null }) + "\n",
+    JSON.stringify({ ...valid, enrollmentNonce: "a".repeat(63) }) + "\n",
+    JSON.stringify({ ...valid, enrollmentNonce: "A".repeat(64) }) + "\n",
+    JSON.stringify({ ...valid, enrollmentNonce: `${valid.enrollmentNonce}\n` }) + "\n",
+    JSON.stringify({ ...valid, extra: 1 }) + "\n",
+    JSON.stringify(valid).slice(0, -1) + `,"enrollmentNonce":"${"b".repeat(64)}"}\n`,
+  ];
+  for (const raw of cases) {
+    fs.writeFileSync(file, raw, { mode: 0o600 });
+    assert.throws(() => openAuthorityStore(dir));
+    assert.equal(store.submit(request(), facts()).code, "unavailable");
+    assert.equal(fs.readFileSync(file, "utf8"), raw);
+  }
+});
+
+storeTest("invalid initialState throws before creating the authority directory", t => {
+  const { dir } = fixture(t);
+  assert.throws(() => createAuthorityStore(dir, { ...initial(), revision: 1 }), /invalid initial authority state/);
+  assert.equal(fs.existsSync(dir), false);
 });
