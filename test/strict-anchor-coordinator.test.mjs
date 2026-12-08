@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { anchorHeadOf, serializeAnchorHead } from "../lib/strict-anchor-head.mjs";
-import { createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
+import { ANCHOR_COORDINATOR_REFUSAL_CODES, createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
 
 const ID = "a".repeat(64), OTHER = "b".repeat(64), T1 = "1".repeat(64), T2 = "2".repeat(64), CTX = "proj/s1";
 const authority = n => ({ journal: Array.from({ length: n }, (_, i) => ({ intent: { requestId: `r${i}` } })) });
@@ -17,7 +17,7 @@ function fakeAnchor() {
   let locked = false;
   const inLock = name => { if (!locked) throw Error(`${name} outside the anchor lock`); };
   return {
-    entries, pending, log,
+    entries, pending, log, isLocked: () => locked,
     withLock(fn) { if (locked) throw Error("anchor lock is not reentrant"); locked = true; try { return fn(); } finally { locked = false; } },
     readEntry(id) { inLock("readEntry"); return entries.get(id) ?? null; },
     readPending(ctx) { inLock("readPending"); return pending.get(ctx) ?? null; },
@@ -134,7 +134,10 @@ test("an enrollment that fails after its pending write keeps the pending entry (
   assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1, initialHead: INITIAL }); // pending stays, no live entry
   assert.equal(anchor.entries.size, 0);
   proofFails = false;
+  anchor.log.length = 0;
   assert.deepEqual(resumeAttempt(), { action: "accept" });
+  // Live entry first, then the pending entry is cleared (crash-safe order).
+  assert.deepEqual(anchor.log, [["writeEntry", ID, 0], ["clearPending", ID]]);
   assert.equal(anchor.entries.get(ID).status, "live");
   assert.equal(anchor.pending.size, 0);
   // One step beyond the initial head with no live entry refuses (checked before resume in a fresh context).
@@ -151,4 +154,48 @@ test("an ordinary enrollment never displaces a live instance", () => {
     create: () => assert.fail("must not create"), prove: () => {} });
   assert.deepEqual(result, { action: "refuse", code: "context-live", reason: null });
   assert.deepEqual(anchor.log, []);
+});
+
+test("prove() always runs outside the anchor lock (read and enrollment paths)", () => {
+  const anchor = fakeAnchor(); liveAt(anchor, 2);
+  const c = createAnchorCoordinator(anchor);
+  const outside = () => assert.equal(anchor.isLocked(), false, "prove inside the anchor lock");
+  assert.deepEqual(verify(c, { snapshot: valid(authority(3)), prove: outside }), { action: "accept" });
+  const fresh = fakeAnchor();
+  const freshOutside = () => assert.equal(fresh.isLocked(), false, "create/prove inside the anchor lock");
+  assert.deepEqual(createAnchorCoordinator(fresh).enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1,
+    initialRecord: authority(0), create: freshOutside, prove: freshOutside }), { action: "accept" });
+});
+
+test("resume re-decides after the proof: a pending entry cancelled meanwhile does not resume", () => {
+  const anchor = fakeAnchor(); anchor.pending.set(CTX, { instanceId: ID, token: T1, initialHead: INITIAL });
+  const c = createAnchorCoordinator(anchor);
+  const result = verify(c, { snapshot: valid(authority(0)), prove: () => anchor.cancel(CTX) });
+  assert.deepEqual(result, { action: "refuse", code: "anchor-missing", reason: "no-entry" });
+  assert.equal(anchor.entries.size, 0);
+});
+
+test("enroll refuses an instance that already has an entry; a retired one stays retired", () => {
+  const anchor = fakeAnchor();
+  anchor.entries.set(ID, { status: "retired", instanceId: ID, head: anchorHeadOf("authority", authority(3)), ctx: "old" });
+  const c = createAnchorCoordinator(anchor);
+  const attempt = () => c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
+    create: () => assert.fail("must not create"), prove: () => {} });
+  assert.deepEqual(attempt(), { action: "refuse", code: "instance-retired", reason: null });
+  anchor.entries.set(ID, { status: "live", instanceId: ID, head: anchorHeadOf("authority", authority(3)), ctx: "other" });
+  assert.deepEqual(attempt(), { action: "refuse", code: "context-live", reason: null });
+  assert.deepEqual(anchor.log, []);
+  assert.equal(anchor.entries.get(ID).ctx, "other");
+});
+
+test("enroll validates before writing anything durable", () => {
+  const anchor = fakeAnchor();
+  const c = createAnchorCoordinator(anchor);
+  const base = { kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0), create: () => {}, prove: () => {} };
+  assert.throws(() => c.enroll({ ...base, token: "bad" }), /token/);
+  assert.throws(() => c.enroll({ ...base, instanceId: "short" }), /instance ID/);
+  assert.throws(() => c.enroll({ ...base, prove: undefined }), /create and prove/);
+  assert.deepEqual(anchor.log, []);
+  assert.equal(anchor.pending.size, 0);
+  assert.ok(ANCHOR_COORDINATOR_REFUSAL_CODES.includes("store-unsynced"));
 });
