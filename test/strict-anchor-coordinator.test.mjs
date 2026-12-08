@@ -175,6 +175,17 @@ test("resume re-decides after the proof: a pending entry cancelled meanwhile doe
   assert.equal(anchor.entries.size, 0);
 });
 
+test("resume refuses a changed creator token after the durability proof", () => {
+  const anchor = fakeAnchor();
+  anchor.pending.set(CTX, { instanceId: ID, token: T1, initialHead: INITIAL });
+  const replacement = { instanceId: ID, token: T2, initialHead: INITIAL };
+  const result = verify(createAnchorCoordinator(anchor), { snapshot: valid(authority(0)),
+    prove: () => anchor.pending.set(CTX, replacement) });
+  assert.deepEqual(result, { action: "refuse", code: "enrollment-pending", reason: "pending-replaced" });
+  assert.deepEqual(anchor.log, []);
+  assert.equal(anchor.pending.get(CTX), replacement);
+});
+
 test("enroll refuses an instance that already has an entry; a retired one stays retired", () => {
   const anchor = fakeAnchor();
   anchor.entries.set(ID, { status: "retired", instanceId: ID, head: anchorHeadOf("authority", authority(3)), ctx: "old" });
