@@ -307,7 +307,7 @@ storeTest("old 4-field nonce-free authority.json opens, transacts, and remains n
   createAuthorityStore(dir, initial());
   const legacy = record();
   delete legacy.enrollmentNonce;
-  fs.writeFileSync(path.join(dir, "authority.json"), JSON.stringify(legacy) + "\n", { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, "authority.json"), JSON.stringify(legacy, null, 2) + "\n", { mode: 0o600 });
   const store = openAuthorityStore(dir);
   assert.equal(store.submit(request(), facts()).kind, "committed");
   const updated = record();
@@ -340,4 +340,20 @@ storeTest("invalid initialState throws before creating the authority directory",
   const { dir } = fixture(t);
   assert.throws(() => createAuthorityStore(dir, { ...initial(), revision: 1 }), /invalid initial authority state/);
   assert.equal(fs.existsSync(dir), false);
+});
+
+storeTest("createAuthorityStore writes the validated initial snapshot", t => {
+  const { dir, record } = fixture(t);
+  const state = initial();
+  let reads = 0;
+  const observed = new Proxy(state, {
+    getOwnPropertyDescriptor(target, name) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(target, name);
+      return name === "revision" && ++reads > 1 ? { ...descriptor, value: 1 } : descriptor;
+    },
+  });
+  createAuthorityStore(dir, observed);
+  assert.equal(reads, 1);
+  assert.deepEqual(record().initialState, state);
+  assert.equal(openAuthorityStore(dir).submit(request(), facts()).kind, "committed");
 });
