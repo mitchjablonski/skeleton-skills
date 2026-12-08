@@ -460,6 +460,62 @@ test("protected begin and recovery require the installed predecessor", linux, t 
   assert.deepEqual(publication.recover(), { kind: "selection", current: request.next });
 });
 
+test("protected recovery rechecks authority when the pending pointer is already visible", linux, t => {
+  const moveFixtureFile = fs.renameSync;
+  const { directory, authorityFile, writer, finalization, request, options, journal } = protectedFixture(t);
+  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  assert.equal(finalization.record(request), true);
+
+  const current = path.join(directory, "current.json");
+  const heldAuthority = authorityFile + ".held";
+  const renames = [];
+  const rename = fs.renameSync;
+  let interrupt = true;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    rename(from, to);
+    if (to === current || to === journal) renames.push(to);
+    if (to === current && interrupt) throw Error("injected interruption after pointer replacement");
+  });
+  let currentSyncs = 0;
+  const sync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", fd => {
+    if (fs.readlinkSync(`/proc/self/fd/${fd}`) === current) currentSyncs++;
+    sync(fd);
+  });
+
+  const publication = enrollStrictProtectedPublicationStore(directory, options);
+  assert.deepEqual(publication.begin(request), { kind: "pending", next: request.next });
+  const pendingBytes = fs.readFileSync(journal);
+  renames.length = 0;
+  assert.deepEqual(publication.recover(), unavailable);
+  assert.deepEqual(renames, [current]);
+  const pointerBytes = fs.readFileSync(current);
+  assert.deepEqual(JSON.parse(pointerBytes), request.next);
+  assert.deepEqual(fs.readFileSync(journal), pendingBytes);
+
+  interrupt = false;
+  renames.length = 0;
+  moveFixtureFile(authorityFile, heldAuthority);
+  const reopened = openStrictProtectedPublicationStore(directory, options);
+  assert.deepEqual(reopened.resolve(), unavailable);
+  assert.deepEqual(reopened.recover(), unavailable);
+  assert.deepEqual(renames, []);
+  assert.equal(currentSyncs, 0);
+  assert.deepEqual(fs.readFileSync(journal), pendingBytes);
+  assert.deepEqual(fs.readFileSync(current), pointerBytes);
+
+  moveFixtureFile(heldAuthority, authorityFile);
+  const selection = { kind: "selection", current: request.next };
+  assert.deepEqual(reopened.recover(), selection);
+  assert.equal(currentSyncs, 1);
+  assert.deepEqual(renames, [journal]);
+  assert.deepEqual(fs.readFileSync(current), pointerBytes);
+  const settled = openStrictProtectedPublicationStore(directory, options);
+  assert.deepEqual(settled.resolve(), selection);
+  assert.deepEqual(settled.begin(request), { kind: "completed", next: request.next });
+  assert.deepEqual(renames, [journal]);
+});
+
 test("host enrollment provisions a durable private key and reopens the same journal", linux, t => {
   const { directory } = fixture(t);
   assert.throws(() => enrollStrictPublicationHostStore(directory, { ...hostOptions, projectKey: null }), /supplied key/);
