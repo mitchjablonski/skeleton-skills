@@ -4,12 +4,14 @@
 // the caller's prove()/create() callbacks.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { anchorHeadOf } from "../lib/strict-anchor-head.mjs";
+import { anchorHeadOf, serializeAnchorHead } from "../lib/strict-anchor-head.mjs";
 import { createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
 
 const ID = "a".repeat(64), OTHER = "b".repeat(64), T1 = "1".repeat(64), T2 = "2".repeat(64), CTX = "proj/s1";
 const authority = n => ({ journal: Array.from({ length: n }, (_, i) => ({ intent: { requestId: `r${i}` } })) });
 const valid = record => ({ state: "valid", record });
+const pendingFor = (token = T1) => ({ instanceId: ID, token,
+  initialHead: serializeAnchorHead(anchorHeadOf("authority", authority(0))) });
 
 function fakeAnchor() {
   const entries = new Map(), pending = new Map(), log = [];
@@ -103,6 +105,19 @@ test("enrollment: pending, create, prove, then convert under the lock", () => {
   assert.deepEqual(verify(c, { snapshot: valid(authority(0)) }), { action: "accept" });
 });
 
+test("malformed or advanced enrollments fail before writing pending state or creating a store", () => {
+  const anchor = fakeAnchor();
+  const c = createAnchorCoordinator(anchor);
+  const request = { kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
+    create: () => assert.fail("invalid enrollment must not create"), prove: () => assert.fail("must not prove") };
+  assert.throws(() => c.enroll({ ...request, instanceId: "bad" }), /instance ID/);
+  assert.throws(() => c.enroll({ ...request, token: "bad" }), /enrollment token/);
+  assert.throws(() => c.enroll({ ...request, initialRecord: authority(1) }), /head must be initial/);
+  assert.throws(() => c.enroll({ ...request, prove: undefined }), /durability callbacks/);
+  assert.deepEqual(anchor.log, []);
+  assert.equal(anchor.pending.size, 0);
+});
+
 test("a slow creator: a second enrollment refuses, and a cancelled pending fails conversion (vector 34)", () => {
   const anchor = fakeAnchor();
   const c = createAnchorCoordinator(anchor);
@@ -124,23 +139,34 @@ test("an enrollment that fails after its pending write keeps the pending entry (
   const c = createAnchorCoordinator(anchor);
   assert.throws(() => c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
     create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
-  assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1 });
+  assert.deepEqual(anchor.pending.get(CTX), pendingFor());
   assert.equal(anchor.entries.size, 0);
   // Restart: a locked read resumes the exact candidate after proving durability.
   let proofFails = true;
   const resumeAttempt = () => verify(c, { snapshot: valid(authority(0)), prove: () => { if (proofFails) throw Error("EIO"); } });
   assert.deepEqual(resumeAttempt(), { action: "refuse", code: "store-unsynced", reason: "resume-enrollment" });
-  assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1 }); // pending stays, no live entry
+  assert.deepEqual(anchor.pending.get(CTX), pendingFor()); // pending stays, no live entry
   assert.equal(anchor.entries.size, 0);
   proofFails = false;
   assert.deepEqual(resumeAttempt(), { action: "accept" });
   assert.equal(anchor.entries.get(ID).status, "live");
   assert.equal(anchor.pending.size, 0);
   // One step beyond the initial head with no live entry refuses (checked before resume in a fresh context).
-  const fresh = fakeAnchor(); fresh.pending.set(CTX, { instanceId: ID, token: T1 });
+  const fresh = fakeAnchor(); fresh.pending.set(CTX, pendingFor());
   assert.deepEqual(verify(createAnchorCoordinator(fresh), { snapshot: valid(authority(1)) }),
     { action: "refuse", code: "anchor-missing", reason: "pending-candidate-advanced" });
   assert.deepEqual(fresh.log, []);
+});
+
+test("resume refuses when the pending creator changes during proof", () => {
+  const anchor = fakeAnchor();
+  anchor.pending.set(CTX, pendingFor());
+  const replacement = pendingFor(T2);
+  const result = verify(createAnchorCoordinator(anchor), { snapshot: valid(authority(0)),
+    prove: () => anchor.pending.set(CTX, replacement) });
+  assert.deepEqual(result, { action: "refuse", code: "enrollment-pending", reason: "pending-replaced" });
+  assert.deepEqual(anchor.log, []);
+  assert.equal(anchor.pending.get(CTX), replacement);
 });
 
 test("an ordinary enrollment never displaces a live instance", () => {
