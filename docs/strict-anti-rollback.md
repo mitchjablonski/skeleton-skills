@@ -1,6 +1,9 @@
 # Strict anti-rollback anchor (X11, proposal)
 
-Status: **design proposal for review, with no implementation.** This is the
+Status: **design proposal for review.** The only code is a mock-only core,
+[`lib/strict-anchor-head.mjs`](../lib/strict-anchor-head.mjs), wired into
+nothing: instance IDs, heads and their ordered comparison, which D1-D4 do not
+change. There is no anchor storage, enrollment or store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
@@ -140,7 +143,7 @@ componentwise (see below).
 
 | Store | Prefix units | State component and its order |
 | --- | --- | --- |
-| Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
+| Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | The canonical admission policy must match exactly. `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
 | Authority record | journal entries | none |
 | Stop receipt store | receipts, then retirements, as two prefixes | `highestGeneration`, which never decreases; `activeGeneration` is derived from it |
 | Publication journal | completed `entries` | `pending`: `(n, none) < (n, pending P) < (n + 1 with entry[n] exactly P, none)`. The anchor binds the digest of the whole canonical `P`, not only its request ID. |
@@ -432,7 +435,7 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
 
 ## Out of scope
 
-- An implementation.
+- An implementation beyond the mock-only head core.
 - Host compromise.
 - Under Tier A, a restore of both domains in which the store is not behind the
   anchor.
