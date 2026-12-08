@@ -4,8 +4,11 @@ Status: **design proposal for review.** The only code is a mock-only core,
 [`lib/strict-anchor-head.mjs`](../lib/strict-anchor-head.mjs), wired into
 nothing: instance IDs, heads and their ordered comparison, plus the read and
 enrollment decision tables in
-[`lib/strict-anchor-verify.mjs`](../lib/strict-anchor-verify.mjs). D1-D4 do not
-change any of it. There is no anchor storage, enrollment or store integration. This is the
+[`lib/strict-anchor-verify.mjs`](../lib/strict-anchor-verify.mjs), and a
+coordinator that orders the roll-forward and enrollment steps over an injected
+anchor store ([`lib/strict-anchor-coordinator.mjs`](../lib/strict-anchor-coordinator.mjs)).
+D1-D4 do not change any of it. There is no real anchor storage, lock, sync or
+store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
@@ -302,7 +305,11 @@ store's own validation refused, including a partly created directory, which
 goes to deliberate recovery), `enrollment-pending` (an enrollment met another
 pending enrollment for the context, or its own was cancelled or replaced) and
 `context-live` (an ordinary enrollment met a live instance; the path is the
-outside-host replacement). A re-anchor is an operator command run
+outside-host replacement), and the mock-only coordinator
+([`lib/strict-anchor-coordinator.mjs`](../lib/strict-anchor-coordinator.mjs))
+adds `store-unsynced` (a roll-forward or resumed enrollment whose durability
+proof failed: the anchor is unchanged and the store's writeback-error
+quarantine applies). A re-anchor is an operator command run
 with every writer stopped. It shows the anchored head and the found head, and
 needs the human to confirm in the control window, not the agent's terminal. It
 records a re-anchor event:
