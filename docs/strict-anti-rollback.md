@@ -6,7 +6,11 @@ nothing: instance IDs, heads and their ordered comparison, plus the read and
 enrollment decision tables in
 [`lib/strict-anchor-verify.mjs`](../lib/strict-anchor-verify.mjs), and a
 coordinator that orders the roll-forward and enrollment steps over an injected
-anchor store ([`lib/strict-anchor-coordinator.mjs`](../lib/strict-anchor-coordinator.mjs)).
+anchor store ([`lib/strict-anchor-coordinator.mjs`](../lib/strict-anchor-coordinator.mjs)),
+with replacement step 1 and the confirmed re-anchor and adoption in
+[`lib/strict-anchor-recovery.mjs`](../lib/strict-anchor-recovery.mjs). The
+human confirmation (D4) is an injected callback there, and re-anchoring a
+`store-missing` entry is left open.
 D1-D4 do not change any of it. There is no real anchor storage, lock, sync or
 store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
