@@ -266,7 +266,7 @@ linux("store lifecycle, generation gating, idempotency, conflicts, M24/M28, and 
   const store = createStrictStopReceiptStore(f.dir, CONTEXT);
   assert.deepEqual(
     Object.keys(store).sort(),
-    ["readFinalizationReceipt", "readLatestFinalizationEvidence", "recordStopReceipt", "registerGeneration"],
+    ["readFinalizationReceipt", "readInstanceIdentity", "readLatestFinalizationEvidence", "recordStopReceipt", "registerGeneration"],
   );
   assert.equal(Object.isFrozen(store), true);
   assert.equal(fs.lstatSync(f.dir).mode & 0o7777, 0o700);
