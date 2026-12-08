@@ -195,6 +195,7 @@ test("enroll validates before writing anything durable", () => {
   assert.throws(() => c.enroll({ ...base, token: "bad" }), /token/);
   assert.throws(() => c.enroll({ ...base, instanceId: "short" }), /instance ID/);
   assert.throws(() => c.enroll({ ...base, prove: undefined }), /create and prove/);
+  assert.throws(() => c.enroll({ ...base, initialRecord: authority(1) }), /initial head/);
   assert.deepEqual(anchor.log, []);
   assert.equal(anchor.pending.size, 0);
   assert.ok(ANCHOR_COORDINATOR_REFUSAL_CODES.includes("store-unsynced"));
