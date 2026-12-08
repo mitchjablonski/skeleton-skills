@@ -74,6 +74,14 @@ test("human record: a different admission policy refuses for the same instance",
   const missing = JSON.parse(serializeAnchorHead(head));
   delete missing.state.policy;
   assert.throws(() => parseAnchorHead(canonicalAnchorJson(missing)), /invalid/);
+  // A policy rewrite that also appends a command still refuses (the policy is
+  // checked at every later point, not only at the same command count).
+  const rewrittenAhead = deepFreeze({ ...structuredClone(human(3)), policy: { ...policy, commandCap: 99 } });
+  refuses(compareAnchorHead(anchorHeadOf("human", human(2)), rewrittenAhead), "policy-mismatch");
+  // A malformed policy digest in stored head text refuses.
+  const malformed = JSON.parse(serializeAnchorHead(head)); malformed.state.policy = "not-hex";
+  assert.throws(() => parseAnchorHead(canonicalAnchorJson(malformed)), /invalid/);
+  assert.throws(() => compareAnchorHead(malformed, original), /invalid/);
 });
 
 test("publication journal: pending order and vectors 5, 7, 8 and 24", () => {
