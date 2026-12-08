@@ -7,8 +7,12 @@ import { anchorHeadOf, serializeAnchorHead } from "../lib/strict-anchor-head.mjs
 import { decideAnchorRead, decideEnrollmentConversion, decideEnrollmentStart, isInitialAnchorHead } from "../lib/strict-anchor-verify.mjs";
 
 const ID = "a".repeat(64), OTHER = "b".repeat(64);
+const TOKEN = "1".repeat(64);
 const entryOf = i => ({ intent: { requestId: `r${i}` } });
 const authority = n => ({ journal: Array.from({ length: n }, (_, i) => entryOf(i)) });
+const human = commandCap => ({ commands: [], policy: { commandCap } });
+const pendingFor = (record = authority(0), kind = "authority") => ({ instanceId: ID, token: TOKEN,
+  initialHead: serializeAnchorHead(anchorHeadOf(kind, record)) });
 const valid = record => ({ state: "valid", record });
 const live = (record, kind = "authority") => ({ status: "live", instanceId: ID, head: anchorHeadOf(kind, record) });
 const read = over => decideAnchorRead({ kind: "authority", instanceId: ID, store: valid(authority(2)), entry: live(authority(2)),
@@ -47,17 +51,31 @@ test("no entry: anchor-missing however initial the store looks (vectors 13, 26, 
 });
 
 test("pending enrollment resumes only the exact candidate at its initial head (vector 16)", () => {
-  const resume = read({ entry: null, store: valid(authority(0)), pending: { instanceId: ID } });
+  const pending = pendingFor();
+  const resume = read({ entry: null, store: valid(authority(0)), pending });
   assert.equal(resume.action, "resume-enrollment");
   assert.ok(isInitialAnchorHead(resume.head));
-  assert.deepEqual(read({ entry: null, store: valid(authority(0)), pending: { instanceId: ID }, locked: false }), { action: "retry" });
-  assert.deepEqual(read({ entry: null, store: valid(authority(1)), pending: { instanceId: ID } }),
+  assert.deepEqual(read({ entry: null, store: valid(authority(0)), pending, locked: false }), { action: "retry" });
+  assert.deepEqual(read({ entry: null, store: valid(authority(1)), pending }),
     refusal("anchor-missing", "pending-candidate-advanced"));
 });
 
+test("pending human enrollment requires the enrolled admission policy before resume", () => {
+  const original = human(16);
+  const pending = pendingFor(original, "human");
+  const candidate = { kind: "human", entry: null, pending };
+  assert.equal(read({ ...candidate, store: valid(original) }).action, "resume-enrollment");
+  for (const locked of [true, false]) {
+    assert.deepEqual(read({ ...candidate, store: valid(human(17)), locked }),
+      refusal("anchor-missing", "pending-head-mismatch"));
+  }
+  assert.throws(() => read({ ...candidate, store: valid(original), pending: { ...pending, initialHead: undefined } }),
+    /invalid anchor head/);
+});
+
 test("initial heads per store kind", () => {
-  assert.ok(isInitialAnchorHead(anchorHeadOf("human", { commands: [] })));
-  assert.ok(!isInitialAnchorHead(anchorHeadOf("human", { commands: [], finalOutput: { x: 1 } })));
+  assert.ok(isInitialAnchorHead(anchorHeadOf("human", human(16))));
+  assert.ok(!isInitialAnchorHead(anchorHeadOf("human", { ...human(16), finalOutput: { x: 1 } })));
   assert.ok(isInitialAnchorHead(anchorHeadOf("stop", { receipts: [], highestGeneration: 0 })));
   assert.ok(!isInitialAnchorHead(anchorHeadOf("stop", { receipts: [], highestGeneration: 1 })));
   assert.ok(!isInitialAnchorHead(anchorHeadOf("stop", { receipts: [], retiredGenerations: [{ s: 1 }], highestGeneration: 1 })));
@@ -74,18 +92,17 @@ test("enrollment start never cancels a pending one or displaces a live instance 
 });
 
 test("enrollment conversion only for the exact pending entry (vector 34)", () => {
-  const T1 = "1".repeat(64), T2 = "2".repeat(64);
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: T1 }, expected: { instanceId: ID, token: T1 } }),
-    { action: "convert" });
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: null, expected: { instanceId: ID, token: T1 } }),
+  const expected = pendingFor(human(16), "human");
+  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { ...expected }, expected }), { action: "convert" });
+  assert.deepEqual(decideEnrollmentConversion({ pendingNow: null, expected }),
     refusal("enrollment-pending", "pending-cancelled")); // cancelled by the outside-host operation
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: OTHER, token: T1 }, expected: { instanceId: ID, token: T1 } }),
-    refusal("enrollment-pending", "pending-replaced"));
-  // Same (deterministic) instance ID, another creator's pending entry.
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: T2 }, expected: { instanceId: ID, token: T1 } }),
-    refusal("enrollment-pending", "pending-replaced"));
-  assert.throws(() => decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: T2 }, expected: { instanceId: ID } }), /token/);
-  assert.throws(() => decideEnrollmentConversion({ pendingNow: { instanceId: ID }, expected: { instanceId: ID, token: T1 } }), /token/);
+  for (const pendingNow of [{ ...expected, instanceId: OTHER }, { ...expected, token: "2".repeat(64) },
+    pendingFor(human(17), "human")]) {
+    assert.deepEqual(decideEnrollmentConversion({ pendingNow, expected }), refusal("enrollment-pending", "pending-replaced"));
+  }
+  assert.throws(() => decideEnrollmentConversion({ pendingNow: expected, expected: { ...expected, token: undefined } }), /token/);
+  assert.throws(() => decideEnrollmentConversion({ pendingNow: { ...expected, token: undefined }, expected }), /token/);
+  assert.throws(() => decideEnrollmentConversion({ pendingNow: { ...expected, initialHead: undefined }, expected }), /invalid anchor head/);
 });
 
 test("malformed inputs throw instead of deciding", () => {
