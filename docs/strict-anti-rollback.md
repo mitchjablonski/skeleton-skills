@@ -2,8 +2,10 @@
 
 Status: **design proposal for review.** The only code is a mock-only core,
 [`lib/strict-anchor-head.mjs`](../lib/strict-anchor-head.mjs), wired into
-nothing: instance IDs, heads and their ordered comparison, which D1-D4 do not
-change. There is no anchor storage, enrollment or store integration. This is the
+nothing: instance IDs, heads and their ordered comparison, plus the read and
+enrollment decision tables in
+[`lib/strict-anchor-verify.mjs`](../lib/strict-anchor-verify.mjs). D1-D4 do not
+change any of it. There is no anchor storage, enrollment or store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
