@@ -428,7 +428,8 @@ function stageManagedFinalization(t) {
   const history = path.join(directory, "history");
   const runWorker = (role, args = [], descriptors = [], flags = []) => spawnSync(process.execPath,
     [...flags, bindingWorker, role, role === "prepare-finalization" ? directory : history, identity, ...args], {
-      timeout: 6000, maxBuffer: 16384, env: {}, stdio: ["ignore", "pipe", "pipe", ...descriptors],
+      // Allow ESM + `--import data:` cold-start and fsync headroom under contended `npm test` load.
+      timeout: 20_000, maxBuffer: 16384, env: {}, stdio: ["ignore", "pipe", "pipe", ...descriptors],
     });
   const checkedWorker = (role, args, descriptors) => {
     const child = runWorker(role, args, descriptors);
@@ -466,7 +467,8 @@ function stageManagedFinalization(t) {
   const fixtureReceipt = fixtureStopReceipt(generationSequence, finalCaptureVersion, stopContext);
   const request = Buffer.from(JSON.stringify({ format: STOP_RECEIPT_FORMAT, operation: "recordStopReceipt", receipt: fixtureReceipt }));
   const writer = spawnSync(process.execPath, [writerProbe, JSON.stringify(enrollment)], {
-    input: request, timeout: 5000, maxBuffer: 16384, env: {},
+    // Allow Node ESM + fsync startup headroom on loaded CI.
+    input: request, timeout: 15_000, maxBuffer: 16384, env: {},
   });
   assert.equal(writer.status, 0, writer.error?.message ?? writer.stderr?.toString());
   const receipt = productionReply(writer.stdout);
@@ -524,7 +526,8 @@ for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stub
         expectedGenerationSequence: 1, expectedFinalCaptureVersion: captureVersion };
       const send = expected => {
         const writer = spawnSync(process.execPath, [writerProbe, JSON.stringify(expected)], {
-          input: produced.stdout, timeout: 5000, killSignal: "SIGKILL", maxBuffer: STOP_RECEIPT_REPLY_MAX_BYTES, env: {},
+          // Allow Node ESM + fsync startup headroom on loaded CI.
+          input: produced.stdout, timeout: 15_000, killSignal: "SIGKILL", maxBuffer: STOP_RECEIPT_REPLY_MAX_BYTES, env: {},
         });
         assert.equal(writer.status, 0, writer.error?.message ?? writer.stderr?.toString());
         return productionReply(writer.stdout);

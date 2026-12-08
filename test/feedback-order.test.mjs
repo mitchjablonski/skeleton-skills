@@ -316,18 +316,46 @@ test("HTTP feedback retries only transient acquisition busy and never suggests r
   const { root } = fixture(t);
   const { storeFeedbackForHttp } = await import("../lib/feedback.mjs");
   fs.mkdirSync(path.join(queueDir(root), ".order-lock"), { recursive: true });
-  const timer = setTimeout(() => fs.rmdirSync(path.join(queueDir(root), ".order-lock")), 100);
-  try { await storeFeedbackForHttp(root, "known-session", { comments: [] }); }
-  finally { clearTimeout(timer); }
+  let clock = 0;
+  const sleeps = [];
+  await storeFeedbackForHttp(root, "known-session", { comments: [] }, null, {
+    now: () => clock,
+    sleep: async ms => {
+      sleeps.push(ms);
+      clock += ms;
+      if (sleeps.length === 2) fs.rmdirSync(path.join(queueDir(root), ".order-lock"));
+    },
+  });
+  assert.deepEqual(sleeps, [50, 50]);
   assert.equal(lastReview(root).unread, 1);
   fs.mkdirSync(path.join(queueDir(root), ".order-lock"));
-  const start = performance.now();
-  await assert.rejects(storeFeedbackForHttp(root, "known-session", {}), err => /busy/i.test(err.message) && !/remove|external terminal/i.test(err.message));
-  assert.ok(performance.now() - start >= 1400 && performance.now() - start < 4000);
+  let exhaustedClock = 0;
+  const exhaustedSleeps = [];
+  await assert.rejects(
+    storeFeedbackForHttp(root, "known-session", {}, null, {
+      now: () => exhaustedClock,
+      sleep: async ms => {
+        exhaustedSleeps.push(ms);
+        exhaustedClock += ms;
+      },
+    }),
+    err => err.code === "SKEL_FEEDBACK_BUSY" && /busy/i.test(err.message) && !/remove|external terminal/i.test(err.message),
+  );
+  assert.equal(exhaustedClock, 1500);
+  assert.equal(exhaustedSleeps.length, 30);
+  assert.ok(exhaustedSleeps.every(ms => ms === 50));
   fs.rmdirSync(path.join(queueDir(root), ".order-lock"));
   let calls = 0;
-  await assert.rejects(storeFeedbackForHttp(root, "known-session", {}, () => { calls++; throw new Error("callback failure"); }), /callback failure/);
+  let callbackSleeps = 0;
+  await assert.rejects(
+    storeFeedbackForHttp(root, "known-session", {}, () => { calls++; throw new Error("callback failure"); }, {
+      now: () => 0,
+      sleep: async () => { callbackSleeps++; },
+    }),
+    /callback failure/,
+  );
   assert.equal(calls, 1);
+  assert.equal(callbackSleeps, 0);
 });
 test("owned async lock releases on SIGINT and SIGTERM and the process still terminates", { skip: process.platform === "win32", timeout: 15000 }, async t => {
   const { root } = fixture(t);

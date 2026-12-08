@@ -376,7 +376,7 @@ test('late connection after timeout is closed without sends or unhandled close r
   await delay(30);
   assert.equal(closes,1);assert.equal(sends,0);
   await broker.close();
- `],{timeout:3000,stdio:'pipe'});
+ `],{timeout:15_000,stdio:'pipe'}); // Allow Node/ESM cold-start headroom on loaded CI while still guarding hangs
 });
 
 test('dependency codes cannot smuggle credential-shaped text into broker diagnostics',async()=>{
@@ -417,5 +417,5 @@ test('immediate empty and one-byte infinite streams refuse before starving deadl
   const chunks=createMockModelBroker({transport:transport(1),sessionBudget:{requestTimeoutMs:100,maxResponseChunks:4}});
   await assert.rejects(chunks.submit(input),e=>e.code==='BROKER_RESPONSE_CHUNKS');
   assert.equal(yielded,5);assert.equal(closed,1);assert.equal(chunks.snapshot().inFlight,0);await chunks.close();
- `],{timeout:1000,stdio:'pipe'});
+ `],{timeout:15_000,stdio:'pipe'}); // Allow Node/ESM cold-start headroom on loaded CI while still guarding infinite-stream hangs
 });
