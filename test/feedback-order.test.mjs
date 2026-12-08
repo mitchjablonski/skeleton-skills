@@ -346,11 +346,16 @@ test("HTTP feedback retries only transient acquisition busy and never suggests r
   assert.ok(exhaustedSleeps.every(ms => ms === 50));
   fs.rmdirSync(path.join(queueDir(root), ".order-lock"));
   let calls = 0;
+  let callbackClock = 0;
   let callbackSleeps = 0;
   await assert.rejects(
     storeFeedbackForHttp(root, "known-session", {}, () => { calls++; throw new Error("callback failure"); }, {
-      now: () => 0,
-      sleep: async () => { callbackSleeps++; },
+      now: () => callbackClock,
+      sleep: async ms => {
+        callbackSleeps++;
+        callbackClock += ms;
+        throw new Error("unexpected retry sleep");
+      },
     }),
     /callback failure/,
   );
