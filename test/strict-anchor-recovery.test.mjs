@@ -167,3 +167,17 @@ test("a pending enrollment that appears between confirmation and the write refus
   assert.deepEqual(anchor.events, []);
   assert.equal(read(anchor, 1).code, "rollback-detected");
 });
+
+test("another instance enrolled while the human confirms an adoption refuses context-live under the lock", () => {
+  const anchor = fakeAnchor();
+  const coordinator = createAnchorCoordinator(anchor);
+  const result = recoveryFor(anchor).reanchor(reanchorReq(anchor, { snapshot: valid(authority(2)), confirm: () => {
+    const enrolled = coordinator.enroll({ kind: "authority", instanceId: OTHER, contextKey: CTX, token: T1,
+      initialRecord: authority(0), create: () => {}, prove: () => {} });
+    assert.equal(enrolled.action, "accept");
+    return true;
+  } }));
+  assert.deepEqual(result, { action: "refuse", code: "context-live", reason: null });
+  assert.equal(anchor.entries.has(ID), false);
+  assert.deepEqual(anchor.events, []);
+});
