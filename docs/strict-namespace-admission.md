@@ -80,11 +80,18 @@ admission gate and durably revokes authority admissions. The supervisor proves
 teardown and reaps the wrapper before the host captures the stopped stage.
 Only the host capture worker receives the stage descriptor.
 
-The host reopens the acknowledged stop receipt and records the corresponding
-captured output through the finalizer. A borrowed fill or duplicate finalization
-refuses, and the receipt grants no restart. The runs report
-`protectedFinalizationChecked: true` and keep `strictState: unverified`.
-Human-observed WSLg runtime qualification remains separate.
+The host reopens the acknowledged stop receipt and installs the captured
+output as an immutable version. It checks that publication refuses before
+final-output authority exists. After the finalizer records authority, the
+worker begins publication, reopens the journal and recovers the exact pending
+intent. A second reopen resolves the same completed selection and accepts an
+exact retry. The worker compares the selected fixture file with the retained
+capture. A borrowed fill or duplicate finalization refuses. The receipt grants
+no restart.
+
+The runs report `protectedFinalizationChecked: true` and
+`strictState: unverified`. Human-observed WSLg runtime qualification remains
+open.
 
 The console uses its own foreground PTY in the protected mode. The launcher
 checks its session, terminal identity and inherited command socket before
