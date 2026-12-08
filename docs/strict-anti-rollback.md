@@ -145,7 +145,7 @@ componentwise (see below).
 
 | Store | Prefix units | State component and its order |
 | --- | --- | --- |
-| Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
+| Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | The canonical admission policy must match exactly. `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
 | Authority record | journal entries | none |
 | Stop receipt store | receipts, then retirements, as two prefixes | `highestGeneration`, which never decreases; `activeGeneration` is derived from it |
 | Publication journal | completed `entries` | `pending`: `(n, none) < (n, pending P) < (n + 1 with entry[n] exactly P, none)`. The anchor binds the digest of the whole canonical `P`, not only its request ID. |
