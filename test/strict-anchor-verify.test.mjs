@@ -70,18 +70,22 @@ test("enrollment start never cancels a pending one or displaces a live instance 
   assert.deepEqual(decideEnrollmentStart({ liveEntries: [], pending: null }), { action: "enroll" });
   assert.deepEqual(decideEnrollmentStart({ liveEntries: [], pending: { instanceId: OTHER } }), refusal("enrollment-pending")); // vector 34
   assert.deepEqual(decideEnrollmentStart({ liveEntries: [{ instanceId: OTHER }], pending: null }),
-    refusal("anchor-missing", "context-has-live-instance"));
+    refusal("context-live"));
 });
 
 test("enrollment conversion only for the exact pending entry (vector 34)", () => {
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: "t1" }, expected: { instanceId: ID, token: "t1" } }),
+  const T1 = "1".repeat(64), T2 = "2".repeat(64);
+  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: T1 }, expected: { instanceId: ID, token: T1 } }),
     { action: "convert" });
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: null, expected: { instanceId: ID } }),
+  assert.deepEqual(decideEnrollmentConversion({ pendingNow: null, expected: { instanceId: ID, token: T1 } }),
     refusal("enrollment-pending", "pending-cancelled")); // cancelled by the outside-host operation
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: OTHER }, expected: { instanceId: ID } }),
+  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: OTHER, token: T1 }, expected: { instanceId: ID, token: T1 } }),
     refusal("enrollment-pending", "pending-replaced"));
-  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: "t2" }, expected: { instanceId: ID, token: "t1" } }),
+  // Same (deterministic) instance ID, another creator's pending entry.
+  assert.deepEqual(decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: T2 }, expected: { instanceId: ID, token: T1 } }),
     refusal("enrollment-pending", "pending-replaced"));
+  assert.throws(() => decideEnrollmentConversion({ pendingNow: { instanceId: ID, token: T2 }, expected: { instanceId: ID } }), /token/);
+  assert.throws(() => decideEnrollmentConversion({ pendingNow: { instanceId: ID }, expected: { instanceId: ID, token: T1 } }), /token/);
 });
 
 test("malformed inputs throw instead of deciding", () => {
@@ -93,5 +97,5 @@ test("malformed inputs throw instead of deciding", () => {
   assert.throws(() => read({ instanceId: OTHER }), /another instance/);
   assert.throws(() => read({ entry: live({ entries: [], pending: null }, "journal") }), /kind mismatch/);
   assert.throws(() => read({ entry: { ...live(authority(2)), head: "{}" } }), /anchor head/);
-  assert.throws(() => decideEnrollmentConversion({ pendingNow: null, expected: {} }), /instance ID/);
+  assert.throws(() => decideEnrollmentConversion({ pendingNow: null, expected: { token: "1".repeat(64) } }), /instance ID/);
 });
