@@ -200,3 +200,14 @@ test("enroll validates before writing anything durable", () => {
   assert.equal(anchor.pending.size, 0);
   assert.ok(ANCHOR_COORDINATOR_REFUSAL_CODES.includes("store-unsynced"));
 });
+
+test("resume converts only the exact pending entry seen before the proof (same ID and head, other token)", () => {
+  const anchor = fakeAnchor(); anchor.pending.set(CTX, { instanceId: ID, token: T1, initialHead: INITIAL });
+  const c = createAnchorCoordinator(anchor);
+  const result = verify(c, { snapshot: valid(authority(0)), prove: () => {
+    anchor.pending.set(CTX, { instanceId: ID, token: T2, initialHead: INITIAL }); // another creator's entry
+  } });
+  assert.deepEqual(result, { action: "refuse", code: "enrollment-pending", reason: "pending-replaced" });
+  assert.equal(anchor.entries.size, 0);
+  assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T2, initialHead: INITIAL });
+});
