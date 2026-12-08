@@ -131,10 +131,11 @@ plus `sessionId` where the store has one) is kept alongside it for lookup only.
 | Stop receipt store | the digest of its creation `context`, plus a random enrollment nonce (a new field written at creation) |
 | Publication journal | `HMAC(publication-key, "skel/strict-anti-rollback/journal-instance/v1\0" + projectId)`: format-independent, so stable across the format-1-to-2 reseal, and new with each per-project key (the key is created exclusively) |
 
-The two nonce fields need format bumps: `parseAuthorityRecord` accepts exactly
-`protocolVersion`, `initialState`, `state` and `journal`, and the stop store's
-fields are fixed. The new formats are read alongside the old ones; an old-format
-store is adopted as described under "Recovery".
+The standalone authority nonce requires a new record shape. The stop store
+creates format-2 records with a fresh nonce and continues to read and write
+format-1 records without one. The stop receipt, retirement and writer message
+formats are independent of the store record format. Adoption of an old-format
+store follows the confirmation flow under "Recovery".
 
 `reviewRoundId` is not part of any identity, because reshape changes it.
 Re-enrolling a session under the same context produces a new instance ID, so
