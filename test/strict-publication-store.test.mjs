@@ -496,6 +496,7 @@ test("protected recovery rechecks authority when the pending pointer is already 
   interrupt = false;
   renames.length = 0;
   moveFixtureFile(authorityFile, heldAuthority);
+  assert.deepEqual(publication.recover(), unavailable);
   const reopened = openStrictProtectedPublicationStore(directory, options);
   assert.deepEqual(reopened.resolve(), unavailable);
   assert.deepEqual(reopened.recover(), unavailable);
