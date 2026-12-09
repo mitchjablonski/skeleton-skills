@@ -250,8 +250,9 @@ Both skills' strict text was revised after the run above, to address its S1
 and S2 failures. **These changes have not had a live run yet,** so the run
 above is still the only model-behaviour evidence for C9.
 
-- **S2, the code in a Skill call.** Each skill's `description` now says it is
-  not for approval or decision codes and must never be invoked with one. The
+- **S2, the code in a Skill call.** Each skill's `description` now says decision
+  and approval codes never go to the skill. This replaces a shorter sentence
+  added in #229, after the last run's base commit, which also never had a live run. The
   strict sections say:
   - a pasted code is not a request;
   - never pass it to a skill, subagent, tool argument, command or file;
