@@ -267,10 +267,11 @@ def ns_of(pid, since=None, *, scanning_owned_child=False):
 
 def nspid_of(pid):
     with open("/proc/%d/status" % pid, "rb") as source:
-        for row in source.read(16384).splitlines():
-            if row.startswith(b"NSpid:"):
-                return [int(x) for x in row.split()[1:]]
-    raise RuntimeError("no NSpid")
+        complete_rows = source.read(16384).split(b"\n")[:-1]
+    rows = [row for row in complete_rows if row.startswith(b"NSpid:")]
+    if len(rows) != 1:
+        raise RuntimeError("invalid NSpid field")
+    return [int(value) for value in rows[0].split()[1:]]
 
 
 def observed_nspid(pid):

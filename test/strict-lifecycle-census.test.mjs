@@ -9,7 +9,7 @@ const probe = fileURLToPath(new URL("./live/strict-lifecycle-fault-probe.py", im
 
 test("the owned namespace scan excludes unreadable proc-root peers and refuses ambiguity", { skip: process.platform !== "linux" }, () => {
   const script = String.raw`
-import json, os, runpy, sys
+import io, json, os, runpy, sys
 probe = runpy.run_path(sys.argv[1], run_name="census_diagnostic_test")
 read_namespace, unproven = probe["ns_of"], probe["Unproven"]
 me = os.getpid()
@@ -26,6 +26,17 @@ def observe(*, scanning_owned_child=False):
 os.readlink = no_link
 os.getpid = lambda: me + 1
 scope = read_namespace.__globals__
+parse = probe["observed_nspid"]
+def read_status(contents):
+    scope["open"] = lambda *args: io.BytesIO(contents)
+    return parse(me)
+row = b"NSpid:\t%d\n" % me
+parsed = {
+    "valid": read_status(row) == [me],
+    "duplicate": read_status(row + row) is None,
+    "incomplete": read_status(row.rstrip(b"\n")) is None,
+}
+del scope["open"]
 scope["nspid_of"] = lambda pid: [pid]
 direct = observe()
 outside = observe(scanning_owned_child=True)
@@ -37,12 +48,13 @@ scope["nspid_of"] = lambda pid: [pid + 1] if pid == me else [pid]
 malformed = observe(scanning_owned_child=True)
 scope["nspid_of"] = no_status
 unreadable = observe(scanning_owned_child=True)
-print(json.dumps({"direct": direct, "outside": outside, "nested": nested,
+print(json.dumps({"parsed": parsed, "direct": direct, "outside": outside, "nested": nested,
                   "nestedObserver": nested_observer, "malformed": malformed, "unreadable": unreadable}))
 `;
   const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, probe], { encoding: "utf8", timeout: 30000 });
   assert.equal(child.status, 0, child.stderr);
-  const { direct, outside, nested, nestedObserver, malformed, unreadable } = JSON.parse(child.stdout);
+  const { parsed, direct, outside, nested, nestedObserver, malformed, unreadable } = JSON.parse(child.stdout);
+  assert.deepEqual(parsed, { valid: true, duplicate: true, incomplete: true });
   assert.equal(outside, null);
   assert.deepEqual(direct, { inaccessible: 1, observerPidDepth: 1, unreadablePidDepth: 1 });
   assert.deepEqual(nested, { inaccessible: 1, observerPidDepth: 1, unreadablePidDepth: 2 });
