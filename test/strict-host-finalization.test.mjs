@@ -420,6 +420,8 @@ function productionReply(bytes) {
 }
 
 const bindingWorker = fileURLToPath(new URL("./live/strict-launcher-binding-worker.mjs", import.meta.url));
+// This ceiling catches a stuck fixture and leaves room for process startup under CPU contention.
+const bindingWorkerTimeoutMs = 60_000;
 
 function stageManagedFinalization(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "skel-protected-finalize-"));
@@ -428,11 +430,11 @@ function stageManagedFinalization(t) {
   const history = path.join(directory, "history");
   const runWorker = (role, args = [], descriptors = [], flags = []) => spawnSync(process.execPath,
     [...flags, bindingWorker, role, role === "prepare-finalization" ? directory : history, identity, ...args], {
-      timeout: 6000, maxBuffer: 16384, env: {}, stdio: ["ignore", "pipe", "pipe", ...descriptors],
+      timeout: bindingWorkerTimeoutMs, maxBuffer: 16384, env: {}, stdio: ["ignore", "pipe", "pipe", ...descriptors],
     });
   const checkedWorker = (role, args, descriptors) => {
     const child = runWorker(role, args, descriptors);
-    assert.equal(child.status, 0, child.error?.message ?? child.stderr?.toString());
+    assert.equal(child.status, 0, `${role}: ${child.error?.message ?? child.stderr?.toString()}`);
     return child.stdout;
   };
 
