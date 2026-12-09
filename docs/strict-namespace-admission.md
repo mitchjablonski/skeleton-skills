@@ -139,6 +139,16 @@ namespace already exists. The startup tab is revoked before the report.
 The fixture exports no navigation link or decision capability.
 Closing an already admitted listener does not authorize another start.
 
+The headless protected restart case also checks X16 against that same
+selected-capture listener. A separate Bubblewrap worker with a private network
+namespace gets `ECONNREFUSED` on the fixture's loopback port and sees no descriptors
+beyond standard I/O. The controls independently share the network namespace
+or pass a fixture descriptor. They verify that the listener is reachable
+with the network gate removed and that the descriptor scan detects the
+deliberate pass. Host readiness is checked before and after these probes.
+This worker is a stand-in for the admitted agent namespace. The fixture uses
+no browser script, live-review forward or real desktop socket.
+
 The listener runs under a dedicated Linux child subreaper. The launcher
 requests stop by closing the private lifeline pipe. The scope also watches
 for the exact listener's exit and reaps its owned descendants before

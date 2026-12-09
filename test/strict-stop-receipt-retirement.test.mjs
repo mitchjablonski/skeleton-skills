@@ -761,6 +761,7 @@ linux("stop store rejects inconsistent nonce and format fields", t => {
   const valid = JSON.parse(fs.readFileSync(f.file, "utf8"));
   const { enrollmentNonce, ...withoutNonce } = valid;
   for (const invalid of [withoutNonce, { ...valid, format: 1 }, { ...valid, format: 3 },
+    { ...withoutNonce, format: 3 },
     { ...valid, enrollmentNonce: null }, { ...valid, enrollmentNonce: "a".repeat(63) },
     { ...valid, enrollmentNonce: "A".repeat(64) }, { ...valid, enrollmentNonce: `${enrollmentNonce}\n` }]) {
     const bytes = JSON.stringify(invalid) + "\n";
