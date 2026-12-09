@@ -258,10 +258,8 @@ lt("reshape starts a new round with fresh attempt counters", async (t) => {
 });
 
 // C13 / #77 / #79:
-// - docs/strict-decision-page.md (c) C1-C4 & #79 tests ("Edits between steps",
-//   "Hostile review page"): the approved record IS the stored capture under a
-//   pinned O_DIRECTORY|O_NOFOLLOW descriptor, never a later live workspace read;
-//   the decision page renders only the stored capture and never live-reloads.
+// - docs/strict-decision-page.md C2 and #79 "Edits between steps": a later
+//   workspace edit does not change the capture named by approval.
 // - docs/strict-capture.md ("Captured data and identity"): captureVersion binds
 //   exact file bytes and metadata (shapeVersion alone is not exact-byte approval).
 const C13_FILES_A = Object.freeze({
@@ -307,7 +305,7 @@ function mutateWorkspaceToB(workDir) {
   }
 }
 
-lt("C13: decision binds stored capture A while workspace mutates to B across all 5 mutation kinds; downstream readers read A", async (t) => {
+lt("C13: approval binds stored capture A while the workspace changes to B", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-h3-c13-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   fs.chmodSync(base, 0o700);
@@ -328,7 +326,8 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
     pair: pairOf(capA),
     key: KEY,
   });
-  // Listener provider reads ONLY from the immutable capture store, never live workspace files.
+  // The test provider chooses stored bytes. The listener validates the capture
+  // pair and the codes it receives, as required by C2 and C3.
   const { page, con } = await startMockFlow(t, {
     authority,
     read: () => {
@@ -372,7 +371,7 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
     capA.files.find((f) => f.path === "same.js").rawSha256,
   );
 
-  // 3. Re-fetch /api/view while workspace holds B: page still renders ONLY A.
+  // 3. C3: the served view and codes match the provider's stored capture A.
   const viewWhileB = await page();
   assert.equal(viewWhileB.model.binding.reviewVersion, capA.shapeVersion);
   assert.equal(viewWhileB.model.binding.captureVersion, capA.captureVersion);
@@ -388,7 +387,7 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
   assert.equal(viewWhileB.codes.approve.reviewVersion, capA.shapeVersion);
   assert.equal(viewWhileB.codes.approve.captureVersion, capA.captureVersion);
 
-  // Approve while workspace holds B: committed authority binds capA, never capB.
+  // C2: approve while the workspace holds B and check the committed capture identity.
   const reply = await con.handle(`approve ${viewWhileB.codes.approve.code}`);
   assert.match(reply[0], new RegExp(`^Recorded: approve · shape ${capA.shapeVersion.slice(0, 12)}… · capture ${capA.captureVersion.slice(0, 12)}… · revision 1 `));
   const state = authority.authorityState();
@@ -397,7 +396,7 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
   assert.equal(state.approvedCaptureVersion, capA.captureVersion);
   assert.notEqual(state.approvedCaptureVersion, capB.captureVersion);
 
-  // Downstream content readers read the stored A bytes from the capture store.
+  // Reopen A by its approved identity for the fill-transition check below.
   const storedA = openCaptureStore(captureStore.directory).get(state.approvedCaptureVersion);
   assert.deepEqual(storedA, capA);
 
@@ -563,7 +562,7 @@ lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and co
     [0, "skeleton", capA.shapeVersion, capA.captureVersion, null],
   );
 
-  // Even if an untrusted review page shows B while authorityA holds A, entering A's code commits ONLY A.
+  // The successful console control commits the pair held by authorityA.
   const conA = createControlConsole({ authority: authorityA, newRequestId: () => "only-a-1" });
   const commitA = await conA.handle(`approve ${codesA.approve.code}`);
   assert.match(commitA[0], new RegExp(`^Recorded: approve · shape ${capA.shapeVersion.slice(0, 12)}… · capture ${capA.captureVersion.slice(0, 12)}…`));
@@ -571,7 +570,8 @@ lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and co
   assert.equal(authorityA.authorityState().approvedCaptureVersion, capA.captureVersion);
   assert.notEqual(authorityA.authorityState().approvedCaptureVersion, capB.captureVersion);
 
-  // After recapturing to capB, stale codesA.approve.code mismatches; updated view's code for B binds capB.
+  // C4 and #79 "Hostile review page": after recapture, stale A codes refuse.
+  // The protected view shows B and approval from its new code names B.
   captureStore.put(capB);
   authority.stageCapture(pairOf(capB));
   await con.handle("recapture");
