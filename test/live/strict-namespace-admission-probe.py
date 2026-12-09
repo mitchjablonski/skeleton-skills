@@ -1050,9 +1050,12 @@ def desktop_isolation_preflight():
     scratch = Path(tempfile.mkdtemp(prefix='strict-desktop-isolation-')).resolve()
     run = lifecycle['Run'](scratch)
     passed = False
+    phase = 'namespace-start'
     try:
         namespace = lifecycle['start_namespace'](run, 'desktop-policy', desktop_policy=True)
+        phase = 'namespace-stop'
         lifecycle['stop_namespace'](namespace)
+        phase = 'namespace-stop-proof'
         lifecycle['prove_stopped'](namespace, time.monotonic() + lifecycle['STOP_BOUND'],
                                    extra=[('wrapper', namespace['outerFd'])])
         passed = True
@@ -1068,7 +1071,7 @@ def desktop_isolation_preflight():
         return {'ok': False, 'strictState': 'unverified', 'code': 'desktop-policy-cleanup-unproven'}, 1
     if not passed:
         return {'ok': False, 'strictState': 'unverified', 'code': 'desktop-policy-evidence-unavailable',
-                'cleanupProven': True}, 1
+                'phase': phase, 'cleanupProven': True}, 1
     return {'ok': True, 'strictState': 'unverified', 'code': 'desktop-policy-preflight-passed',
             'vsockCreationDenied': True, 'seccompFilterObserved': True, 'cleanupProven': True}, 0
 

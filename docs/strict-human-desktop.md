@@ -22,7 +22,9 @@ socket creation succeeds. Neither check connects to an endpoint.
 The launcher requires the worker report from its owned PID namespace and
 independent kernel evidence of an added seccomp filter. It stops the
 namespace and proves cleanup before reporting success. Missing evidence
-refuses the preflight. This mode opens no window and contacts no desktop;
+refuses the preflight. When cleanup succeeds after an evidence refusal, the
+report identifies the failing phase (`namespace-start`, `namespace-stop`, or
+`namespace-stop-proof`). This mode opens no window and contacts no desktop;
 its result is `unverified` and does not authorize a human-desktop launch.
 
 ## The read-only inventory
