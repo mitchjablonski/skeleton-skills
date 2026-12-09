@@ -716,6 +716,59 @@ linux("7. v1 reopen compatibility without retiredGenerations advances cleanly", 
   assert.deepEqual(store.registerGeneration(3), { generationSequence: 3, active: true });
   const r3 = store.recordStopReceipt(makeReceiptInput({ generationSequence: 3, finalCaptureVersion: digest("c") }));
   assert.equal(store.readLatestFinalizationEvidence(digest("c")).stopEvidenceVersion, r3.stopEvidenceVersion);
+  const stored = JSON.parse(fs.readFileSync(f.file, "utf8"));
+  assert.equal(stored.format, 1);
+  assert.equal(Object.hasOwn(stored, "enrollmentNonce"), false);
+});
+
+linux("new stop stores have distinct enrollment nonces preserved by receipt and retirement writes", t => {
+  const f = fixture(t);
+  const other = fixture(t);
+  const store = createStrictStopReceiptStore(f.dir, CONTEXT);
+  createStrictStopReceiptStore(other.dir, CONTEXT);
+  const read = () => JSON.parse(fs.readFileSync(f.file, "utf8"));
+  const { enrollmentNonce } = read();
+  assert.equal(read().format, 2);
+  assert.match(enrollmentNonce, /^[a-f0-9]{64}$/);
+  const otherNonce = JSON.parse(fs.readFileSync(other.file, "utf8")).enrollmentNonce;
+  assert.match(otherNonce, /^[a-f0-9]{64}$/);
+  assert.notEqual(otherNonce, enrollmentNonce);
+  assert.throws(() => createStrictStopReceiptStore(f.dir, CONTEXT), { code: "EEXIST" });
+
+  store.registerGeneration(1);
+  assert.equal(read().enrollmentNonce, enrollmentNonce);
+  const receipt = store.recordStopReceipt(makeReceiptInput({ generationSequence: 1 }));
+  assert.equal(receipt.format, 1);
+  assert.equal(read().enrollmentNonce, enrollmentNonce);
+
+  const reopened = openStrictStopReceiptStore(f.dir, CONTEXT);
+  assert.equal(reopened.readLatestFinalizationEvidence(receipt.finalCaptureVersion).stopEvidenceVersion,
+    receipt.stopEvidenceVersion);
+  reopened.registerGeneration(2);
+  const retirement = openStrictStopReceiptRetirement(f.dir, CONTEXT, {
+    readQuiescence: () => makeQuiescenceObservation({ generationSequence: 2 }),
+  });
+  retirement.retireGeneration(makeRetirementRequest({ generationSequence: 2 }));
+  const stored = read();
+  assert.equal(stored.format, 2);
+  assert.equal(stored.enrollmentNonce, enrollmentNonce);
+  assert.equal(stored.retiredGenerations[0].format, 1);
+});
+
+linux("stop store rejects inconsistent nonce and format fields", t => {
+  const f = fixture(t);
+  createStrictStopReceiptStore(f.dir, CONTEXT);
+  const valid = JSON.parse(fs.readFileSync(f.file, "utf8"));
+  const { enrollmentNonce, ...withoutNonce } = valid;
+  for (const invalid of [withoutNonce, { ...valid, format: 1 }, { ...valid, format: 3 },
+    { ...withoutNonce, format: 3 },
+    { ...valid, enrollmentNonce: null }, { ...valid, enrollmentNonce: "a".repeat(63) },
+    { ...valid, enrollmentNonce: "A".repeat(64) }, { ...valid, enrollmentNonce: `${enrollmentNonce}\n` }]) {
+    const bytes = JSON.stringify(invalid) + "\n";
+    fs.writeFileSync(f.file, bytes);
+    assert.throws(() => openStrictStopReceiptStore(f.dir, CONTEXT), { code: "STOP_RECEIPT_INPUT" });
+    assert.equal(fs.readFileSync(f.file, "utf8"), bytes);
+  }
 });
 
 linux("8. tampered store parseStoreRecord rejections for retiredGenerations", t => {

@@ -1,13 +1,27 @@
 # Strict anti-rollback anchor (X11, proposal)
 
-Status: **design proposal for review, with no implementation.** This is the
+Status: **design proposal for review.** The only code is a mock-only core,
+[`lib/strict-anchor-head.mjs`](../lib/strict-anchor-head.mjs), wired into
+nothing: instance IDs, heads and their ordered comparison, plus the read and
+enrollment decision tables in
+[`lib/strict-anchor-verify.mjs`](../lib/strict-anchor-verify.mjs), and a
+coordinator that orders the roll-forward and enrollment steps over an injected
+anchor store ([`lib/strict-anchor-coordinator.mjs`](../lib/strict-anchor-coordinator.mjs)),
+with replacement step 1 and the confirmed re-anchor and adoption (without the
+adoption format migration) in
+[`lib/strict-anchor-recovery.mjs`](../lib/strict-anchor-recovery.mjs). The
+human confirmation (D4) is an injected callback there, and re-anchoring a
+`store-missing` entry is left open.
+D1-D4 do not change any of it. There is no real anchor storage, lock, sync or
+store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
 storage/recovery additionally needs a monotonic generation outside this
 record") and [strict-publication.md](strict-publication.md) ("antirollback
-needs an independent monotonic trusted anchor") both say so. Nothing here
-changes a store, and strict remains unverified.
+needs an independent monotonic trusted anchor") both say so. The only store
+change so far is the stop store's enrollment-nonce format, which nothing
+anchors yet, and strict remains unverified.
 
 ## The gap
 
@@ -119,10 +133,11 @@ plus `sessionId` where the store has one) is kept alongside it for lookup only.
 | Stop receipt store | the digest of its creation `context`, plus a random enrollment nonce (a new field written at creation) |
 | Publication journal | `HMAC(publication-key, "skel/strict-anti-rollback/journal-instance/v1\0" + projectId)`: format-independent, so stable across the format-1-to-2 reseal, and new with each per-project key (the key is created exclusively) |
 
-The two nonce fields need format bumps: `parseAuthorityRecord` accepts exactly
-`protocolVersion`, `initialState`, `state` and `journal`, and the stop store's
-fields are fixed. The new formats are read alongside the old ones; an old-format
-store is adopted as described under "Recovery".
+The standalone authority nonce requires a new record shape. The stop store
+creates format-2 records with a fresh nonce and continues to read and write
+format-1 records without one. The stop receipt, retirement and writer message
+formats are independent of the store record format. Adoption of an old-format
+store follows the confirmation flow under "Recovery".
 
 `reviewRoundId` is not part of any identity, because reshape changes it.
 Re-enrolling a session under the same context produces a new instance ID, so
@@ -140,7 +155,7 @@ componentwise (see below).
 
 | Store | Prefix units | State component and its order |
 | --- | --- | --- |
-| Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
+| Human authority record | `commands` (each command owns at most one core entry and one epoch, so `epochs` and the embedded journal follow from it) | The canonical admission policy must match exactly. `finalOutput`: `(n, unset) < (n, set F) < (m > n, set F)`. Once set, `F` never changes. |
 | Authority record | journal entries | none |
 | Stop receipt store | receipts, then retirements, as two prefixes | `highestGeneration`, which never decreases; `activeGeneration` is derived from it |
 | Publication journal | completed `entries` | `pending`: `(n, none) < (n, pending P) < (n + 1 with entry[n] exactly P, none)`. The anchor binds the digest of the whole canonical `P`, not only its request ID. |
@@ -239,15 +254,15 @@ enrollment: the human record and the journal keep their existing initial
 formats, so a legacy store, or an unknown instance, can look exactly like one.
 Enrollment is therefore authorized from the anchor domain:
 1. Build the initial record in memory, which fixes its instance ID.
-2. Write and sync a **pending enrollment** in the anchor domain, bound to the
-   context and that exact instance ID.
+2. Write and sync a **pending enrollment** in the anchor domain with the exact
+   context, instance ID, canonical initial head and a fresh creator token.
 3. Create the store, using the existing exclusive directory creation, and sync.
 4. Under the anchor lock, convert the pending enrollment into the live entry
    at the initial head, but only if the pending entry is still exactly this
    one. Otherwise refuse.
 
 On restart, only the exact candidate named by a pending enrollment resumes:
-- a store with that instance ID at its initial head is re-opened under the
+- a store with that instance ID and exact pending initial head is re-opened under the
   store lock, and the durability of its record, its directory and the
   enrollment parent directory is proved through step 3's sync before step 4
   runs. If that sync fails, the pending entry stays and the open refuses;
@@ -291,7 +306,17 @@ enroll again.
 An anchor-verification refusal leaves every store and anchor byte unchanged,
 like every other strict refusal. The only way past `rollback-detected`, `anchor-missing` or
 `store-missing` is an outside-host **re-anchor**. `instance-retired` is not
-re-anchorable (see "Instance replacement"). A re-anchor is an operator command run
+re-anchorable (see "Instance replacement"). Three further refusals come from the
+mock-only decision tables and are not re-anchorable either: `store-invalid` (the
+store's own validation refused, including a partly created directory, which
+goes to deliberate recovery), `enrollment-pending` (an enrollment met another
+pending enrollment for the context, or its own was cancelled or replaced) and
+`context-live` (an ordinary enrollment met a live instance; the path is the
+outside-host replacement), and the mock-only coordinator
+([`lib/strict-anchor-coordinator.mjs`](../lib/strict-anchor-coordinator.mjs))
+adds `store-unsynced` (a roll-forward or resumed enrollment whose durability
+proof failed: the anchor is unchanged and the store's writeback-error
+quarantine applies). A re-anchor is an operator command run
 with every writer stopped. It shows the anchored head and the found head, and
 needs the human to confirm in the control window, not the agent's terminal. It
 records a re-anchor event:
@@ -432,7 +457,7 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
 
 ## Out of scope
 
-- An implementation.
+- An implementation beyond the mock-only head core.
 - Host compromise.
 - Under Tier A, a restore of both domains in which the store is not behind the
   anchor.
