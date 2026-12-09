@@ -331,3 +331,17 @@ test("status refuses admissions: null", async () => {
   const { c } = make({ state: [{ phase: "skeleton", revision: 0, reviewVersion: A, captureVersion: B, admissions: null }] });
   assert.match((await c.handle("status"))[0], /state is unknown/);
 });
+
+test("the command channel's transport-loss result reads as an unknown outcome, not a malformed reply", async () => {
+  const { Duplex } = await import("node:stream");
+  const { createHumanCommandClient } = await import("../lib/strict-human-channel.mjs");
+  // The real client over a transport that dies before any reply.
+  const dead = new Duplex({ read() {}, write(c, e, cb) { this.destroy(); cb(); } });
+  const client = createHumanCommandClient(dead);
+  const c = createControlConsole({ newRequestId: () => "r1", authority: { verifyAndCommit: a => client.verifyAndCommit(a), endSession: a => client.endSession(a) } });
+  assert.deepEqual(await c.handle("approve K7M2-QX9D"), [C.unknownOutcome]);
+  assert.equal(c.kept().requestId, "r1");
+  // An unavailable reply naming a different request is still malformed.
+  const { c: other } = make({ verify: [(a) => ({ kind: "rejected", code: "unavailable", requestId: `${a.requestId}x` })] });
+  assert.deepEqual(await other.handle("approve K7M2-QX9D"), [C.malformedReply]);
+});
