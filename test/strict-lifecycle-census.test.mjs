@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const probe = fileURLToPath(new URL("./live/strict-lifecycle-fault-probe.py", import.meta.url));
 
-test("an inaccessible namespace still refuses and reports only bounded depth evidence", { skip: process.platform !== "linux" }, () => {
+test("the owned namespace scan excludes unreadable proc-root peers and refuses ambiguity", { skip: process.platform !== "linux" }, () => {
   const script = String.raw`
 import json, os, runpy, sys
 probe = runpy.run_path(sys.argv[1], run_name="census_diagnostic_test")
@@ -17,24 +17,37 @@ def no_link(*args, **kwargs):
     raise PermissionError()
 def no_status(pid):
     raise PermissionError()
-def refusal():
+def observe(*, scanning_owned_child=False):
     try:
-        read_namespace(me, 0)
+        return read_namespace(me, 0, scanning_owned_child=scanning_owned_child)
     except unproven as error:
         return error.args[0]
-    raise AssertionError("an unreadable namespace must refuse")
 
-depth = len(probe["nspid_of"](me))
 os.readlink = no_link
-observed = refusal()
-read_namespace.__globals__["nspid_of"] = no_status
-print(json.dumps({"depth": depth, "observed": observed, "unreadable": refusal()}))
+os.getpid = lambda: me + 1
+scope = read_namespace.__globals__
+scope["nspid_of"] = lambda pid: [pid]
+direct = observe()
+outside = observe(scanning_owned_child=True)
+scope["nspid_of"] = lambda pid: [pid, 1] if pid == me else [pid]
+nested = observe(scanning_owned_child=True)
+scope["nspid_of"] = lambda pid: [pid, 1] if pid != me else [pid]
+nested_observer = observe(scanning_owned_child=True)
+scope["nspid_of"] = lambda pid: [pid + 1] if pid == me else [pid]
+malformed = observe(scanning_owned_child=True)
+scope["nspid_of"] = no_status
+unreadable = observe(scanning_owned_child=True)
+print(json.dumps({"direct": direct, "outside": outside, "nested": nested,
+                  "nestedObserver": nested_observer, "malformed": malformed, "unreadable": unreadable}))
 `;
   const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, probe], { encoding: "utf8", timeout: 30000 });
   assert.equal(child.status, 0, child.stderr);
-  const { depth, observed, unreadable } = JSON.parse(child.stdout);
-  assert.ok(depth > 0);
-  assert.deepEqual(observed, { inaccessible: 1, observerPidDepth: depth, unreadablePidDepth: depth });
+  const { direct, outside, nested, nestedObserver, malformed, unreadable } = JSON.parse(child.stdout);
+  assert.equal(outside, null);
+  assert.deepEqual(direct, { inaccessible: 1, observerPidDepth: 1, unreadablePidDepth: 1 });
+  assert.deepEqual(nested, { inaccessible: 1, observerPidDepth: 1, unreadablePidDepth: 2 });
+  assert.deepEqual(nestedObserver, { inaccessible: 1, observerPidDepth: 2, unreadablePidDepth: 1 });
+  assert.deepEqual(malformed, { inaccessible: 1, observerPidDepth: 1, unreadablePidDepth: null });
   assert.deepEqual(unreadable, { inaccessible: 1, observerPidDepth: null, unreadablePidDepth: null });
 });
 

@@ -240,7 +240,7 @@ def started_at(pid):
     return int(data[data.rindex(")") + 2:].split()[19])
 
 
-def ns_of(pid, since=None):
+def ns_of(pid, since=None, *, scanning_owned_child=False):
     try:
         return os.readlink("/proc/%d/ns/pid" % pid)
     except (FileNotFoundError, ProcessLookupError):
@@ -251,9 +251,15 @@ def ns_of(pid, since=None):
         # did could be a member we can't inspect, so the scan is unproven.
         try:
             if since is not None and os.stat("/proc/%d" % pid).st_uid == os.getuid() and started_at(pid) >= since:
-                # Depth is diagnostic only. An unreadable link still refuses.
-                raise Unproven({"inaccessible": 1, "observerPidDepth": pid_namespace_depth(os.getpid()),
-                                "unreadablePidDepth": pid_namespace_depth(pid)})
+                observer_pid = os.getpid()
+                observer = observed_nspid(observer_pid)
+                candidate = observed_nspid(pid)
+                # These single-entry lists prove both processes are at the root of
+                # this proc view. An owned Bubblewrap child namespace is below it.
+                if scanning_owned_child and observer == [observer_pid] and candidate == [pid]:
+                    return None
+                raise Unproven({"inaccessible": 1, "observerPidDepth": len(observer) if observer else None,
+                                "unreadablePidDepth": len(candidate) if candidate else None})
         except (FileNotFoundError, ProcessLookupError):
             pass
         return None
@@ -267,12 +273,14 @@ def nspid_of(pid):
     raise RuntimeError("no NSpid")
 
 
-def pid_namespace_depth(pid):
+def observed_nspid(pid):
     try:
         identifiers = nspid_of(pid)
     except (OSError, RuntimeError, ValueError):
         return None
-    return len(identifiers) if identifiers and all(number > 0 for number in identifiers) else None
+    if not identifiers or identifiers[0] != pid or any(number <= 0 for number in identifiers):
+        return None
+    return identifiers
 
 
 def stat_of(pid):
@@ -311,10 +319,10 @@ def zombie(pid):
 
 
 def scan(pid_ns, since):
-    """Host PIDs of live (non-zombie) processes in the given pid namespace."""
+    """Host PIDs of live processes in an owned nested Bubblewrap PID namespace."""
     found = []
     for name in os.listdir("/proc"):
-        if name.isdigit() and ns_of(int(name), since) == pid_ns:
+        if name.isdigit() and ns_of(int(name), since, scanning_owned_child=True) == pid_ns:
             if not zombie(int(name)):
                 found.append(int(name))
     return sorted(found)
