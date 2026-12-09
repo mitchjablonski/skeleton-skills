@@ -880,6 +880,12 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
             return
         initial_listener = launcher.listener
         window_comparison = None
+        if protected and case == 'restart' and chrome_pin is None:
+            # Readiness above observed the selected stored view on this listener.
+            launcher.require_listener(generation)
+            check_review_listener = runpy.run_path(str(HERE / 'strict-link-reach-probe.py'))['check_review_listener']
+            check_review_listener(directory, initial_listener.port)
+            launcher.require_listener(generation)
         if case == 'restart' and initial_listener is not None and initial_listener.scope.window is not None:
             window_comparison = initial_listener.scope.window.comparison()
             assert window_comparison['captureVersion'] == selected.expected['captureVersion']
@@ -1176,6 +1182,8 @@ def main():
                          else {'durableBytesUnchanged': True}),
                       'runtimeReceiptChecked': check_runtime is not None,
                       'terminalPinChecked': check_runtime is not None and terminal_pin is not None,
+                      **({'storedViewNetworkIsolationChecked': True}
+                         if args.protected_launcher and chrome_pin is None and not args.protected_finalization else {}),
                       **({'protectedWindowChecked': True, 'x11SocketDirectory': x11_slot['socket_directory_label'](),
                           'seatBindingEvidence': 'synthetic'}
                          if chrome_pin is not None else {})}))
