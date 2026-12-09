@@ -521,8 +521,22 @@ test("protected publication refuses a missing host enrollment on begin and recov
   const { directory, writer, finalization, request, options, journal } = protectedFixture(t);
   assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
   assert.equal(finalization.record(request), true);
-  const enrolled = enrollStrictProtectedPublicationStore(directory, options);
   const current = path.join(directory, "current.json");
+  const renames = [];
+  const rename = fs.renameSync;
+  let interrupt = false;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    rename(from, to);
+    if (to === current || to === journal) renames.push(to);
+    if (to === current && interrupt) throw Error("injected interruption after pointer replacement");
+  });
+  let currentSyncs = 0;
+  const sync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", fd => {
+    if (fs.readlinkSync(`/proc/self/fd/${fd}`) === current) currentSyncs++;
+    sync(fd);
+  });
+  const enrolled = enrollStrictProtectedPublicationStore(directory, options);
   const lookups = [];
   const missing = openStrictProtectedPublicationStore(directory, {
     ...options,
@@ -531,22 +545,45 @@ test("protected publication refuses a missing host enrollment on begin and recov
       return null;
     },
   });
-  const journalSnapshot = () => ({ bytes: fs.readFileSync(journal), inode: fs.statSync(journal).ino });
+  const snapshot = file => ({ bytes: fs.readFileSync(file), inode: fs.statSync(file).ino });
 
-  const empty = journalSnapshot();
+  renames.length = 0;
+  const empty = snapshot(journal);
   assert.deepEqual(missing.begin(request), unavailable);
-  assert.deepEqual(journalSnapshot(), empty);
+  assert.deepEqual(snapshot(journal), empty);
+  assert.deepEqual(renames, []);
   assert.equal(fs.existsSync(current), false);
 
   assert.deepEqual(enrolled.begin(request), { kind: "pending", next: request.next });
-  const pendingJournal = journalSnapshot();
+  assert.deepEqual(renames, [journal]);
+  renames.length = 0;
+  const pendingJournal = snapshot(journal);
   assert.deepEqual(missing.recover(), unavailable);
-  assert.deepEqual(journalSnapshot(), pendingJournal);
+  assert.deepEqual(snapshot(journal), pendingJournal);
+  assert.deepEqual(renames, []);
   assert.equal(fs.existsSync(current), false);
+
+  interrupt = true;
+  assert.deepEqual(enrolled.recover(), unavailable);
+  assert.deepEqual(renames, [current]);
+  assert.deepEqual(snapshot(journal), pendingJournal);
+  const pendingPointer = snapshot(current);
+  assert.deepEqual(JSON.parse(pendingPointer.bytes), request.next);
+
+  interrupt = false;
+  renames.length = 0;
+  assert.deepEqual(missing.recover(), unavailable);
+  assert.deepEqual(renames, []);
+  assert.equal(currentSyncs, 0);
+  assert.deepEqual(snapshot(journal), pendingJournal);
+  assert.deepEqual(snapshot(current), pendingPointer);
   const context = { projectId, sessionId: request.sessionId };
-  assert.deepEqual(lookups, [context, context]);
+  assert.deepEqual(lookups, [context, context, context]);
 
   assert.deepEqual(enrolled.recover(), { kind: "selection", current: request.next });
+  assert.deepEqual(renames, [journal]);
+  assert.equal(currentSyncs, 1);
+  assert.deepEqual(snapshot(current), pendingPointer);
 });
 
 test("host enrollment provisions a durable private key and reopens the same journal", linux, t => {
