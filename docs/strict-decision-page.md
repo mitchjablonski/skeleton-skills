@@ -44,7 +44,7 @@ Everything on the agent's terminal is untrusted, including anything the launcher
 - **Stored capture review.** The [protected listener prototype](strict-decision-listener.md) serves the [persisted capture view](strict-capture-view.md) from the host. The authority names the capture, and the host rebuilds the view from the stored bytes. The browser renders project content as text. This path needs no connection to `skel serve` in the agent network namespace. Decision actions still require the protected human channel.
 - **Optional live review.** Any future live preview needs a separate trust-map entry and explicit opt-in. If a host forward is proposed, the launcher owns its lifetime and its fixed target in the agent namespace. Only the host may initiate a connection. HTTP responses still carry agent-controlled bytes back across that connection. An agent-controlled page may run script with the browser's network reach, so it cannot share the protected decision origin or supply the capture for an approval. The live review origin described below is the hostile origin used in the request-check tests.
 
-**X16 qualification.** Exercise the stored capture view from the host while the agent has neither a review descriptor nor a route to the host listener. Pair each refusal with a fixture-owned positive control that proves the target or descriptor works when deliberately made available. If live review is added, qualify that transport separately. Show that only a host request to the configured target elicits a response, and that the agent cannot initiate a host connection, select another destination, or open an upgraded stream. Check that project-supplied bytes never reach the protected decision endpoint as an authority request. These tests use disposable endpoints and require no real desktop sockets or external traffic.
+**Proposed X16 rescope.** Qualify the stored capture path without a forward, then qualify any opt-in live transport separately. Adopting this scope requires a maintainer decision under #75/#79. The current fixture reads the selected stored capture from the host and checks listener reachability and descriptors in a separate stand-in worker. The admitted agent namespace's members still need coverage. Each refusal has a fixture-owned positive control. For a live forward, show that only a host request to the configured target elicits a response, and that the agent cannot initiate a host connection, select another destination, or open an upgraded stream. Check that project-supplied bytes never reach the protected decision endpoint as an authority request.
 
 **Model egress must refuse host and local addresses.** If the model transport is a proxy the agent can address, it refuses:
 
@@ -77,7 +77,7 @@ WSL: the browser is usually a Windows process. It reaches WSL loopback through l
 - The control channel (a separate launcher-owned terminal or window) and reopen through it.
 - Read-only `.git/config`, `.git/hooks` and `.git/info` inside the boundary, or a recorded residual.
 - Unix sockets for every internal link.
-- The X16 namespace evidence for the stored capture path. Any live forward proposal adds a trust-map entry for the return traffic and browser network reach.
+- The X16 direction and outbound-path evidence. Under the proposed rescope, qualify the stored capture path separately. A live forward needs a trust-map entry for response traffic and browser network reach.
 - The egress refusal list, checked on connected addresses.
 - The launch refusals for interop, non-workspace `/mnt/*` mounts, a session bus and browser openers.
 - A fresh, launcher-private browser profile on every launch.
@@ -97,7 +97,7 @@ WSL: the browser is usually a Windows process. It reaches WSL loopback through l
 - **Host git.** Plant `core.fsmonitor`, a hook and a filter from inside the boundary, then run git on the host and from Windows git on a `/mnt/c` workspace. None of them executes, because the files are read-only inside; or the residual is recorded and shown.
 - **Terminal.** The agent writes ANSI that rewrites the screen and prints a fake origin and "strict: active". None of it reaches the control channel, and reopen can't be triggered from the agent's terminal.
 - **Browser.** A real browser on the supported profile loads the launcher-opened page.
-- **Review transport.** The host renders the selected stored capture with no live agent endpoint. Agent access to the protected listener and review descriptors refuses. Qualify an optional live forward separately if implemented.
+- **Review forward.** X16 requires host-to-agent connection initiation without an outbound path for the agent. The stored capture fixture supplies partial evidence for the proposed rescope.
 
 ## (b) Origin and CSRF without a page-carried authority secret
 
