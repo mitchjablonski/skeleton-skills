@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -18,6 +19,7 @@ Launcher, Enrollment, WORKER, TIMEOUT, UNAVAILABLE, read_json, snapshot, encode_
     binding[name] for name in ('Launcher', 'Enrollment', 'WORKER', 'TIMEOUT',
                                'UNAVAILABLE', 'read_json', 'snapshot', 'encode_request'))
 MEMBERS = ('context.txt', 'plan.js')
+PREPARATION_TIMEOUT = 60  # Offline capture seeding can wait for cold startup under load.
 LEAF = """
 import hashlib, json, os, pathlib, sys
 stage = pathlib.Path(sys.argv[1])
@@ -51,7 +53,11 @@ class CaptureLauncher(Launcher):
         directory.mkdir(mode=0o700)
         role = 'prepare-finalization' if finalization else 'prepare-approved'
         child = self.spawn([self.node, WORKER, role, directory, identity])
-        assert child.wait(TIMEOUT) == 0
+        try:
+            status = child.wait(PREPARATION_TIMEOUT)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f'{role} fixture worker timed out') from error
+        assert status == 0, f'{role} fixture worker exited with status {status}'
         expected = json.loads((directory / 'expected.json').read_bytes())
         assert expected['phase'] == 'fill' and expected['admissions'] == 'live'
         return Enrollment(directory / 'history', identity, expected)

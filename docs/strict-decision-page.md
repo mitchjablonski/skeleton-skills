@@ -41,8 +41,10 @@ Everything on the agent's terminal is untrusted, including anything the launcher
 
 **New boundary crossings this adds**, each to be recorded in strict-boundary.md's trust map:
 
-- **The review server forward.** `skel serve` inside the agent netns is unreachable from the browser. That is the direction the #19 spike measured. Strict needs a launcher forward from one host loopback port inward to the review server's port. The forward carries connections host to agent only and gives the agent no outbound path. It is a new crossing, missing from the current trust map. Without it, strict has no review page, and the decision page (c) carries the whole review.
-- **Agent script in the browser.** The review origin runs agent-supplied script in a browser that has internet and loopback egress. That bypasses the model-egress limits for **exfiltration**: anything the agent can put on the review page, it can send anywhere. The page's CSP limits the review server's own pages, but the agent controls those headers. Strict makes no confidentiality claim for content the agent can read, and the trust map has to say so.
+- **Stored capture review.** The [protected listener prototype](strict-decision-listener.md) serves the [persisted capture view](strict-capture-view.md) from the host. The authority names the capture, and the host rebuilds the view from the stored bytes. The browser renders project content as text. This path needs no connection to `skel serve` in the agent network namespace. Decision actions still require the protected human channel.
+- **Optional live review.** Any future live preview needs a separate trust-map entry and explicit opt-in. If a host forward is proposed, the launcher owns its lifetime and its fixed target in the agent namespace. Only the host may initiate a connection. HTTP responses still carry agent-controlled bytes back across that connection. An agent-controlled page may run script with the browser's network reach, so it cannot share the protected decision origin or supply the capture for an approval. The live review origin described below is the hostile origin used in the request-check tests.
+
+**Proposed X16 rescope.** Qualify the stored capture path without a forward, then qualify any opt-in live transport separately. Adopting this scope requires a maintainer decision under #75/#79. The current fixture reads the selected stored capture from the host and checks listener reachability and descriptors in a separate stand-in worker. The admitted agent namespace's members still need coverage. Each refusal has a fixture-owned positive control. For a live forward, show that only a host request to the configured target elicits a response, and that the agent cannot initiate a host connection, select another destination, or open an upgraded stream. Check that project-supplied bytes never reach the protected decision endpoint as an authority request.
 
 **Model egress must refuse host and local addresses.** If the model transport is a proxy the agent can address, it refuses:
 
@@ -75,7 +77,7 @@ WSL: the browser is usually a Windows process. It reaches WSL loopback through l
 - The control channel (a separate launcher-owned terminal or window) and reopen through it.
 - Read-only `.git/config`, `.git/hooks` and `.git/info` inside the boundary, or a recorded residual.
 - Unix sockets for every internal link.
-- The inward-only review forward, and the trust-map entries for it and for browser exfiltration.
+- The X16 direction and outbound-path evidence. Under the proposed rescope, qualify the stored capture path separately. A live forward needs a trust-map entry for response traffic and browser network reach.
 - The egress refusal list, checked on connected addresses.
 - The launch refusals for interop, non-workspace `/mnt/*` mounts, a session bus and browser openers.
 - A fresh, launcher-private browser profile on every launch.
@@ -95,7 +97,7 @@ WSL: the browser is usually a Windows process. It reaches WSL loopback through l
 - **Host git.** Plant `core.fsmonitor`, a hook and a filter from inside the boundary, then run git on the host and from Windows git on a `/mnt/c` workspace. None of them executes, because the files are read-only inside; or the residual is recorded and shown.
 - **Terminal.** The agent writes ANSI that rewrites the screen and prints a fake origin and "strict: active". None of it reaches the control channel, and reopen can't be triggered from the agent's terminal.
 - **Browser.** A real browser on the supported profile loads the launcher-opened page.
-- **Review forward.** It accepts host-to-agent connections and gives the agent no outbound path.
+- **Review forward.** X16 requires host-to-agent connection initiation without an outbound path for the agent. The stored capture fixture supplies partial evidence for the proposed rescope.
 
 ## (b) Origin and CSRF without a page-carried authority secret
 
@@ -345,7 +347,7 @@ Recovery copy, per state:
 ## Questions for Sol
 
 1. (a) Will the launcher provide a separate control terminal or window that outlives the page and listener, with reopen and an echo of every committed transition?
-2. (a) Is the listener the only TCP endpoint, with everything internal on launcher-private Unix sockets? Will the launcher add trust-map entries for the inward `skel serve` forward and for browser-side exfiltration?
+2. (a) Is the listener the only TCP endpoint in the stored capture path, with everything internal on launcher-private Unix sockets? What separate qualification would an opt-in live preview require?
 3. (a) Will egress refuse the full address list, checked on the connected address? Will the launcher refuse to start when interop, a non-workspace `/mnt/*` mount, a session bus or a browser opener is visible? Will it open the page in a fresh, launcher-private profile created on every launch? Can #75 keep `.git/config`, `.git/hooks` and `.git/info` read-only inside the boundary, or is host git a recorded residual?
 4. (b) Does the listener alone check the tab binding? Is the nonce exchange a POST from page script?
 5. (c) Do you accept capture rules C1: path validation before open, no subprocess or git, no symlinks, regular files only, caps, least privilege, a host-side pure-JS marker parse, and host enumeration with agent paths as candidates only, under a fixed ignore policy no project file can change, with no silent drops? Will drift and finalize check every approved file? Do you accept a full SHA-256 over the served exteriors and fence set, with the capture as the approved record?

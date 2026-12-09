@@ -19,7 +19,8 @@ are feasibility evidence, not whole-agent acceptance evidence.
 | Project files and public verification snapshots | Readable inside; permitted workspace writes remain possible; drift checked before completion |
 | Private authority, receipts, human listener | Outside; no agent-visible key, writable implementation or alternate writer |
 | Human decision UI | Served by the outside human listener, on its own origin; never executes scripts supplied by the project |
-| Source/feedback review server | Untrusted source/feedback channel; its token never authorizes approval/reshape |
+| Stored capture view | Host listener reads the capture named by the private authority from the immutable store. Project text is inert in this view. No agent listener or reverse link is needed. |
+| Optional live source/feedback review | Separate untrusted origin. Any future forward would allow host-initiated requests and carry untrusted response bytes back. Its token never authorizes approval or reshape. Agent script running on that origin would have the browser's network reach. |
 | Model transport | Explicit restricted egress design required; do not expose host credential files, arbitrary network or host proxy sockets |
 
 The launcher must start from an empty/minimal filesystem view, pass an explicit
