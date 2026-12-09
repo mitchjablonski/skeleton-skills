@@ -38,7 +38,8 @@ s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(1)
 try: s.connect(("127.0.0.1", plan["port"])); out["tcp"] = "connected"
 except OSError as e: out["tcp"] = name(e)
 finally: s.close()
-for key, addr in (("unix", plan["unix"]), ("abstract", "\0" + plan["abstract"][1:])):
+for key, address in plan.get("unixEndpoints", {}).items():
+    addr = "\0" + address[1:] if key == "abstract" else address
     u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); u.settimeout(1)
     try: u.connect(addr); out[key] = "connected"
     except OSError as e: out[key] = name(e)
@@ -114,6 +115,25 @@ def run(root, label, prefix, plan, pass_fds=()):
     return json.loads(data)
 
 
+def check_review_listener(root, port):
+    """Check only the launcher-owned loopback port selected by the admission fixture."""
+    plan = {"dirs": [], "port": port}
+    private_net = bwrap_argv() + ["--"]
+    isolated = run(root, "review-isolated", private_net, plan)
+    assert isolated["tcp"] == "ECONNREFUSED", "the stored-view listener is reachable from the sandbox"
+    assert isolated["fds"] == [], "a descriptor beyond stdio reached the review sandbox"
+
+    shared_net = run(root, "review-shared-net", bwrap_argv(net=False) + ["--"], plan)
+    assert shared_net["tcp"] == "connected" and shared_net["fds"] == [], "review network control failed"
+
+    with tempfile.TemporaryFile(dir=root) as marker:
+        fd = marker.fileno()
+        identity = os.fstat(fd)
+        passed = run(root, "review-passed-fd", private_net, plan, pass_fds=(fd,))
+        assert passed["tcp"] == "ECONNREFUSED", "passing a descriptor changed the network gate"
+        assert passed["fds"] == [[fd, "file", identity.st_ino, identity.st_dev]], "review descriptor control failed"
+
+
 def main():
     result = {"ok": False, "strictState": "unverified", "code": "unsupported"}
     exit_code = 2
@@ -158,8 +178,8 @@ def main():
         launcher_end, authority_end = socket.socketpair()
         closers += [launcher_end, authority_end]
 
-        plan = {"dirs": [["durable", str(durable)], ["scratch", str(scratch)]], "port": port, "unix": named_path,
-                "abstract": abstract_name}
+        plan = {"dirs": [["durable", str(durable)], ["scratch", str(scratch)]], "port": port,
+                "unixEndpoints": {"unix": named_path, "abstract": abstract_name}}
         # A leaked descriptor of any type to either directory would bypass the mount gate.
 
         # The agent: a sandbox given none of it.
