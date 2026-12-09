@@ -268,19 +268,19 @@ const C13_FILES_A = Object.freeze({
   "a.js": "const header = 'A';\n// SKEL[1] step one\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n",
   "keep.js": "const keep = 'A';\n// SKEL[2] keep step\nthrow Error('SKEL_TODO');\n// /SKEL[2]\n",
   "notes.txt": "notes for version A\n",
-  "same.js": "const same = 'AAAA';\n",
+  "same.js": "// SKEL[3] same\nreturn 'AAAA';\n// /SKEL[3]\n",
 });
 const C13_MANIFEST_A = Object.freeze([
   { path: "a.js", mode: "fenced" },
   { path: "keep.js", mode: "fenced" },
   { path: "notes.txt", mode: "whole" },
-  { path: "same.js", mode: "whole" },
+  { path: "same.js", mode: "fenced" },
 ]);
 const C13_MANIFEST_B = Object.freeze([
   { path: "a.js", mode: "fenced" },
   { path: "extra.js", mode: "fenced" },
   { path: "notes-renamed.txt", mode: "whole" },
-  { path: "same.js", mode: "whole" },
+  { path: "same.js", mode: "fenced" },
 ]);
 
 function mutateWorkspaceToB(workDir) {
@@ -295,7 +295,7 @@ function mutateWorkspaceToB(workDir) {
   // 4. Rename notes.txt -> notes-renamed.txt
   fs.renameSync(path.join(workDir, "notes.txt"), path.join(workDir, "notes-renamed.txt"));
   // 5. Same-size byte change in-place on same.js (exact same UTF-8 byte length)
-  const sameB = "const same = 'BBBB';\n";
+  const sameB = "// SKEL[3] same\nreturn 'BBBB';\n// /SKEL[3]\n";
   assert.equal(Buffer.byteLength(sameB, "utf8"), Buffer.byteLength(C13_FILES_A["same.js"], "utf8"));
   const sameFd = fs.openSync(path.join(workDir, "same.js"), "r+");
   try {
@@ -352,7 +352,7 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
   fs.mkdirSync(isoDir, { mode: 0o700 });
   fs.chmodSync(isoDir, 0o700);
   writeWorkspaceFiles(isoDir, C13_FILES_A);
-  const sameB = "const same = 'BBBB';\n";
+  const sameB = "// SKEL[3] same\nreturn 'BBBB';\n// /SKEL[3]\n";
   const isoFd = fs.openSync(path.join(isoDir, "same.js"), "r+");
   try {
     const buf = Buffer.from(sameB, "utf8");
@@ -361,6 +361,7 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
     fs.closeSync(isoFd);
   }
   const capSameOnly = captureWorkspace(isoDir, C13_MANIFEST_A);
+  assert.equal(capSameOnly.shapeVersion, capA.shapeVersion);
   assert.notEqual(capSameOnly.captureVersion, capA.captureVersion);
   assert.equal(
     capSameOnly.files.find((f) => f.path === "same.js").byteLength,
@@ -400,6 +401,16 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
   const storedA = openCaptureStore(captureStore.directory).get(state.approvedCaptureVersion);
   assert.deepEqual(storedA, capA);
 
+  // An in-store swapped capture JSON (capB written at capA's key) is refused by openCaptureStore.get().
+  const swappedDir = path.join(base, "swapped-store");
+  const swappedStore = createCaptureStore(swappedDir);
+  swappedStore.put(capA);
+  const swappedFile = path.join(swappedDir, `${capA.captureVersion}.json`);
+  fs.writeFileSync(swappedFile, JSON.stringify(capB) + "\n", "utf8");
+  fs.chmodSync(swappedFile, 0o600);
+  assert.equal(fs.statSync(swappedFile).nlink, 1);
+  assert.throws(() => openCaptureStore(swappedDir).get(capA.captureVersion), /capture identity mismatch/);
+
   // Create capAFill from A's exteriors with filled fence body in a.js.
   const fillDir = path.join(base, "fill-a");
   fs.mkdirSync(fillDir, { mode: 0o700 });
@@ -427,14 +438,21 @@ lt("C13: decision binds stored capture A while workspace mutates to B across all
     fs.closeSync(fillFd);
   }
 
-  // Downstream fill refuses capB (B's members/exteriors) and same-size whole-file edit capSameOnly.
+  // Downstream fill refuses capB (B's members/exteriors) and same-size fence-body edit capSameOnly,
+  // and verifyStrictOutputTree refuses the mutated workspace B against A's output identity.
+  const workFd = fs.openSync(workDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    assert.throws(() => verifyStrictOutputTree(workFd, output.outputVersion), /managed output does not match/);
+  } finally {
+    fs.closeSync(workFd);
+  }
   assert.throws(
     () => verifyStrictFillTransition(storedA, capB, "a.js", "1"),
     (e) => e instanceof StrictFillTransitionError && e.code === "FILL_MEMBERS",
   );
   assert.throws(
     () => verifyStrictFillTransition(storedA, capSameOnly, "a.js", "1"),
-    (e) => e instanceof StrictFillTransitionError && e.code === "FILL_WHOLE",
+    (e) => e instanceof StrictFillTransitionError && e.code === "FILL_OTHER_FENCE",
   );
 });
 
@@ -445,33 +463,47 @@ lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and co
 
   const dirA = path.join(base, "ws-a");
   const dirB = path.join(base, "ws-b");
+  const dirSameShape = path.join(base, "ws-same-shape");
   fs.mkdirSync(dirA, { mode: 0o700 });
   fs.mkdirSync(dirB, { mode: 0o700 });
+  fs.mkdirSync(dirSameShape, { mode: 0o700 });
   fs.chmodSync(dirA, 0o700);
   fs.chmodSync(dirB, 0o700);
+  fs.chmodSync(dirSameShape, 0o700);
   writeWorkspaceFiles(dirA, C13_FILES_A);
   writeWorkspaceFiles(dirB, C13_FILES_A);
   mutateWorkspaceToB(dirB);
+  writeWorkspaceFiles(dirSameShape, { ...C13_FILES_A, "same.js": "// SKEL[3] same\nreturn 'BBBB';\n// /SKEL[3]\n" });
 
   const capA = captureWorkspace(dirA, C13_MANIFEST_A);
   const capB = captureWorkspace(dirB, C13_MANIFEST_B);
+  const capSameShape = captureWorkspace(dirSameShape, C13_MANIFEST_A);
+  assert.equal(capSameShape.shapeVersion, capA.shapeVersion);
+  assert.notEqual(capSameShape.captureVersion, capA.captureVersion);
   const captureStore = createCaptureStore(path.join(base, "captures"));
   captureStore.put(capA);
 
   const authorityA = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capA), key: KEY });
   const authorityB = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capB), key: KEY });
+  const authoritySameShape = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capSameShape), key: KEY });
   const bindingA = bindingOf(authorityA.authorityState());
   const bindingB = bindingOf(authorityB.authorityState());
   const modelA = buildStrictCaptureViewModel({ binding: bindingA, capture: capA });
   const modelB = buildStrictCaptureViewModel({ binding: bindingB, capture: capB });
   const codesA = authorityA.issueCodes();
   const codesB = authorityB.issueCodes();
+  const codesSameShape = authoritySameShape.issueCodes();
   assert.notEqual(codesA.approve.code, codesB.approve.code);
+  assert.notEqual(codesA.approve.code, codesSameShape.approve.code);
 
-  // 4a. Hostile page showing B while pairing/submitting A's codes:
+  // 4a. Hostile page showing B (or same-shape different-capture capSameShape) while pairing/submitting A's codes:
   assert.equal(parseDecisionCodes(codesA, modelB), null);
   assert.throws(
     () => buildStrictCaptureViewModel({ binding: bindingA, capture: capB }),
+    (e) => e instanceof StrictCaptureViewError && e.code === "VIEW_PAIR",
+  );
+  assert.throws(
+    () => buildStrictCaptureViewModel({ binding: bindingA, capture: capSameShape }),
     (e) => e instanceof StrictCaptureViewError && e.code === "VIEW_PAIR",
   );
 
@@ -482,6 +514,7 @@ lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and co
     read: () => {
       const s = authority.authorityState();
       if (mode === "pair-mismatch") return { binding: bindingA, capture: capB, codes: codesA };
+      if (mode === "same-shape-mismatch") return { binding: bindingA, capture: capSameShape, codes: codesA };
       if (mode === "codes-mismatch-on-b") return { binding: bindingB, capture: capB, codes: codesA };
       return { binding: bindingOf(s), capture: captureStore.get(s.captureVersion), codes: authority.issueCodes() };
     },
@@ -492,6 +525,11 @@ lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and co
   assert.equal(pairErr.status, 503);
   assert.equal(JSON.parse(pairErr.text).error, "VIEW_PAIR");
 
+  mode = "same-shape-mismatch";
+  const sameShapeErr = await rawView();
+  assert.equal(sameShapeErr.status, 503);
+  assert.equal(JSON.parse(sameShapeErr.text).error, "VIEW_PAIR");
+
   mode = "codes-mismatch-on-b";
   const droppedOnB = await rawView();
   assert.equal(droppedOnB.status, 200);
@@ -499,19 +537,27 @@ lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and co
   assert.deepEqual(droppedBody.codes, {});
   assert.equal(droppedBody.codesDropped, true);
 
-  // 4b. Hostile page showing A while submitting/pairing codes derived for B:
+  // 4b. Hostile page showing A while submitting/pairing codes derived for B or same-shape capSameShape:
   mode = "normal";
   assert.equal(parseDecisionCodes(codesB, modelA), null);
+  assert.equal(parseDecisionCodes(codesSameShape, modelA), null);
   authority.overrideCodes(() => codesB);
   const droppedOnA = JSON.parse((await rawView()).text);
   assert.equal(droppedOnA.view.shown.captureVersion, capA.captureVersion);
   assert.deepEqual(droppedOnA.codes, {});
   assert.equal(droppedOnA.codesDropped, true);
+  authority.overrideCodes(() => codesSameShape);
+  const droppedSameShapeOnA = JSON.parse((await rawView()).text);
+  assert.equal(droppedSameShapeOnA.view.shown.captureVersion, capA.captureVersion);
+  assert.deepEqual(droppedSameShapeOnA.codes, {});
+  assert.equal(droppedSameShapeOnA.codesDropped, true);
   authority.overrideCodes(null);
 
-  // Typing codesB.approve.code while authority holds A returns mismatch and mutates nothing.
+  // Typing codesB.approve.code or codesSameShape.approve.code while authority holds A returns mismatch and mutates nothing.
   const mismatchBOnA = await con.handle(`approve ${codesB.approve.code}`);
   assert.match(mismatchBOnA[0], /doesn't match the snapshot under review now/);
+  const mismatchSameShapeOnA = await con.handle(`approve ${codesSameShape.approve.code}`);
+  assert.match(mismatchSameShapeOnA[0], /doesn't match the snapshot under review now/);
   assert.deepEqual(
     [authority.authorityState().revision, authority.authorityState().phase, authority.authorityState().reviewVersion, authority.authorityState().captureVersion, authority.authorityState().approvedCaptureVersion],
     [0, "skeleton", capA.shapeVersion, capA.captureVersion, null],

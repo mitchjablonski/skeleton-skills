@@ -602,14 +602,22 @@ test("#77 C13: view-model and DOM render only stored capture A and refuse B/A cr
     { path: "a.js", mode: "fenced", text: "const header = 'A';\n// SKEL[1] step one\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n" },
     { path: "keep.js", mode: "fenced", text: "const keep = 'A';\n// SKEL[2] keep step\nthrow Error('SKEL_TODO');\n// /SKEL[2]\n" },
     { path: "notes.txt", mode: "whole", text: "notes for version A\n" },
-    { path: "same.js", mode: "whole", text: "const same = 'AAAA';\n" },
+    { path: "same.js", mode: "fenced", text: "// SKEL[3] same\nreturn 'AAAA';\n// /SKEL[3]\n" },
   ]);
   const capB = makeCapture([
     { path: "a.js", mode: "fenced", text: "const header = 'B-edited';\n// SKEL[1] step one B\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n" },
     { path: "extra.js", mode: "fenced", text: "// SKEL[9] hostile extra\nthrow Error('SKEL_TODO');\n// /SKEL[9]\n" },
     { path: "notes-renamed.txt", mode: "whole", text: "notes for version A\n" },
-    { path: "same.js", mode: "whole", text: "const same = 'BBBB';\n" },
+    { path: "same.js", mode: "fenced", text: "// SKEL[3] same\nreturn 'BBBB';\n// /SKEL[3]\n" },
   ]);
+  const capSameShape = makeCapture([
+    { path: "a.js", mode: "fenced", text: "const header = 'A';\n// SKEL[1] step one\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n" },
+    { path: "keep.js", mode: "fenced", text: "const keep = 'A';\n// SKEL[2] keep step\nthrow Error('SKEL_TODO');\n// /SKEL[2]\n" },
+    { path: "notes.txt", mode: "whole", text: "notes for version A\n" },
+    { path: "same.js", mode: "fenced", text: "// SKEL[3] same\nreturn 'BBBB';\n// /SKEL[3]\n" },
+  ]);
+  assert.equal(capSameShape.shapeVersion, capA.shapeVersion);
+  assert.notEqual(capSameShape.captureVersion, capA.captureVersion);
 
   const { doc, container } = mount();
   const modelA = wire(buildStrictCaptureViewModel({ capture: capA, binding: bindingFor(capA) }));
@@ -619,22 +627,34 @@ test("#77 C13: view-model and DOM render only stored capture A and refuse B/A cr
   assert.equal(currentStrictCaptureShown(container), rendered.shown);
 
   const coverage = byAttr(container, "data-capture-coverage")[0].children.map((c) => c.textContent);
-  assert.deepEqual(coverage, ["a.js [fenced]", "keep.js [fenced]", "notes.txt [whole]", "same.js [whole]"]);
+  assert.deepEqual(coverage, ["a.js [fenced]", "keep.js [fenced]", "notes.txt [whole]", "same.js [fenced]"]);
   for (const f of capA.files) assert.ok(container.textContent.includes(f.rawSha256), `includes A digest for ${f.path}`);
   assert.ok(!container.textContent.includes("extra.js") && !container.textContent.includes("notes-renamed.txt"));
   assert.ok(!container.textContent.includes("B-edited") && !container.textContent.includes("'BBBB'"));
   assert.ok(!container.textContent.includes(capB.captureVersion));
 
-  // Swapping B's capture under A's binding refuses with VIEW_PAIR and clears the active shown.
+  // Swapping B's or same-shape different-capture capSameShape under A's binding refuses with VIEW_PAIR and clears the active shown.
   assert.throws(
     () => buildStrictCaptureViewModel({ capture: capB, binding: bindingFor(capA) }),
     isModel("VIEW_PAIR"),
   );
   assert.throws(
-    () => renderStrictCaptureView({ doc, container, capture: capB, binding: bindingFor(capA) }),
+    () => buildStrictCaptureViewModel({ capture: capSameShape, binding: bindingFor(capA) }),
+    isModel("VIEW_PAIR"),
+  );
+  assert.throws(
+    () => renderStrictCaptureView({ doc, container, capture: capSameShape, binding: bindingFor(capA) }),
     isModel("VIEW_PAIR"),
   );
   assert.equal(container.children.length, 0);
   assert.equal(rendered.isCurrent(), false);
+  assert.equal(currentStrictCaptureShown(container), null);
+
+  renderStrictCaptureView({ doc, container, capture: capA, binding: bindingFor(capA) });
+  assert.throws(
+    () => renderStrictCaptureView({ doc, container, capture: capB, binding: bindingFor(capA) }),
+    isModel("VIEW_PAIR"),
+  );
+  assert.equal(container.children.length, 0);
   assert.equal(currentStrictCaptureShown(container), null);
 });
