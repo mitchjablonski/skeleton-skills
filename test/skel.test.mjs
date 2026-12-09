@@ -2913,9 +2913,14 @@ test("#39: a reused server's URL works, and the CLI finds the server only with i
 test("#39: a mode switch keeps the token, so open tabs follow; any other start gets a fresh one and old tabs are refused", async () => {
   const { dir, run } = project();
   run("init", "T");
-  const first = await serve(dir, []);
+  const projectPort = 41000 + (Number.parseInt(crypto.createHash("sha1").update(fs.realpathSync(dir)).digest("hex").slice(0, 6), 16) % 8000);
+  // Start from a known non-default origin to exercise the same mode-switch
+  // path as a previous run that had to use a fallback port.
+  const first = await serve(dir, ["--port", String(projectPort - 1)]);
+  const firstPort = new URL(first.url).port;
   let second, third, fourth;
   try {
+    assert.notEqual(firstPort, String(projectPort), "the first server uses a non-default origin");
     second = await serve(dir);
     assert.equal(second.token, first.token, "verified takeover");
     assert.notEqual(second.data.serverId, first.data.serverId, "a different server, which the tab's poll notices and reloads for");
@@ -2925,7 +2930,7 @@ test("#39: a mode switch keeps the token, so open tabs follow; any other start g
     // A crash: serve.json stays, naming a dead server and its token.
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, ".skeleton", "serve.json"), "utf-8")).token, first.token);
     await new Promise((r) => setTimeout(r, 300));
-    third = await serve(dir);
+    third = await serve(dir, ["--send", "--port", firstPort]);
     assert.notEqual(third.token, first.token, "a dead server's token isn't picked up");
     assert.equal(third.url, first.url, "same origin, so the tab's drafts are still there");
     assert.equal((await authGet(third.url, "/api/version", first.token)).status, 401, "the old tab is told");
