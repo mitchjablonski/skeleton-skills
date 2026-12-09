@@ -107,7 +107,9 @@ setTimeout(() => { location.href = "${url}"; }, 1500);
     Object.values(expected).every(Boolean) && !okAny && stillBinds && !/data-strict-capture/.test(tabText),
     { expected, listener: fmt(evs), nonceStillBinds: stillBinds });
 
-  // B21: a DNS-rebinding name. A tab whose origin is rebind.test:<listener port>
+  // B21: a DNS-rebinding name. Host is the first refusing layer, not the only
+  // one: http://rebind.test isn't a trustworthy origin, so Chrome sends no
+  // Sec-Fetch-* headers and the missing-Fetch-Metadata check would refuse too. A tab whose origin is rebind.test:<listener port>
   // reaches the listener's socket, as a rebound name would. The listener's exact
   // Host check must refuse the document, its scripts' reads and a bind, and an
   // unconsumed nonce must still bind afterwards from the real origin.
@@ -125,14 +127,16 @@ setTimeout(() => { location.href = "${url}"; }, 1500);
       try { out.push((await fetch(p, init)).status); } catch { out.push("network-error"); } }
     return out; })()`).catch((e) => ["eval-failed:" + e.message]);
   const rEvs = since(n);
-  const hostRefusals = rEvs.filter((e) => e.code === "host");
+  // Chrome retries once after a 421, so count by request, not by log entry.
+  const hostRefused = (method, u) => rEvs.some((e) => e.method === method && e.url === u && e.code === "host");
+  const hostRefusals = { document: hostRefused("GET", "/"), view: hostRefused("GET", "/api/view"), bind: hostRefused("POST", "/api/bind") };
   const rOk = rEvs.some((e) => e.status < 400);
   const tabG = await browser.newPage();
   await tabG.goto(url2);
   const stillBinds2 = await tabG.waitUntil("!!document.querySelector('[data-strict-capture]')");
   row("B21", "DNS-rebinding name (rebind.test on the listener's port): the document, a view read and a bind all reach the listener and are refused on Host; the nonce still binds from the real origin",
-    rOrigin === REBIND && hostRefusals.length >= 3 && !rOk && reads.every((s) => s === 421) && stillBinds2 && !/data-strict-capture/.test(rText),
-    { origin: rOrigin, listener: fmt(rEvs), fetchStatuses: reads, nonceStillBinds: stillBinds2 });
+    rOrigin === REBIND && Object.values(hostRefusals).every(Boolean) && !rOk && reads.every((s) => s === 421) && stillBinds2 && !/data-strict-capture/.test(rText),
+    { origin: rOrigin, hostRefusals, listener: fmt(rEvs), fetchStatuses: reads, nonceStillBinds: stillBinds2 });
 } finally {
   if (browser) await browser.close();
   await listener.close();
