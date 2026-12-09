@@ -586,6 +586,49 @@ storeTest("readInstanceIdentity refuses mid-read atomic rename swap of authority
   assert.deepEqual(store.readInstanceIdentity(), expectedOtherId);
 });
 
+storeTest("readInstanceIdentity refuses post-fstatSync same-size atomic rename swap of authority.json", t => {
+  const { root, dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const otherDir = path.join(root, "other-authority");
+  const otherStore = createAuthorityStore(otherDir, initial());
+  const expectedOtherId = otherStore.readInstanceIdentity();
+
+  const file = path.join(dir, "authority.json");
+  const beforeStat = fs.lstatSync(file);
+  const tempSwap = path.join(dir, ".swap-candidate.tmp");
+  fs.writeFileSync(tempSwap, fs.readFileSync(path.join(otherDir, "authority.json")), { mode: 0o600 });
+  const swapStat = fs.lstatSync(tempSwap);
+  assert.equal(swapStat.dev, beforeStat.dev);
+  assert.equal(swapStat.size, beforeStat.size);
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (targetFd === undefined && path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origFstatSync = fs.fstatSync;
+  let fstatCalls = 0;
+  let swapped = false;
+  t.mock.method(fs, "fstatSync", (fd, ...rest) => {
+    const stat = origFstatSync(fd, ...rest);
+    if (fd === targetFd && ++fstatCalls === 2 && !swapped) {
+      swapped = true;
+      fs.renameSync(tempSwap, file);
+    }
+    return stat;
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(swapped, true);
+  assert.equal(fstatCalls, 2);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.notEqual(fs.lstatSync(file).ino, beforeStat.ino);
+  assert.deepEqual(store.readInstanceIdentity(), expectedOtherId);
+});
+
 storeTest("readInstanceIdentity refuses mid-read same-inode mutation of authority.json", t => {
   const { dir } = fixture(t);
   const store = createAuthorityStore(dir, initial());
