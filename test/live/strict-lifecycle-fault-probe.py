@@ -251,18 +251,28 @@ def ns_of(pid, since=None):
         # did could be a member we can't inspect, so the scan is unproven.
         try:
             if since is not None and os.stat("/proc/%d" % pid).st_uid == os.getuid() and started_at(pid) >= since:
-                raise Unproven({"inaccessible": 1})
+                # Depth is diagnostic only. An unreadable link still refuses.
+                raise Unproven({"inaccessible": 1, "observerPidDepth": pid_namespace_depth(os.getpid()),
+                                "unreadablePidDepth": pid_namespace_depth(pid)})
         except (FileNotFoundError, ProcessLookupError):
             pass
         return None
 
 
 def nspid_of(pid):
-    with open("/proc/%d/status" % pid) as source:
+    with open("/proc/%d/status" % pid, "rb") as source:
         for row in source.read(16384).splitlines():
-            if row.startswith("NSpid:"):
+            if row.startswith(b"NSpid:"):
                 return [int(x) for x in row.split()[1:]]
     raise RuntimeError("no NSpid")
+
+
+def pid_namespace_depth(pid):
+    try:
+        identifiers = nspid_of(pid)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return len(identifiers) if identifiers and all(number > 0 for number in identifiers) else None
 
 
 def stat_of(pid):

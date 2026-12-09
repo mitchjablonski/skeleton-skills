@@ -7,6 +7,37 @@ import { fileURLToPath } from "node:url";
 
 const probe = fileURLToPath(new URL("./live/strict-lifecycle-fault-probe.py", import.meta.url));
 
+test("an inaccessible namespace still refuses and reports only bounded depth evidence", { skip: process.platform !== "linux" }, () => {
+  const script = String.raw`
+import json, os, runpy, sys
+probe = runpy.run_path(sys.argv[1], run_name="census_diagnostic_test")
+read_namespace, unproven = probe["ns_of"], probe["Unproven"]
+me = os.getpid()
+def no_link(*args, **kwargs):
+    raise PermissionError()
+def no_status(pid):
+    raise PermissionError()
+def refusal():
+    try:
+        read_namespace(me, 0)
+    except unproven as error:
+        return error.args[0]
+    raise AssertionError("an unreadable namespace must refuse")
+
+depth = len(probe["nspid_of"](me))
+os.readlink = no_link
+observed = refusal()
+read_namespace.__globals__["nspid_of"] = no_status
+print(json.dumps({"depth": depth, "observed": observed, "unreadable": refusal()}))
+`;
+  const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, probe], { encoding: "utf8", timeout: 30000 });
+  assert.equal(child.status, 0, child.stderr);
+  const { depth, observed, unreadable } = JSON.parse(child.stdout);
+  assert.ok(depth > 0);
+  assert.deepEqual(observed, { inaccessible: 1, observerPidDepth: depth, unreadablePidDepth: depth });
+  assert.deepEqual(unreadable, { inaccessible: 1, observerPidDepth: null, unreadablePidDepth: null });
+});
+
 const script = String.raw`
 import json, os, runpy, subprocess, sys
 probe = runpy.run_path(sys.argv[1], run_name="census_test")
