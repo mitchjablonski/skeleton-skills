@@ -11,6 +11,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { createHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
@@ -19,7 +20,7 @@ import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { createHumanCommandClient } from "../lib/strict-human-channel.mjs";
 import { createControlConsole, CONSOLE_COPY } from "../lib/strict-control-console.mjs";
 
-const SERVER = new URL("./fixtures/strict-control-crash-server.mjs", import.meta.url).pathname;
+const SERVER = fileURLToPath(new URL("./fixtures/strict-control-crash-server.mjs", import.meta.url));
 
 function fixture(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "control-composed-"));
@@ -44,19 +45,27 @@ async function startServer(t, base, mode, name) {
   const socketPath = path.join(base, `${name}.sock`);
   const child = spawn(process.execPath, [SERVER, base, socketPath, mode], { stdio: ["ignore", "pipe", "pipe"] });
   let stderr = ""; child.stderr.on("data", d => { stderr += d; });
-  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
-  const exited = new Promise(resolve => child.on("exit", (code, signal) => resolve({ code, signal, stderr: () => stderr })));
-  await new Promise((resolve, reject) => {
-    child.stdout.on("data", d => { if (String(d).includes("ready")) resolve(); });
-    child.on("exit", () => reject(Error(`${mode} server exited before ready: ${stderr}`)));
+  const exited = new Promise(resolve => {
+    child.once("exit", (code, signal) => resolve({ code, signal, stderr: () => stderr }));
+    child.once("error", error => resolve({ error, stderr: () => stderr }));
   });
-  const socket = net.connect(socketPath); await once(socket, "connect");
+  t.after(async () => {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  const ready = once(child.stdout, "data", { signal: t.signal });
+  const [line] = await Promise.race([ready, exited.then(result => {
+    throw Error(`${mode} server exited before ready: ${result.error?.message ?? result.stderr()}`);
+  })]);
+  assert.equal(String(line), "ready\n", `${mode} server readiness`);
+  const socket = net.connect(socketPath);
   t.after(() => socket.destroy());
+  await once(socket, "connect", { signal: t.signal });
   return { child, exited, client: createHumanCommandClient(socket) };
 }
 
 test("a server killed after the durable commit loses only the reply; a fresh server answers the exact retry from the record",
-  { skip: process.platform !== "linux" }, async t => {
+  { skip: process.platform !== "linux", timeout: 60_000 }, async t => {
   const { base, file, record, code, observed } = fixture(t);
   let current = null; const sent = [];
   let ids = 0;
