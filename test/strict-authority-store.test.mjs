@@ -618,7 +618,40 @@ storeTest("readInstanceIdentity refuses mid-read same-inode mutation of authorit
   assert.equal(fs.lstatSync(file).ino, beforeIno);
 });
 
-storeTest("readInstanceIdentity refuses hardlinks, symlinks, unsafe modes, and invalid UTF-8", t => {
+storeTest("readInstanceIdentity refuses mid-read same-size metadata mutation of authority.json", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const beforeIno = fs.lstatSync(file).ino;
+  const beforeSize = fs.lstatSync(file).size;
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origReadSync = fs.readSync;
+  let mutated = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !mutated) {
+      mutated = true;
+      fs.chmodSync(file, 0o400);
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(mutated, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.equal(fs.lstatSync(file).ino, beforeIno);
+  assert.equal(fs.lstatSync(file).size, beforeSize);
+  fs.chmodSync(file, 0o600);
+});
+
+storeTest("readInstanceIdentity refuses hardlinks, symlinks, unsafe modes, corrupt records, and invalid UTF-8", t => {
   const { root, dir } = fixture(t);
   const store = createAuthorityStore(dir, initial());
   const file = path.join(dir, "authority.json");
@@ -630,10 +663,16 @@ storeTest("readInstanceIdentity refuses hardlinks, symlinks, unsafe modes, and i
   assert.throws(() => store.readInstanceIdentity(), /invalid authority file/);
   fs.unlinkSync(hardlink);
 
-  // Unsafe file mode 0o640 refused.
-  fs.chmodSync(file, 0o640);
+  // Unsafe file mode 0o620 refused.
+  fs.chmodSync(file, 0o620);
   assert.throws(() => store.readInstanceIdentity(), /invalid authority file/);
   fs.chmodSync(file, 0o600);
+
+  // Corrupt authority record refused.
+  fs.writeFileSync(file, "{}\n", { mode: 0o600 });
+  assert.throws(() => store.readInstanceIdentity(), /corrupt authority record/);
+  assert.equal(fs.readFileSync(file, "utf8"), "{}\n");
+  fs.writeFileSync(file, validBytes, { mode: 0o600 });
 
   // Invalid UTF-8 refused.
   fs.writeFileSync(file, Buffer.from([0xff, 0x0a]), { mode: 0o600 });
