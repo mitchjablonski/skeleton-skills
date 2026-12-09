@@ -344,4 +344,7 @@ test("the command channel's transport-loss result reads as an unknown outcome, n
   // An unavailable reply naming a different request is still malformed.
   const { c: other } = make({ verify: [(a) => ({ kind: "rejected", code: "unavailable", requestId: `${a.requestId}x` })] });
   assert.deepEqual(await other.handle("approve K7M2-QX9D"), [C.malformedReply]);
+  // Only an absent requestId is the channel's shape; null is malformed.
+  const { c: nul } = make({ verify: [() => ({ kind: "rejected", code: "unavailable", requestId: null })] });
+  assert.deepEqual(await nul.handle("approve K7M2-QX9D"), [C.malformedReply]);
 });
