@@ -595,3 +595,46 @@ test("#77 C3: paths flag every non-ASCII character, so a confusable can't pass f
     assert.equal(byClass(files[i], "fence-title-escaped").length, 0, `${c.path}: a non-ASCII title letter isn't flagged`);
   });
 });
+
+test("#77 C13: view-model and DOM render only stored capture A and refuse B/A cross-pairings", () => {
+  // docs/strict-decision-page.md (c) C2-C3 & docs/strict-capture.md ("Captured data and identity")
+  const capA = makeCapture([
+    { path: "a.js", mode: "fenced", text: "const header = 'A';\n// SKEL[1] step one\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n" },
+    { path: "keep.js", mode: "fenced", text: "const keep = 'A';\n// SKEL[2] keep step\nthrow Error('SKEL_TODO');\n// /SKEL[2]\n" },
+    { path: "notes.txt", mode: "whole", text: "notes for version A\n" },
+    { path: "same.js", mode: "whole", text: "const same = 'AAAA';\n" },
+  ]);
+  const capB = makeCapture([
+    { path: "a.js", mode: "fenced", text: "const header = 'B-edited';\n// SKEL[1] step one B\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n" },
+    { path: "extra.js", mode: "fenced", text: "// SKEL[9] hostile extra\nthrow Error('SKEL_TODO');\n// /SKEL[9]\n" },
+    { path: "notes-renamed.txt", mode: "whole", text: "notes for version A\n" },
+    { path: "same.js", mode: "whole", text: "const same = 'BBBB';\n" },
+  ]);
+
+  const { doc, container } = mount();
+  const modelA = wire(buildStrictCaptureViewModel({ capture: capA, binding: bindingFor(capA) }));
+  const rendered = renderStrictCaptureViewModel({ doc, container, model: modelA });
+  assert.equal(rendered.shown.reviewVersion, capA.shapeVersion);
+  assert.equal(rendered.shown.captureVersion, capA.captureVersion);
+  assert.equal(currentStrictCaptureShown(container), rendered.shown);
+
+  const coverage = byAttr(container, "data-capture-coverage")[0].children.map((c) => c.textContent);
+  assert.deepEqual(coverage, ["a.js [fenced]", "keep.js [fenced]", "notes.txt [whole]", "same.js [whole]"]);
+  for (const f of capA.files) assert.ok(container.textContent.includes(f.rawSha256), `includes A digest for ${f.path}`);
+  assert.ok(!container.textContent.includes("extra.js") && !container.textContent.includes("notes-renamed.txt"));
+  assert.ok(!container.textContent.includes("B-edited") && !container.textContent.includes("'BBBB'"));
+  assert.ok(!container.textContent.includes(capB.captureVersion));
+
+  // Swapping B's capture under A's binding refuses with VIEW_PAIR and clears the active shown.
+  assert.throws(
+    () => buildStrictCaptureViewModel({ capture: capB, binding: bindingFor(capA) }),
+    isModel("VIEW_PAIR"),
+  );
+  assert.throws(
+    () => renderStrictCaptureView({ doc, container, capture: capB, binding: bindingFor(capA) }),
+    isModel("VIEW_PAIR"),
+  );
+  assert.equal(container.children.length, 0);
+  assert.equal(rendered.isCurrent(), false);
+  assert.equal(currentStrictCaptureShown(container), null);
+});

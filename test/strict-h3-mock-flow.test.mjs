@@ -11,10 +11,15 @@ import os from "node:os";
 import path from "node:path";
 import { createDecisionListener, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
-import { parseStrictCaptureViewModel } from "../lib/strict-capture-view-dom.mjs";
+import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
+import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
+import { parseStrictCaptureViewModel, StrictCaptureViewError } from "../lib/strict-capture-view-dom.mjs";
 import { parseDecisionCodes } from "../lib/strict-decision-codes.mjs";
 import { createControlConsole, normalizeCode, CONSOLE_COPY as C } from "../lib/strict-control-console.mjs";
 import { normalizeHumanCode } from "../lib/strict-human-command.mjs";
+import { verifyStrictFillTransition, StrictFillTransitionError } from "../lib/strict-fill-transition.mjs";
+import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
+import { createStrictOutputManifest, verifyStrictOutputTree } from "../lib/strict-output-manifest.mjs";
 import { createMockH3Authority } from "./fixtures/strict-h3-mock-authority.mjs";
 
 const lt = (name, fn) => test(name, { skip: process.platform !== "linux" && "capture needs Linux" }, fn);
@@ -30,20 +35,36 @@ function captureOf(text) {
   finally { fs.closeSync(fd); fs.rmSync(base, { recursive: true, force: true }); }
 }
 const pairOf = (cap) => ({ reviewVersion: cap.shapeVersion, captureVersion: cap.captureVersion });
+const bindingOf = (s) => ({
+  protocolVersion: 2,
+  projectId: s.projectId,
+  sessionId: s.sessionId,
+  reviewRoundId: s.reviewRoundId,
+  phase: PAGE_PHASE[s.phase],
+  reviewVersion: s.reviewVersion,
+  captureVersion: s.captureVersion,
+  approvedVersion: s.approvedVersion,
+  approvedCaptureVersion: s.approvedCaptureVersion,
+  pendingNotes: false,
+});
 
-async function setup(t) {
-  const caps = new Map();
-  const remember = (cap) => { caps.set(cap.captureVersion, cap); return cap; };
-  const capA = remember(captureOf("const a = 1;\n// SKEL[1] step one\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n"));
-  const authority = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capA), key: KEY });
-  const provider = { read: () => {
-    const s = authority.authorityState();
-    const binding = { protocolVersion: 2, projectId: s.projectId, sessionId: s.sessionId, reviewRoundId: s.reviewRoundId,
-      phase: PAGE_PHASE[s.phase], reviewVersion: s.reviewVersion, captureVersion: s.captureVersion,
-      approvedVersion: s.approvedVersion, approvedCaptureVersion: s.approvedCaptureVersion, pendingNotes: false };
-    return { binding, capture: caps.get(s.captureVersion), codes: authority.issueCodes() };
-  } };
-  const listener = createDecisionListener({ provider });
+function writeWorkspaceFiles(rootDir, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(rootDir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, "utf8");
+    fs.chmodSync(full, 0o644);
+  }
+}
+
+function captureWorkspace(rootDir, manifest) {
+  const fd = fs.openSync(rootDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try { return captureStrictManifest(fd, manifest); }
+  finally { fs.closeSync(fd); }
+}
+
+async function startMockFlow(t, { authority, read }) {
+  const listener = createDecisionListener({ provider: { read } });
   const { origin } = await listener.start();
   t.after(() => listener.close());
   const host = new URL(origin).host;
@@ -56,9 +77,10 @@ async function setup(t) {
   const nonce = new URL(listener.mintNavigation()).hash.slice(3);
   const bound = await req("POST", "/api/bind", { origin, "sec-fetch-site": "same-origin", "content-type": "application/json" }, JSON.stringify({ nonce }));
   const tab = JSON.parse(bound.text).tab;
+  const rawView = () => req("GET", "/api/view", { "sec-fetch-site": "same-origin", [TAB_HEADER]: tab });
   // What the page does: fetch, validate the view, then check the codes against the rendered binding.
   const page = async () => {
-    const r = await req("GET", "/api/view", { "sec-fetch-site": "same-origin", [TAB_HEADER]: tab });
+    const r = await rawView();
     assert.equal(r.status, 200);
     const body = JSON.parse(r.text);
     const model = parseStrictCaptureViewModel(body.view);
@@ -68,7 +90,22 @@ async function setup(t) {
   };
   let n = 0;
   const con = createControlConsole({ authority, newRequestId: () => `req-${++n}` });
-  return { authority, page, con, remember };
+  return { authority, page, rawView, con };
+}
+
+async function setup(t) {
+  const caps = new Map();
+  const remember = (cap) => { caps.set(cap.captureVersion, cap); return cap; };
+  const capA = remember(captureOf("const a = 1;\n// SKEL[1] step one\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n"));
+  const authority = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capA), key: KEY });
+  const flow = await startMockFlow(t, {
+    authority,
+    read: () => {
+      const s = authority.authorityState();
+      return { binding: bindingOf(s), capture: caps.get(s.captureVersion), codes: authority.issueCodes() };
+    },
+  });
+  return { ...flow, remember };
 }
 
 lt("approve: the code the page shows is accepted by the console and the authority", async (t) => {
@@ -218,4 +255,292 @@ lt("reshape starts a new round with fresh attempt counters", async (t) => {
   const fresh = (await page()).codes.approve.code;
   const wrong2 = fresh.startsWith("0") ? "1111-1111" : "0000-0000";
   assert.equal((await con.handle(`approve ${wrong2}`))[2], "4 attempts left in this review round.");
+});
+
+// C13 / #77 / #79:
+// - docs/strict-decision-page.md (c) C1-C4 & #79 tests ("Edits between steps",
+//   "Hostile review page"): the approved record IS the stored capture under a
+//   pinned O_DIRECTORY|O_NOFOLLOW descriptor, never a later live workspace read;
+//   the decision page renders only the stored capture and never live-reloads.
+// - docs/strict-capture.md ("Captured data and identity"): captureVersion binds
+//   exact file bytes and metadata (shapeVersion alone is not exact-byte approval).
+const C13_FILES_A = Object.freeze({
+  "a.js": "const header = 'A';\n// SKEL[1] step one\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n",
+  "keep.js": "const keep = 'A';\n// SKEL[2] keep step\nthrow Error('SKEL_TODO');\n// /SKEL[2]\n",
+  "notes.txt": "notes for version A\n",
+  "same.js": "const same = 'AAAA';\n",
+});
+const C13_MANIFEST_A = Object.freeze([
+  { path: "a.js", mode: "fenced" },
+  { path: "keep.js", mode: "fenced" },
+  { path: "notes.txt", mode: "whole" },
+  { path: "same.js", mode: "whole" },
+]);
+const C13_MANIFEST_B = Object.freeze([
+  { path: "a.js", mode: "fenced" },
+  { path: "extra.js", mode: "fenced" },
+  { path: "notes-renamed.txt", mode: "whole" },
+  { path: "same.js", mode: "whole" },
+]);
+
+function mutateWorkspaceToB(workDir) {
+  // 1. Edit a.js (content/length change)
+  writeWorkspaceFiles(workDir, {
+    "a.js": "const header = 'B-edited';\n// SKEL[1] step one B\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n",
+    // 2. Add a new marker file extra.js
+    "extra.js": "// SKEL[9] hostile extra\nthrow Error('SKEL_TODO');\n// /SKEL[9]\n",
+  });
+  // 3. Delete keep.js
+  fs.unlinkSync(path.join(workDir, "keep.js"));
+  // 4. Rename notes.txt -> notes-renamed.txt
+  fs.renameSync(path.join(workDir, "notes.txt"), path.join(workDir, "notes-renamed.txt"));
+  // 5. Same-size byte change in-place on same.js (exact same UTF-8 byte length)
+  const sameB = "const same = 'BBBB';\n";
+  assert.equal(Buffer.byteLength(sameB, "utf8"), Buffer.byteLength(C13_FILES_A["same.js"], "utf8"));
+  const sameFd = fs.openSync(path.join(workDir, "same.js"), "r+");
+  try {
+    const buf = Buffer.from(sameB, "utf8");
+    const written = fs.writeSync(sameFd, buf, 0, buf.length, 0);
+    assert.equal(written, buf.length);
+  } finally {
+    fs.closeSync(sameFd);
+  }
+}
+
+lt("C13: decision binds stored capture A while workspace mutates to B across all 5 mutation kinds; downstream readers read A", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-h3-c13-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  fs.chmodSync(base, 0o700);
+
+  const workDir = path.join(base, "workspace");
+  fs.mkdirSync(workDir, { mode: 0o700 });
+  fs.chmodSync(workDir, 0o700);
+  writeWorkspaceFiles(workDir, C13_FILES_A);
+
+  // 1. Capture & store version A under a pinned O_DIRECTORY|O_NOFOLLOW fd.
+  const capA = captureWorkspace(workDir, C13_MANIFEST_A);
+  const captureStore = createCaptureStore(path.join(base, "captures"));
+  captureStore.put(capA);
+
+  const authority = createMockH3Authority({
+    projectId: "example-project",
+    sessionId: "example-session",
+    pair: pairOf(capA),
+    key: KEY,
+  });
+  // Listener provider reads ONLY from the immutable capture store, never live workspace files.
+  const { page, con } = await startMockFlow(t, {
+    authority,
+    read: () => {
+      const s = authority.authorityState();
+      return { binding: bindingOf(s), capture: captureStore.get(s.captureVersion), codes: authority.issueCodes() };
+    },
+  });
+
+  const initialView = await page();
+  assert.equal(initialView.model.shown.captureVersion, capA.captureVersion);
+  assert.equal(initialView.codes.approve.captureVersion, capA.captureVersion);
+
+  // 2. Mutate workspace to B after capture across all 5 mutation kinds.
+  mutateWorkspaceToB(workDir);
+  const capB = captureWorkspace(workDir, C13_MANIFEST_B);
+  assert.notEqual(capB.captureVersion, capA.captureVersion);
+  assert.notEqual(capB.shapeVersion, capA.shapeVersion);
+
+  // Isolated copy identical to A except for the in-place same-size byte edit on same.js.
+  const isoDir = path.join(base, "iso-same-size");
+  fs.mkdirSync(isoDir, { mode: 0o700 });
+  fs.chmodSync(isoDir, 0o700);
+  writeWorkspaceFiles(isoDir, C13_FILES_A);
+  const sameB = "const same = 'BBBB';\n";
+  const isoFd = fs.openSync(path.join(isoDir, "same.js"), "r+");
+  try {
+    const buf = Buffer.from(sameB, "utf8");
+    fs.writeSync(isoFd, buf, 0, buf.length, 0);
+  } finally {
+    fs.closeSync(isoFd);
+  }
+  const capSameOnly = captureWorkspace(isoDir, C13_MANIFEST_A);
+  assert.notEqual(capSameOnly.captureVersion, capA.captureVersion);
+  assert.equal(
+    capSameOnly.files.find((f) => f.path === "same.js").byteLength,
+    capA.files.find((f) => f.path === "same.js").byteLength,
+  );
+  assert.notEqual(
+    capSameOnly.files.find((f) => f.path === "same.js").rawSha256,
+    capA.files.find((f) => f.path === "same.js").rawSha256,
+  );
+
+  // 3. Re-fetch /api/view while workspace holds B: page still renders ONLY A.
+  const viewWhileB = await page();
+  assert.equal(viewWhileB.model.binding.reviewVersion, capA.shapeVersion);
+  assert.equal(viewWhileB.model.binding.captureVersion, capA.captureVersion);
+  assert.equal(viewWhileB.model.shown.reviewVersion, capA.shapeVersion);
+  assert.equal(viewWhileB.model.shown.captureVersion, capA.captureVersion);
+  assert.deepEqual(viewWhileB.model.files.map((f) => f.path), ["a.js", "keep.js", "notes.txt", "same.js"]);
+  for (const viewFile of viewWhileB.model.files) {
+    const orig = capA.files.find((f) => f.path === viewFile.path);
+    assert.ok(orig, viewFile.path);
+    assert.equal(viewFile.rawSha256, orig.rawSha256, `${viewFile.path} digest matches A`);
+    assert.equal(viewFile.display.map((l) => l.text + l.ending).join(""), orig.text, `${viewFile.path} bytes match A`);
+  }
+  assert.equal(viewWhileB.codes.approve.reviewVersion, capA.shapeVersion);
+  assert.equal(viewWhileB.codes.approve.captureVersion, capA.captureVersion);
+
+  // Approve while workspace holds B: committed authority binds capA, never capB.
+  const reply = await con.handle(`approve ${viewWhileB.codes.approve.code}`);
+  assert.match(reply[0], new RegExp(`^Recorded: approve · shape ${capA.shapeVersion.slice(0, 12)}… · capture ${capA.captureVersion.slice(0, 12)}… · revision 1 `));
+  const state = authority.authorityState();
+  assert.equal(state.phase, "fill");
+  assert.equal(state.approvedVersion, capA.shapeVersion);
+  assert.equal(state.approvedCaptureVersion, capA.captureVersion);
+  assert.notEqual(state.approvedCaptureVersion, capB.captureVersion);
+
+  // Downstream content readers read the stored A bytes from the capture store.
+  const storedA = openCaptureStore(captureStore.directory).get(state.approvedCaptureVersion);
+  assert.deepEqual(storedA, capA);
+
+  // Create capAFill from A's exteriors with filled fence body in a.js.
+  const fillDir = path.join(base, "fill-a");
+  fs.mkdirSync(fillDir, { mode: 0o700 });
+  fs.chmodSync(fillDir, 0o700);
+  const filledAjs = "const header = 'A';\n// SKEL[1] step one\nreturn 'filled-from-A';\n// /SKEL[1]\n";
+  writeWorkspaceFiles(fillDir, { ...C13_FILES_A, "a.js": filledAjs });
+  const capAFill = captureWorkspace(fillDir, C13_MANIFEST_A);
+
+  const transition = verifyStrictFillTransition(storedA, capAFill, "a.js", "1");
+  assert.equal(transition.previousCaptureVersion, storedA.captureVersion);
+  assert.equal(transition.nextCaptureVersion, capAFill.captureVersion);
+  assert.equal(transition.shapeVersion, capA.shapeVersion);
+  assert.equal(transition.path, "a.js");
+  assert.equal(transition.fenceId, "1");
+
+  const output = createStrictOutputManifest(capAFill, STRICT_ENUMERATION_POLICY_IDENTITY);
+  assert.deepEqual(
+    output.manifest.files.map((f) => ({ path: f.path, rawSha256: f.rawSha256 })),
+    capAFill.files.map((f) => ({ path: f.path, rawSha256: f.rawSha256 })),
+  );
+  const fillFd = fs.openSync(fillDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    assert.deepEqual(verifyStrictOutputTree(fillFd, output.outputVersion), output);
+  } finally {
+    fs.closeSync(fillFd);
+  }
+
+  // Downstream fill refuses capB (B's members/exteriors) and same-size whole-file edit capSameOnly.
+  assert.throws(
+    () => verifyStrictFillTransition(storedA, capB, "a.js", "1"),
+    (e) => e instanceof StrictFillTransitionError && e.code === "FILL_MEMBERS",
+  );
+  assert.throws(
+    () => verifyStrictFillTransition(storedA, capSameOnly, "a.js", "1"),
+    (e) => e instanceof StrictFillTransitionError && e.code === "FILL_WHOLE",
+  );
+});
+
+lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and commit only the bound capture", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-h3-c13-hostile-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  fs.chmodSync(base, 0o700);
+
+  const dirA = path.join(base, "ws-a");
+  const dirB = path.join(base, "ws-b");
+  fs.mkdirSync(dirA, { mode: 0o700 });
+  fs.mkdirSync(dirB, { mode: 0o700 });
+  fs.chmodSync(dirA, 0o700);
+  fs.chmodSync(dirB, 0o700);
+  writeWorkspaceFiles(dirA, C13_FILES_A);
+  writeWorkspaceFiles(dirB, C13_FILES_A);
+  mutateWorkspaceToB(dirB);
+
+  const capA = captureWorkspace(dirA, C13_MANIFEST_A);
+  const capB = captureWorkspace(dirB, C13_MANIFEST_B);
+  const captureStore = createCaptureStore(path.join(base, "captures"));
+  captureStore.put(capA);
+
+  const authorityA = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capA), key: KEY });
+  const authorityB = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capB), key: KEY });
+  const bindingA = bindingOf(authorityA.authorityState());
+  const bindingB = bindingOf(authorityB.authorityState());
+  const modelA = buildStrictCaptureViewModel({ binding: bindingA, capture: capA });
+  const modelB = buildStrictCaptureViewModel({ binding: bindingB, capture: capB });
+  const codesA = authorityA.issueCodes();
+  const codesB = authorityB.issueCodes();
+  assert.notEqual(codesA.approve.code, codesB.approve.code);
+
+  // 4a. Hostile page showing B while pairing/submitting A's codes:
+  assert.equal(parseDecisionCodes(codesA, modelB), null);
+  assert.throws(
+    () => buildStrictCaptureViewModel({ binding: bindingA, capture: capB }),
+    (e) => e instanceof StrictCaptureViewError && e.code === "VIEW_PAIR",
+  );
+
+  let mode = "normal";
+  const authority = createMockH3Authority({ projectId: "example-project", sessionId: "example-session", pair: pairOf(capA), key: KEY });
+  const { page, rawView, con } = await startMockFlow(t, {
+    authority,
+    read: () => {
+      const s = authority.authorityState();
+      if (mode === "pair-mismatch") return { binding: bindingA, capture: capB, codes: codesA };
+      if (mode === "codes-mismatch-on-b") return { binding: bindingB, capture: capB, codes: codesA };
+      return { binding: bindingOf(s), capture: captureStore.get(s.captureVersion), codes: authority.issueCodes() };
+    },
+  });
+
+  mode = "pair-mismatch";
+  const pairErr = await rawView();
+  assert.equal(pairErr.status, 503);
+  assert.equal(JSON.parse(pairErr.text).error, "VIEW_PAIR");
+
+  mode = "codes-mismatch-on-b";
+  const droppedOnB = await rawView();
+  assert.equal(droppedOnB.status, 200);
+  const droppedBody = JSON.parse(droppedOnB.text);
+  assert.deepEqual(droppedBody.codes, {});
+  assert.equal(droppedBody.codesDropped, true);
+
+  // 4b. Hostile page showing A while submitting/pairing codes derived for B:
+  mode = "normal";
+  assert.equal(parseDecisionCodes(codesB, modelA), null);
+  authority.overrideCodes(() => codesB);
+  const droppedOnA = JSON.parse((await rawView()).text);
+  assert.equal(droppedOnA.view.shown.captureVersion, capA.captureVersion);
+  assert.deepEqual(droppedOnA.codes, {});
+  assert.equal(droppedOnA.codesDropped, true);
+  authority.overrideCodes(null);
+
+  // Typing codesB.approve.code while authority holds A returns mismatch and mutates nothing.
+  const mismatchBOnA = await con.handle(`approve ${codesB.approve.code}`);
+  assert.match(mismatchBOnA[0], /doesn't match the snapshot under review now/);
+  assert.deepEqual(
+    [authority.authorityState().revision, authority.authorityState().phase, authority.authorityState().reviewVersion, authority.authorityState().captureVersion, authority.authorityState().approvedCaptureVersion],
+    [0, "skeleton", capA.shapeVersion, capA.captureVersion, null],
+  );
+
+  // Even if an untrusted review page shows B while authorityA holds A, entering A's code commits ONLY A.
+  const conA = createControlConsole({ authority: authorityA, newRequestId: () => "only-a-1" });
+  const commitA = await conA.handle(`approve ${codesA.approve.code}`);
+  assert.match(commitA[0], new RegExp(`^Recorded: approve · shape ${capA.shapeVersion.slice(0, 12)}… · capture ${capA.captureVersion.slice(0, 12)}…`));
+  assert.equal(authorityA.authorityState().approvedVersion, capA.shapeVersion);
+  assert.equal(authorityA.authorityState().approvedCaptureVersion, capA.captureVersion);
+  assert.notEqual(authorityA.authorityState().approvedCaptureVersion, capB.captureVersion);
+
+  // After recapturing to capB, stale codesA.approve.code mismatches; updated view's code for B binds capB.
+  captureStore.put(capB);
+  authority.stageCapture(pairOf(capB));
+  await con.handle("recapture");
+  assert.match((await con.handle("yes"))[0], /new snapshot is under review/);
+
+  const staleAOnB = await con.handle(`approve ${codesA.approve.code}`);
+  assert.match(staleAOnB[0], /doesn't match the snapshot under review now/);
+  assert.equal(authority.authorityState().phase, "skeleton");
+  assert.equal(authority.authorityState().approvedCaptureVersion, null);
+
+  const viewB = await page();
+  assert.equal(viewB.model.shown.captureVersion, capB.captureVersion);
+  assert.equal(viewB.codes.approve.captureVersion, capB.captureVersion);
+  const commitB = await con.handle(`approve ${viewB.codes.approve.code}`);
+  assert.match(commitB[0], new RegExp(`^Recorded: approve · shape ${capB.shapeVersion.slice(0, 12)}… · capture ${capB.captureVersion.slice(0, 12)}…`));
+  assert.equal(authority.authorityState().approvedVersion, capB.shapeVersion);
+  assert.equal(authority.authorityState().approvedCaptureVersion, capB.captureVersion);
 });
