@@ -1,4 +1,6 @@
 """Deterministic checks for the launcher admission boundary."""
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import os
 import runpy
@@ -309,6 +311,7 @@ def check():
     assert events == []
     check_protected_stage_readiness_flag()
     check_initial_console_report_refusals()
+    check_desktop_isolation_preflight()
     print('strict launch admission checks passed')
 
 
@@ -426,6 +429,48 @@ def check_initial_console_report_refusals():
             started_at=time.monotonic() - 0.1,
         )
         expect_plain_assertion(lambda: unprotected.initial_report(mismatched), '')
+
+
+def check_desktop_isolation_preflight():
+    preflight = admission['desktop_isolation_preflight']
+    refused = {'ok': False, 'strictState': 'unverified'}
+    unavailable = {**refused, 'code': 'desktop-policy-evidence-unavailable', 'cleanupProven': True}
+    for failure, cleaned, expected, status in (
+        ('start_namespace', True, {**unavailable, 'phase': 'namespace-start'}, 1),
+        ('stop_namespace', True, {**unavailable, 'phase': 'namespace-stop'}, 1),
+        ('prove_stopped', True, {**unavailable, 'phase': 'namespace-stop-proof'}, 1),
+        ('prove_stopped', False, {**refused, 'code': 'desktop-policy-cleanup-unproven'}, 1),
+        (None, True, {'ok': True, 'strictState': 'unverified', 'code': 'desktop-policy-preflight-passed',
+                      'vsockCreationDenied': True, 'seccompFilterObserved': True, 'cleanupProven': True}, 0),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory) / 'scratch'
+            scratch.mkdir()
+            run = SimpleNamespace(processes=[], namespaces=[])
+            lifecycle = {
+                **admission['lifecycle'],
+                'Run': Mock(return_value=run),
+                'start_namespace': Mock(return_value={'outerFd': 11}),
+                'stop_namespace': Mock(),
+                'prove_stopped': Mock(),
+                'cleanup_run': Mock(return_value=cleaned),
+            }
+            if failure is not None:
+                lifecycle[failure].side_effect = OSError('fixture failure')
+            stderr = StringIO()
+            with patch.dict(preflight.__globals__, lifecycle=lifecycle,
+                            platform=SimpleNamespace(machine=lambda: 'x86_64'),
+                            tempfile=SimpleNamespace(mkdtemp=lambda **_: scratch)), redirect_stderr(stderr):
+                assert preflight() == (expected, status)
+            lifecycle['cleanup_run'].assert_called_once_with(run)
+            assert scratch.exists() == (not cleaned)
+            assert ('Retained scratch' in stderr.getvalue()) == (not cleaned)
+
+    make_scratch = Mock(side_effect=AssertionError('unsupported architecture created scratch'))
+    with patch.dict(preflight.__globals__, platform=SimpleNamespace(machine=lambda: 'aarch64'),
+                    tempfile=SimpleNamespace(mkdtemp=make_scratch)):
+        assert preflight() == ({**refused, 'code': 'desktop-policy-arch-unavailable'}, 2)
+    make_scratch.assert_not_called()
 
 
 if __name__ == '__main__':
