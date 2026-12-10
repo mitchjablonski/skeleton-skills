@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 LIB = Path(__file__).resolve().parents[2] / 'lib'
 LaunchAdmission = runpy.run_path(str(LIB / 'strict-launch-admission.py'))['LaunchAdmission']
@@ -435,36 +435,52 @@ def check_desktop_isolation_preflight():
     preflight = admission['desktop_isolation_preflight']
     refused = {'ok': False, 'strictState': 'unverified'}
     unavailable = {**refused, 'code': 'desktop-policy-evidence-unavailable', 'cleanupProven': True}
-    for failure, cleaned, expected, status in (
-        ('start_namespace', True, {**unavailable, 'phase': 'namespace-start'}, 1),
-        ('stop_namespace', True, {**unavailable, 'phase': 'namespace-stop'}, 1),
-        ('prove_stopped', True, {**unavailable, 'phase': 'namespace-stop-proof'}, 1),
-        ('prove_stopped', False, {**refused, 'code': 'desktop-policy-cleanup-unproven'}, 1),
-        (None, True, {'ok': True, 'strictState': 'unverified', 'code': 'desktop-policy-preflight-passed',
-                      'vsockCreationDenied': True, 'seccompFilterObserved': True, 'cleanupProven': True}, 0),
+    cleanup_unproven = {**refused, 'code': 'desktop-policy-cleanup-unproven'}
+    success = {'ok': True, 'strictState': 'unverified', 'code': 'desktop-policy-preflight-passed',
+               'vsockCreationDenied': True, 'seccompFilterObserved': True, 'cleanupProven': True}
+    phases = ('start_namespace', 'stop_namespace', 'prove_stopped')
+    unproven = admission['lifecycle']['Unproven']
+    for failure, error, cleaned, unregistered_process, expected, status in (
+        ('start_namespace', RuntimeError, True, False, {**unavailable, 'phase': 'namespace-start'}, 1),
+        ('stop_namespace', ValueError, True, False, {**unavailable, 'phase': 'namespace-stop'}, 1),
+        ('prove_stopped', unproven, True, False, {**unavailable, 'phase': 'namespace-stop-proof'}, 1),
+        ('prove_stopped', AssertionError, False, False, cleanup_unproven, 1),
+        ('start_namespace', OSError, True, True, cleanup_unproven, 1),
+        (None, None, False, False, cleanup_unproven, 1),
+        (None, None, True, False, success, 0),
     ):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory) / 'scratch'
             scratch.mkdir()
-            run = SimpleNamespace(processes=[], namespaces=[])
+            run = SimpleNamespace(processes=[object()] if unregistered_process else [], namespaces=[])
+            namespace = {'outerFd': 11}
+            calls = Mock()
+            calls.start_namespace.return_value = namespace
+            calls.cleanup_run.return_value = cleaned
             lifecycle = {
                 **admission['lifecycle'],
                 'Run': Mock(return_value=run),
-                'start_namespace': Mock(return_value={'outerFd': 11}),
-                'stop_namespace': Mock(),
-                'prove_stopped': Mock(),
-                'cleanup_run': Mock(return_value=cleaned),
+                **{name: getattr(calls, name) for name in (*phases, 'cleanup_run')},
             }
             if failure is not None:
-                lifecycle[failure].side_effect = OSError('fixture failure')
+                lifecycle[failure].side_effect = error('fixture failure')
+            expected_calls = [
+                call.start_namespace(run, 'desktop-policy', desktop_policy=True),
+                call.stop_namespace(namespace),
+                call.prove_stopped(namespace, 100 + lifecycle['STOP_BOUND'], extra=[('wrapper', 11)]),
+            ]
+            if failure is not None:
+                expected_calls = expected_calls[:phases.index(failure) + 1]
             stderr = StringIO()
             with patch.dict(preflight.__globals__, lifecycle=lifecycle,
                             platform=SimpleNamespace(machine=lambda: 'x86_64'),
-                            tempfile=SimpleNamespace(mkdtemp=lambda **_: scratch)), redirect_stderr(stderr):
+                            tempfile=SimpleNamespace(mkdtemp=lambda **_: scratch),
+                            time=SimpleNamespace(monotonic=lambda: 100)), redirect_stderr(stderr):
                 assert preflight() == (expected, status)
-            lifecycle['cleanup_run'].assert_called_once_with(run)
-            assert scratch.exists() == (not cleaned)
-            assert ('Retained scratch' in stderr.getvalue()) == (not cleaned)
+            assert calls.mock_calls == [*expected_calls, call.cleanup_run(run)]
+            kept = expected == cleanup_unproven
+            assert scratch.exists() == kept
+            assert ('Retained scratch' in stderr.getvalue()) == kept
 
     make_scratch = Mock(side_effect=AssertionError('unsupported architecture created scratch'))
     with patch.dict(preflight.__globals__, platform=SimpleNamespace(machine=lambda: 'aarch64'),
