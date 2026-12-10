@@ -122,10 +122,10 @@ async function sandboxState(groupId) {
     prev = next;
   }
   const children = prev.filter((x) => x.pid !== groupId && x.comm !== "forkserver");
-  const all = (k, v) => children.length > 0 && children.every((x) => x[k] === v);
   // Children with a field that couldn't be observed (null namespace, or no
   // Seccomp line) are counted here and make every `childrenAll*` false.
   const missing = children.filter((x) => x.seccomp < 0 || [x.ownUserNs, x.ownPidNs, x.ownNetNs].includes(null)).length;
+  const all = (k, v) => children.length > 0 && missing === 0 && children.every((x) => x[k] === v);
   return { stable, samples, processes: prev.length, children: children.length, missingObservations: missing,
     childKinds: [...new Set(children.map((x) => x.comm))].sort(),
     childrenAllSeccompFilter: all("seccomp", 2), childrenAllOwnUserNs: all("ownUserNs", true),
