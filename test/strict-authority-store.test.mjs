@@ -694,6 +694,67 @@ storeTest("readInstanceIdentity refuses mid-read same-size metadata mutation of 
   fs.chmodSync(file, 0o600);
 });
 
+storeTest("readInstanceIdentity refuses mid-read same-size in-place nonce rewrite of authority.json", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+
+  const raw = fs.readFileSync(file, "utf8");
+  const parsed = JSON.parse(raw);
+  const needle = `"enrollmentNonce":"${parsed.enrollmentNonce}"`;
+  const pos = raw.indexOf(needle);
+  assert.ok(pos >= 0);
+  const digitCharPos = pos + '"enrollmentNonce":"'.length;
+  const offset = Buffer.byteLength(raw.slice(0, digitCharPos), "utf8");
+  const origDigit = parsed.enrollmentNonce[0];
+  const flippedDigit = origDigit === "0" ? "1" : "0";
+  const expectedRewrittenNonce = flippedDigit + parsed.enrollmentNonce.slice(1);
+  const rewrittenRaw = raw.slice(0, digitCharPos) + flippedDigit + raw.slice(digitCharPos + 1);
+  assert.equal(Buffer.byteLength(rewrittenRaw, "utf8"), Buffer.byteLength(raw, "utf8"));
+  const rewrittenParsed = JSON.parse(rewrittenRaw);
+  assert.equal(rewrittenParsed.enrollmentNonce, expectedRewrittenNonce);
+  assert.equal(JSON.stringify(rewrittenParsed) + "\n", rewrittenRaw);
+
+  const past = new Date(Date.now() - 2000);
+  fs.utimesSync(file, past, past);
+  const beforeStat = fs.lstatSync(file);
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (targetFd === undefined && path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origReadSync = fs.readSync;
+  let mutated = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !mutated) {
+      mutated = true;
+      const wfd = origOpenSync(file, "r+");
+      try {
+        const written = fs.writeSync(wfd, Buffer.from(flippedDigit, "utf8"), 0, 1, offset);
+        assert.equal(written, 1);
+      } finally {
+        fs.closeSync(wfd);
+      }
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(mutated, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  const afterStat = fs.lstatSync(file);
+  assert.equal(afterStat.ino, beforeStat.ino);
+  assert.equal(afterStat.size, beforeStat.size);
+  assert.equal(afterStat.mode, beforeStat.mode);
+  assert.equal(afterStat.nlink, 1);
+  assert.notEqual(afterStat.mtimeMs, beforeStat.mtimeMs);
+  assert.equal(store.readInstanceIdentity().enrollmentNonce, expectedRewrittenNonce);
+});
+
 storeTest("readInstanceIdentity refuses hardlinks, symlinks, unsafe modes, corrupt records, and invalid UTF-8", t => {
   const { root, dir } = fixture(t);
   const store = createAuthorityStore(dir, initial());
