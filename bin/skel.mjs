@@ -262,7 +262,8 @@ async function liveServer(root, { timeoutMs = 1500, failOnTimeout = false } = {}
     };
   } catch {
     if (failOnTimeout && signal.aborted && !recordedServerExited(s.pid)) {
-      die("the review server did not respond in time. Try again shortly.");
+      die("the review server did not respond in time. Try again shortly. " +
+        "If you have confirmed the server stopped, remove the project's stale .skeleton/serve.json record and retry.");
     }
     return null;
   }

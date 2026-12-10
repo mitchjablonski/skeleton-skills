@@ -4352,6 +4352,7 @@ for (const args of [["init", "Replacement", "--force"], ["serve"], ["migrate"]])
       assert.ifError(result.error);
       assert.equal(result.status, 1);
       assert.match(result.stderr, /review server did not respond in time/);
+      assert.match(result.stderr, /confirmed the server stopped.*\.skeleton\/serve\.json/);
       assert.doesNotMatch(result.stdout, /skel review:/);
       assert.deepEqual(server.routes(), ["/api/version"]);
       assert.equal(server.alive(), true);
