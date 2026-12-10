@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -412,7 +413,10 @@ test("shared signal guard stays bounded across nested owners and same-turn opera
 function childExit(child) {
   return new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal })));
 }
-async function bounded(promise, label, ms = 8000) {
+function childClose(child) {
+  return new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
+}
+async function bounded(promise, label, ms = 15000) {
   let timer;
   try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out")), ms); })]); }
   finally { clearTimeout(timer); }
@@ -438,7 +442,7 @@ test("signals queued during a synchronous locked callback still terminate after 
   }
 });
 
-test("serve --stop terminates the real server during a feedback POST burst", { skip: process.platform === "win32", timeout: 40000 }, async t => {
+test("serve --stop terminates the real server during a feedback POST burst", { skip: process.platform === "win32", timeout: 60000 }, async t => {
   const { root } = fixture(t);
   for (let attempt = 0; attempt < 3; attempt++) {
     const server = spawn(process.execPath, [BIN, "serve", "--send", "--port", "0"], { cwd: root, env: process.env });
@@ -468,10 +472,11 @@ test("serve --stop terminates the real server during a feedback POST burst", { s
       await bounded(posted, "accepted POST burst");
       const command = spawn(process.execPath, [BIN, "serve", "--stop"], { cwd: root, env: process.env });
       const commandExit = childExit(command);
+      const commandClose = childClose(command);
       let stopOutput = "";
       command.stdout.on("data", chunk => stopOutput += chunk);
       try {
-        assert.equal((await bounded(commandExit, "stop command")).code, 0);
+        assert.equal((await bounded(commandClose, "stop command")).code, 0);
         assert.match(stopOutput, /stopped the review server/, "stop must verify and signal the server");
       }
       finally { await killChild(command, commandExit); }
@@ -484,5 +489,53 @@ test("serve --stop terminates the real server during a feedback POST burst", { s
       await killChild(server, exited);
       await Promise.all(workers);
     }
+  }
+});
+
+test("serve --stop still verifies and signals a server whose /api/version lags past 1500ms", { skip: process.platform === "win32", timeout: 20000 }, async t => {
+  const { root } = fixture(t);
+  const serverId = crypto.randomUUID();
+  const token = crypto.randomBytes(24).toString("hex");
+  const code = `import http from "node:http";
+const s = http.createServer((req, res) => {
+  if (req.url === "/api/version" && req.headers["x-skeleton-token"] === ${JSON.stringify(token)}) {
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ serverId: ${JSON.stringify(serverId)}, pid: process.pid, feedbackEnabled: true, storeProtocol: 2, readAuth: 1, feedbackOrder: 1 }));
+    }, 2000);
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+s.listen(0, "127.0.0.1", () => console.log(JSON.stringify({ port: s.address().port })));`;
+  const slowServer = spawn(process.execPath, ["--input-type=module", "-e", code], { cwd: root, env: process.env });
+  const exited = childExit(slowServer);
+  try {
+    const { port } = await bounded(new Promise((resolve, reject) => {
+      let output = "";
+      slowServer.stdout.on("data", chunk => {
+        output += chunk;
+        if (output.includes("\n")) {
+          try { resolve(JSON.parse(output.split("\n")[0])); } catch (err) { reject(err); }
+        }
+      });
+      slowServer.once("error", reject);
+      slowServer.once("exit", code => reject(new Error("slow server exited before ready: " + code)));
+    }), "slow server readiness");
+    fs.writeFileSync(path.join(root, ".skeleton/serve.json"), JSON.stringify({ url: `http://127.0.0.1:${port}/`, serverId, pid: slowServer.pid, token }));
+    const command = spawn(process.execPath, [BIN, "serve", "--stop"], { cwd: root, env: process.env });
+    const commandExit = childExit(command);
+    const commandClose = childClose(command);
+    let stopOutput = "";
+    command.stdout.on("data", chunk => stopOutput += chunk);
+    try {
+      assert.equal((await bounded(commandClose, "slow stop command")).code, 0);
+      assert.match(stopOutput, /stopped the review server/);
+    } finally { await killChild(command, commandExit); }
+    assert.equal((await bounded(exited, "slow server exit")).signal, "SIGTERM");
+    assert.equal(fs.existsSync(path.join(root, ".skeleton/serve.json")), false);
+  } finally {
+    await killChild(slowServer, exited);
   }
 });

@@ -229,12 +229,17 @@ const STORE_PROTOCOL = 2;
  */
 const READ_AUTH = 1;
 
+// A dead server fails immediately with ECONNREFUSED, while a live server
+// processing a synchronous feedback POST burst under CPU contention can take
+// >1.5s to answer /api/version.
+const LIVE_SERVER_TIMEOUT_MS = 5000;
+
 async function liveServer(root) {
   const s = readServe(root);
   if (!s?.url || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(s.url) || !s.serverId) return null;
   try {
     const token = typeof s.token === "string" && /^[0-9a-f]{32,128}$/.test(s.token) ? s.token : null;
-    const res = await fetch(new URL("api/version", s.url), { headers: token ? { "x-skeleton-token": token } : {}, signal: AbortSignal.timeout(1500) });
+    const res = await fetch(new URL("api/version", s.url), { headers: token ? { "x-skeleton-token": token } : {}, signal: AbortSignal.timeout(LIVE_SERVER_TIMEOUT_MS) });
     const v = await res.json();
     if (!(v.serverId === s.serverId && Number.isInteger(v.pid) && v.pid > 1 && (s.pid === undefined || s.pid === v.pid))) return null;
     return {
