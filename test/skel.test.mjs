@@ -2976,7 +2976,11 @@ test("#127: a briefly busy preferred port is waited for, so the review keeps its
   run("init", "T");
   const first = await serve(dir, []);
   const port = Number(new URL(first.url).port);
-  await first.stop();
+  try {
+    assert.match(run("serve", "--stop"), /stopped the review server/);
+  } finally {
+    await first.stop();
+  }
   // Something else holds the project's port for a moment (a closing server or
   // a short-lived connection); serve must wait for it rather than move origin.
   const blocker = net.createServer();
