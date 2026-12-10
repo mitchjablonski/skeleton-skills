@@ -90,6 +90,11 @@ const logSince = (n) => log.slice(n).map((e) => `${e.method} ${e.url} ${e.status
 function sandboxState(groupId) {
   const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
   const ns = (pid, n) => { try { return fs.readlinkSync(`/proc/${pid}/ns/${n}`); } catch { return null; } };
+  const parentNamespaces = { user: ns(groupId, "user"), pid: ns(groupId, "pid"), net: ns(groupId, "net") };
+  const differsFromParent = (pid, kind) => {
+    const observed = ns(pid, kind), parent = parentNamespaces[kind];
+    return observed === null || parent === null ? null : observed !== parent;
+  };
   const procs = [];
   for (const name of fs.readdirSync("/proc")) {
     if (!/^\d+$/.test(name)) continue;
@@ -101,14 +106,14 @@ function sandboxState(groupId) {
     procs.push({ pid, comm: st.slice(st.indexOf("(") + 1, st.lastIndexOf(")")),
       seccomp: Number(/^Seccomp:\s*(\d+)/m.exec(status)?.[1] ?? -1),
       uid: Number(/^Uid:\s*(\d+)/m.exec(status)?.[1] ?? -1),
-      ownUserNs: ns(pid, "user") !== ns(groupId, "user"), ownPidNs: ns(pid, "pid") !== ns(groupId, "pid"), ownNetNs: ns(pid, "net") !== ns(groupId, "net") });
+      ownUserNs: differsFromParent(pid, "user"), ownPidNs: differsFromParent(pid, "pid"), ownNetNs: differsFromParent(pid, "net") });
   }
   const content = procs.filter((x) => x.pid !== groupId && /^(Isolated|Web Content|WebExtensions|file:\/\/|Privileged)/.test(x.comm));
   return { processes: procs.length, content: content.length,
     contentAllSeccompFilter: content.length > 0 && content.every((x) => x.seccomp === 2),
-    contentAllOwnUserNs: content.length > 0 && content.every((x) => x.ownUserNs),
-    contentAllOwnPidNs: content.length > 0 && content.every((x) => x.ownPidNs),
-    contentAllOwnNetNs: content.length > 0 && content.every((x) => x.ownNetNs), detail: procs };
+    contentAllOwnUserNs: content.length > 0 && content.every((x) => x.ownUserNs === true),
+    contentAllOwnPidNs: content.length > 0 && content.every((x) => x.ownPidNs === true),
+    contentAllOwnNetNs: content.length > 0 && content.every((x) => x.ownNetNs === true), detail: procs };
 }
 
 let sandbox = null;
