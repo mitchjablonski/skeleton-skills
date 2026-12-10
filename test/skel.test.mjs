@@ -2976,11 +2976,8 @@ test("#127: a briefly busy preferred port is waited for, so the review keeps its
   run("init", "T");
   const first = await serve(dir, []);
   const port = Number(new URL(first.url).port);
-  try {
-    assert.match(run("serve", "--stop"), /stopped the review server/);
-  } finally {
-    await first.stop();
-  }
+  await first.stop();
+  assert.ok(fs.existsSync(path.join(dir, ".skeleton", "serve.json")), "a direct stop leaves the old server record");
   // Something else holds the project's port for a moment (a closing server or
   // a short-lived connection); serve must wait for it rather than move origin.
   const blocker = net.createServer();
@@ -4367,6 +4364,26 @@ for (const args of [["init", "Replacement", "--force"], ["serve"], ["migrate"]])
     }
   });
 }
+
+test("skel serve --stop clears a dead server's record when the reused port does not respond", { timeout: 20_000 }, async () => {
+  const { dir, run } = project();
+  run("init", "T");
+  const previous = await olderServer(dir);
+  await previous.stop();
+  const listener = await olderServer(dir, { stallVersion: true });
+  try {
+    const markerPath = path.join(dir, ".skeleton", "serve.json");
+    const marker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+    fs.writeFileSync(markerPath, JSON.stringify({ ...marker, pid: previous.child.pid }));
+
+    assert.match(run("serve", "--stop"), /no review server running/);
+    assert.deepEqual(listener.routes(), ["/api/version"]);
+    assert.equal(listener.alive(), true);
+    assert.equal(fs.existsSync(markerPath), false);
+  } finally {
+    await listener.stop();
+  }
+});
 
 // Each of these answers with its recorded id, so it can be replaced; none has
 // shown that its reads need the token, so none can be reused.

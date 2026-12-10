@@ -232,6 +232,13 @@ const READ_AUTH = 1;
 // Give an explicit stop longer to verify a server busy with feedback writes.
 const STOP_SERVER_TIMEOUT_MS = 5000;
 
+function recordedServerExited(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === "ESRCH"; }
+  return false;
+}
+
 async function liveServer(root, { timeoutMs = 1500, failOnTimeout = false } = {}) {
   const s = readServe(root);
   if (!s?.url || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(s.url) || !s.serverId) return null;
@@ -254,7 +261,9 @@ async function liveServer(root, { timeoutMs = 1500, failOnTimeout = false } = {}
       tokenAccepted: !!token && res.status === 200,
     };
   } catch {
-    if (failOnTimeout && signal.aborted) die("the review server did not respond in time. Try again shortly.");
+    if (failOnTimeout && signal.aborted && !recordedServerExited(s.pid)) {
+      die("the review server did not respond in time. Try again shortly.");
+    }
     return null;
   }
 }
