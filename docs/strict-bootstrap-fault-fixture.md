@@ -17,8 +17,10 @@ Run it with `node --test test/strict-bootstrap-fault.test.mjs`.
 The positive case checks the full trace, including the authority and console's
 ready messages, the matched `state` reply, and listener readiness before the
 agent starts. Only receipt of the matched reply records readiness and opens
-the agent startup gate. A separate case uses a console that never replies and
-verifies refusal before either listener or agent startup. The 14 fault cases
+the agent startup gate. Separate cases cover a console that stays silent and
+a console that exits while handling the state request. Both verify refusal
+before listener or agent startup and confirm that the authority and console
+exited. The 14 fault cases
 inject immediately before and after each phase's
 effects. Each checks where the trace stops, which children were started, and
 whether all of those children exited. Refusal through the start of the agent
