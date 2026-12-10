@@ -390,7 +390,7 @@ storeTest("readInstanceIdentity returns frozen identity across mutations, never 
   assert.deepEqual(openAuthorityStore(dir).readInstanceIdentity(), id1);
 
   fs.mkdirSync(lock, { mode: 0o700 });
-  assert.throws(() => s1.readInstanceIdentity());
+  assert.throws(() => s1.readInstanceIdentity(), /authority lock held/);
   fs.rmdirSync(lock);
 
   fs.writeFileSync(file, "{", { mode: 0o600 });
@@ -441,4 +441,351 @@ storeTest("noncanonical nonce-bearing authority.json whitespace throws on openAu
     assert.throws(() => store.readInstanceIdentity(), /noncanonical authority record/);
     assert.equal(fs.readFileSync(file, "utf8"), noncanonical);
   }
+});
+
+storeTest("readInstanceIdentity uses no lock, no fsync, no mkdir, and is crash-safe mid-read", t => {
+  const { dir } = fixture(t);
+  createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const lock = path.join(dir, ".authority-lock");
+
+  let fsyncCalls = 0;
+  const store = openAuthorityStore(dir, {
+    fsyncSync(fd) {
+      fsyncCalls++;
+      return fs.fsyncSync(fd);
+    },
+  });
+
+  const origFsyncSync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", fd => {
+    fsyncCalls++;
+    return origFsyncSync(fd);
+  });
+  const origMkdirSync = fs.mkdirSync;
+  let mkdirCalls = 0;
+  t.mock.method(fs, "mkdirSync", (...args) => {
+    mkdirCalls++;
+    return origMkdirSync(...args);
+  });
+
+  const id = store.readInstanceIdentity();
+  assert.match(id.enrollmentNonce, /^[a-f0-9]{64}$/);
+  assert.match(id.instanceId, /^[a-f0-9]{64}$/);
+  assert.equal(fsyncCalls, 0);
+  assert.equal(mkdirCalls, 0);
+  assert.equal(fs.existsSync(lock), false);
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+  const origReadSync = fs.readSync;
+  let faulted = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !faulted) {
+      faulted = true;
+      throw Error("injected mid-read failure");
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /injected mid-read failure/);
+  assert.equal(faulted, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(store.submit(request(), facts()).kind, "committed");
+});
+
+storeTest("readInstanceIdentity refuses held lock before opening authority.json", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const lock = path.join(dir, ".authority-lock");
+  fs.mkdirSync(lock, { mode: 0o700 });
+
+  const origOpenSync = fs.openSync;
+  let authorityOpens = 0;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    if (path.resolve(String(target)) === file) authorityOpens++;
+    return origOpenSync(target, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority lock held/);
+  assert.equal(authorityOpens, 0);
+  assert.equal(fs.existsSync(lock), true);
+});
+
+storeTest("readInstanceIdentity refuses when .authority-lock appears mid-read", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const lock = path.join(dir, ".authority-lock");
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origReadSync = fs.readSync;
+  let lockedMidRead = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !lockedMidRead) {
+      lockedMidRead = true;
+      fs.mkdirSync(lock, { mode: 0o700 });
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority lock held/);
+  assert.equal(lockedMidRead, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.equal(fs.existsSync(lock), true);
+});
+
+storeTest("readInstanceIdentity refuses mid-read atomic rename swap of authority.json", t => {
+  const { root, dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const otherDir = path.join(root, "other-authority");
+  const otherStore = createAuthorityStore(otherDir, initial());
+  const expectedOtherId = otherStore.readInstanceIdentity();
+
+  const file = path.join(dir, "authority.json");
+  const beforeIno = fs.lstatSync(file).ino;
+  const tempSwap = path.join(dir, ".swap-candidate.tmp");
+  fs.writeFileSync(tempSwap, fs.readFileSync(path.join(otherDir, "authority.json")), { mode: 0o600 });
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origReadSync = fs.readSync;
+  let swapped = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !swapped) {
+      swapped = true;
+      fs.renameSync(tempSwap, file);
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(swapped, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.notEqual(fs.lstatSync(file).ino, beforeIno);
+  assert.deepEqual(store.readInstanceIdentity(), expectedOtherId);
+});
+
+storeTest("readInstanceIdentity refuses post-fstatSync same-size atomic rename swap of authority.json", t => {
+  const { root, dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const otherDir = path.join(root, "other-authority");
+  const otherStore = createAuthorityStore(otherDir, initial());
+  const expectedOtherId = otherStore.readInstanceIdentity();
+
+  const file = path.join(dir, "authority.json");
+  const beforeStat = fs.lstatSync(file);
+  const tempSwap = path.join(dir, ".swap-candidate.tmp");
+  fs.writeFileSync(tempSwap, fs.readFileSync(path.join(otherDir, "authority.json")), { mode: 0o600 });
+  const swapStat = fs.lstatSync(tempSwap);
+  assert.equal(swapStat.dev, beforeStat.dev);
+  assert.equal(swapStat.size, beforeStat.size);
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (targetFd === undefined && path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origFstatSync = fs.fstatSync;
+  let fstatCalls = 0;
+  let swapped = false;
+  t.mock.method(fs, "fstatSync", (fd, ...rest) => {
+    const stat = origFstatSync(fd, ...rest);
+    if (fd === targetFd && ++fstatCalls === 2 && !swapped) {
+      swapped = true;
+      fs.renameSync(tempSwap, file);
+    }
+    return stat;
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(swapped, true);
+  assert.equal(fstatCalls, 2);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.notEqual(fs.lstatSync(file).ino, beforeStat.ino);
+  assert.deepEqual(store.readInstanceIdentity(), expectedOtherId);
+});
+
+storeTest("readInstanceIdentity refuses mid-read same-inode mutation of authority.json", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const beforeIno = fs.lstatSync(file).ino;
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (targetFd === undefined && path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origReadSync = fs.readSync;
+  let mutated = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !mutated) {
+      mutated = true;
+      const count = origReadSync(fd, ...rest);
+      fs.appendFileSync(file, " ");
+      return count;
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(mutated, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.equal(fs.lstatSync(file).ino, beforeIno);
+});
+
+storeTest("readInstanceIdentity refuses mid-read same-size metadata mutation of authority.json", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const beforeIno = fs.lstatSync(file).ino;
+  const beforeSize = fs.lstatSync(file).size;
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origReadSync = fs.readSync;
+  let mutated = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !mutated) {
+      mutated = true;
+      fs.chmodSync(file, 0o400);
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(mutated, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  assert.equal(fs.lstatSync(file).ino, beforeIno);
+  assert.equal(fs.lstatSync(file).size, beforeSize);
+  fs.chmodSync(file, 0o600);
+});
+
+storeTest("readInstanceIdentity refuses mid-read same-size in-place nonce rewrite of authority.json", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+
+  const raw = fs.readFileSync(file, "utf8");
+  const parsed = JSON.parse(raw);
+  const needle = `"enrollmentNonce":"${parsed.enrollmentNonce}"`;
+  const pos = raw.indexOf(needle);
+  assert.ok(pos >= 0);
+  const digitCharPos = pos + '"enrollmentNonce":"'.length;
+  const offset = Buffer.byteLength(raw.slice(0, digitCharPos), "utf8");
+  const origDigit = parsed.enrollmentNonce[0];
+  const flippedDigit = origDigit === "0" ? "1" : "0";
+  const expectedRewrittenNonce = flippedDigit + parsed.enrollmentNonce.slice(1);
+  const rewrittenRaw = raw.slice(0, digitCharPos) + flippedDigit + raw.slice(digitCharPos + 1);
+  assert.equal(Buffer.byteLength(rewrittenRaw, "utf8"), Buffer.byteLength(raw, "utf8"));
+  const rewrittenParsed = JSON.parse(rewrittenRaw);
+  assert.equal(rewrittenParsed.enrollmentNonce, expectedRewrittenNonce);
+  assert.equal(JSON.stringify(rewrittenParsed) + "\n", rewrittenRaw);
+
+  const past = new Date(Date.now() - 2000);
+  fs.utimesSync(file, past, past);
+  const beforeStat = fs.lstatSync(file);
+
+  const origOpenSync = fs.openSync;
+  let targetFd;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const fd = origOpenSync(target, ...rest);
+    if (targetFd === undefined && path.resolve(String(target)) === file) targetFd = fd;
+    return fd;
+  });
+
+  const origReadSync = fs.readSync;
+  let mutated = false;
+  t.mock.method(fs, "readSync", (fd, ...rest) => {
+    if (fd === targetFd && !mutated) {
+      mutated = true;
+      const wfd = origOpenSync(file, "r+");
+      try {
+        const written = fs.writeSync(wfd, Buffer.from(flippedDigit, "utf8"), 0, 1, offset);
+        assert.equal(written, 1);
+      } finally {
+        fs.closeSync(wfd);
+      }
+    }
+    return origReadSync(fd, ...rest);
+  });
+
+  assert.throws(() => store.readInstanceIdentity(), /authority record changed while reading/);
+  assert.equal(mutated, true);
+  assert.throws(() => fs.fstatSync(targetFd), { code: "EBADF" });
+  const afterStat = fs.lstatSync(file);
+  assert.equal(afterStat.ino, beforeStat.ino);
+  assert.equal(afterStat.size, beforeStat.size);
+  assert.equal(afterStat.mode, beforeStat.mode);
+  assert.equal(afterStat.nlink, 1);
+  assert.notEqual(afterStat.mtimeMs, beforeStat.mtimeMs);
+  assert.equal(store.readInstanceIdentity().enrollmentNonce, expectedRewrittenNonce);
+});
+
+storeTest("readInstanceIdentity refuses hardlinks, symlinks, unsafe modes, corrupt records, and invalid UTF-8", t => {
+  const { root, dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const validBytes = fs.readFileSync(file);
+
+  // Hardlink nlink === 2 refused.
+  const hardlink = path.join(root, "hardlink.json");
+  fs.linkSync(file, hardlink);
+  assert.throws(() => store.readInstanceIdentity(), /invalid authority file/);
+  fs.unlinkSync(hardlink);
+
+  // Unsafe file mode 0o620 refused.
+  fs.chmodSync(file, 0o620);
+  assert.throws(() => store.readInstanceIdentity(), /invalid authority file/);
+  fs.chmodSync(file, 0o600);
+
+  // Corrupt authority record refused.
+  fs.writeFileSync(file, "{}\n", { mode: 0o600 });
+  assert.throws(() => store.readInstanceIdentity(), /corrupt authority record/);
+  assert.equal(fs.readFileSync(file, "utf8"), "{}\n");
+  fs.writeFileSync(file, validBytes, { mode: 0o600 });
+
+  // Invalid UTF-8 refused.
+  fs.writeFileSync(file, Buffer.from([0xff, 0x0a]), { mode: 0o600 });
+  assert.throws(() => store.readInstanceIdentity());
+  fs.writeFileSync(file, validBytes, { mode: 0o600 });
+
+  // Symlink authority.json refused.
+  const target = path.join(root, "real-authority.json");
+  fs.renameSync(file, target);
+  fs.symlinkSync(target, file);
+  assert.throws(() => store.readInstanceIdentity(), /invalid authority file/);
 });
