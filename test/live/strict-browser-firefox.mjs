@@ -87,7 +87,7 @@ const logSince = (n) => log.slice(n).map((e) => `${e.method} ${e.url} ${e.status
 // Firefox's sandbox as seen from /proc, for the evidence: for every process
 // in the browser's process group, its seccomp mode and whether its user, pid
 // and network namespaces differ from the parent's. Read-only.
-function sandboxState(groupId) {
+function sandboxSnapshot(groupId) {
   const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
   const ns = (pid, n) => { try { return fs.readlinkSync(`/proc/${pid}/ns/${n}`); } catch { return null; } };
   const procs = [];
@@ -95,20 +95,35 @@ function sandboxState(groupId) {
     if (!/^\d+$/.test(name)) continue;
     const st = read(`/proc/${name}/stat`); if (!st) continue;
     const f = st.slice(st.lastIndexOf(")") + 2).split(" ");
-    if (Number(f[2]) !== groupId) continue; // field 5: process group
+    if (Number(f[2]) !== groupId || f[0] === "Z") continue; // field 5: process group
     const status = read(`/proc/${name}/status`) ?? "";
     const pid = Number(name);
     procs.push({ pid, comm: st.slice(st.indexOf("(") + 1, st.lastIndexOf(")")),
       seccomp: Number(/^Seccomp:\s*(\d+)/m.exec(status)?.[1] ?? -1),
-      uid: Number(/^Uid:\s*(\d+)/m.exec(status)?.[1] ?? -1),
       ownUserNs: ns(pid, "user") !== ns(groupId, "user"), ownPidNs: ns(pid, "pid") !== ns(groupId, "pid"), ownNetNs: ns(pid, "net") !== ns(groupId, "net") });
   }
-  const content = procs.filter((x) => x.pid !== groupId && /^(Isolated|Web Content|WebExtensions|file:\/\/|Privileged)/.test(x.comm));
-  return { processes: procs.length, content: content.length,
-    contentAllSeccompFilter: content.length > 0 && content.every((x) => x.seccomp === 2),
-    contentAllOwnUserNs: content.length > 0 && content.every((x) => x.ownUserNs),
-    contentAllOwnPidNs: content.length > 0 && content.every((x) => x.ownPidNs),
-    contentAllOwnNetNs: content.length > 0 && content.every((x) => x.ownNetNs), detail: procs };
+  return procs.sort((x, y) => x.pid - y.pid);
+}
+// Children = every group member except the parent and its fork server (which
+// is unsandboxed by design: it forks the sandboxed children). Re-sample every
+// 500 ms until two snapshots in a row agree (a process that is still starting
+// can show seccomp 0 for a moment), for at most 10 s; `stable` says whether
+// that happened. The summary is computed over those children.
+async function sandboxState(groupId) {
+  const key = (ps) => JSON.stringify(ps);
+  let prev = sandboxSnapshot(groupId), samples = 1, stable = false;
+  for (const end = Date.now() + 10000; Date.now() < end;) {
+    await new Promise((r) => setTimeout(r, 500));
+    const next = sandboxSnapshot(groupId); samples += 1;
+    if (key(next) === key(prev)) { stable = true; prev = next; break; }
+    prev = next;
+  }
+  const children = prev.filter((x) => x.pid !== groupId && x.comm !== "forkserver");
+  const all = (k, v) => children.length > 0 && children.every((x) => x[k] === v);
+  return { stable, samples, processes: prev.length, children: children.length,
+    childKinds: [...new Set(children.map((x) => x.comm))].sort(),
+    childrenAllSeccompFilter: all("seccomp", 2), childrenAllOwnUserNs: all("ownUserNs", true),
+    childrenAllOwnPidNs: all("ownPidNs", true), childrenAllOwnNetNs: all("ownNetNs", true), detail: prev };
 }
 
 let sandbox = null;
@@ -465,7 +480,7 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   row("B9", "Approve arms late after focus/visibility and needs a separate confirm", null, "not applicable on any browser: no decision route in the prototype");
   row("B10", "double-click lure and focus steal from the review origin don't approve", null, "not applicable on any browser: no decision route in the prototype");
   row("B11", "duplicate action / Retry dedupe through the real transport", null, "not applicable on any browser: no decision route in the prototype");
-  sandbox = sandboxState(browser.pid); // many tabs are open now, so content processes exist
+  sandbox = await sandboxState(browser.pid); // many tabs are open and settled now, so content processes exist
 } finally {
   if (browser) await browser.close();
   await listener.close();

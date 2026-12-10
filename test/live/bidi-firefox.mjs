@@ -64,10 +64,16 @@ function remote(v) {
  */
 export async function launchFirefox(firefox, { profile: keepProfile = null, timeoutMs = 30000 } = {}) {
   if (typeof WebSocket !== "function") throw new Error("global WebSocket missing: use Node 22+ or --experimental-websocket");
-  const profile = keepProfile ?? fs.mkdtempSync(path.join(os.tmpdir(), "skel-bidi-"));
+  // One temp root per launch holds the fresh profile and Firefox's own TMPDIR
+  // (it repacks a built-in add-on as a ~4 MB tmp-*.xpi there); cleanup removes
+  // the root. A kept profile lives outside it.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-bidi-"));
+  const tmp = path.join(root, "tmp"); fs.mkdirSync(tmp, { mode: 0o700 });
+  const profile = keepProfile ?? path.join(root, "profile");
+  if (!keepProfile) fs.mkdirSync(profile, { mode: 0o700 });
   if (!keepProfile) fs.writeFileSync(path.join(profile, "user.js"),
     Object.entries(PREFS).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(""));
-  const env = { ...process.env, MOZ_CRASHREPORTER_DISABLE: "1" };
+  const env = { ...process.env, MOZ_CRASHREPORTER_DISABLE: "1", TMPDIR: tmp };
   delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
   // Firefox runs in its own process group (detached), so cleanup can signal
   // the parent and its content processes together through the group id.
@@ -75,10 +81,19 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
   try {
     proc = spawn(firefox, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port=0", "about:blank"],
       { stdio: ["ignore", "ignore", "pipe"], env, detached: true });
-  } catch (e) { if (!keepProfile) removeDir(profile); throw e; }
-  const killGroup = (sig) => { try { process.kill(-proc.pid, sig); } catch { /* group already gone */ } };
-  // The probe died first (a throw or a signal): don't leave the group or the profile behind.
-  const onExit = () => { killGroup("SIGKILL"); if (!keepProfile) removeDir(profile); };
+  } catch (e) { removeDir(root); throw e; }
+  // Signal the group only while /proc still shows a live member of it, so a
+  // group id that has gone (and whose number could be reused) is never signalled.
+  const groupAlive = () => fs.readdirSync("/proc").some((n) => {
+    if (!/^\d+$/.test(n)) return false;
+    try {
+      const st = fs.readFileSync(`/proc/${n}/stat`, "utf8"), f = st.slice(st.lastIndexOf(")") + 2).split(" ");
+      return Number(f[2]) === proc.pid && f[0] !== "Z" && f[0] !== "X";
+    } catch { return false; }
+  });
+  const killGroup = (sig) => { if (!proc.pid || !groupAlive()) return; try { process.kill(-proc.pid, sig); } catch { /* group already gone */ } };
+  // The probe died first (a throw or a signal): don't leave the group, the profile or the temp files behind.
+  const onExit = () => { killGroup("SIGKILL"); removeDir(root); };
   if (proc.pid) process.once("exit", onExit);
   // A signalled probe would skip "exit" handlers; turn the usual signals into an exit.
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) if (process.listenerCount(sig) === 0) process.once(sig, () => process.exit(128 + os.constants.signals[sig]));
@@ -96,7 +111,7 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
       killGroup("SIGKILL"); // whatever is left in the group, parent or content processes
       process.removeListener("exit", onExit);
     }
-    if (!keepProfile && !removeDir(profile)) console.error(`warning: could not remove ${profile}`);
+    if (!removeDir(root)) console.error(`warning: could not remove ${root}`);
   })();
   const exited = new Promise((resolve) => {
     proc.once("error", (e) => resolve(e));
