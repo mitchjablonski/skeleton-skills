@@ -82,8 +82,9 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
     proc = spawn(firefox, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port=0", "about:blank"],
       { stdio: ["ignore", "ignore", "pipe"], env, detached: true });
   } catch (e) { removeDir(root); throw e; }
-  // Signal the group only while /proc still shows a live member of it, so a
-  // group id that has gone (and whose number could be reused) is never signalled.
+  // Signal the group only while /proc still shows a live member of it, so an
+  // emptied group is never signalled. This doesn't rule out pid reuse: if the
+  // number now leads an unrelated group, that group still matches.
   const groupAlive = () => fs.readdirSync("/proc").some((n) => {
     if (!/^\d+$/.test(n)) return false;
     try {
