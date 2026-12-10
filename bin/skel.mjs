@@ -229,17 +229,16 @@ const STORE_PROTOCOL = 2;
  */
 const READ_AUTH = 1;
 
-// A dead server fails immediately with ECONNREFUSED, while a live server
-// processing a synchronous feedback POST burst under CPU contention can take
-// >1.5s to answer /api/version.
-const LIVE_SERVER_TIMEOUT_MS = 5000;
+// Give an explicit stop longer to verify a server busy with feedback writes.
+const STOP_SERVER_TIMEOUT_MS = 5000;
 
-async function liveServer(root) {
+async function liveServer(root, { timeoutMs = 1500, failOnTimeout = false } = {}) {
   const s = readServe(root);
   if (!s?.url || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(s.url) || !s.serverId) return null;
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
     const token = typeof s.token === "string" && /^[0-9a-f]{32,128}$/.test(s.token) ? s.token : null;
-    const res = await fetch(new URL("api/version", s.url), { headers: token ? { "x-skeleton-token": token } : {}, signal: AbortSignal.timeout(LIVE_SERVER_TIMEOUT_MS) });
+    const res = await fetch(new URL("api/version", s.url), { headers: token ? { "x-skeleton-token": token } : {}, signal });
     const v = await res.json();
     if (!(v.serverId === s.serverId && Number.isInteger(v.pid) && v.pid > 1 && (s.pid === undefined || s.pid === v.pid))) return null;
     return {
@@ -255,6 +254,7 @@ async function liveServer(root) {
       tokenAccepted: !!token && res.status === 200,
     };
   } catch {
+    if (failOnTimeout && signal.aborted) die("the review server did not respond in time. Try again shortly.");
     return null;
   }
 }
@@ -1035,8 +1035,9 @@ const commands = {
 
   async serve(args) {
     const root = requireRoot();
-    const running = await liveServer(root);
-    if (args.includes("--stop")) {
+    const stopping = args.includes("--stop");
+    const running = await liveServer(root, stopping ? { timeoutMs: STOP_SERVER_TIMEOUT_MS, failOnTimeout: true } : undefined);
+    if (stopping) {
       if (running) { try { process.kill(running.pid); } catch (err) { if (err.code !== "ESRCH") throw err; } console.log(`stopped the review server (${running.url})`); }
       else console.log("no review server running");
       fs.rmSync(servePath(root), { force: true });

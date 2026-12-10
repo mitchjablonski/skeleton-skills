@@ -492,13 +492,14 @@ test("serve --stop terminates the real server during a feedback POST burst", { s
   }
 });
 
-test("serve --stop still verifies and signals a server whose /api/version lags past 1500ms", { skip: process.platform === "win32", timeout: 20000 }, async t => {
+async function checkSlowStop(t, stalled) {
   const { root } = fixture(t);
   const serverId = crypto.randomUUID();
   const token = crypto.randomBytes(24).toString("hex");
   const code = `import http from "node:http";
 const s = http.createServer((req, res) => {
   if (req.url === "/api/version" && req.headers["x-skeleton-token"] === ${JSON.stringify(token)}) {
+    if (${stalled}) return;
     setTimeout(() => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ serverId: ${JSON.stringify(serverId)}, pid: process.pid, feedbackEnabled: true, storeProtocol: 2, readAuth: 1, feedbackOrder: 1 }));
@@ -523,19 +524,36 @@ s.listen(0, "127.0.0.1", () => console.log(JSON.stringify({ port: s.address().po
       slowServer.once("error", reject);
       slowServer.once("exit", code => reject(new Error("slow server exited before ready: " + code)));
     }), "slow server readiness");
-    fs.writeFileSync(path.join(root, ".skeleton/serve.json"), JSON.stringify({ url: `http://127.0.0.1:${port}/`, serverId, pid: slowServer.pid, token }));
+    const markerPath = path.join(root, ".skeleton/serve.json");
+    const marker = JSON.stringify({ url: `http://127.0.0.1:${port}/`, serverId, pid: slowServer.pid, token });
+    fs.writeFileSync(markerPath, marker);
     const command = spawn(process.execPath, [BIN, "serve", "--stop"], { cwd: root, env: process.env });
     const commandExit = childExit(command);
     const commandClose = childClose(command);
-    let stopOutput = "";
+    let stopOutput = "", stopError = "";
     command.stdout.on("data", chunk => stopOutput += chunk);
+    command.stderr.on("data", chunk => stopError += chunk);
     try {
-      assert.equal((await bounded(commandClose, "slow stop command")).code, 0);
+      const { code } = await bounded(commandClose, "slow stop command");
+      if (stalled) {
+        assert.equal(code, 1);
+        assert.match(stopError, /review server did not respond in time/);
+        assert.equal(fs.readFileSync(markerPath, "utf8"), marker);
+        assert.equal(slowServer.exitCode, null);
+        assert.equal(slowServer.signalCode, null);
+        return;
+      }
+      assert.equal(code, 0);
       assert.match(stopOutput, /stopped the review server/);
     } finally { await killChild(command, commandExit); }
     assert.equal((await bounded(exited, "slow server exit")).signal, "SIGTERM");
-    assert.equal(fs.existsSync(path.join(root, ".skeleton/serve.json")), false);
+    assert.equal(fs.existsSync(markerPath), false);
   } finally {
     await killChild(slowServer, exited);
   }
-});
+}
+
+for (const stalled of [false, true]) {
+  const scenario = stalled ? "keeps the session if the server times out" : "signals a server whose /api/version lags past 1500ms";
+  test(`serve --stop ${scenario}`, { skip: process.platform === "win32", timeout: 20000 }, t => checkSlowStop(t, stalled));
+}
