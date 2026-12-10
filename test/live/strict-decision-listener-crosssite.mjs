@@ -128,7 +128,7 @@ setTimeout(() => { location.href = "${url}"; }, 1500);
     return out; })()`).catch((e) => ["eval-failed:" + e.message]);
   const rEvs = since(n);
   // Chrome retries once after a 421, so count by request, not by log entry.
-  const hostRefused = (method, u) => rEvs.some((e) => e.method === method && e.url === u && e.code === "host");
+    const hostRefused = (method, u) => rEvs.some((e) => e.method === method && e.url === u && e.status === 421 && e.code === "host");
   const hostRefusals = { document: hostRefused("GET", "/"), view: hostRefused("GET", "/api/view"), bind: hostRefused("POST", "/api/bind") };
   const rOk = rEvs.some((e) => e.status < 400);
   const tabG = await browser.newPage();
