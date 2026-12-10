@@ -2772,6 +2772,16 @@ const authGet = (url, route, token) => fetch(new URL(route, url), token === unde
 const printedUrl = (out) => /skel review: (http:\/\/\S+)/.exec(out)[1];
 const MARK = "export function smooth";
 
+function projectReviewPort(dir) {
+  const hash = crypto.createHash("sha1").update(fs.realpathSync(dir)).digest("hex");
+  return 41000 + (Number.parseInt(hash.slice(0, 6), 16) % 8000);
+}
+
+function assertPreferredReviewPort(server, port) {
+  if (Number(new URL(server.url).port) === port) return;
+  assert.ok(server.stdout().includes(`port ${port} stayed busy`), `expected preferred port ${port}, got ${server.url}`);
+}
+
 test("#39: without the token, /api/data and /api/version refuse and leak nothing", async () => {
   const { dir, run } = project();
   run("init", "Secret title");
@@ -2913,12 +2923,12 @@ test("#39: a reused server's URL works, and the CLI finds the server only with i
 test("#39: a mode switch keeps the token, so open tabs follow; any other start gets a fresh one and old tabs are refused", async () => {
   const { dir, run } = project();
   run("init", "T");
-  const projectPort = 41000 + (Number.parseInt(crypto.createHash("sha1").update(fs.realpathSync(dir)).digest("hex").slice(0, 6), 16) % 8000);
+  const projectPort = projectReviewPort(dir);
   // Start from a known non-default origin to exercise the same mode-switch
   // path as a previous run that had to use a fallback port.
   const first = await serve(dir, ["--port", String(projectPort - 1)]);
   const firstPort = new URL(first.url).port;
-  let second, third, fourth;
+  let second, third, fourth, fifth;
   try {
     assert.notEqual(firstPort, String(projectPort), "the first server uses a non-default origin");
     second = await serve(dir);
@@ -2942,13 +2952,22 @@ test("#39: a mode switch keeps the token, so open tabs follow; any other start g
     const planted = "ab".repeat(24);
     fs.writeFileSync(path.join(dir, ".skeleton", "serve.json"), JSON.stringify({ url: first.url, serverId: "x", pid: process.pid, token: planted }));
     fourth = await serve(dir, []);
+    assertPreferredReviewPort(fourth, projectPort);
     assert.notEqual(fourth.token, planted);
     assert.equal((await authGet(fourth.url, "/api/data", planted)).status, 401);
+
+    // A verified mode switch still honors an explicit change of address.
+    const fourthPort = Number(new URL(fourth.url).port);
+    const explicitPort = fourthPort === Number(firstPort) ? projectPort : Number(firstPort);
+    fifth = await serve(dir, ["--send", "--port", String(explicitPort)]);
+    assertPreferredReviewPort(fifth, explicitPort);
+    assert.equal(fifth.token, fourth.token);
   } finally {
     await first.stop();
     await second?.stop();
     await third?.stop();
     await fourth?.stop();
+    await fifth?.stop();
   }
 });
 
@@ -4338,6 +4357,7 @@ for (const [name, shape] of Object.entries(UNPROVEN)) {
       assert.equal((await fetch(old.url)).status, 200, "the old page answers before the upgrade");
       const seen = old.routes().length;
       srv = await serve(dir, []);
+      assertPreferredReviewPort(srv, projectReviewPort(dir));
       assert.equal(await old.gone(), true, "the old server was stopped");
       // An older server's GET / records a page view: the probe mustn't make one.
       if (!shape.guard?.includes("version")) assert.ok(!old.routes().slice(seen).includes("/"), "it isn't asked for its page");
