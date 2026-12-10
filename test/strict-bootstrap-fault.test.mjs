@@ -18,9 +18,9 @@ const WORKER = `
     if (behavior !== 'stubborn') process.exit(0);
   });
   process.on('message', (message) => {
-    if (role === 'console' && message.type === 'state' && behavior !== 'no-reply') {
-      process.send('state answered ' + message.nonce);
-    }
+    if (role !== 'console' || message.type !== 'state') return;
+    if (behavior === 'exit-on-state') process.exit(0);
+    if (behavior !== 'no-reply') process.send('state answered ' + message.nonce);
   });
   process.send('ready');
 `;
@@ -56,7 +56,7 @@ function expectMessage(child, message, {request, onMatch, deadline, label = mess
   return result.finally(() => child.off('message', receive));
 }
 
-function makeFixture(t, {existingScratch = false, consoleNeverReplies = false, stubbornRole} = {}) {
+function makeFixture(t, {existingScratch = false, consoleBehavior = 'normal', stubbornRole} = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'strict-n10-bootstrap-'));
   const durable = path.join(base, 'durable');
   const history = path.join(durable, 'history');
@@ -94,7 +94,7 @@ function makeFixture(t, {existingScratch = false, consoleNeverReplies = false, s
   let observedNonce;
 
   function spawnWorker(role) {
-    const behavior = role === stubbornRole ? 'stubborn' : role === 'console' && consoleNeverReplies ? 'no-reply' : 'normal';
+    const behavior = role === stubbornRole ? 'stubborn' : role === 'console' ? consoleBehavior : 'normal';
     const child = spawn(process.execPath, ['--eval', WORKER, role, startupLog, behavior], {
       env: {}, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true,
     });
@@ -144,7 +144,7 @@ function makeFixture(t, {existingScratch = false, consoleNeverReplies = false, s
           observedNonce = readinessNonce;
           trace.push('answered:state');
         },
-        deadline: consoleNeverReplies ? NO_REPLY_DEADLINE : DEADLINE,
+        deadline: consoleBehavior === 'no-reply' ? NO_REPLY_DEADLINE : DEADLINE,
         label: 'state reply',
       });
     },
@@ -266,18 +266,23 @@ test('N10 an existing scratch directory causes refusal without modifying it', as
   fixture.assertDurablePreserved();
 });
 
-test('N10 a console that never replies refuses before listener or agent startup', async (t) => {
-  const fixture = makeFixture(t, {consoleNeverReplies: true});
-  const result = await fixture.launch();
-  assert.equal(result.failure.message, 'Timed out waiting for console state reply');
-  assert.equal(result.status, 'refused');
-  assert.equal(result.cleanupProven, true);
-  const expectedTrace = EXPECTED_TRACE.slice(0, EXPECTED_TRACE.indexOf('answered:state'));
-  assert.deepEqual(fixture.trace, expectedTrace);
-  await assertProcessExits(fixture, expectedTrace);
-  assert.equal(fs.existsSync(fixture.scratch), false);
-  fixture.assertDurablePreserved();
-});
+for (const [consoleBehavior, description, failure] of [
+  ['no-reply', 'never replies', 'Timed out waiting for console state reply'],
+  ['exit-on-state', 'exits while handling the state request', 'console exited while waiting for state reply'],
+]) {
+  test(`N10 a console that ${description} refuses before listener or agent startup`, async (t) => {
+    const fixture = makeFixture(t, {consoleBehavior});
+    const result = await fixture.launch();
+    assert.equal(result.failure.message, failure);
+    assert.equal(result.status, 'refused');
+    assert.equal(result.cleanupProven, true);
+    const expectedTrace = EXPECTED_TRACE.slice(0, EXPECTED_TRACE.indexOf('answered:state'));
+    assert.deepEqual(fixture.trace, expectedTrace);
+    await assertProcessExits(fixture, expectedTrace);
+    assert.equal(fs.existsSync(fixture.scratch), false);
+    fixture.assertDurablePreserved();
+  });
+}
 
 for (const [stubbornRole, phase, scratchFiles] of [
   ['authority', 'capture-authority', ['initial-capture']],
