@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { createAuthorityStore, openAuthorityStore, inspectAuthorityStore } from "../lib/strict-authority-store.mjs";
+import { authorityFile } from "../lib/strict-authority-file.mjs";
 import { authorityInstanceId } from "../lib/strict-anchor-head.mjs";
 
 const storeTest = (name, options, fn) => typeof options === "function"
@@ -788,4 +789,34 @@ storeTest("readInstanceIdentity refuses hardlinks, symlinks, unsafe modes, corru
   fs.renameSync(file, target);
   fs.symlinkSync(target, file);
   assert.throws(() => store.readInstanceIdentity(), /invalid authority file/);
+});
+
+storeTest("authorityFile readUnlocked and read refuse invalid UTF-8 bytes even when lenient decoding would parse", t => {
+  const { dir } = fixture(t);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const badBytes = Buffer.concat([
+    Buffer.from(`{"enrollmentNonce":"${"a".repeat(64)}","note":"`),
+    Buffer.from([0x80]),
+    Buffer.from('"}\n'),
+  ]);
+  // Verify non-tautological behavior: lenient UTF-8 decoding succeeds and passes canonical JSON check.
+  const lenient = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(badBytes);
+  const text = lenient.endsWith("\n") ? lenient.slice(0, -1) : lenient;
+  const parsed = JSON.parse(lenient);
+  assert.equal(JSON.stringify(parsed), text);
+
+  fs.writeFileSync(path.join(dir, "authority.json"), badBytes, { mode: 0o600 });
+  const file = authorityFile(dir, record => record);
+  assert.throws(() => file.readUnlocked(), TypeError);
+  assert.throws(() => file.read(), TypeError);
+});
+
+storeTest("readInstanceIdentity refuses UTF-8 BOM prefix on authority.json", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const validBytes = fs.readFileSync(file);
+  fs.writeFileSync(file, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), validBytes]), { mode: 0o600 });
+  assert.throws(() => store.readInstanceIdentity());
+  assert.throws(() => authorityFile(dir, record => record).read());
 });
