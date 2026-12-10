@@ -11,6 +11,7 @@ import {
   inspectStopReceiptStore,
   stopReceiptFile,
 } from "../lib/strict-authority-file.mjs";
+import { stopStoreInstanceId } from "../lib/strict-anchor-head.mjs";
 import {
   MAX_SINGLE_RECEIPT_BYTES,
   MAX_STOP_MEMBERS,
@@ -19,6 +20,7 @@ import {
   STOP_RECEIPT_FORMAT,
   StrictStopReceiptError,
   createStrictStopReceiptStore,
+  openStrictStopReceiptRetirement,
   openStrictStopReceiptStore,
   parseStrictStopReceipt,
 } from "../lib/strict-stop-receipt-store.mjs";
@@ -264,7 +266,7 @@ linux("store lifecycle, generation gating, idempotency, conflicts, M24/M28, and 
   const store = createStrictStopReceiptStore(f.dir, CONTEXT);
   assert.deepEqual(
     Object.keys(store).sort(),
-    ["readFinalizationReceipt", "readLatestFinalizationEvidence", "recordStopReceipt", "registerGeneration"],
+    ["readFinalizationReceipt", "readInstanceIdentity", "readLatestFinalizationEvidence", "recordStopReceipt", "registerGeneration"],
   );
   assert.equal(Object.isFrozen(store), true);
   assert.equal(fs.lstatSync(f.dir).mode & 0o7777, 0o700);
@@ -1034,4 +1036,127 @@ linux("long-uptime provedAtBootNs durable lifecycle, conflict checks, and disk t
       finalCaptureVersion: "4".padStart(64, "0"),
     }), null);
   }
+});
+
+linux("readInstanceIdentity returns frozen identity across stop store lifecycle, never writes, and fails closed", t => {
+  const f = fixture(t);
+  const otherDir = path.join(f.base, "second-stop-evidence");
+  const s1 = createStrictStopReceiptStore(f.dir, CONTEXT);
+  const s2 = createStrictStopReceiptStore(otherDir, CONTEXT);
+  const disk = JSON.parse(fs.readFileSync(f.file, "utf8"));
+
+  const id1 = s1.readInstanceIdentity();
+  assert.equal(Object.isFrozen(id1), true);
+  assert.deepEqual(id1, {
+    enrollmentNonce: disk.enrollmentNonce,
+    instanceId: stopStoreInstanceId(disk, disk.enrollmentNonce),
+  });
+
+  const id2 = s2.readInstanceIdentity();
+  assert.notEqual(id1.enrollmentNonce, id2.enrollmentNonce);
+  assert.notEqual(id1.instanceId, id2.instanceId);
+
+  const beforeBytes = fs.readFileSync(f.file);
+  const beforeIno = fs.lstatSync(f.file).ino;
+  assert.deepEqual(s1.readInstanceIdentity(), id1);
+  assert.deepEqual(fs.readFileSync(f.file), beforeBytes);
+  assert.equal(fs.lstatSync(f.file).ino, beforeIno);
+  assert.equal(fs.existsSync(f.lock), false);
+
+  s1.registerGeneration(1);
+  assert.deepEqual(s1.readInstanceIdentity(), id1);
+  s1.recordStopReceipt(makeReceiptInput({ generationSequence: 1 }));
+  assert.deepEqual(s1.readInstanceIdentity(), id1);
+
+  s1.registerGeneration(2);
+  const retirement = openStrictStopReceiptRetirement(f.dir, CONTEXT, {
+    readQuiescence: () => ({
+      ...CONTEXT,
+      generationSequence: 2,
+      bootId: "12345678-1234-4234-8234-123456789abc",
+      pidNs: "pid:[4026531836]",
+      sinceTicks: 200,
+      outer: { pid: 2001, startTime: "22345" },
+      init: { pid: 2002, startTime: "22346" },
+      members: [
+        { role: "init", pid: 2002, startTime: "22346" },
+        { role: "worker", pid: 2003, startTime: "22347" },
+      ],
+      wrapperExit: { reaped: true, code: 0, signal: null },
+      provedMembersExited: ["init", "worker"],
+      namespaceScanEmpty: true,
+      provedAtBootNs: 999888777,
+      quiescenceKind: "non-finalizing-graceful",
+    }),
+  });
+  retirement.retireGeneration({
+    format: STOP_RECEIPT_FORMAT,
+    ...CONTEXT,
+    generationSequence: 2,
+    bootId: "12345678-1234-4234-8234-123456789abc",
+    pidNs: "pid:[4026531836]",
+    sinceTicks: 200,
+    outer: { pid: 2001, startTime: "22345" },
+    init: { pid: 2002, startTime: "22346" },
+    retirementKind: "checkpoint-restart",
+  });
+  assert.deepEqual(s1.readInstanceIdentity(), id1);
+  assert.deepEqual(openStrictStopReceiptStore(f.dir, CONTEXT).readInstanceIdentity(), id1);
+
+  fs.mkdirSync(f.lock, { mode: 0o700 });
+  assert.throws(() => s1.readInstanceIdentity(), /stop evidence lock held/);
+  fs.rmdirSync(f.lock);
+
+  const wrongDir = path.join(f.base, "wrong-context-stop");
+  createStrictStopReceiptStore(wrongDir, { ...CONTEXT, sessionId: "other-session" });
+  const wrongBytes = fs.readFileSync(path.join(wrongDir, "stop-evidence.json"));
+  fs.writeFileSync(f.file, wrongBytes, { mode: 0o600 });
+  assert.throws(
+    () => s1.readInstanceIdentity(),
+    err => err instanceof StrictStopReceiptError && err.code === "STOP_RECEIPT_CONTEXT",
+  );
+
+  fs.writeFileSync(f.file, "{", { mode: 0o600 });
+  assert.throws(() => s1.readInstanceIdentity());
+  assert.equal(fs.readFileSync(f.file, "utf8"), "{");
+});
+
+linux("readInstanceIdentity returns null fields on legacy format-1 stop store before and after mutations", t => {
+  const f = fixture(t);
+  createStrictStopReceiptStore(f.dir, CONTEXT);
+  const legacyRaw = JSON.stringify({
+    format: 1,
+    context: CONTEXT,
+    highestGeneration: 0,
+    activeGeneration: null,
+    receipts: [],
+  }) + "\n";
+  fs.writeFileSync(f.file, legacyRaw, { mode: 0o600 });
+
+  const store = openStrictStopReceiptStore(f.dir, CONTEXT);
+  const initialId = store.readInstanceIdentity();
+  assert.equal(Object.isFrozen(initialId), true);
+  assert.deepEqual(initialId, { enrollmentNonce: null, instanceId: null });
+  assert.equal(fs.readFileSync(f.file, "utf8"), legacyRaw);
+
+  store.registerGeneration(1);
+  const afterRegBytes = fs.readFileSync(f.file, "utf8");
+  const afterRegId = store.readInstanceIdentity();
+  assert.equal(Object.isFrozen(afterRegId), true);
+  assert.deepEqual(afterRegId, { enrollmentNonce: null, instanceId: null });
+  assert.equal(fs.readFileSync(f.file, "utf8"), afterRegBytes);
+
+  store.recordStopReceipt(makeReceiptInput({ generationSequence: 1 }));
+  const afterRecBytes = fs.readFileSync(f.file, "utf8");
+  const disk = JSON.parse(afterRecBytes);
+  assert.equal(disk.format, 1);
+  assert.equal(Object.hasOwn(disk, "enrollmentNonce"), false);
+  const afterRecId = store.readInstanceIdentity();
+  assert.equal(Object.isFrozen(afterRecId), true);
+  assert.deepEqual(afterRecId, { enrollmentNonce: null, instanceId: null });
+  assert.deepEqual(openStrictStopReceiptStore(f.dir, CONTEXT).readInstanceIdentity(), {
+    enrollmentNonce: null,
+    instanceId: null,
+  });
+  assert.equal(fs.readFileSync(f.file, "utf8"), afterRecBytes);
 });

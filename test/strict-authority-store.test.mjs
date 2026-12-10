@@ -357,3 +357,88 @@ storeTest("createAuthorityStore writes the validated initial snapshot", t => {
   assert.deepEqual(record().initialState, state);
   assert.equal(openAuthorityStore(dir).submit(request(), facts()).kind, "committed");
 });
+
+storeTest("readInstanceIdentity returns frozen identity across mutations, never writes, and fails closed", t => {
+  const { root, dir, record } = fixture(t);
+  const otherDir = path.join(root, "second-authority");
+  const file = path.join(dir, "authority.json");
+  const lock = path.join(dir, ".authority-lock");
+
+  const s1 = createAuthorityStore(dir, initial());
+  const s2 = createAuthorityStore(otherDir, initial());
+  const disk = record();
+  const id1 = s1.readInstanceIdentity();
+  assert.equal(Object.isFrozen(id1), true);
+  assert.deepEqual(id1, {
+    enrollmentNonce: disk.enrollmentNonce,
+    instanceId: authorityInstanceId(disk, disk.enrollmentNonce),
+  });
+
+  const id2 = s2.readInstanceIdentity();
+  assert.notEqual(id1.enrollmentNonce, id2.enrollmentNonce);
+  assert.notEqual(id1.instanceId, id2.instanceId);
+
+  const beforeBytes = fs.readFileSync(file);
+  const beforeIno = fs.lstatSync(file).ino;
+  assert.deepEqual(s1.readInstanceIdentity(), id1);
+  assert.deepEqual(fs.readFileSync(file), beforeBytes);
+  assert.equal(fs.lstatSync(file).ino, beforeIno);
+  assert.deepEqual(fs.readdirSync(dir), ["authority.json"]);
+
+  assert.equal(s1.submit(request(), facts()).kind, "committed");
+  assert.deepEqual(s1.readInstanceIdentity(), id1);
+  assert.deepEqual(openAuthorityStore(dir).readInstanceIdentity(), id1);
+
+  fs.mkdirSync(lock, { mode: 0o700 });
+  assert.throws(() => s1.readInstanceIdentity());
+  fs.rmdirSync(lock);
+
+  fs.writeFileSync(file, "{", { mode: 0o600 });
+  assert.throws(() => s1.readInstanceIdentity());
+  assert.equal(fs.readFileSync(file, "utf8"), "{");
+});
+
+storeTest("readInstanceIdentity returns null fields on legacy nonce-free authority.json without writing", t => {
+  const { dir, record } = fixture(t);
+  createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const legacy = record();
+  delete legacy.enrollmentNonce;
+
+  for (const encoded of [
+    JSON.stringify(legacy, null, 2) + "\n",
+    JSON.stringify(legacy) + "\n",
+  ]) {
+    fs.writeFileSync(file, encoded, { mode: 0o600 });
+    const store = openAuthorityStore(dir);
+    const id = store.readInstanceIdentity();
+    assert.equal(Object.isFrozen(id), true);
+    assert.deepEqual(id, { enrollmentNonce: null, instanceId: null });
+    assert.equal(fs.readFileSync(file, "utf8"), encoded);
+  }
+
+  const store = openAuthorityStore(dir);
+  assert.equal(store.submit(request(), facts()).kind, "committed");
+  const afterCommit = fs.readFileSync(file, "utf8");
+  assert.deepEqual(store.readInstanceIdentity(), { enrollmentNonce: null, instanceId: null });
+  assert.equal(fs.readFileSync(file, "utf8"), afterCommit);
+});
+
+storeTest("noncanonical nonce-bearing authority.json whitespace throws on openAuthorityStore and readInstanceIdentity", t => {
+  const { dir } = fixture(t);
+  const store = createAuthorityStore(dir, initial());
+  const file = path.join(dir, "authority.json");
+  const canonical = fs.readFileSync(file, "utf8");
+  assert.equal(canonical.endsWith("\n"), true);
+
+  for (const noncanonical of [
+    " " + canonical,
+    canonical + "\n",
+    canonical.slice(0, -1) + " \n",
+  ]) {
+    fs.writeFileSync(file, noncanonical, { mode: 0o600 });
+    assert.throws(() => openAuthorityStore(dir), /noncanonical authority record/);
+    assert.throws(() => store.readInstanceIdentity(), /noncanonical authority record/);
+    assert.equal(fs.readFileSync(file, "utf8"), noncanonical);
+  }
+});
