@@ -4301,7 +4301,7 @@ const OLD_TOKEN = "cd".repeat(24);
  * exists. shell: GET / is a hardened shell, not a page with the source in it.
  * token: what serve.json records. `routes()` lists what it was asked.
  */
-const olderServer = async (dir, { guard = [], data = false, shell = false, token, version = {}, serverId = "older-id", feedbackEnabled = false } = {}) => {
+const olderServer = async (dir, { guard = [], data = false, shell = false, token, version = {}, serverId = "older-id", feedbackEnabled = false, stallVersion = false } = {}) => {
   const base = tmp("skel-older-");
   const log = path.join(base, "routes.log");
   const script = path.join(base, "older.mjs");
@@ -4317,6 +4317,7 @@ const s = http.createServer((req, res) => {
     return res.end('<script id="skeleton-data" type="application/json">{"text":"${OLD_SOURCE}"}</script>');
   }
   if (req.url === "/api/data" && ${JSON.stringify(data)}) return res.end(JSON.stringify({ text: "${OLD_SOURCE}" }));
+  if (req.url === "/api/version" && ${stallVersion}) return;
   if (req.url === "/api/version") return res.end(JSON.stringify({ version: "v", serverId: "older-id", pid: process.pid, feedbackEnabled: ${JSON.stringify(feedbackEnabled)}, feedbackOrder: 1, ...${JSON.stringify(version)} }));
   res.writeHead(404); res.end();
 });
@@ -4334,6 +4335,34 @@ s.listen(0, "127.0.0.1", () => console.log(s.address().port));`);
     stop: () => { if (child.exitCode === null && child.signalCode === null) child.kill(); return exited; },
   };
 };
+
+for (const args of [["init", "Replacement", "--force"], ["serve"], ["migrate"]]) {
+  test(`skel ${args[0]} preserves review state when server verification times out`, { timeout: 20_000 }, async () => {
+    const m = legacyProject();
+    const oldRecords = m.records();
+    const oldFiles = onlyFiles(m.oldDir);
+    const statePath = path.join(m.dir, ".skeleton", "state.json");
+    const state = fs.readFileSync(statePath);
+    const server = await olderServer(m.dir, { stallVersion: true });
+    try {
+      const servePath = path.join(m.dir, ".skeleton", "serve.json");
+      const marker = fs.readFileSync(servePath);
+      const result = spawnSync(process.execPath, [BIN, ...args], { cwd: m.dir, env: m.env, encoding: "utf8", timeout: 10_000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /review server did not respond in time/);
+      assert.doesNotMatch(result.stdout, /skel review:/);
+      assert.deepEqual(server.routes(), ["/api/version"]);
+      assert.equal(server.alive(), true);
+      assert.deepEqual(fs.readFileSync(servePath), marker);
+      assert.deepEqual(fs.readFileSync(statePath), state);
+      assert.deepEqual(onlyFiles(m.oldDir), oldFiles);
+      inOld(m, oldRecords);
+    } finally {
+      await server.stop();
+    }
+  });
+}
 
 // Each of these answers with its recorded id, so it can be replaced; none has
 // shown that its reads need the token, so none can be reused.

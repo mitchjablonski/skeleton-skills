@@ -885,12 +885,12 @@ const commands = {
     if (existing && existing.phase !== "done" && !force) {
       die(`a skeleton is already in progress here: "${existing.title}" (phase: ${existing.phase}). Use --force to replace it.`);
     }
+    const old = await liveServer(root, { failOnTimeout: true });
     initState(root, title);
     writeState(root, { ...readState(root), gate });
     clearConfigNotices(root);
     // A new skeleton starts with no feedback and no review server: nothing
     // left over (or shipped in the repo) can pose as this review's notes.
-    const old = await liveServer(root);
     if (old) { try { process.kill(old.pid); } catch {} }
     for (const f of [queueDir(root), historyDir(root), servePath(root)]) fs.rmSync(f, { force: true, recursive: true });
     try {
@@ -1036,7 +1036,7 @@ const commands = {
   async serve(args) {
     const root = requireRoot();
     const stopping = args.includes("--stop");
-    const running = await liveServer(root, stopping ? { timeoutMs: STOP_SERVER_TIMEOUT_MS, failOnTimeout: true } : undefined);
+    const running = await liveServer(root, { timeoutMs: stopping ? STOP_SERVER_TIMEOUT_MS : undefined, failOnTimeout: true });
     if (stopping) {
       if (running) { try { process.kill(running.pid); } catch (err) { if (err.code !== "ESRCH") throw err; } console.log(`stopped the review server (${running.url})`); }
       else console.log("no review server running");
@@ -1572,13 +1572,13 @@ const commands = {
       const install = installStatus(root, plan.to);
       if (install.status === "stale") die(`not migrating: ${install.why ?? `the settings in ${install.where} have no deny rule for ${plan.to}`}. Run \`skel install\` ${install.where ? `in ${install.where}` : "in the main checkout"} first, restart Claude Code so it loads the rule, then run \`skel migrate\`.`);
     }
+    const running = await liveServer(root, { failOnTimeout: true });
     if (plan.problems.length) {
       // The real run words the refusal.
       try { migrateProject({ key: projectKey(root), from: plan.from, to: plan.to, keyOf: projectKey }); } catch (err) { die(err.message); }
     }
     // A server from before the state dir reads only the old location, and could
     // write to it during the move: stop it first. A current one follows the move.
-    const running = await liveServer(root);
     if (running && running.storeProtocol < STORE_PROTOCOL) {
       try { process.kill(running.pid); } catch (err) { if (err.code !== "ESRCH") throw err; }
       console.log(`stopped the review server at ${running.url}: it could only read the old location. Run \`skel serve\` to start it again.`);
