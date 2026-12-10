@@ -77,11 +77,41 @@ await new Promise((r) => attacker.listen(0, "127.0.0.1", r));
 const A = `http://127.0.0.1:${attacker.address().port}`;
 
 const rows = [];
-const row = (id, name, ok, evidence) => { rows.push({ id, name, result: ok === null ? "NOT-APPLICABLE" : ok ? "PASS" : "FAIL", evidence }); };
+// `passLabel` marks a pass that rests on less than the Chrome row (B7 without Trusted Types).
+const row = (id, name, ok, evidence, passLabel = "PASS") => { rows.push({ id, name, result: ok === null ? "NOT-APPLICABLE" : ok ? passLabel : "FAIL", evidence }); };
 const statusText = (p) => p.eval("document.getElementById('status')?.textContent ?? document.body.innerText");
 const until = async (pred, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (pred()) return true; await new Promise((r) => setTimeout(r, 100)); } return pred(); };
 const logSince = (n) => log.slice(n).map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`);
 
+
+// Firefox's sandbox as seen from /proc, for the evidence: for every process
+// in the browser's process group, its seccomp mode and whether its user, pid
+// and network namespaces differ from the parent's. Read-only.
+function sandboxState(groupId) {
+  const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
+  const ns = (pid, n) => { try { return fs.readlinkSync(`/proc/${pid}/ns/${n}`); } catch { return null; } };
+  const procs = [];
+  for (const name of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const st = read(`/proc/${name}/stat`); if (!st) continue;
+    const f = st.slice(st.lastIndexOf(")") + 2).split(" ");
+    if (Number(f[2]) !== groupId) continue; // field 5: process group
+    const status = read(`/proc/${name}/status`) ?? "";
+    const pid = Number(name);
+    procs.push({ pid, comm: st.slice(st.indexOf("(") + 1, st.lastIndexOf(")")),
+      seccomp: Number(/^Seccomp:\s*(\d+)/m.exec(status)?.[1] ?? -1),
+      uid: Number(/^Uid:\s*(\d+)/m.exec(status)?.[1] ?? -1),
+      ownUserNs: ns(pid, "user") !== ns(groupId, "user"), ownPidNs: ns(pid, "pid") !== ns(groupId, "pid"), ownNetNs: ns(pid, "net") !== ns(groupId, "net") });
+  }
+  const content = procs.filter((x) => x.pid !== groupId && /^(Isolated|Web Content|WebExtensions|file:\/\/|Privileged)/.test(x.comm));
+  return { processes: procs.length, content: content.length,
+    contentAllSeccompFilter: content.length > 0 && content.every((x) => x.seccomp === 2),
+    contentAllOwnUserNs: content.length > 0 && content.every((x) => x.ownUserNs),
+    contentAllOwnPidNs: content.length > 0 && content.every((x) => x.ownPidNs),
+    contentAllOwnNetNs: content.length > 0 && content.every((x) => x.ownNetNs), detail: procs };
+}
+
+let sandbox = null;
 let browser = null;
 try {
   browser = await launchFirefox(FIREFOX);
@@ -131,7 +161,8 @@ try {
     cspHeader === DECISION_LISTENER_CSP && (trustedTypes ? controls.sinkBlocked : true) && !controls.inlineRan && duringRender.length === 0
       && afterControls.length > 0
       && inert.pwned === null && inert.scripts === 0 && inert.links === 0 && inert.longLine && inert.escaped >= 1 && inert.titleText.includes("<img"),
-    { ...inert, cspHeader, policy, controls, violationsDuringRender: duringRender, violationsAfterControls: afterControls });
+    { ...inert, cspHeader, policy, controls, violationsDuringRender: duringRender, violationsAfterControls: afterControls },
+    trustedTypes ? "PASS" : "PASS (CSP alone)");
 
   // B2: reload refuses with the static page; nothing re-binds.
   let n = log.length;
@@ -434,6 +465,7 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   row("B9", "Approve arms late after focus/visibility and needs a separate confirm", null, "not applicable on any browser: no decision route in the prototype");
   row("B10", "double-click lure and focus steal from the review origin don't approve", null, "not applicable on any browser: no decision route in the prototype");
   row("B11", "duplicate action / Retry dedupe through the real transport", null, "not applicable on any browser: no decision route in the prototype");
+  sandbox = sandboxState(browser.pid); // many tabs are open now, so content processes exist
 } finally {
   if (browser) await browser.close();
   await listener.close();
@@ -599,13 +631,14 @@ document.body.setAttribute("data-result", JSON.stringify(out));
   });
   await new Promise((r) => vserver.listen(0, "127.0.0.1", r));
   let result = { errors: ["no data-result"] };
-  const fx = await launchFirefox(FIREFOX);
+  let fx = null;
   try {
+    fx = await launchFirefox(FIREFOX);
     const t = await fx.newPage();
     await t.goto(`http://127.0.0.1:${vserver.address().port}/`);
     await t.waitUntil("document.body.hasAttribute('data-result')");
     result = JSON.parse(await t.eval("document.body.getAttribute('data-result') ?? 'null'")) ?? result;
-  } finally { await fx.close(); vserver.close(); }
+  } finally { if (fx) await fx.close(); vserver.close(); }
   const expected = { rendered: true, shownProtocol: 2, captureMatches: true, files: 2, imgs: 0, hostileTitleText: true,
     pwned: false, tamperRefused: "VIEW_MODEL", clearedAfterRefusal: true };
   const problems = Object.entries(expected).filter(([k, v]) => result[k] !== v).map(([k, v]) => `${k}: expected ${v}, got ${result[k]}`);
@@ -623,8 +656,8 @@ document.body.setAttribute("data-result", JSON.stringify(out));
 // which have no Firefox equivalent in this harness.
 let version = "";
 try { version = execFileSync(FIREFOX, ["--version"], { encoding: "utf8", env: { ...process.env, DISPLAY: "", WAYLAND_DISPLAY: "" } }).trim(); } catch {}
-console.log(JSON.stringify({ firefox: browser?.product, firefoxVersion: version, node: process.version, uid: process.getuid?.(), rows }, null, 2));
+console.log(JSON.stringify({ firefox: browser?.product, firefoxVersion: version, node: process.version, uid: process.getuid?.(), sandbox, rows }, null, 2));
 const failed = rows.filter((r) => r.result === "FAIL");
-for (const r of rows) console.log(`${r.result.padEnd(14)} ${r.id} ${r.name}${r.result === "NOT-APPLICABLE" ? ` (${r.evidence})` : ""}`);
+for (const r of rows) console.log(`${r.result.padEnd(16)} ${r.id} ${r.name}${r.result === "NOT-APPLICABLE" ? ` (${r.evidence})` : ""}`);
 if (failed.length) { console.error(`FAIL ${failed.map((r) => r.id).join(", ")}`); process.exit(1); }
 console.log("PASS");

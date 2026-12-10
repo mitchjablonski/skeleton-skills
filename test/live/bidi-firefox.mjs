@@ -69,43 +69,75 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
     Object.entries(PREFS).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(""));
   const env = { ...process.env, MOZ_CRASHREPORTER_DISABLE: "1" };
   delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
+  // Firefox runs in its own process group (detached), so cleanup can signal
+  // the parent and its content processes together through the group id.
   let proc;
   try {
     proc = spawn(firefox, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port=0", "about:blank"],
-      { stdio: ["ignore", "ignore", "pipe"], env });
+      { stdio: ["ignore", "ignore", "pipe"], env, detached: true });
   } catch (e) { if (!keepProfile) removeDir(profile); throw e; }
-  let stderr = "";
-  const cleanupProc = async () => {
-    if (proc.exitCode === null && proc.signalCode === null) {
-      proc.kill("SIGTERM");
-      await new Promise((r) => {
-        const t = setTimeout(() => { proc.kill("SIGKILL"); r(); }, 5000);
-        proc.once("exit", () => { clearTimeout(t); r(); });
-      });
+  const killGroup = (sig) => { try { process.kill(-proc.pid, sig); } catch { /* group already gone */ } };
+  // The probe died first (a throw or a signal): don't leave the group or the profile behind.
+  const onExit = () => { killGroup("SIGKILL"); if (!keepProfile) removeDir(profile); };
+  if (proc.pid) process.once("exit", onExit);
+  // A signalled probe would skip "exit" handlers; turn the usual signals into an exit.
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) if (process.listenerCount(sig) === 0) process.once(sig, () => process.exit(128 + os.constants.signals[sig]));
+  let stderr = "", cleaned = null;
+  const cleanupProc = () => cleaned ??= (async () => {
+    if (proc.pid) {
+      killGroup("SIGTERM");
+      if (proc.exitCode === null && proc.signalCode === null) {
+        await new Promise((r) => {
+          const t = setTimeout(r, 5000);
+          proc.once("exit", () => { clearTimeout(t); r(); });
+        });
+      }
+      await new Promise((r) => setTimeout(r, 250)); // let content processes see the TERM
+      killGroup("SIGKILL"); // whatever is left in the group, parent or content processes
+      process.removeListener("exit", onExit);
     }
     if (!keepProfile && !removeDir(profile)) console.error(`warning: could not remove ${profile}`);
-  };
-  let wsUrl;
+  })();
+  const exited = new Promise((resolve) => {
+    proc.once("error", (e) => resolve(e));
+    proc.once("exit", (code, sig) => resolve(new Error(`firefox exited (${code ?? sig}): ${stderr.slice(-400)}`)));
+  });
+
+  let ws, id = 0, dead = null;
+  const pending = new Map(), listeners = new Set();
+  const failAll = (err) => { dead ??= err; for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(err); } pending.clear(); };
+  // Everything from the listening line to an open socket shares one deadline;
+  // any failure on the way (a throw, a socket error, a close before open, the
+  // child exiting) kills the process group and removes the profile.
   try {
-    wsUrl = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`no BiDi listening line within ${timeoutMs} ms: ${stderr.slice(-400)}`)), timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const wsUrl = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`no BiDi listening line within ${timeoutMs} ms: ${stderr.slice(-400)}`)), remaining());
       proc.stderr.on("data", (c) => {
         stderr += c.toString("utf8");
         if (stderr.length > 65536) stderr = stderr.slice(-32768);
         const m = LISTENING.exec(stderr);
         if (m) { clearTimeout(t); resolve(m[1]); }
       });
-      proc.once("error", (e) => { clearTimeout(t); reject(e); });
-      proc.once("exit", (code, sig) => { clearTimeout(t); reject(new Error(`firefox exited (${code ?? sig}): ${stderr.slice(-400)}`)); });
+      exited.then((e) => { clearTimeout(t); reject(e); });
     });
     if (!/^ws:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(wsUrl)) throw new Error(`unexpected BiDi endpoint ${wsUrl}`);
-  } catch (e) { await cleanupProc(); throw e; }
-
-  const ws = new WebSocket(`${wsUrl}/session`);
-  let id = 0, dead = null;
-  const pending = new Map(), listeners = new Set();
-  const failAll = (err) => { dead ??= err; for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(err); } pending.clear(); };
-  proc.on("exit", (code, sig) => failAll(new Error(`firefox exited (${code ?? sig})`)));
+    ws = new WebSocket(`${wsUrl}/session`);
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`BiDi handshake with ${wsUrl} timed out`)), remaining());
+      const done = (f) => (v) => { clearTimeout(t); f(v); };
+      ws.addEventListener("open", done(resolve), { once: true });
+      ws.addEventListener("error", done(() => reject(new Error(`BiDi connect to ${wsUrl} failed`))), { once: true });
+      ws.addEventListener("close", done(() => reject(new Error(`BiDi socket to ${wsUrl} closed before opening`))), { once: true });
+      exited.then(done(reject));
+    });
+  } catch (e) {
+    try { ws?.close(); } catch {}
+    await cleanupProc();
+    throw e;
+  }
+  exited.then((e) => failAll(e));
   ws.addEventListener("close", () => failAll(new Error("BiDi socket closed")));
   ws.addEventListener("message", (ev) => {
     let msg;
@@ -116,12 +148,6 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
       msg.type === "error" ? reject(new Error(`BiDi ${method}: ${msg.error}: ${msg.message}`)) : resolve(msg.result);
     }
   });
-  try {
-    await new Promise((resolve, reject) => {
-      ws.addEventListener("open", resolve, { once: true });
-      ws.addEventListener("error", () => reject(new Error(`BiDi connect to ${wsUrl} failed`)), { once: true });
-    });
-  } catch (e) { await cleanupProc(); throw e; }
 
   const send = (method, params = {}) => new Promise((resolve, reject) => {
     if (dead) return reject(dead);
@@ -197,5 +223,5 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
     return page;
   }
 
-  return { send, on, newPage, close, product, profile };
+  return { send, on, newPage, close, product, profile, pid: proc.pid };
 }
