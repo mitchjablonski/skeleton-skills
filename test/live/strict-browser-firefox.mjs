@@ -98,9 +98,12 @@ function sandboxSnapshot(groupId) {
     if (Number(f[2]) !== groupId || f[0] === "Z") continue; // field 5: process group
     const status = read(`/proc/${name}/status`) ?? "";
     const pid = Number(name);
+    // null, not true, when either namespace can't be read (the process exited
+    // or /proc refused): a missing observation must never count as isolation.
+    const own = (n) => { const a = ns(pid, n), b = ns(groupId, n); return a === null || b === null ? null : a !== b; };
     procs.push({ pid, comm: st.slice(st.indexOf("(") + 1, st.lastIndexOf(")")),
       seccomp: Number(/^Seccomp:\s*(\d+)/m.exec(status)?.[1] ?? -1),
-      ownUserNs: ns(pid, "user") !== ns(groupId, "user"), ownPidNs: ns(pid, "pid") !== ns(groupId, "pid"), ownNetNs: ns(pid, "net") !== ns(groupId, "net") });
+      ownUserNs: own("user"), ownPidNs: own("pid"), ownNetNs: own("net") });
   }
   return procs.sort((x, y) => x.pid - y.pid);
 }
@@ -120,7 +123,10 @@ async function sandboxState(groupId) {
   }
   const children = prev.filter((x) => x.pid !== groupId && x.comm !== "forkserver");
   const all = (k, v) => children.length > 0 && children.every((x) => x[k] === v);
-  return { stable, samples, processes: prev.length, children: children.length,
+  // Children with a field that couldn't be observed (null namespace, or no
+  // Seccomp line) are counted here and make every `childrenAll*` false.
+  const missing = children.filter((x) => x.seccomp < 0 || [x.ownUserNs, x.ownPidNs, x.ownNetNs].includes(null)).length;
+  return { stable, samples, processes: prev.length, children: children.length, missingObservations: missing,
     childKinds: [...new Set(children.map((x) => x.comm))].sort(),
     childrenAllSeccompFilter: all("seccomp", 2), childrenAllOwnUserNs: all("ownUserNs", true),
     childrenAllOwnPidNs: all("ownPidNs", true), childrenAllOwnNetNs: all("ownNetNs", true), detail: prev };
