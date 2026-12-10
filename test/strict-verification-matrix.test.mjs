@@ -48,7 +48,7 @@ test("kinds are known, no Kind or Status cell claims more than fixture evidence,
 });
 
 test("browser row ids cited in the matrix exist in the probe", () => {
-  const probe = read("test/live/strict-browser-matrix.mjs");
+  const probe = ["test/live/strict-browser-matrix.mjs", "test/live/strict-decision-listener-crosssite.mjs"].map(read).join("\n");
   const defined = new Set([...probe.matchAll(/row\("(B\d+)"/g)].map((m) => m[1]));
   const cited = new Set();
   for (const m of doc.matchAll(/\bB(\d+)(?:–B(\d+))?\b/g)) {

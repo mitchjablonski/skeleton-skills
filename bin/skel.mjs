@@ -1221,9 +1221,10 @@ const commands = {
         res.writeHead(500).end("internal error");
       }
     });
-    // A stable port per project keeps the page's origin, and with it the
-    // viewer's unsent drafts, across restarts.
-    const preferred = Number(flag(args, "port", "0")) || 41000 + (Number.parseInt(crypto.createHash("sha1").update(root).digest("hex").slice(0, 6), 16) % 8000);
+    // Keep the verified live origin during takeover, even if it used a
+    // fallback port. An explicit port still takes precedence.
+    const takeoverPort = protectedReads ? Number(new URL(running.url).port || 80) : 0;
+    const preferred = Number(flag(args, "port", "0")) || takeoverPort || 41000 + (Number.parseInt(crypto.createHash("sha1").update(root).digest("hex").slice(0, 6), 16) % 8000);
     const onListening = () => {
       const p = server.address().port;
       for (const h of [`127.0.0.1:${p}`, `localhost:${p}`]) hosts.add(h);

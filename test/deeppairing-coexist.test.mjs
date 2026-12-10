@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DP_MAX_FILES, DP_MAX_IDS, DP_MAX_SESSIONS, DP_MAX_STEPS, DP_SCOPE_MAX_AGE_MS, ownsFence, readDeepPairing } from "../lib/deeppairing.mjs";
+import { DP_BYTE_BUDGET, DP_MAX_FILES, DP_MAX_IDS, DP_MAX_SCOPES, DP_MAX_SESSIONS, DP_MAX_STEPS, DP_SCOPE_MAX_AGE_MS, ownsFence, readDeepPairing } from "../lib/deeppairing.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = path.join(REPO, "bin", "skel.mjs");
@@ -48,6 +48,49 @@ function deepPairing(p, { sessions, scopes } = {}) {
   for (const s of scopes) p.write(`.deeppairing/skeleton-scopes/${s.name ?? s.artifactId}.json`, typeof s.raw === "string" ? s.raw : JSON.stringify(s));
 }
 const resetDp = (p) => fs.rmSync(path.join(p.root, ".deeppairing"), { recursive: true, force: true });
+
+function measureIo(fn) {
+  const origOpenSync = fs.openSync;
+  const origReadSync = fs.readSync;
+  const origOpendirSync = fs.opendirSync;
+  const origReaddirSync = fs.readdirSync;
+  let bytesRead = 0;
+  let opens = 0;
+  let readdirCalls = 0;
+  const dirReads = new Map();
+  fs.openSync = (...args) => {
+    opens++;
+    return origOpenSync.apply(fs, args);
+  };
+  fs.readSync = (...args) => {
+    const n = origReadSync.apply(fs, args);
+    bytesRead += Math.max(0, Number(n) || 0);
+    return n;
+  };
+  fs.opendirSync = (...args) => {
+    const dirPath = String(args[0]);
+    const dir = origOpendirSync.apply(fs, args);
+    const origDirReadSync = dir.readSync.bind(dir);
+    dir.readSync = (...readArgs) => {
+      const entry = origDirReadSync(...readArgs);
+      dirReads.set(dirPath, (dirReads.get(dirPath) ?? 0) + 1);
+      return entry;
+    };
+    return dir;
+  };
+  fs.readdirSync = (...args) => {
+    readdirCalls++;
+    return origReaddirSync.apply(fs, args);
+  };
+  try {
+    return { result: fn(), bytesRead, opens, dirReads, readdirCalls };
+  } finally {
+    fs.openSync = origOpenSync;
+    fs.readSync = origReadSync;
+    fs.opendirSync = origOpendirSync;
+    fs.readdirSync = origReaddirSync;
+  }
+}
 
 // ---- reading deepPairing's state ----
 
@@ -105,22 +148,31 @@ test("readDeepPairing fails closed: malformed, symlinked, FIFO, over budget, too
     "symlinked .deeppairing": () => { const real = path.join(p.base, "elsewhere"); fs.mkdirSync(path.join(real, "skeleton-scopes"), { recursive: true }); fs.symlinkSync(real, path.join(p.root, ".deeppairing")); },
     "symlinked skeleton-scopes": () => { fs.mkdirSync(path.join(p.root, ".deeppairing"), { recursive: true }); const real = path.join(p.base, "scopes"); fs.mkdirSync(real, { recursive: true }); fs.symlinkSync(real, path.join(p.root, ".deeppairing", "skeleton-scopes")); },
     "over the byte budget": () => deepPairing(p, { sessions: { [sid]: JSON.stringify([plan(), { pad: "x".repeat(1100 * 1024) }]) } }),
-    "too many sessions": () => { for (let i = 0; i <= DP_MAX_SESSIONS; i++) p.write(`.deeppairing/sessions/s${String(i).padStart(3, "0")}/artifacts.json`, "[]"); },
+    "too many sessions": () => { for (let i = 0; i < DP_MAX_SESSIONS + 5; i++) p.write(`.deeppairing/sessions/s${String(i).padStart(3, "0")}/artifacts.json`, "[]"); },
     "badly named session": () => p.write(".deeppairing/sessions/bad.name/artifacts.json", "[]"),
   };
   if (process.platform !== "win32") cases.fifo = () => { fs.mkdirSync(path.join(p.root, ".deeppairing", "sessions", sid), { recursive: true }); execFileSync("mkfifo", [path.join(p.root, ".deeppairing", "sessions", sid, "artifacts.json")]); };
   for (const [name, make] of Object.entries(cases)) {
-    await t.test(name, (st) => {
+    await t.test(name, { timeout: 15_000 }, (st) => {
       resetDp(p);
       try { make(); }
       catch (err) {
         if (process.platform === "win32" && name.startsWith("symlinked ") && ["EPERM", "EACCES"].includes(err.code)) return st.skip("symlinks require platform privilege");
         throw err;
       }
-      const t0 = Date.now();
-      const dp = readDeepPairing(p.root);
-      assert.ok(dp.unreadable > 0, name);
-      assert.ok(Date.now() - t0 < 5000, `${name}: finishes fast`);
+      const io = measureIo(() => readDeepPairing(p.root));
+      assert.ok(io.result.unreadable > 0, name);
+      assert.equal(io.readdirCalls, 0, name);
+      if (name === "over the byte budget") {
+        assert.equal(io.bytesRead, 0, name);
+      } else if (["fifo", "symlinked .deeppairing", "symlinked skeleton-scopes", "badly named session"].includes(name)) {
+        assert.equal(io.opens, 0, name);
+        assert.equal(io.bytesRead, 0, name);
+      } else if (name === "too many sessions") {
+        assert.equal(io.dirReads.get(path.join(fs.realpathSync(p.root), ".deeppairing", "sessions")), DP_MAX_SESSIONS + 1, name);
+      } else {
+        assert.ok(io.bytesRead <= DP_BYTE_BUDGET, name);
+      }
     });
   }
 });
@@ -133,9 +185,10 @@ test("a hard-linked large artifacts.json in every session exhausts the budget fa
     fs.mkdirSync(path.join(p.root, ".deeppairing", "sessions", `s${i}`), { recursive: true });
     fs.linkSync(big, path.join(p.root, ".deeppairing", "sessions", `s${i}`, "artifacts.json"));
   }
-  const t0 = Date.now();
-  assert.ok(readDeepPairing(p.root).unreadable > 0);
-  assert.ok(Date.now() - t0 < 5000);
+  const io = measureIo(() => readDeepPairing(p.root));
+  assert.ok(io.result.unreadable > 0);
+  assert.equal(io.bytesRead, fs.statSync(big).size);
+  assert.ok(io.bytesRead <= DP_BYTE_BUDGET);
 });
 
 test("ownsFence compares files as well as ids", () => {
@@ -292,10 +345,11 @@ test("a truncated step, file or active-id list is unreadable, and finalize refus
 
 test("directory listing is bounded: one entry past a cap is unreadable", (t) => {
   const p = project(t);
-  for (let i = 0; i <= 64; i++) p.write(`.deeppairing/skeleton-scopes/s${String(i).padStart(3, "0")}.json`, "{}");
-  const t0 = Date.now();
-  assert.equal(readDeepPairing(p.root).status, "unreadable");
-  assert.ok(Date.now() - t0 < 5000);
+  for (let i = 0; i <= DP_MAX_SCOPES; i++) p.write(`.deeppairing/skeleton-scopes/s${String(i).padStart(3, "0")}.json`, "{}");
+  const io = measureIo(() => readDeepPairing(p.root));
+  assert.equal(io.result.status, "unreadable");
+  assert.equal(io.readdirCalls, 0);
+  assert.equal(io.dirReads.get(path.join(fs.realpathSync(p.root), ".deeppairing", "skeleton-scopes")), DP_MAX_SCOPES + 1);
 });
 
 test("finalize: a live deepPairing fence in a separate untracked file is never stripped", (t) => {
