@@ -57,6 +57,28 @@ function remote(v) {
   return v.value;
 }
 
+function waitForSocket(ws, proc, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const opened = () => finish();
+    const failed = () => finish(new Error("Firefox BiDi connection closed before opening"));
+    const timer = setTimeout(() => finish(new Error(`BiDi connection did not open within ${timeoutMs} ms`)), timeoutMs);
+    function finish(error) {
+      clearTimeout(timer);
+      ws.removeEventListener("open", opened);
+      ws.removeEventListener("error", failed);
+      ws.removeEventListener("close", failed);
+      proc.off("exit", failed);
+      if (error) reject(error);
+      else resolve();
+    }
+    ws.addEventListener("open", opened);
+    ws.addEventListener("error", failed);
+    ws.addEventListener("close", failed);
+    proc.once("exit", failed);
+    if (proc.exitCode !== null || proc.signalCode !== null) failed();
+  });
+}
+
 /**
  * Launch headless Firefox on a fresh profile (or `profile`, kept on close) and
  * open a BiDi session. DISPLAY and WAYLAND_DISPLAY are removed from its
@@ -65,18 +87,18 @@ function remote(v) {
 export async function launchFirefox(firefox, { profile: keepProfile = null, timeoutMs = 30000 } = {}) {
   if (typeof WebSocket !== "function") throw new Error("global WebSocket missing: use Node 22+ or --experimental-websocket");
   const profile = keepProfile ?? fs.mkdtempSync(path.join(os.tmpdir(), "skel-bidi-"));
-  if (!keepProfile) fs.writeFileSync(path.join(profile, "user.js"),
-    Object.entries(PREFS).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(""));
   const env = { ...process.env, MOZ_CRASHREPORTER_DISABLE: "1" };
   delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
   let proc;
   try {
+    if (!keepProfile) fs.writeFileSync(path.join(profile, "user.js"),
+      Object.entries(PREFS).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(""));
     proc = spawn(firefox, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port=0", "about:blank"],
       { stdio: ["ignore", "ignore", "pipe"], env });
   } catch (e) { if (!keepProfile) removeDir(profile); throw e; }
   let stderr = "";
   const cleanupProc = async () => {
-    if (proc.exitCode === null && proc.signalCode === null) {
+    if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
       proc.kill("SIGTERM");
       await new Promise((r) => {
         const t = setTimeout(() => { proc.kill("SIGKILL"); r(); }, 5000);
@@ -101,7 +123,15 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
     if (!/^ws:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(wsUrl)) throw new Error(`unexpected BiDi endpoint ${wsUrl}`);
   } catch (e) { await cleanupProc(); throw e; }
 
-  const ws = new WebSocket(`${wsUrl}/session`);
+  let ws;
+  try {
+    ws = new WebSocket(`${wsUrl}/session`);
+    await waitForSocket(ws, proc, timeoutMs);
+  } catch (error) {
+    try { ws?.close(); } catch {}
+    await cleanupProc();
+    throw error;
+  }
   let id = 0, dead = null;
   const pending = new Map(), listeners = new Set();
   const failAll = (err) => { dead ??= err; for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(err); } pending.clear(); };
@@ -116,13 +146,6 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
       msg.type === "error" ? reject(new Error(`BiDi ${method}: ${msg.error}: ${msg.message}`)) : resolve(msg.result);
     }
   });
-  try {
-    await new Promise((resolve, reject) => {
-      ws.addEventListener("open", resolve, { once: true });
-      ws.addEventListener("error", () => reject(new Error(`BiDi connect to ${wsUrl} failed`)), { once: true });
-    });
-  } catch (e) { await cleanupProc(); throw e; }
-
   const send = (method, params = {}) => new Promise((resolve, reject) => {
     if (dead) return reject(dead);
     const msg = { id: ++id, method, params };

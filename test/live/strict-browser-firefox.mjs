@@ -599,13 +599,16 @@ document.body.setAttribute("data-result", JSON.stringify(out));
   });
   await new Promise((r) => vserver.listen(0, "127.0.0.1", r));
   let result = { errors: ["no data-result"] };
-  const fx = await launchFirefox(FIREFOX);
+  let fx;
   try {
+    fx = await launchFirefox(FIREFOX);
     const t = await fx.newPage();
     await t.goto(`http://127.0.0.1:${vserver.address().port}/`);
     await t.waitUntil("document.body.hasAttribute('data-result')");
     result = JSON.parse(await t.eval("document.body.getAttribute('data-result') ?? 'null'")) ?? result;
-  } finally { await fx.close(); vserver.close(); }
+  } finally {
+    try { await fx?.close(); } finally { vserver.close(); }
+  }
   const expected = { rendered: true, shownProtocol: 2, captureMatches: true, files: 2, imgs: 0, hostileTitleText: true,
     pwned: false, tamperRefused: "VIEW_MODEL", clearedAfterRefusal: true };
   const problems = Object.entries(expected).filter(([k, v]) => result[k] !== v).map(([k, v]) => `${k}: expected ${v}, got ${result[k]}`);
