@@ -685,7 +685,8 @@ document.body.setAttribute("data-result", JSON.stringify(out));
 // viewer on, Firefox renders it in its built-in JSON viewer, whose page fails
 // every fetch with a NetworkError before it leaves the browser, so B21's view
 // read and bind would never reach the listener and the Host check would go
-// unexercised. The pref only changes how a JSON response is displayed.
+// unexercised (the viewer fails closed; the pref keeps the response a plain
+// document so the probe can drive the reads from that page).
 const CROSS_PREFS = { "network.dns.localDomains": "evil.test,rebind.test", "devtools.jsonview.enabled": false };
 const crossSitePrefs = CROSS_PREFS;
 {
