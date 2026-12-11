@@ -115,7 +115,7 @@ test("browser row ids cited in the matrix exist in the probe", () => {
   );
 
   for (const r of rows.filter((x) => x.id.startsWith("C"))) {
-    for (const m of r.line.matchAll(/`(test\/live\/[^`]+\.mjs)`\s*\(([^)]+)\)/g)) {
+    for (const m of r.line.matchAll(/`(test\/live\/[^`]+)`\s*\(([^)]+)\)/g)) {
       const [, probe, parens] = m;
       const cited = new Set(["B", "L", "V"].flatMap((p) => [...expandIds(parens, p)]));
       if (cited.size === 0) continue;
@@ -141,11 +141,33 @@ test("browser row ids cited in the matrix exist in the probe", () => {
   for (const id of allCitedB) assert.ok(allDefined.has(id), `${id} is cited but not a probe row`);
 });
 
+const INVOKED_PROBE_RE = /(?:^|[\s`])(?:(?:\/usr\/bin\/)?python3(?:\s+-[A-Za-z]+)*|node)\s+(test\/live\/[A-Za-z0-9._/-]+\.(?:mjs|py))\b/gm;
+function invokedProbes(text) {
+  return new Set([...text.matchAll(INVOKED_PROBE_RE)].map((m) => m[1]));
+}
+// strict-terminal-host-probe.py is invoked in ## Owned control-console host (#207) of
+// docs/strict-pty-separation.md, which currently shares the doc's Observed record rather
+// than carrying a section-local Observed line; dropping either the invocation or the
+// doc's Observed record still fails.
+const SHARED_DOC_COMPANIONS = new Map([
+  ["test/live/strict-terminal-host-probe.py", "docs/strict-pty-separation.md"],
+]);
+function hasCompanionRun(docPath, probe, runRe) {
+  if (!exists(docPath)) return false;
+  const text = read(docPath);
+  const allInvoked = invokedProbes(text);
+  if (!allInvoked.has(probe)) return false;
+  const sections = text.split(/^(?=## )/m);
+  if (sections.some((sec) => invokedProbes(sec).has(probe) && runRe.test(sec))) return true;
+  if (allInvoked.size === 1 && invokedProbes(sections[0]).has(probe) && runRe.test(text)) return true;
+  if (SHARED_DOC_COMPANIONS.get(probe) === docPath && runRe.test(text)) return true;
+  return false;
+}
+
 test("live C rows have a Last runs entry or companion recorded run for every runnable probe", () => {
   const docFiles = fs.readdirSync(new URL("../docs", import.meta.url))
     .filter((f) => f.endsWith(".md") && f !== "strict-verification-matrix.md")
     .map((f) => `docs/${f}`);
-  const xRows = rows.filter((x) => x.id.startsWith("X"));
   const recordedRunRe = /(?:^(?:#{2,3}|\*\*)\s*(?:Measured|Observed|Recorded|Live\b)|^Observed\b[^\n]*\b\d{4}-\d{2}-\d{2}\b)/m;
 
   for (const r of rows.filter((x) => x.id.startsWith("C"))) {
@@ -157,28 +179,15 @@ test("live C rows have a Last runs entry or companion recorded run for every run
     const citedDocs = [...r.evidence.matchAll(/`(docs\/[^`]+\.md)`/g)].map((m) => m[1]);
 
     for (const probe of probes) {
-      const base = path.posix.basename(probe);
       if (probe.endsWith(".py")) {
-        const inCitedDoc = citedDocs.some((d) => {
-          if (!exists(d)) return false;
-          const text = read(d);
-          return text.includes(base) && recordedRunRe.test(text);
-        });
-        const inXRow = xRows.some((x) => x.evidence.includes(`\`${probe}\``) && /`docs\/[^`]+\.md`/.test(x.evidence));
-        const inCodexDoc = docFiles.some((d) => {
-          const text = read(d);
-          return text.includes(probe) && recordedRunRe.test(text);
-        });
-        assert.ok(inCitedDoc || inXRow || inCodexDoc, `${r.id}: ${probe} has no Codex docs/*.md recorded run`);
+        const candidateDocs = [...new Set([...citedDocs, ...docFiles])];
+        const hasRecordedRun = candidateDocs.some((d) => hasCompanionRun(d, probe, recordedRunRe));
+        assert.ok(hasRecordedRun, `${r.id}: ${probe} has no companion docs/*.md recorded run`);
       } else if (probe.endsWith(".mjs")) {
         if (isHelperLibrary(probe)) continue;
         const hasLastRun = lastRunProbes.has(probe);
         // Require a `Measured` marker here (not `## Last run`, so C9 via docs/strict-skills-agent.md still requires `## Last runs`).
-        const hasMeasuredCompanion = citedDocs.some((d) => {
-          if (!exists(d)) return false;
-          const companion = read(d);
-          return /(?:^##|\*\*)\s*Measured\b/m.test(companion) && companion.includes(base);
-        });
+        const hasMeasuredCompanion = citedDocs.some((d) => hasCompanionRun(d, probe, /(?:^##|\*\*)\s*Measured\b/m));
         assert.ok(hasLastRun || hasMeasuredCompanion,
           `${r.id}: ${probe} has neither a Last runs row nor a companion docs/*.md Measured section`);
       } else {
