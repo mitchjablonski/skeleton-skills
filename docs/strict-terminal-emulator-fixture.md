@@ -112,8 +112,10 @@ The unfiltered control must show:
 ## Build-box run (2026-12-10)
 
 The run used xterm 407 (Ubuntu 407-1ubuntu1), Xvfb on private display `:91`,
-Node 24.24.0 and Linux 6.18 under WSL2. All path checks, all seven positive
-controls and both cleanup checks passed. The run returned `pass`.
+Node 24.24.0 and Linux 6.18 under WSL2. Six consecutive runs passed every path check, all seven positive controls and
+both cleanup checks. Before that, one run in three stopped with `xterm window
+did not appear`. The probe's 10 s window wait was too short there. The wait is
+now 30 s and also stops if xterm exits.
 
 The relay filter reported `osc` with 31 withheld bytes. The advisory window
 rendered:

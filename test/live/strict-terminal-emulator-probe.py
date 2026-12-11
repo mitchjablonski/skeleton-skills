@@ -113,13 +113,14 @@ class Probe:
         for resource in RESOURCES:
             args += ["-xrm", resource]
         process = self.spawn(label, args + ["-e", *command], cwd=directory)
-        for _ in range(100):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and process.poll() is None:
             found = subprocess.run([TOOLS["xdotool"], "search", "--pid", str(process.pid)], env=self.env,
-                                   capture_output=True, text=True, timeout=2).stdout.split()
+                                   capture_output=True, text=True, timeout=5).stdout.split()
             if found:
                 return process, int(found[0]), directory
-            time.sleep(0.1)
-        raise RuntimeError(f"{label}: xterm window did not appear")
+            time.sleep(0.2)
+        raise RuntimeError(f"{label}: xterm window did not appear (exit {process.poll()})")
 
     # --- observation ------------------------------------------------------------
     def properties(self, window):
