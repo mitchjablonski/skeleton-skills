@@ -232,6 +232,14 @@ const READ_AUTH = 1;
 // Give an explicit stop longer to verify a server busy with feedback writes.
 const STOP_SERVER_TIMEOUT_MS = 5000;
 
+/**
+ * Check whether the recorded review server PID is known to have exited.
+ * Missing, non-integer, or `pid <= 1` values fail closed (`false`) so timeout
+ * refusal stays active. If the server runs in another PID namespace (for
+ * example a container), `process.kill(pid, 0)` reports `ESRCH`, falling back to
+ * pre-#409 behavior (treating the server as absent) rather than locking the
+ * user out.
+ */
 function recordedServerExited(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false;
   try { process.kill(pid, 0); }
