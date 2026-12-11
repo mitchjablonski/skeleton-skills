@@ -55,6 +55,28 @@ storeTest("durable store adapters refuse 9p before creating or opening private d
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
+storeTest("authority storage refuses unavailable filesystem evidence on create and open", t => {
+  const { root, dir } = fixture(t);
+  createAuthorityStore(dir, initial());
+  const record = path.join(dir, "authority.json");
+  const original = fs.readFileSync(record);
+  const missing = path.join(root, "next-authority");
+  const statfs = fs.statfsSync;
+  const unavailable = /strict store filesystem is unavailable/;
+  for (const observe of [() => { throw Error("statfs failed"); }, () => ({ type: 0x01021997n })]) {
+    const mock = t.mock.method(fs, "statfsSync", candidate =>
+      candidate === root || candidate === dir ? observe() : statfs(candidate));
+    try {
+      assert.throws(() => createAuthorityStore(missing, initial()), unavailable);
+      assert.equal(fs.existsSync(missing), false);
+      assert.throws(() => openAuthorityStore(dir), unavailable);
+      assert.deepEqual(fs.readFileSync(record), original);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+});
+
 storeTest("committed and terminal rejected outcomes survive reopened stores and lost replies", t => {
   const { dir, record } = fixture(t);
   const store = createAuthorityStore(dir, initial());

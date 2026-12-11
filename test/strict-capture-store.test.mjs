@@ -40,6 +40,26 @@ linuxTest('capture storage rejects 9p before enrollment and on existing handles'
  assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
  assert.deepEqual(fs.readFileSync(file()), original);
 });
+linuxTest('capture storage refuses unavailable filesystem evidence on create and open', t => {
+ const {base, dir, capture, file} = fixture(t);
+ createCaptureStore(dir).put(capture);
+ const original = fs.readFileSync(file());
+ const missing = path.join(base, 'next-captures');
+ const statfs = fs.statfsSync;
+ const unavailable = /strict store filesystem is unavailable/;
+ for (const observe of [() => { throw Error('statfs failed'); }, () => ({type: 0x01021997n})]) {
+  const mock = t.mock.method(fs, 'statfsSync', candidate =>
+   candidate === base || candidate === dir ? observe() : statfs(candidate));
+  try {
+   assert.throws(() => createCaptureStore(missing), unavailable);
+   assert.equal(fs.existsSync(missing), false);
+   assert.throws(() => openCaptureStore(dir), unavailable);
+   assert.deepEqual(fs.readFileSync(file()), original);
+  } finally {
+   mock.mock.restore();
+  }
+ }
+});
 linuxTest('existing corrupt captures are never overwritten or repaired; tampered put refuses',t=>{
  const {dir,capture,file}=fixture(t);const store=createCaptureStore(dir);store.put(capture);
  const corrupt=JSON.parse(JSON.stringify(capture));corrupt.files[0].display[0].text='forged';assert.throws(()=>store.put(corrupt));
