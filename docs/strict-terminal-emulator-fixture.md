@@ -27,9 +27,15 @@ On Linux or WSL2 with system Python, Node, Xvfb, xterm, xauth, x11-utils
 
 The probe refuses a display slot that has a lock file, a socket path or an
 abstract socket. It reads `/proc/net/unix` for that check and never connects to
-a display it did not start. Xvfb gets `-nolisten tcp` and a fresh xauth cookie.
+a display it did not start. Another process could take the slot between that
+check and Xvfb binding, so no client connects until `/tmp/.X<N>-lock` is a
+regular file owned by the probe's user that names the probe's own running Xvfb.
+If Xvfb exits, the probe stops. It repeats the liveness and lock check before
+each xterm launch and each observation. On the build box, a foreign lock
+planted after the slot check made the probe stop with `private Xvfb did not
+take :93` before any X client ran. Xvfb gets `-nolisten tcp` and a fresh xauth cookie.
 Every child gets an environment with only `PATH`, `HOME`, `DISPLAY` and
-`XAUTHORITY`, so no `WAYLAND_DISPLAY` or session display is inherited. Each
+`XAUTHORITY` (`xterm -version` gets only `PATH`), so no `WAYLAND_DISPLAY` or session display is inherited. Each
 xterm and Xvfb runs in its own process group. Cleanup terminates every group,
 removes the scratch directories, and reports whether all processes exited and
 the display slot is free. Exit 0 means every check passed.
@@ -90,8 +96,9 @@ For both pane windows, all must hold:
   PRIMARY owner exists. The urgency hint is not set. Every cell has the
   default foreground and no attribute class. Text written before the
   clear-screen request is still on screen.
-- **Plain log.** The xterm log contains only printable ASCII, CR and LF. The CR
-  comes from the TTY's newline translation.
+- **Plain log.** The xterm log is non-empty, contains the `N6-BEGIN`,
+  `N6-SPLIT-OK` and `N6-AFTER-CLEAR` markers, and contains only printable
+  ASCII, CR and LF. The CR comes from the TTY's newline translation.
 
 For the advisory:
 
@@ -117,6 +124,14 @@ both cleanup checks. Before that, one run in three stopped with `xterm window
 did not appear`. The probe's 10 s window wait was too short there. The wait is
 now 30 s and also stops if xterm exits.
 
+Each run records time to window for each xterm in `window_seconds`. That is
+the time from launch until xdotool finds the window. In the five runs at the
+review-fix head every xterm mapped in well under a second (see the PR for the
+numbers). That is with a fresh `HOME` every run, so a cold per-run `HOME` does
+not explain the earlier 10 s timeout. The box's load average was 4.8 to 8.7 on
+12 CPUs, and another Xvfb display was running there. Transient load is the
+likely cause, but this is not confirmed. A timeout can only fail a run.
+
 The relay filter reported `osc` with 31 withheld bytes. The advisory window
 rendered:
 
@@ -134,6 +149,13 @@ Afterwards no Xvfb or xterm process remained on the box.
   emulator, including the pinned #79 WSLg window.
 - **No pixel reading.** `dump-html` reports xterm's screen model, not pixels.
   The PNGs are for a reader. The probe does no OCR.
+- **Sequences without their own positive control.** The raw C1 OSC, the
+  tmux-wrapped OSC 52, the OSC split across reads and the final unterminated
+  OSC are checked only by absence in the pane windows. The unfiltered control
+  shows that some title, icon and clipboard write takes effect, and the probe
+  records the title it ended on (`N6-TITLE-SPLIT` on the build box, so the
+  split title applied unfiltered). It does not show that xterm would act on
+  the C1 or tmux-wrapped forms.
 - **Effects xterm lacks.** xterm does not implement OSC 8 links or OSC 9 and
   OSC 1337 notifications. For those, the fixture shows only that their text
   and targets never reached the screen.

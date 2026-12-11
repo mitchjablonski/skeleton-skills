@@ -18,6 +18,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,8 @@ class Probe:
         self.evidence = evidence
         self.node = node
         self.processes = []
+        self.xvfb = None
+        self.window_seconds = {}
         self.work = Path(tempfile.mkdtemp(prefix="skel-n6-emu-"))
         self.state = Path(tempfile.mkdtemp(prefix="skel-wslg-state-", dir="/tmp"))
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work), "DISPLAY": f":{display}",
@@ -88,14 +91,42 @@ class Probe:
         os.close(os.open(self.env["XAUTHORITY"], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         subprocess.run([TOOLS["xauth"], "-q", "-f", self.env["XAUTHORITY"], "add", f":{self.display}",
                         ".", secrets.token_hex(16)], env=self.env, check=True)
-        self.spawn("xvfb", [TOOLS["Xvfb"], f":{self.display}", "-nolisten", "tcp", "-auth",
-                            self.env["XAUTHORITY"], "-screen", "0", "1600x900x24"])
+        self.xvfb = self.spawn("xvfb", [TOOLS["Xvfb"], f":{self.display}", "-nolisten", "tcp", "-auth",
+                                        self.env["XAUTHORITY"], "-screen", "0", "1600x900x24"])
+        # Another process may take the slot between the check and Xvfb binding. Then our Xvfb
+        # exits on the existing lock. No client connects until the lock names our Xvfb.
+        deadline = time.monotonic() + 10
+        while not self.lock_is_ours():
+            if self.xvfb.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"private Xvfb did not take :{self.display} (exit {self.xvfb.poll()})")
+            time.sleep(0.05)
         for _ in range(50):
+            self.require_display()
             if subprocess.run([TOOLS["xprop"], "-root", "-len", "1"], env=self.env, capture_output=True,
                               timeout=2).returncode == 0:
                 return
             time.sleep(0.1)
         raise RuntimeError("private Xvfb did not start")
+
+    def lock_is_ours(self):
+        """Whether /tmp/.X<N>-lock is a regular file of ours naming our running Xvfb."""
+        try:
+            fd = os.open(f"/tmp/.X{self.display}-lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return False
+        try:
+            info = os.fstat(fd)
+            data = os.read(fd, 32)
+        finally:
+            os.close(fd)
+        text = data.decode("ascii", "replace").strip()
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and len(data) < 32
+                and text.isdigit() and int(text) == self.xvfb.pid and self.xvfb.poll() is None)
+
+    def require_display(self):
+        """Stop before any client connection unless our Xvfb still holds the slot."""
+        if self.xvfb is None or self.xvfb.poll() is not None or not self.lock_is_ours():
+            raise RuntimeError(f"private Xvfb no longer holds :{self.display}")
 
     def spawn(self, label, command, cwd=None):
         log = open(self.work / f"{label}.stderr", "wb")
@@ -112,12 +143,15 @@ class Probe:
                 str(directory / "xterm.log")]
         for resource in RESOURCES:
             args += ["-xrm", resource]
+        self.require_display()
+        started = time.monotonic()
         process = self.spawn(label, args + ["-e", *command], cwd=directory)
-        deadline = time.monotonic() + 30
+        deadline = started + 30
         while time.monotonic() < deadline and process.poll() is None:
             found = subprocess.run([TOOLS["xdotool"], "search", "--pid", str(process.pid)], env=self.env,
                                    capture_output=True, text=True, timeout=5).stdout.split()
             if found:
+                self.window_seconds[label] = round(time.monotonic() - started, 3)
                 return process, int(found[0]), directory
             time.sleep(0.2)
         raise RuntimeError(f"{label}: xterm window did not appear (exit {process.poll()})")
@@ -192,6 +226,7 @@ class Probe:
         return result
 
     def observe(self, label, window, directory):
+        self.require_display()
         # Read properties first: focusing the window for the dump clears xterm's urgency hint.
         props, selections = self.properties(window), self.selection_owners()
         rows, styled = self.dump(label, window, directory)
@@ -201,6 +236,8 @@ class Probe:
             shutil.copy(directory / "xterm.log", self.evidence / f"{label}.xterm.log")
             result["log_bytes"] = len(log)
             result["log_plain"] = all(b in (10, 13) or 32 <= b <= 126 for b in log)
+            # An empty or partial log would make "only plain bytes arrived" vacuous.
+            result["log_markers"] = all(marker.encode() in log for marker in ("N6-BEGIN", "N6-SPLIT-OK", "N6-AFTER-CLEAR"))
         return result
 
     def run(self):
@@ -316,7 +353,8 @@ def checks(results):
         out[f"{name}.no_sgr"] = all(entry.endswith("|" + DEFAULT_FG) and entry.split("|")[0] in ("od", "ev")
                                     for entry in r["styled"])
         out[f"{name}.not_cleared"] = "N6-BEGIN" in text and "N6-BEFORE-CLEAR" in text
-        out[f"{name}.log_plain_ascii"] = r.get("log_plain") is True
+        out[f"{name}.log_plain_ascii"] = (r.get("log_plain") is True and r.get("log_bytes", 0) > 0
+                                          and r.get("log_markers") is True)
         out[f"{name}.cr_not_applied"] = "N6-FAKEN6-REAL" in text
     withheld = results["relay_pane"]["withheld"]
     out["relay.withheld_reported"] = bool(withheld) and withheld[0] == "osc" and withheld[1] > 0
@@ -363,14 +401,16 @@ def main(argv):
     finally:
         cleanup = probe.cleanup()
     summary = {"fixture": "n6-terminal-emulator", "emulator": subprocess.run(
-        [TOOLS["xterm"], "-version"], capture_output=True, text=True).stdout.strip(), "cleanup": cleanup}
+        [TOOLS["xterm"], "-version"], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True).stdout.strip(),
+        "cleanup": cleanup, "window_seconds": probe.window_seconds}
     if error:
         summary["error"] = error
         print(json.dumps(summary, sort_keys=True))
         return 1
     path_checks, control_checks = checks(results)
     summary.update(checks=path_checks, controls=control_checks,
-                   withheld=results["relay_pane"]["withheld"], record=results["advisory"]["record"])
+                   withheld=results["relay_pane"]["withheld"], record=results["advisory"]["record"],
+                   control_title=results["unfiltered_control"]["props"]["title"])
     (args.evidence / "results.json").write_text(json.dumps({"summary": summary, "results": results}, indent=1, sort_keys=True))
     passed = all(path_checks.values()) and all(control_checks.values()) and all(cleanup.values())
     summary["result"] = "pass" if passed else ("inconclusive" if not all(control_checks.values()) else "fail")
