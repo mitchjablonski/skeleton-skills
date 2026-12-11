@@ -30,10 +30,23 @@ abstract socket. It reads `/proc/net/unix` for that check and never connects to
 a display it did not start. Another process could take the slot between that
 check and Xvfb binding, so no client connects until `/tmp/.X<N>-lock` is a
 regular file owned by the probe's user that names the probe's own running Xvfb.
-If Xvfb exits, the probe stops. It repeats the liveness and lock check before
-each xterm launch and each observation. On the build box, a foreign lock
-planted after the slot check made the probe stop with `private Xvfb did not
-take :93` before any X client ran. Xvfb gets `-nolisten tcp` and a fresh xauth cookie.
+The lock shows who holds the lock, not who owns the socket that clients reach,
+and libxcb tries the abstract socket first. So every listening `/proc/net/unix`
+entry for the slot, abstract or path, must also have an inode among the
+probe's Xvfb socket descriptors in `/proc/<pid>/fd`, and at least one must
+exist. Any other listener stops the probe at once. If Xvfb exits, the probe
+stops. It repeats the liveness, lock and listener checks before each xterm
+launch and each observation, all without connecting. On the build box the
+probe stopped before any X client ran in all three simulated races:
+
+- **A foreign lock planted after the slot check.** The probe stopped with
+  `private Xvfb did not take :93`.
+- **A fixture-owned abstract listener on `@/tmp/.X11-unix/X94`, bound after
+  the slot check.** Xvfb exited and the probe stopped, and the squatter
+  received no connection.
+- **A lock that names a process the probe started, while another socket owns
+  the abstract name.** The probe stopped with `a listener for :94 is not our
+  Xvfb's`. Xvfb gets `-nolisten tcp` and a fresh xauth cookie.
 Every child gets an environment with only `PATH`, `HOME`, `DISPLAY` and
 `XAUTHORITY` (`xterm -version` gets only `PATH`), so no `WAYLAND_DISPLAY` or session display is inherited. Each
 xterm and Xvfb runs in its own process group. Cleanup terminates every group,

@@ -96,7 +96,7 @@ class Probe:
         # Another process may take the slot between the check and Xvfb binding. Then our Xvfb
         # exits on the existing lock. No client connects until the lock names our Xvfb.
         deadline = time.monotonic() + 10
-        while not self.lock_is_ours():
+        while not (self.lock_is_ours() and self.listeners_are_ours()):
             if self.xvfb.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError(f"private Xvfb did not take :{self.display} (exit {self.xvfb.poll()})")
             time.sleep(0.05)
@@ -125,8 +125,41 @@ class Probe:
 
     def require_display(self):
         """Stop before any client connection unless our Xvfb still holds the slot."""
-        if self.xvfb is None or self.xvfb.poll() is not None or not self.lock_is_ours():
+        if (self.xvfb is None or self.xvfb.poll() is not None or not self.lock_is_ours()
+                or not self.listeners_are_ours()):
             raise RuntimeError(f"private Xvfb no longer holds :{self.display}")
+
+    def listeners_are_ours(self):
+        """Whether every listening socket for the slot belongs to our Xvfb, without connecting.
+
+        The lock names who holds the lock, not who owns the socket a client reaches, and
+        libxcb tries the abstract name first. Each listening /proc/net/unix entry for the
+        abstract name or the path must have an inode among our Xvfb's socket descriptors.
+        A foreign listener stops the probe at once; no listener yet means not ready.
+        """
+        name = f"/tmp/.X11-unix/X{self.display}"
+        listening = []
+        with open("/proc/net/unix", encoding="ascii", errors="replace") as table:
+            next(table)
+            for line in table:
+                fields = line.split()
+                # Num RefCount Protocol Flags Type St Inode Path; flag 0x10000 is a listener.
+                if len(fields) >= 8 and fields[7] in ("@" + name, name) and int(fields[3], 16) & 0x10000:
+                    listening.append(int(fields[6]))
+        if not listening:
+            return False
+        owned = set()
+        directory = f"/proc/{self.xvfb.pid}/fd"
+        for fd in os.listdir(directory):
+            try:
+                target = os.readlink(f"{directory}/{fd}")
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                owned.add(int(target[8:-1]))
+        if self.xvfb.poll() is not None or any(inode not in owned for inode in listening):
+            raise RuntimeError(f"a listener for :{self.display} is not our Xvfb's; no client was started")
+        return True
 
     def spawn(self, label, command, cwd=None):
         log = open(self.work / f"{label}.stderr", "wb")
