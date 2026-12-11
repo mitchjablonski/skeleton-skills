@@ -891,6 +891,7 @@ const commands = {
     const title = args.filter((a) => a !== "--force").join(" ").trim();
     if (!title) die('usage: skel init "<title>"');
     const root = findRoot(process.cwd()) ?? process.cwd();
+    if (force) await refuseInStrict(root, "init-force");
     const existing = readState(root);
     if (existing && existing.phase !== "done" && !force) {
       die(`a skeleton is already in progress here: "${existing.title}" (phase: ${existing.phase}). Use --force to replace it.`);
@@ -1566,6 +1567,7 @@ const commands = {
     if (dirs.length > 1) die("usage: skel migrate [--dry-run] [projectDir]");
     const root = dirs[0] ? path.resolve(dirs[0]) : findRoot(process.cwd()) ?? process.cwd();
     if (!fs.existsSync(root)) die(`${root} doesn't exist`);
+    await refuseInStrict(root, "migrate");
     const plan = migrationPlan(root);
     if (!plan.outcomes.length) return console.log(`nothing to migrate for ${root}: it uses ${usesLegacy(root) ? plan.from : plan.to}`);
     if (args.includes("--dry-run")) {

@@ -227,7 +227,7 @@ test("in-boundary transitions: the cases cover every state and reason", () => {
   const expected = ["active", "unsupported", "ended", ...[...EVIDENCE_REASONS, ...LOCAL_REASONS].map((r) => `unverified:${r}`)];
   assert.deepEqual([...seen].sort(), expected.sort());
   assert.deepEqual([...STRICT_STATES].sort(), [...new Set(expected.map((k) => k.split(":")[0]))].sort());
-  assert.deepEqual([...IN_BOUNDARY_TRANSITIONS], ["approve", "reshape", "finalize"]);
+  assert.deepEqual([...IN_BOUNDARY_TRANSITIONS], ["approve", "reshape", "finalize", "init-force", "migrate"]);
 });
 
 test("in-boundary transitions: a strict-requested project ALWAYS refuses approve, reshape and finalize, even when active", () => {
@@ -313,7 +313,7 @@ test("in-boundary transitions: the action name is sanitized before it reaches th
   assert.match(refuseInBoundaryTransition(strictActive, "finalize"), /^refused: finalize /);
 });
 
-test("in-boundary transitions: the CLI gates approve, reshape and finalize with the in-boundary helper, never refusePrivileged", () => {
+test("in-boundary transitions: the CLI gates approve, reshape, finalize, init-force and migrate with the in-boundary helper, never refusePrivileged", () => {
   const bin = fs.readFileSync(BIN, "utf-8");
   assert.doesNotMatch(bin, /refusePrivileged/, "refusePrivileged allows when active; it is display copy, not a gate");
   assert.match(bin, /refuseInBoundaryTransition\(await projectStrictStatus\(root\), action\)/);
@@ -531,4 +531,90 @@ test("#79 C16: record-side reasons refuse, name no workaround, and arrive throug
   assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /new decisions are refused across sessions/);
   // Near-miss reason strings are unreadable, not a record-side reason.
   assert.equal(classifyEvidence({ kind: "unverified", reason: "State-Diverged" }, CONTEXT).reason, "evidence-unreadable");
+});
+
+function snapshotTree(rootDir) {
+  if (!fs.existsSync(rootDir)) return null;
+  const entries = [];
+  const walk = (rel) => {
+    const abs = rel ? path.join(rootDir, rel) : rootDir;
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const childAbs = path.join(rootDir, childRel);
+      if (entry.isDirectory()) {
+        entries.push([`${childRel}/`, null]);
+        walk(childRel);
+      } else {
+        entries.push([childRel, fs.readFileSync(childAbs)]);
+      }
+    }
+  };
+  walk("");
+  return entries;
+}
+
+test("#76: with strict requested (stand-in), skel init --force and skel migrate refuse and leave .skeleton/ and stores byte-identical; default mode unchanged", () => {
+  const copy = makeRequestedStandin(path.join(HERE, ".."), mkTemp("skel-strict-y51s-"), ["bin", "lib", "package.json"]);
+  const strictSkel = path.join(copy, "bin", "skel.mjs");
+
+  // Case A: skel init --force refuses and leaves .skeleton/ and XDG_STATE_HOME/skel byte-identical.
+  const initCase = approvedProject(strictSkel);
+  const stateDir = path.join(initCase.dir, ".skeleton");
+  const xdgState = path.join(initCase.dir, ".xdg", "skel");
+  const beforeSkeleton = snapshotTree(stateDir);
+  const beforeStore = snapshotTree(xdgState);
+  assert.ok(beforeSkeleton && beforeStore);
+
+  const refusedInit = initCase("init", "--force", "replaced");
+  assert.equal(refusedInit.status, 1, "init --force must exit 1 in strict-requested project");
+  assert.match(refusedInit.stderr, /refused: init-force can't run from inside the session in a strict project/);
+  assert.match(refusedInit.stderr, /\(strict status is unsupported\)/);
+  assert.deepEqual(snapshotTree(stateDir), beforeSkeleton, ".skeleton/ must be byte-identical after refused init --force");
+  assert.deepEqual(snapshotTree(xdgState), beforeStore, "store dir must be byte-identical after refused init --force");
+
+  // Default mode still allows init --force unchanged.
+  assert.equal(initCase.real("init", "--force", "replaced").status, 0, "default mode init --force still runs");
+
+  // Case B: skel migrate and skel migrate --dry-run refuse and leave .skeleton/ and legacy/new stores byte-identical.
+  const dir = mkTemp("skel-strict-migrate-");
+  const cfgHome = path.join(dir, ".cfg");
+  const stateHome = path.join(dir, ".state");
+  const oldDir = path.join(cfgHome, "skel");
+  const newDir = path.join(stateHome, "skel");
+  const env = { ...process.env, XDG_CONFIG_HOME: cfgHome, XDG_STATE_HOME: stateHome, CLAUDE_PROJECT_DIR: "" };
+  delete env.CLAUDE_PROJECT_DIR;
+  spawnSync("git", ["-C", dir, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "init", "-q"], { encoding: "utf8" });
+  fs.writeFileSync(path.join(dir, "add.js"), 'export function add(a, b) {\n  // SKEL[1] add\n  throw new Error("SKEL_TODO");\n  // /SKEL[1]\n}\n');
+  const runAs = (bin, ...args) => spawnSync(process.execPath, [bin, ...args], { cwd: dir, env, encoding: "utf8", timeout: 60_000 });
+
+  assert.equal(runAs(BIN, "install", dir).status, 0);
+  assert.equal(runAs(BIN, "init", "mig", "--gate", "deny").status, 0);
+  assert.equal(runAs(BIN, "review").status, 0);
+  assert.equal(runAs(BIN, "approve").status, 0);
+  const stateJsonPath = path.join(dir, ".skeleton", "state.json");
+  fs.writeFileSync(stateJsonPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateJsonPath, "utf8")), phase: "scaffold" }));
+  fs.mkdirSync(oldDir, { recursive: true });
+  for (const name of fs.readdirSync(newDir)) {
+    fs.renameSync(path.join(newDir, name), path.join(oldDir, name));
+  }
+
+  const migSkeletonBefore = snapshotTree(path.join(dir, ".skeleton"));
+  const migOldBefore = snapshotTree(oldDir);
+  const migNewBefore = snapshotTree(newDir);
+  assert.ok(migOldBefore.length >= 3, "legacy dir holds real install/rendered/snapshot records");
+
+  for (const args of [["migrate"], ["migrate", "--dry-run"]]) {
+    const res = runAs(strictSkel, ...args);
+    assert.equal(res.status, 1, `${args.join(" ")} must exit 1 in strict-requested project`);
+    assert.match(res.stderr, /refused: migrate can't run from inside the session in a strict project/);
+    assert.match(res.stderr, /\(strict status is unsupported\)/);
+    assert.deepEqual(snapshotTree(path.join(dir, ".skeleton")), migSkeletonBefore, ".skeleton/ must be byte-identical");
+    assert.deepEqual(snapshotTree(oldDir), migOldBefore, "old config dir must be byte-identical");
+    assert.deepEqual(snapshotTree(newDir), migNewBefore, "new state dir must be byte-identical");
+  }
+
+  // Default mode still runs skel migrate unchanged.
+  const okMig = runAs(BIN, "migrate");
+  assert.equal(okMig.status, 0, okMig.stderr);
+  assert.match(okMig.stdout, /moved \d+ of this project's records/);
 });
