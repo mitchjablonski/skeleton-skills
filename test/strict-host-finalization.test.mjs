@@ -500,6 +500,12 @@ function productionReply(bytes) {
 const bindingWorker = fileURLToPath(new URL("./live/strict-launcher-binding-worker.mjs", import.meta.url));
 // This ceiling catches a stuck fixture and leaves room for process startup under CPU contention.
 const bindingWorkerTimeoutMs = 60_000;
+const writerProbeTimeoutMs = 60_000;
+
+function spawnFailureDetail(role, result) {
+  const detail = result.error?.message ?? (result.signal ? `signal ${result.signal}` : result.stderr?.toString());
+  return `${role}: ${detail}`;
+}
 
 function stageManagedFinalization(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "skel-protected-finalize-"));
@@ -547,9 +553,9 @@ function stageManagedFinalization(t) {
   const request = Buffer.from(JSON.stringify({ format: STOP_RECEIPT_FORMAT, operation: "recordStopReceipt", receipt: fixtureReceipt }));
   const writer = spawnSync(process.execPath, [writerProbe, JSON.stringify(enrollment)], {
     // Allow Node ESM + fsync startup headroom on loaded CI.
-    input: request, timeout: 15_000, maxBuffer: 16384, env: {},
+    input: request, timeout: writerProbeTimeoutMs, maxBuffer: 16384, env: {},
   });
-  assert.equal(writer.status, 0, writer.error?.message ?? writer.stderr?.toString());
+  assert.equal(writer.status, 0, spawnFailureDetail("stop-receipt-writer", writer));
   const receipt = productionReply(writer.stdout);
   assert.equal(receipt.kind, "recorded");
   const args = [JSON.stringify({ generationSequence, finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion }), "1"];
@@ -578,7 +584,7 @@ linux("the protected finalization worker refuses a mismatched final read of the 
       return value;
     };`;
   const result = runWorker("verify-finalization-receipt", args, [], ["--import", `data:text/javascript,${encodeURIComponent(preload)}`]);
-  assert.equal(result.status, 1, result.error?.message ?? result.stderr?.toString());
+  assert.equal(result.status, 1, spawnFailureDetail("verify-finalization-receipt (mismatch)", result));
   assert.match(result.stderr.toString(), /skel-fixture-final-read-mismatch/);
   assert.equal(result.stdout.length, 0);
 });
@@ -597,8 +603,8 @@ for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stub
       const writerArgs = supervisorOwnsWriter ? [f.stopDirectory] : [];
       const produced = spawnSync("/usr/bin/python3", ["-I", producerProbe, process.execPath, retainStage,
         f.root, f.stage, f.captureDirectory, JSON.stringify(context), mode, ...writerArgs],
-        { timeout: 25000, maxBuffer: 65536, env: {} });
-      assert.equal(produced.status, 0, produced.error?.message ?? produced.stderr?.toString());
+        { timeout: 60_000, maxBuffer: 65536, env: {} });
+      assert.equal(produced.status, 0, spawnFailureDetail("python-finalization-probe", produced));
       assert.equal(openCaptureStore(f.captureDirectory).get(captureVersion).captureVersion, captureVersion);
 
       const enrollment = { stopEvidenceDirectory: f.stopDirectory, expectedContext: context,
@@ -606,9 +612,9 @@ for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stub
       const send = expected => {
         const writer = spawnSync(process.execPath, [writerProbe, JSON.stringify(expected)], {
           // Allow Node ESM + fsync startup headroom on loaded CI.
-          input: produced.stdout, timeout: 15_000, killSignal: "SIGKILL", maxBuffer: STOP_RECEIPT_REPLY_MAX_BYTES, env: {},
+          input: produced.stdout, timeout: writerProbeTimeoutMs, killSignal: "SIGKILL", maxBuffer: STOP_RECEIPT_REPLY_MAX_BYTES, env: {},
         });
-        assert.equal(writer.status, 0, writer.error?.message ?? writer.stderr?.toString());
+        assert.equal(writer.status, 0, spawnFailureDetail("stop-receipt-writer", writer));
         return productionReply(writer.stdout);
       };
       assert.deepEqual(fs.readFileSync(f.authorityFile), authorityBefore);
