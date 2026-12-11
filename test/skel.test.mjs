@@ -454,6 +454,9 @@ test("#247: docs/quickstart.md is the default-mode path the help points to, with
   assert.ok(doc.split("\n").length <= 40, "stays short");
   assert.match(doc, /restart\s+Claude Code/);
   assert.match(doc, /README\.md#install/);
+  assert.match(doc, /`node` command for `skel install`/);
+  assert.match(doc, /doesn't put `skel` on your PATH/);
+  assert.match(doc, /Copy feedback for Claude\*\* and paste it into chat/);
   assert.match(doc, /`skel approve`: bare when they said yes in chat/);
   assert.match(doc, /If they agree, run `skel finalize`\. The human answers any\s+permission prompt/);
   assert.match(doc, /Never pass a version the human didn't give you/);
