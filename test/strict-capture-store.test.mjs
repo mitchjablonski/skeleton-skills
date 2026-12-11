@@ -27,13 +27,13 @@ linuxTest('capture storage rejects 9p before enrollment and on existing handles'
  store.put(capture);
  const original = fs.readFileSync(file());
  const missing = path.join(base, 'next-captures');
- t.mock.method(fs, 'statfsSync', name => {
-  assert.ok([base, dir].includes(name));
-  return {type: 0x01021997};
- });
+ const statfs = fs.statfsSync;
+ let mounted = base;
+ t.mock.method(fs, 'statfsSync', name => name === mounted ? {type: 0x01021997} : statfs(name));
  const refusal = /refuse 9p\/DrvFS/;
  assert.throws(() => createCaptureStore(missing), refusal);
  assert.equal(fs.existsSync(missing), false);
+ mounted = dir;
  assert.throws(() => openCaptureStore(dir), refusal);
  assert.throws(() => store.get(capture.captureVersion), refusal);
  assert.throws(() => store.put(capture), refusal);

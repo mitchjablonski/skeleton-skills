@@ -33,10 +33,9 @@ storeTest("durable store adapters refuse 9p before creating or opening private d
   const output = managedOutputDirectory(dir);
   const journal = publicationJournalFile(dir);
   const stop = stopReceiptFile(dir, parse);
-  t.mock.method(fs, "statfsSync", candidate => {
-    assert.ok([root, dir].includes(candidate));
-    return { type: 0x01021997 };
-  });
+  const statfs = fs.statfsSync;
+  let mounted = root;
+  t.mock.method(fs, "statfsSync", candidate => candidate === mounted ? { type: 0x01021997 } : statfs(candidate));
   const refusal = /refuse 9p\/DrvFS/;
   for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
     () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
@@ -44,6 +43,7 @@ storeTest("durable store adapters refuse 9p before creating or opening private d
     assert.equal(fs.existsSync(dir), false);
   }
   fs.mkdirSync(dir, { mode: 0o700 });
+  mounted = dir;
   for (const open of [authority.read, human.read, output.check, journal.read, stop.read,
     () => openPublicationPointerFile(dir, "p")]) {
     assert.throws(open, refusal);
