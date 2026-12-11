@@ -96,8 +96,10 @@ inside the namespace. The outer harness checks the host receipt and workspace
 control bytes separately.
 
 This is opt-in evidence for native permissions on the pinned client. The
-ordinary `file-tools` case tests the mount boundary. Shell and subprocess
-write scope and production policy adoption remain open under #280. See
+ordinary `file-tools` case tests the mount boundary. The disposable shell and
+subprocess write-scope fixture merged in #308 (`--case shell-write-scope`);
+production policy adoption and supported-runtime qualification are tracked in
+#79. See
 [Claude Code permission rules](https://code.claude.com/docs/en/permissions#what-read-and-edit-rules-cover).
 
 ### Disposable native search tools
