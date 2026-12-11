@@ -52,18 +52,33 @@ The self-check in
 reads the probe source with Python `ast` and runs under `npm test`. It
 enforces:
 
+- **A fixed `host_env`.** `host_env` is a literal dict without `DISPLAY`,
+  `WAYLAND_DISPLAY` or `XAUTHORITY`. It is assigned exactly once, in
+  `__init__`. Nothing may reassign it, delete it, set an item on it or call a
+  method on it.
 - **Explicit env.** Every `subprocess` call outside the wrappers passes an
-  explicit `env=`. That value is `host_env` or a literal dict without
+  explicit `env=`. That value is `self.host_env` or a literal dict without
   `DISPLAY`, `WAYLAND_DISPLAY` or `XAUTHORITY`. The rule covers `run`,
-  `Popen`, `check_output`, `check_call`, `call` and any other function.
+  `Popen`, `check_output`, `check_call`, `call` and any other function. An
+  `env=self.host_env` call is display-free only because of the `host_env`
+  rule above.
 - **No other way to start a process.** `os.system`, `os.exec*`,
-  `os.spawn*`, `os.popen` and `pty.spawn` are refused, and so are imported or
-  aliased subprocess names.
+  `os.spawn*`, `os.fork*`, `os.popen` and `pty.spawn` are refused. So are
+  `import subprocess as …` and any `from subprocess import …`, `from os
+  import …` or `from pty import …`.
 - **Tool names.** No code outside the wrappers' arguments names a known X
   client tool, whether as a literal name, a path or through `TOOLS[...]`.
 - **Keyword-only `display`.** `display` is keyword-only on `spawn`, and only
   `x_spawn` passes it.
 - **Check first.** Both wrappers check ownership before anything else.
+
+The self-check catches slips, not deliberate evasion. It does not catch a
+`getattr(subprocess, "run")` call or an `importlib` lookup. It also misses a
+copy of `host_env` that is changed under another name, and a tool name built
+from pieces at run time.
+
+The run itself fails unless the xterm version read from the dump starts with
+`XTerm(`. A change in the dump format cannot pass silently.
 
 These observations are point-in-time `/proc` snapshots on the dedicated build
 box. They are evidence of observed ownership, not a guarantee. A window remains

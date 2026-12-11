@@ -41,7 +41,7 @@ def tools_table(node):
 problems = []
 def flag(node, why):
     problems.append(f"{function(node)}:{node.lineno}: {why}: {ast.unparse(node)[:90]}")
-first, env_uses = {}, set()
+first, env_uses, host_env_defs = {}, set(), []
 for node in ast.walk(tree):
     if isinstance(node, ast.FunctionDef):
         body = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
@@ -87,6 +87,24 @@ for node in ast.walk(tree):
                 flag(node, "self.spawn takes at most label, command and cwd positionally")
             if any(k.arg in ("display", None) for k in node.keywords) and function(node) != "x_spawn":
                 flag(node, "only x_spawn may spawn with the display")
+    # host_env is the only non-literal env allowed outside the wrappers, so it must be a
+    # literal without display keys, assigned once in __init__ and never changed.
+    if isinstance(node, ast.Attribute) and ast.unparse(node) == "self.host_env":
+        up = parent.get(node)
+        if isinstance(node.ctx, ast.Store):
+            host_env_defs.append(node)
+            if function(node) != "__init__" or not isinstance(up, ast.Assign) or len(up.targets) != 1:
+                flag(node, "host_env may only be assigned once, in __init__")
+            elif not isinstance(up.value, ast.Dict) or any(
+                    not isinstance(k, ast.Constant) or not isinstance(k.value, str) or k.value in DISPLAY_KEYS
+                    for k in up.value.keys):
+                flag(node, "host_env must be a literal dict without display keys")
+        elif isinstance(node.ctx, ast.Del):
+            flag(node, "host_env must not be deleted")
+        elif isinstance(up, ast.Attribute):
+            flag(up, "host_env must not be mutated through a method")
+        elif isinstance(up, ast.Subscript) and not isinstance(up.ctx, ast.Load):
+            flag(up, "host_env must not be changed by item")
     tool = None
     if isinstance(node, ast.Constant) and isinstance(node.value, str) and TOOL.match(node.value):
         tool = node
@@ -98,6 +116,8 @@ for node in ast.walk(tree):
         if not (isinstance(tool, ast.Constant) and isinstance(parent.get(tool), ast.Subscript)
                 and ast.unparse(parent[tool].value) == "TOOLS"):
             flag(tool, "X client tool named outside the arguments of x_client or x_spawn")
+if len(host_env_defs) != 1:
+    problems.append(f"host_env must be defined exactly once, found {len(host_env_defs)}")
 print(json.dumps({"problems": problems, "first": first, "env": sorted(env_uses, key=str)}))
 `;
 

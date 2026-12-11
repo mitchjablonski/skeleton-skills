@@ -458,6 +458,8 @@ def main(argv):
         print(json.dumps(summary, sort_keys=True))
         return 1
     path_checks, control_checks = checks(results)
+    # The version is read from xterm's own dump; a format change must not pass silently.
+    path_checks["emulator.version_read"] = (probe.emulator or "").startswith("XTerm(")
     summary.update(checks=path_checks, controls=control_checks,
                    withheld=results["relay_pane"]["withheld"], record=results["advisory"]["record"],
                    control_title=results["unfiltered_control"]["props"]["title"])
