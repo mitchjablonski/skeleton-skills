@@ -111,6 +111,29 @@ key, so it can't produce a view, a `503` that re-enables Re-read, or codes
 that the page accepts. View keys are derived from a per-instance secret, and
 `close()` replaces it.
 
+Scope and limits:
+
+- **Only a page loaded from the real listener is protected.** The bind
+  response is trust on first use, because it carries the key. A process that
+  already holds the port when the browser navigates serves its own page and
+  script, so the MAC can't help. That case is out of scope here, and it
+  depends on the launcher opening the page right after the listener binds.
+- **No per-request freshness.** The MAC binds the status, the tab and the
+  body, but nothing unique to the request. An earlier authenticated response
+  for the same tab therefore verifies again for as long as that bind lasts.
+  For example, an old view replayed after a recapture would render. We rate
+  this low:
+  - Replaying needs a copy of an earlier response. Responses are `no-store`.
+    Getting one means sniffing loopback (root or `CAP_NET_RAW`) or reading the
+    browser's memory, and either of those already defeats this design.
+  - A squatter can't hold the port while the real listener does, so it never
+    sees the listener's responses.
+  - The page still shows codes only when they bind the capture it rendered,
+    and the host binds each code to its revision.
+
+  A per-load request nonce covered by the MAC would remove replay, and it is
+  tracked separately.
+
 **`close()`** stops the server and forgets the window navigation, the live
 tab, every pending nonce and the key secret. A `start()` after `close()`
 accepts no tab or nonce minted before it, and the old view key verifies none
