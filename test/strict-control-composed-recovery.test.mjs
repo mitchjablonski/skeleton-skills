@@ -70,18 +70,13 @@ async function startServer(t, base, mode, name) {
   return { child, exited, connect, stderr: () => stderr, client: await connect() };
 }
 
-// Under a loaded host the channel's one-second reply cap can expire before
-// the replay server answers. The console then reports an unknown outcome and
-// keeps the request, which is the correct behavior, so retry the same request
-// over a fresh channel. Only an unknown outcome is an acceptable miss. Once,
-// in a full parallel suite run during #414's review, five straight attempts
-// missed (12.4 s in all), while 14 copies pinned to one CPU and an fsync-heavy
-// load both answered on the first try. The cause is not proven, so the bound
-// is a deadline well inside the test timeout rather than an attempt count,
-// and a failure reports the try count and the replay server's state. The
-// caller checks that every retry resends the identical request.
-async function retryUntilRecorded(ui, server, setCurrent, deadlineMs = 40_000) {
-  const until = Date.now() + deadlineMs;
+// The channel closes after its one-second reply cap. The replay server skips
+// fsync (see the fixture), so a miss should be rare; the console then reports
+// an unknown outcome and keeps the request, which is correct, so retry the
+// same request over a fresh channel a bounded number of times. Only an
+// unknown outcome is an acceptable miss, and a failure reports the replay
+// server's state.
+async function retryUntilRecorded(ui, server, setCurrent, attempts = 5) {
   for (let i = 1; ; i++) {
     setCurrent(await server.connect());
     const ask = await ui.handle("retry");
@@ -90,9 +85,9 @@ async function retryUntilRecorded(ui, server, setCurrent, deadlineMs = 40_000) {
     const reply = await ui.handle("yes");
     if (/^Recorded: approve/.test(reply[0])) return i;
     assert.deepEqual(reply, [CONSOLE_COPY.unknownOutcome], "the only acceptable miss is an unknown outcome");
-    if (Date.now() >= until) {
+    if (i >= attempts) {
       const alive = server.child.exitCode === null && server.child.signalCode === null;
-      assert.fail(`no recorded answer after ${i} retries in ${deadlineMs} ms; replay server ${alive ? "alive" : "exited"}; stderr: ${server.stderr() || "(empty)"}`);
+      assert.fail(`no recorded answer after ${i} retries; replay server ${alive ? "alive" : "exited"}; stderr: ${server.stderr() || "(empty)"}`);
     }
     // Pace retries so a server that fails fast is not hammered.
     await new Promise(resolve => setTimeout(resolve, 250));
