@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,8 +15,12 @@ const WORKER = `
   const [role, startupLog, behavior] = process.argv.slice(1);
   require('node:fs').appendFileSync(startupLog, JSON.stringify({role, pid: process.pid}) + '\\n');
   setTimeout(() => process.exit(2), 10000);
+  if (behavior === 'disconnect-before-agent') {
+    process.stdin.on('end', () => process.exit(0));
+    process.stdin.resume();
+  }
   process.on('disconnect', () => {
-    if (behavior !== 'stubborn') process.exit(0);
+    if (behavior !== 'stubborn' && behavior !== 'disconnect-before-agent') process.exit(0);
   });
   process.on('message', (message) => {
     if (role !== 'console' || message.type !== 'state') return;
@@ -95,8 +100,9 @@ function makeFixture(t, {existingScratch = false, consoleBehavior = 'normal', st
 
   function spawnWorker(role) {
     const behavior = role === stubbornRole ? 'stubborn' : role === 'console' ? consoleBehavior : 'normal';
+    const stdin = behavior === 'disconnect-before-agent' ? 'pipe' : 'ignore';
     const child = spawn(process.execPath, ['--eval', WORKER, role, startupLog, behavior], {
-      env: {}, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true,
+      env: {}, stdio: [stdin, 'ignore', 'ignore', 'ipc'], windowsHide: true,
     });
     harnessChildren.push(child);
     child.role = role;
@@ -161,6 +167,13 @@ function makeFixture(t, {existingScratch = false, consoleBehavior = 'normal', st
         await withinDeadline(control.exited, 'console exit before agent startup');
         trace.push('exited:console');
       }
+      if (consoleBehavior === 'disconnect-before-agent') {
+        const disconnected = once(control, 'disconnect');
+        control.disconnect();
+        await withinDeadline(disconnected, 'console IPC disconnect before agent startup');
+        assert.equal(control.exitObserved, false, 'console must still be alive at the agent gate');
+        trace.push('disconnected:console');
+      }
     },
     async agent() {
       assert.equal(observedNonce, readinessNonce, 'agent requires an observed state reply');
@@ -191,6 +204,7 @@ function makeFixture(t, {existingScratch = false, consoleBehavior = 'normal', st
       for (const child of [...children].reverse()) {
         if (child.connected) child.disconnect();
       }
+      control?.stdin?.end();
     }
 
     const exited = await Promise.allSettled(children.map((child) => withinDeadline(
@@ -297,6 +311,8 @@ for (const [description, options, event, failure] of [
   ['a stale observed nonce', {staleObservation: true}, 'replaced:observed-nonce',
     'agent requires an observed state reply'],
   ['console exit after readiness', {consoleBehavior: 'exit-before-agent'}, 'exited:console',
+    'startup helpers must remain connected'],
+  ['console IPC loss while the helper is alive', {consoleBehavior: 'disconnect-before-agent'}, 'disconnected:console',
     'startup helpers must remain connected'],
 ]) {
   test(`N10 the agent-start gate refuses ${description}`, async (t) => {

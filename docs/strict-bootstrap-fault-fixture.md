@@ -20,10 +20,11 @@ agent starts. Only receipt of the matched reply records readiness and opens
 the agent startup gate. Separate cases cover a console that stays silent and
 a console that exits while handling the state request. Both verify refusal
 before listener or agent startup and confirm that the authority and console
-exited. Two further cases reach the agent phase after the matched reply and
-listener readiness. They replace the recorded nonce with a stale value or
-wait for the console to exit, then verify refusal before the agent starts and
-prove cleanup of the workers that did start. The 14 fault cases
+exited. Three further cases reach the agent phase after the matched reply and
+listener readiness. They replace the recorded nonce with a stale value, wait
+for the console to exit, or disconnect its control channel while the console
+waits on a separate harness-owned pipe. Each verifies refusal before the agent
+starts and proves that the started workers exited. The 14 fault cases
 inject immediately before and after each phase's
 effects. Each checks where the trace stops, which children were started, and
 whether all of those children exited. Refusal through the start of the agent
