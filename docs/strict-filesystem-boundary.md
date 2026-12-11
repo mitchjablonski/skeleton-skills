@@ -1,7 +1,8 @@
-# Strict filesystem boundary (X12, proposal for decision)
+# Strict filesystem boundary (X12)
 
-Status: **proposal only, for the maintainer to decide (#99, X12).** Nothing
-here changes code or behaviour. The supported list in the
+Status: **F1-F7 are decided (agent-aligned, Mitch-approved 2026-12-11); none is implemented.** Claude, Codex and
+Gemini agreed them on the board thread t-9a9d3ae3 (see "Decisions"). Nothing here changes
+code or behaviour by itself. The supported list in the
 [verification matrix](strict-verification-matrix.md#recorded-wsl2-candidate-x12)
 stays empty, strict stays `unverified`, and `skel status` still reports
 `unsupported`. A "supported" status below is a *proposed* entry for the X12
@@ -141,17 +142,20 @@ source. None of it is a crash or power-loss result.
   This conflicts with same-id replay after a lost reply and with the X11
   `store-missing` refusal. Rejected.
 
-## Open decisions for Mitch
+## Decisions
 
-| ID | Decision | Recommendation |
+Each row is decided (agent-aligned, Mitch-approved 2026-12-11), as agreed on the board thread t-9a9d3ae3. **None is implemented.** #425
+implements only F2. The other rows have no implementation yet.
+
+| ID | Decision | Status |
 | --- | --- | --- |
-| F1 | Durable history and managed output allowlist | ext4 only; add XFS or Btrfs when someone measures them. |
-| F2 | Refuse drvfs by type in every store, not only through the unwired directory manager | Yes: add the statfs and mountinfo check at store open, as a small separate PR. |
-| F3 | Rescope X13's "a `/mnt/*` mount other than the workspace" so that a `/mnt/*` workspace also refuses | Yes: the stage is always in scratch, so no `/mnt/*` mount reaches the sandbox. |
-| F4 | Admit drvfs as an import source | Yes once the import probes pass. Until then, require the checkout on ext4. |
-| F5 | Bind mounts and nested mounts under a store root | Refuse until a probe covers them. |
-| F6 | Tier A anchor on drvfs (ties to sts-d40r D1-D3) | Decide D1 and D2 first. If Windows-side, accept the measured latency and keep Windows-side durability as a named limit, not a claim. |
-| F7 | Power-loss and VM-stop qualification | Do process-crash and `wsl --shutdown` tests now; leave real power loss out of scope and say so in X12. |
+| F1 | Durable history and managed output: ext4 only, identified through the mountinfo filesystem name (statfs `0xef53` can't tell ext2/ext3 apart). XFS or Btrfs only after someone measures them. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented (`lib/strict-directories.mjs` still admits ext2/3/4, XFS and Btrfs) |
+| F2 | Every store refuses drvfs and 9p by filesystem type, not only through the unwired directory manager or the mode check. | decided (agent-aligned, Mitch-approved 2026-12-11); #425 (sts-77j5) implements it and is not merged |
+| F3 | X13 also refuses a `/mnt/*` workspace: the agent's stage always lives in scratch, so no `/mnt/*` mount reaches the sandbox. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented ([strict-decision-page.md](strict-decision-page.md) records it) |
+| F4 | drvfs is admitted as an import source only after its import probes (below) pass. Until then, the checkout must be on ext4. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented, probes not written |
+| F5 | Refuse bind mounts and nested mounts under a store root (through mountinfo) until a probe covers them. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented |
+| F6 | The Tier A anchor lives on the Windows side, reached through drvfs, as D2 decides ([strict-anti-rollback.md](strict-anti-rollback.md)). Windows-side durability stays a named limit, not a claim. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented (the anchor is mock-only) |
+| F7 | Process-crash and `wsl --shutdown` tests run now, but **only on a disposable, independently approved host or distribution**, because `wsl --shutdown` stops every running distribution, not only the one under test. Power loss stays outside this qualification. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented, no approved host or distribution yet |
 
 ## Probes behind each proposed "supported"
 
@@ -169,8 +173,9 @@ fails it.
   `current` replacement. Reopen must give the old state, the new state or a
   documented refusal such as `nlink = 2`. The composed recovery test already
   covers one cooperative crash point after the commit (matrix C14).
-- VM stop: `wsl --shutdown` or `wsl --terminate` during a burst of commits,
-  then reopen. Same expected outcomes. This is the closest available stand-in
+- VM stop (F7: only on a disposable, independently approved host or
+  distribution, because `wsl --shutdown` stops every running distribution):
+  `wsl --shutdown` or `wsl --terminate` during a burst of commits, then reopen. Same expected outcomes. This is the closest available stand-in
   for power loss and must be reported as such.
 - Semantics check: `link` raises `nlink` to 2 and `unlink` brings it back to 1.
   `rename` over an existing name keeps the inode of the source. `O_NOFOLLOW`
