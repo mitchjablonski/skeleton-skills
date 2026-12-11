@@ -2,7 +2,12 @@
 
 Status: evaluation only. Nothing here is built. Strict stays `unverified`.
 Refs #78 (N6), [the N6 checkpoint](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7501651531)
-and #426 (terminal-emulator fixture, open).
+and #426 (terminal-emulator fixture, open). #426's fixture doc has its own
+[idle-time notice evaluation](https://github.com/mitchjablonski/skeleton-skills/blob/claude/n6-emulator-fixture/docs/strict-terminal-emulator-fixture.md#idle-time-notice-evaluation)
+(`docs/strict-terminal-emulator-fixture.md` once #426 lands). It reaches the
+same recommendation with the same quiet period and threshold. This note is
+the fuller analysis; once both land, that section should link here so there is
+one source of truth.
 
 N6 acceptance asks for an idle-time notice to be evaluated separately from
 the end-of-driver report. This note does that. It covers what a notice would
@@ -78,16 +83,23 @@ at most once per quiet period and fires at most once per generation:
    line.
 
 The relay needs a new filter request to read state without finishing:
-`peek`, for example a reserved length `0xFFFF`. It returns the kind only,
-not the count, so a count never leaves the filter child on this path. A peek
-must not change parser state, must not close the instance, and must be
+`peek`, for example a reserved length `0xFFFF` (text requests over 8192 bytes
+are refused today, so the value is free). It returns the kind and one bit,
+"threshold met", which the filter child evaluates: set for a pending string
+of any length, or for a pending CSI or escape with at least 64 withheld
+bytes. The relay needs that bit, because it can't apply a byte threshold to a
+count it never sees. A count never leaves the filter child on this path. A
+peek must not change parser state, must not close the instance, and must be
 refused after `finish`. The relay sends it only from its idle timeout, never
-between a PTY read and the matching `push()`, so peeking never delays PTY
-draining.
+between a PTY read and the matching `push()`. If the PTY becomes readable
+while a peek is in flight, that read waits at most one peek round-trip,
+bounded by the filter deadline.
 
 The report pipe needs a second record kind, `"<generation> idle <kind>\n"`.
 The renderer allows at most one idle record per generation, before that
-generation's end record. `WITHHELD_REPORT_LIMIT` must grow: two end records
+generation's end record. That means up to four lines, so the renderer's
+current two-line cap (`lines.length > 2` renders nothing) has to change too.
+`WITHHELD_REPORT_LIMIT` must grow: two end records
 take up to 52 bytes and two idle records 28 more, which overflows 64. With
 the current limit the launcher would drop the whole buffer, including the
 end reports. A limit of 128 fits both. The launcher would also have to read
@@ -118,9 +130,18 @@ sentence address this, and the worst case of a well-timed notice is a
 refusal, which is the safe direction.
 
 **Operator to agent.** The agent can't observe the controls window. A peek
-runs only when the PTY is idle and is bounded by the filter deadline, so
-whether a notice fired doesn't change PTY back-pressure. Even if it did, the
-agent learns nothing it didn't already know: it chose its own output.
+starts only when the PTY is idle, and a read that becomes ready during it
+waits at most one bounded round-trip. The agent can't see a delay that small
+without filling the PTY buffer. Even if it could, it learns nothing it didn't
+already know: it chose its own output.
+
+**Interleaved text defeats it.** Emitted text resets both Q and the
+withheld count. An agent can hide the expected reply inside closed strings
+while emitting a visible byte more often than every Q (OSC ... BEL, `.`,
+OSC ... BEL, ...). The notice then never fires while the reply is swallowed.
+This is a coverage gap, not a leak, and no quiet-period design closes it: the
+notice only covers an agent that goes quiet inside a sequence. It is one more
+reason not to build it.
 
 **False assurance.** No notice doesn't mean a complete transcript. Bytes
 dropped as plain text (CR, tabs, non-ASCII) aren't counted, and a stray C1
@@ -164,12 +185,16 @@ Unit tests, in `npm test`, with no display:
 | Filter `peek` | Peek mid-OSC returns the kind and keeps state: text after it still filters as before | peek resets parser state |
 | | Peek doesn't close the instance; peek after `finish` is refused | peek finishes the parser |
 | | Peek returns no count field | peek returns the count |
+| | The threshold bit is set for a pending OSC of 1 byte, and for a pending CSI of 64 bytes but not 63 | bit computed in the relay from the kind alone / threshold `>` instead of `>=` / threshold applied to strings too |
 | Relay idle logic (injected clock) | Fires once after Q with a pending OSC | no quiet period (fires on the first empty push) |
 | | Doesn't fire for a split CSI completed within Q, or for a pending CSI under 64 bytes | no threshold |
-| | Doesn't fire if text was emitted within Q | quiet period reset by any push |
+| | With an OSC pending, hidden bytes keep arriving (each push returns no text) at intervals under Q for longer than Q; it must still fire | quiet period reset by any push |
+| | Doesn't fire if text was emitted within Q | emitted text doesn't reset Q |
+| | A string under 64 bytes, pending for Q, still fires | threshold applied to strings too |
 | | Fires at most once per generation; generation 2 can fire again | no latch / latch not reset |
 | | No peek between a PTY read and its `push()` | peek on the read path |
 | Report pipe and renderer | Accepts one idle record per generation, before its end record; rejects two, or one after the end record | ordering not checked |
+| | Renders all four lines (two idle, two end) | two-line cap left in place |
 | | Two idle plus two maximum-length end records fit the buffer and all render | `WITHHELD_REPORT_LIMIT` left at 64 |
 | | A malformed idle record suppresses the whole buffer, as today | partial rendering |
 | | The idle line never contains a digit beyond the generation | count leaks into the idle line |
@@ -195,9 +220,11 @@ report and close this N6 item as evaluated.
   reply?". That is exactly when a mid-run line risks interleaving with the
   prompt, or reading as an excuse for a missing reply.
 - **It grows the trusted surface for a small gain.** It needs a new
-  filter request, a new report record kind, a larger report buffer, a live
+  filter request, a new report record kind, a larger report buffer and line cap, a live
   fd 3 reader, and an agent-triggerable event in the launcher controls.
-  Each needs its own tests and mutants (the table above has 14 rows).
+  Each needs its own tests and mutants (the table above has 18 rows).
+- **It has a hole an agent can steer around.** Interleaving a visible byte
+  more often than every Q keeps it silent while a reply is swallowed.
 
 A cheaper step covers most of the benefit. Add one sentence to the existing
 question: "If the pane went quiet without the expected reply, answer no. The
@@ -211,6 +238,7 @@ swallowed silently. If it is built then, use the design above:
 - kind only, no count, fixed wording ending in "answer no";
 - Q = 2 s, with the string-or-64-byte threshold;
 - latched once per generation;
-- `peek` on the filter child, and an `idle` record on fd 3 with the buffer
-  raised to 128 bytes;
+- `peek` on the filter child returning the kind and a threshold bit, and an
+  `idle` record on fd 3 with the buffer raised to 128 bytes and the
+  renderer's line cap raised to four;
 - printed only between lines in the controls, repeating any waiting question.
