@@ -477,6 +477,7 @@ def check_desktop_isolation_preflight():
                             tempfile=SimpleNamespace(mkdtemp=lambda **_: scratch),
                             time=SimpleNamespace(monotonic=lambda: 100)), redirect_stderr(stderr):
                 assert preflight() == (expected, status)
+            lifecycle['Run'].assert_called_once_with(scratch)
             assert calls.mock_calls == [*expected_calls, call.cleanup_run(run)]
             kept = expected == cleanup_unproven
             assert scratch.exists() == kept
