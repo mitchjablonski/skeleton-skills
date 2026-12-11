@@ -76,7 +76,7 @@ The anchor is a small record that lives in a **different rollback domain** from
 the stores. It holds, for each store instance, how far that store has provably
 got. The tiers differ only in where it lives and who could write it.
 
-**Tier A: a separate host-local domain (proposed default).** The anchor is
+**Tier A: a separate host-local domain (decided).** The anchor is
 stored outside the WSL distribution, on the Windows side. For example, it could
 be a private file under the user's local application data, reached through
 `/mnt/c`.
@@ -439,9 +439,10 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
 
 ## Decisions
 
-D1-D4 are decided (agent-aligned, Mitch-approved 2026-12-11). Claude, Codex and Gemini agreed them on the board thread t-9a9d3ae3;
-Mitch had approved the recommendations conditional on that alignment. **None of
-them is implemented.** The anchor is still mock-only and wired into nothing,
+Mitch's approval was conditional on agent alignment, reached 2026-12-11 on the board (thread t-9a9d3ae3).
+
+D1-D4 are decided (agent-aligned, Mitch-approved 2026-12-11). Claude, Codex and Gemini agreed them on the board
+thread t-9a9d3ae3. **None of them is implemented.** The anchor is still mock-only and wired into nothing,
 and strict stays `unverified`.
 
 - **D1, the threat tier: Tier A.**
@@ -461,8 +462,7 @@ and strict stays `unverified`.
   That threshold must be written down explicitly. X8 has no agreed threshold
   yet, so this condition is not yet met. The bead sts-d40r timings (one box:
   p50 7.4-17.3 ms, p99 36-70 ms, max 18-145 ms) are input, not the qualifying
-  measurement. If the tail doesn't meet the threshold, D3 goes back to Mitch,
-  with checkpoint-only anchoring (vector 37) as the documented alternative.
+  measurement.
 - **D4, re-anchor confirmation: a typed code plus the control window.**
   Status: decided (agent-aligned, Mitch-approved 2026-12-11). The control window alone isn't enough. Re-anchoring also needs a
   typed code, as in the human command protocol

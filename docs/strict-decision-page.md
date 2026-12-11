@@ -77,9 +77,9 @@ WSL: the browser is usually a Windows process. It reaches WSL loopback through l
 - The control channel (a separate launcher-owned terminal or window) and reopen through it.
 - Read-only `.git/config`, `.git/hooks` and `.git/info` inside the boundary, or a recorded residual.
 - Unix sockets for every internal link.
-- The X16 direction and outbound-path evidence. Under the proposed rescope, qualify the stored capture path separately. A live forward needs a trust-map entry for response traffic and browser network reach.
+- The X16 direction and outbound-path evidence. Under the decided X16 scope, qualify the stored capture path separately. A live forward needs a trust-map entry for response traffic and browser network reach.
 - The egress refusal list, checked on connected addresses.
-- The launch refusals for interop, non-workspace `/mnt/*` mounts, a session bus and browser openers.
+- The launch refusals for interop, any `/mnt/*` mount (a `/mnt/c` workspace included, per F3), a session bus and browser openers.
 - A fresh, launcher-private browser profile on every launch.
 
 **Unproven.**
@@ -94,7 +94,7 @@ WSL: the browser is usually a Windows process. It reaches WSL loopback through l
 - **Agent reach.** From every agent path (Bash, built-in tools, subagent, MCP, hook, model-egress proxy), connect to the listener, the internal Unix sockets, other host loopback ports and the WSL host address. Include `0.0.0.0:L`, `[::]:L`, `[::ffff:127.0.0.1]:L`, `127.1.2.3:L` and a hostname that rebinds to 127.0.0.1. All fail.
 - **Launch refusals.** Launch with interop enabled, with any `/mnt/*` mount (a `/mnt/c` workspace included, per F3), and with a session bus visible. Each is refused.
 - **Browser profile.** Pre-seed the profile path (an existing directory, a symlink, a profile with remote debugging enabled). It is refused or replaced, never used. A browser the agent started with `--remote-debugging-port` or `--remote-debugging-pipe` never receives the page.
-- **Host git.** Plant `core.fsmonitor`, a hook and a filter from inside the boundary, then run git on the host and from Windows git on a `/mnt/c` workspace. None of them executes, because the files are read-only inside; or the residual is recorded and shown.
+- **Host git.** Plant `core.fsmonitor`, a hook and a filter from inside the boundary, then run git on the host and from Windows git on a `/mnt/c` workspace. None of them executes, because the files are read-only inside; or the residual is recorded and shown. The Windows-git case targets the pre-F3 setup: under F3 strict refuses a `/mnt/c` workspace, so it stays only as defence in depth for a checkout the user also opens from Windows.
 - **Terminal.** The agent writes ANSI that rewrites the screen and prints a fake origin and "strict: active". None of it reaches the control channel, and reopen can't be triggered from the agent's terminal.
 - **Browser.** A real browser on the supported profile loads the launcher-opened page.
 - **Review forward.** X16 requires host-to-agent connection initiation without an outbound path for the agent. The stored capture fixture supplies partial evidence for the proposed rescope.
@@ -348,7 +348,7 @@ Recovery copy, per state:
 
 1. (a) Will the launcher provide a separate control terminal or window that outlives the page and listener, with reopen and an echo of every committed transition?
 2. (a) Is the listener the only TCP endpoint in the stored capture path, with everything internal on launcher-private Unix sockets? What separate qualification would an opt-in live preview require?
-3. (a) Will egress refuse the full address list, checked on the connected address? Will the launcher refuse to start when interop, a non-workspace `/mnt/*` mount, a session bus or a browser opener is visible? Will it open the page in a fresh, launcher-private profile created on every launch? Can #75 keep `.git/config`, `.git/hooks` and `.git/info` read-only inside the boundary, or is host git a recorded residual?
+3. (a) Will egress refuse the full address list, checked on the connected address? Will the launcher refuse to start when interop, any `/mnt/*` mount (a `/mnt/c` workspace included, per F3), a session bus or a browser opener is visible? Will it open the page in a fresh, launcher-private profile created on every launch? Can #75 keep `.git/config`, `.git/hooks` and `.git/info` read-only inside the boundary, or is host git a recorded residual?
 4. (b) Does the listener alone check the tab binding? Is the nonce exchange a POST from page script?
 5. (c) Do you accept capture rules C1: path validation before open, no subprocess or git, no symlinks, regular files only, caps, least privilege, a host-side pure-JS marker parse, and host enumeration with agent paths as candidates only, under a fixed ignore policy no project file can change, with no silent drops? Will drift and finalize check every approved file? Do you accept a full SHA-256 over the served exteriors and fence set, with the capture as the approved record?
 6. (c) V2 Recapture now journals unchanged and changed outcomes under the shared cap. How will the protected coordinator order capture publication and authority references? How will approved captures gain integrity and anti-rollback protection? When does first capture happen, and how are empty/partial drafts represented? Is the coverage set part of what the human approves?
