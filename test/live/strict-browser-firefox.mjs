@@ -778,9 +778,17 @@ setTimeout(() => { location.href = "${url}"; }, 1500);
       rOrigin === REBIND && Object.values(hostRefusals).every(Boolean) && !rOk && reads.every((st) => st === 421) && stillBinds2 && !/data-strict-capture/.test(rText),
       { origin: rOrigin, document: rDoc, hostRefusals, listener: fmt(rEvs), fetchStatuses: reads, nonceStillBinds: stillBinds2 });
   } finally {
-    if (fx) await fx.close();
-    await xlst.close();
-    xattacker.close();
+    try {
+      if (fx) await fx.close();
+    } finally {
+      try {
+        await xlst.close();
+      } finally {
+        await new Promise((resolve, reject) => {
+          xattacker.close((error) => error ? reject(error) : resolve());
+        });
+      }
+    }
   }
 }
 
