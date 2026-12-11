@@ -658,3 +658,38 @@ test("#77 C13: view-model and DOM render only stored capture A and refuse B/A cr
   assert.equal(container.children.length, 0);
   assert.equal(currentStrictCaptureShown(container), null);
 });
+
+test("comment smuggling across all 6 exotic line/paragraph breaks renders separate <li> lines with explicit endings", () => {
+  for (const [sep, label] of [
+    ["\r", "CR"],
+    ["\u2028", "LS"],
+    ["\u2029", "PS"],
+    ["\v", "VT"],
+    ["\f", "FF"],
+    ["\u0085", "NEL"],
+  ]) {
+    const cap = makeCapture([{ path: "smuggle.js", mode: "whole", text: `// note${sep}runEvil();` }]);
+    const model = buildStrictCaptureViewModel({ capture: cap, binding: bindingFor(cap) });
+    const { doc, container } = mount();
+    renderStrictCaptureViewModel({ doc, container, model });
+    const lineNodes = byAttr(container, "data-line");
+    assert.equal(lineNodes.length, 2, label);
+    assert.ok(lineNodes.every((n) => n.tag === "li"), label);
+    assert.equal(byClass(lineNodes[0], "line-text")[0].textContent, "// note", label);
+    assert.equal(byClass(lineNodes[0], "line-ending")[0].textContent, label);
+    assert.equal(byClass(lineNodes[1], "line-text")[0].textContent, "runEvil();", label);
+    assert.equal(byClass(lineNodes[1], "line-ending")[0].textContent, "EOF (no line ending)", label);
+  }
+});
+
+test("lexical fences inside a multi-line JS template string render surrounding exterior lines in DOM", () => {
+  const text = "const snippet = `prefix\n// SKEL[1] inside template\nbody();\n// /SKEL[1]\nsuffix`;\n";
+  const cap = makeCapture([{ path: "template.js", mode: "fenced", text }]);
+  const { doc, container } = mount();
+  renderStrictCaptureView({ doc, container, capture: cap, binding: bindingFor(cap) });
+  const lineNodes = byAttr(container, "data-line");
+  assert.deepEqual(byClass(container, "line-kind").map((n) => n.textContent),
+    ["exterior", "marker", "body", "marker", "exterior", "exterior"]);
+  assert.deepEqual(lineNodes.map((n) => byClass(n, "line-text")[0].textContent),
+    ["const snippet = `prefix", "// SKEL[1] inside template", "body();", "// /SKEL[1]", "suffix`;", ""]);
+});
