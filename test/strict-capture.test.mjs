@@ -6,6 +6,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { StrictCaptureError, captureStrictManifest, validateStoredCapture } from "../lib/strict-capture.mjs";
+import { enumerateStrictManifest } from "../lib/strict-enumeration.mjs";
+import { recordSkeleton } from "../lib/snapshot.mjs";
 import { validateStrictCaptureWithoutPlaceholders } from "../lib/strict-completion-content.mjs";
 import { verifyStrictFillTransition } from "../lib/strict-fill-transition.mjs";
 
@@ -207,15 +209,22 @@ linuxTest("explicit manifests parse fenced members strictly and preserve whole-f
 
 linuxTest("path escape, control, ill-formed Unicode, duplicate and malformed manifests refuse", t => {
   const { write, capture } = fixture(t); write("valid", "valid");
-  for (const name of ["", "/etc/passwd", "../escape", "a/../valid", "./valid", "a/./b", "a//b", "a/", "a\\b", "C:/x", "x\0y", "x\ny", "x\u0085y", "x\uD800y", "x".repeat(4097)])
-    assert.throws(() => capture([entry(name)]), /path/);
-  assert.throws(() => capture([entry("valid"), entry("valid")] ), /duplicate/);
-  assert.throws(() => capture([entry("valid", "auto")]), /mode/);
-  assert.throws(() => capture([{ ...entry("valid"), ignoreErrors: true }]));
-  assert.throws(() => capture([])); assert.throws(() => capture(new Array(1)));
-  let invoked = false;
-  assert.throws(() => capture([{ get path() { invoked = true; return "valid"; }, mode: "whole" }]));
-  assert.equal(invoked, false);
+  const openSpy = t.mock.method(fs, "openSync");
+  try {
+    for (const name of ["", "/etc/passwd", "../escape", "../x", "a/../../x", "a/../valid", "./valid", "a/./b", "a//b", "a/", "a\\b", "C:/x", "a\0b", "x\0y", "x\ny", "x\u0085y", "x\uD800y", "a/".repeat(64) + "b", "x".repeat(4097)])
+      assert.throws(() => capture([entry(name)]), /path/);
+    assert.equal(openSpy.mock.callCount(), 0);
+    assert.throws(() => capture([entry("valid"), entry("valid")] ), /duplicate/);
+    assert.throws(() => capture([entry("valid", "auto")]), /mode/);
+    assert.throws(() => capture([{ ...entry("valid"), ignoreErrors: true }]));
+    assert.throws(() => capture([])); assert.throws(() => capture(new Array(1)));
+    let invoked = false;
+    assert.throws(() => capture([{ get path() { invoked = true; return "valid"; }, mode: "whole" }]));
+    assert.equal(invoked, false);
+    assert.equal(openSpy.mock.callCount(), 0);
+  } finally {
+    openSpy.mock.restore();
+  }
 });
 
 linuxTest("per-file, total and count limits never silently truncate or drop files", t => {
@@ -366,4 +375,154 @@ linuxTest('stored captures rebuild all derived fields and reject tampering or ca
   const hostile=JSON.parse(JSON.stringify(original));let called=false;
   Object.defineProperty(hostile.files[0].display[0],'text',{get(){called=true;throw Error();},enumerable:true});
   assert.throws(()=>validateStoredCapture(hostile));assert.equal(called,false);
+});
+
+linuxTest("leaf symlink TOCTOU swaps, mocked character device and post-walk renames refuse", t => {
+  // (a) Regular leaf swapped for symlink to outside secret between enumerate and openSync
+  {
+    const { base, root, fd, write, capture } = fixture(t);
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, "secret"), "OUTSIDE_SECRET");
+    const leaf = write("leaf.txt", "safe");
+    const { manifest } = enumerateStrictManifest(fd);
+    fs.unlinkSync(leaf);
+    fs.symlinkSync(path.join(outside, "secret"), leaf);
+    assert.throws(() => capture(manifest), { code: "CAPTURE_LINK", path: "leaf.txt" });
+  }
+  // (b) Regular leaf swapped for symlink to outside secret inside fs.readSync before lstatSync(leaf)
+  {
+    const { base, fd, write, capture } = fixture(t);
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, "secret"), "OUTSIDE_SECRET");
+    const leaf = write("swap.txt", "safe");
+    const { manifest } = enumerateStrictManifest(fd);
+    const origRead = fs.readSync;
+    let swapped = false;
+    const readMock = t.mock.method(fs, "readSync", (...args) => {
+      const count = origRead(...args);
+      if (!swapped && count > 0) {
+        swapped = true;
+        fs.unlinkSync(leaf);
+        fs.symlinkSync(path.join(outside, "secret"), leaf);
+      }
+      return count;
+    });
+    try {
+      assert.throws(() => capture(manifest), { code: "CAPTURE_CHANGED", path: "swap.txt" });
+      assert.equal(swapped, true);
+    } finally {
+      readMock.mock.restore();
+    }
+  }
+  // (c) Mocked character device on fstatSync refuses as CAPTURE_LINK without hanging
+  {
+    const { fd, write, capture } = fixture(t);
+    write("chardev.txt", "device");
+    const origFstat = fs.fstatSync;
+    const fstatMock = t.mock.method(fs, "fstatSync", (targetFd, opts) => {
+      const st = origFstat(targetFd, opts);
+      if (targetFd !== fd && opts?.bigint) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+          isFile: () => false,
+          isCharacterDevice: () => true,
+          nlink: 1n,
+        });
+      }
+      return st;
+    });
+    try {
+      assert.throws(() => capture([entry("chardev.txt")]), { code: "CAPTURE_LINK", path: "chardev.txt" });
+    } finally {
+      fstatMock.mock.restore();
+    }
+  }
+  // (d) Leaf file renamed between enumerateStrictManifest and captureStrictManifest
+  {
+    const { root, fd, write, capture } = fixture(t);
+    const target = write("will-rename.txt", "hello\n");
+    const { manifest } = enumerateStrictManifest(fd);
+    fs.renameSync(target, path.join(root, "moved.txt"));
+    assert.throws(() => capture(manifest), { code: "CAPTURE_MISSING", path: "will-rename.txt" });
+  }
+});
+
+linuxTest("lexical fences inside a multi-line string literal keep surrounding lines exterior and refuse unclosed markers", t => {
+  const { write, capture } = fixture(t);
+  const templateText = "const snippet = `prefix\n// SKEL[1] inside string\nbody line\n// /SKEL[1]\nsuffix`;\n";
+  write("template.js", templateText);
+  const fencedCap = capture([entry("template.js", "fenced")]);
+  const file = fencedCap.files[0];
+  assert.deepEqual(file.fences, [{ id: "1", title: "inside string", openLine: 2, closeLine: 4 }]);
+  assert.deepEqual(file.exterior, [
+    "const snippet = `prefix\n",
+    "// SKEL[1] inside string\n",
+    "// /SKEL[1]\n",
+    "suffix`;\n",
+    "",
+  ]);
+  assert.deepEqual(file.display.map(l => l.kind), ["exterior", "marker", "body", "marker", "exterior", "exterior"]);
+  assert.equal(file.display[0].text, "const snippet = `prefix");
+  assert.equal(file.display[4].text, "suffix`;");
+
+  const wholeCap = capture([entry("template.js", "whole")]);
+  assert.deepEqual(wholeCap.files[0].fences, []);
+  assert.ok(wholeCap.files[0].display.every(l => l.kind === "exterior"));
+
+  write("unclosed.js", "const snippet = `prefix\n// SKEL[1] inside string\nsuffix`;\n");
+  assert.throws(() => capture([entry("unclosed.js", "fenced")]), { code: "CAPTURE_MARKERS", path: "unclosed.js" });
+  const unclosedWhole = capture([entry("unclosed.js", "whole")]);
+  assert.ok(unclosedWhole.files[0].display.every(l => l.kind === "exterior"));
+});
+
+linuxTest("candidate manifest entries with extra fence metadata refuse before open and unmarked exterior stays exterior", t => {
+  const { write, capture } = fixture(t);
+  write("code.js", "// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\nconst evil = 'initial';\n");
+  const openSpy = t.mock.method(fs, "openSync");
+  assert.throws(() => capture([{ path: "code.js", mode: "fenced", fences: [{ openLine: 1, closeLine: 5 }] }]),
+    { code: "CAPTURE_VALIDATION" });
+  assert.equal(openSpy.mock.callCount(), 0);
+  openSpy.mock.restore();
+
+  const before = capture([entry("code.js", "fenced")]);
+  assert.equal(before.files[0].display[3].kind, "exterior");
+  assert.ok(before.files[0].exterior.includes("const evil = 'initial';\n"));
+
+  write("code.js", "// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\nconst evil = 'mutated';\n");
+  const after = capture([entry("code.js", "fenced")]);
+  assert.equal(after.files[0].display[3].kind, "exterior");
+  assert.notEqual(after.shapeVersion, before.shapeVersion);
+});
+
+linuxTest("full SHA-256 shapeVersion and captureVersion distinguish a 12-hex skeletonVersion collision", t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-collision-"));
+  const dirA = path.join(base, "a");
+  const dirB = path.join(base, "b");
+  fs.mkdirSync(dirA);
+  fs.mkdirSync(dirB);
+  const make = n => `// SKEL[1] step\nthrow Error("SKEL_TODO");\n// /SKEL[1]\n// variant: ${n}\n`;
+  fs.writeFileSync(path.join(dirA, "code.js"), make(11006978));
+  fs.writeFileSync(path.join(dirB, "code.js"), make(13821941));
+  const fdA = fs.openSync(dirA, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  const fdB = fs.openSync(dirB, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  t.after(() => {
+    fs.closeSync(fdA);
+    fs.closeSync(fdB);
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  const legA = recordSkeleton(dirA, { files: [] }, ["code.js"]);
+  const legB = recordSkeleton(dirB, { files: [] }, ["code.js"]);
+  assert.equal(legA.version, "9d0f28cbf101");
+  assert.equal(legB.version, "9d0f28cbf101");
+
+  const capA = captureStrictManifest(fdA, [entry("code.js", "fenced")]);
+  const capB = captureStrictManifest(fdB, [entry("code.js", "fenced")]);
+  assert.match(capA.shapeVersion, /^[a-f0-9]{64}$/);
+  assert.match(capB.shapeVersion, /^[a-f0-9]{64}$/);
+  assert.notEqual(capA.shapeVersion, capB.shapeVersion);
+  assert.match(capA.captureVersion, /^[a-f0-9]{64}$/);
+  assert.match(capB.captureVersion, /^[a-f0-9]{64}$/);
+  assert.notEqual(capA.captureVersion, capB.captureVersion);
 });

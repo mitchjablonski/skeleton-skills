@@ -67,14 +67,15 @@ async function startServer(t, base, mode, name) {
     await once(socket, "connect", { signal: t.signal });
     return createHumanCommandClient(socket);
   };
-  return { child, exited, connect, client: await connect() };
+  return { child, exited, connect, stderr: () => stderr, client: await connect() };
 }
 
-// Under a loaded host the channel's one-second reply cap can expire before
-// the replay server answers. The console then reports an unknown outcome and
-// keeps the request, which is the correct behavior, so retry the same request
-// over a fresh channel a bounded number of times. Only an unknown outcome is
-// an acceptable miss.
+// The channel closes after its one-second reply cap. The replay server skips
+// fsync (see the fixture), so a miss should be rare; the console then reports
+// an unknown outcome and keeps the request, which is correct, so retry the
+// same request over a fresh channel a bounded number of times. Only an
+// unknown outcome is an acceptable miss, and a failure reports the replay
+// server's state.
 async function retryUntilRecorded(ui, server, setCurrent, attempts = 5) {
   for (let i = 1; ; i++) {
     setCurrent(await server.connect());
@@ -84,7 +85,12 @@ async function retryUntilRecorded(ui, server, setCurrent, attempts = 5) {
     const reply = await ui.handle("yes");
     if (/^Recorded: approve/.test(reply[0])) return i;
     assert.deepEqual(reply, [CONSOLE_COPY.unknownOutcome], "the only acceptable miss is an unknown outcome");
-    assert.ok(i < attempts, `no recorded answer after ${attempts} retries`);
+    if (i >= attempts) {
+      const alive = server.child.exitCode === null && server.child.signalCode === null;
+      assert.fail(`no recorded answer after ${i} retries; replay server ${alive ? "alive" : "exited"}; stderr: ${server.stderr() || "(empty)"}`);
+    }
+    // Pace retries so a server that fails fast is not hammered.
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
 }
 
@@ -118,6 +124,7 @@ test("a server killed after the durable commit loses only the reply; a fresh ser
 
   const replay = await startServer(t, base, "replay", "replay");
   const tries = await retryUntilRecorded(ui, replay, c => { current = c; });
+  t.diagnostic(`replay answered on try ${tries}`);
   assert.equal(sent.length, 1 + tries);
   for (const resent of sent.slice(1)) assert.deepEqual(resent, sent[0], "every retry resends the identical request");
   assert.equal(ui.kept(), null);

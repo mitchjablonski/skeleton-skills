@@ -3,7 +3,9 @@
 // process SIGKILLs itself right after a durable commit, before any reply is
 // written. The two early crash modes stop before capture or record rename.
 // In "replay" mode every protected callback throws, so an exact retry must
-// be answered from the durable record alone or be refused.
+// be answered from the durable record alone or be refused. Replay skips
+// fsync to avoid hitting the channel's reply cap on a loaded disk (#416).
+// All crash modes keep real fsync on the writer side.
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -29,7 +31,8 @@ const deps = mode !== "replay" ? {
   },
   clock: () => "2026-11-14T12:00:00.000Z", keyBytes: () => Buffer.alloc(32, 7), epochId: () => "epoch", roundId: () => "next-round",
 } : {
-  captureStore: openCaptureStore(path.join(base, "captures")),
+  captureStore: openCaptureStore(path.join(base, "captures"), { fsyncSync() {} }),
+  storageOperations: { fsyncSync() {} },
   observeUnderLock: fail("observeUnderLock"), clock: fail("clock"), keyBytes: fail("keyBytes"), epochId: fail("epochId"), roundId: fail("roundId"),
 };
 if (mode === "crash-before-rename") deps.storageOperations = { renameSync: stopHere };
