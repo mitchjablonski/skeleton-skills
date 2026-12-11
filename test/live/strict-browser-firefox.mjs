@@ -23,6 +23,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
 import { createDecisionListener, DECISION_LISTENER_CSP } from "../../lib/strict-decision-listener.mjs";
+import { runListenerStopRow, B22_NAME } from "./strict-listener-stop-row.mjs";
 import { buildStrictCaptureViewModel } from "../../lib/strict-capture-view-model.mjs";
 import { launchFirefox } from "./bidi-firefox.mjs";
 
@@ -482,6 +483,10 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   fake.close();
   row("B18", "the page re-checks codes itself: codes for another capture sent as valid are not shown",
     k.panel === 0 && /don't match this capture/.test(k.status), k);
+
+  // B22 (#79/C14): the listener stops mid-request; see strict-listener-stop-row.mjs.
+  const b22 = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }) });
+  row("B22", B22_NAME, b22.ok, b22.evidence);
 
   // Rows that need a decision route (not in the prototype, on any browser).
   row("B9", "Approve arms late after focus/visibility and needs a separate confirm", null, "not applicable on any browser: no decision route in the prototype");
