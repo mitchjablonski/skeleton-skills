@@ -230,7 +230,7 @@ test("in-boundary transitions: the cases cover every state and reason", () => {
   assert.deepEqual([...IN_BOUNDARY_TRANSITIONS], ["approve", "reshape", "finalize", "init-force", "migrate"]);
 });
 
-test("in-boundary transitions: a strict-requested project ALWAYS refuses approve, reshape and finalize, even when active", () => {
+test("in-boundary transitions: a strict-requested project ALWAYS refuses approve, reshape, finalize, init-force and migrate, even when active", () => {
   for (const { name, evidence } of EVERY_STATUS) {
     const status = classifyEvidence(evidence, { ...CONTEXT, requested: true });
     assert.equal(status.requested, true, name);
@@ -612,6 +612,13 @@ test("#76: with strict requested (stand-in), skel init --force and skel migrate 
     assert.deepEqual(snapshotTree(oldDir), migOldBefore, "old config dir must be byte-identical");
     assert.deepEqual(snapshotTree(newDir), migNewBefore, "new state dir must be byte-identical");
   }
+  const outsideMig = spawnSync(process.execPath, [strictSkel, "migrate", dir], { cwd: path.dirname(dir), env, encoding: "utf8", timeout: 60_000 });
+  assert.equal(outsideMig.status, 1, "migrate <projectDir> from outside cwd must exit 1 in strict-requested project");
+  assert.match(outsideMig.stderr, /refused: migrate can't run from inside the session in a strict project/);
+  assert.match(outsideMig.stderr, /\(strict status is unsupported\)/);
+  assert.deepEqual(snapshotTree(path.join(dir, ".skeleton")), migSkeletonBefore, ".skeleton/ must be byte-identical from outside cwd");
+  assert.deepEqual(snapshotTree(oldDir), migOldBefore, "old config dir must be byte-identical from outside cwd");
+  assert.deepEqual(snapshotTree(newDir), migNewBefore, "new state dir must be byte-identical from outside cwd");
 
   // Default mode still runs skel migrate unchanged.
   const okMig = runAs(BIN, "migrate");
