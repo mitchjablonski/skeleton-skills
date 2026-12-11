@@ -12,7 +12,7 @@ Run it with `node --test test/strict-bootstrap-fault.test.mjs`.
 | Control process | Start the console stand-in. |
 | Readiness | Require a reply matching the fresh nonce in the fixture `state` request to the console stand-in over Node IPC. |
 | Listener | Wait for the listener stand-in and create a scratch directory representing a fresh browser profile. |
-| Agent | Start the agent stand-in and wait for its ready message. |
+| Agent | Check that the recorded reply nonce still matches and the startup helpers are connected and alive. Then start the agent stand-in and wait for its ready message. |
 
 The positive case checks the full trace, including the authority and console's
 ready messages, the matched `state` reply, and listener readiness before the
@@ -20,7 +20,10 @@ agent starts. Only receipt of the matched reply records readiness and opens
 the agent startup gate. Separate cases cover a console that stays silent and
 a console that exits while handling the state request. Both verify refusal
 before listener or agent startup and confirm that the authority and console
-exited. The 14 fault cases
+exited. Two further cases reach the agent phase after the matched reply and
+listener readiness. They replace the recorded nonce with a stale value or
+wait for the console to exit, then verify refusal before the agent starts and
+prove cleanup of the workers that did start. The 14 fault cases
 inject immediately before and after each phase's
 effects. Each checks where the trace stops, which children were started, and
 whether all of those children exited. Refusal through the start of the agent

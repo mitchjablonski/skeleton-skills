@@ -56,7 +56,7 @@ function expectMessage(child, message, {request, onMatch, deadline, label = mess
   return result.finally(() => child.off('message', receive));
 }
 
-function makeFixture(t, {existingScratch = false, consoleBehavior = 'normal', stubbornRole} = {}) {
+function makeFixture(t, {existingScratch = false, consoleBehavior = 'normal', staleObservation = false, stubbornRole} = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'strict-n10-bootstrap-'));
   const durable = path.join(base, 'durable');
   const history = path.join(durable, 'history');
@@ -152,6 +152,15 @@ function makeFixture(t, {existingScratch = false, consoleBehavior = 'normal', st
       await start('listener');
       fs.mkdirSync(path.join(scratch, 'browser-profile'));
       trace.push('created:browser-profile');
+      if (staleObservation) {
+        observedNonce = 'stale fixture nonce';
+        trace.push('replaced:observed-nonce');
+      }
+      if (consoleBehavior === 'exit-before-agent') {
+        control.disconnect();
+        await withinDeadline(control.exited, 'console exit before agent startup');
+        trace.push('exited:console');
+      }
     },
     async agent() {
       assert.equal(observedNonce, readinessNonce, 'agent requires an observed state reply');
@@ -277,6 +286,30 @@ for (const [consoleBehavior, description, failure] of [
     assert.equal(result.status, 'refused');
     assert.equal(result.cleanupProven, true);
     const expectedTrace = EXPECTED_TRACE.slice(0, EXPECTED_TRACE.indexOf('answered:state'));
+    assert.deepEqual(fixture.trace, expectedTrace);
+    await assertProcessExits(fixture, expectedTrace);
+    assert.equal(fs.existsSync(fixture.scratch), false);
+    fixture.assertDurablePreserved();
+  });
+}
+
+for (const [description, options, event, failure] of [
+  ['a stale observed nonce', {staleObservation: true}, 'replaced:observed-nonce',
+    'agent requires an observed state reply'],
+  ['console exit after readiness', {consoleBehavior: 'exit-before-agent'}, 'exited:console',
+    'startup helpers must remain connected'],
+]) {
+  test(`N10 the agent-start gate refuses ${description}`, async (t) => {
+    const fixture = makeFixture(t, options);
+    const result = await fixture.launch();
+    assert.equal(result.status, 'refused');
+    assert.ok(result.failure instanceof assert.AssertionError);
+    assert.equal(result.failure.message.split('\n')[0], failure);
+    assert.equal(result.cleanupProven, true);
+    const expectedTrace = [
+      ...EXPECTED_TRACE.slice(0, EXPECTED_TRACE.indexOf('after:listener')),
+      event, 'after:listener', 'before:agent',
+    ];
     assert.deepEqual(fixture.trace, expectedTrace);
     await assertProcessExits(fixture, expectedTrace);
     assert.equal(fs.existsSync(fixture.scratch), false);
