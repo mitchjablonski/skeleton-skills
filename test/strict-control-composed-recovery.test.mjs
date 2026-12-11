@@ -135,3 +135,60 @@ test("a server killed after the durable commit loses only the reply; a fresh ser
   assert.deepEqual(fs.readFileSync(file), committedBytes);
   assert.equal(ids, 1, "the console minted exactly one request id");
 });
+
+for (const [mode, expectsTemp] of [["crash-under-lock", false], ["crash-before-rename", true]]) {
+  test(`a server killed in ${mode} leaves a fresh replay server refusing without a partial commit`,
+    { skip: process.platform !== "linux", timeout: 60_000 }, async t => {
+      const { base, dir, file, record, code } = fixture(t);
+      const original = fs.readFileSync(file);
+      const crash = await startServer(t, base, mode, "crash");
+      let current = crash.client;
+      const sent = [];
+      let ids = 0;
+      const ui = createControlConsole({newRequestId: () => `console-${++ids}`, authority: {
+        verifyAndCommit: args => { sent.push({ ...args }); return current.verifyAndCommit(args); },
+      }});
+
+      assert.deepEqual(await ui.handle("approve " + code), [CONSOLE_COPY.unknownOutcome]);
+      const death = await crash.exited;
+      assert.equal(death.signal, "SIGKILL", death.stderr());
+      assert.deepEqual(fs.readFileSync(file), original);
+      const lock = path.join(dir, ".authority-lock");
+      assert.ok(fs.statSync(lock).isDirectory());
+      const lockNames = fs.readdirSync(lock);
+      assert.equal(lockNames.length, 1, "the retained lock has a holder record");
+      const holder = path.join(lock, lockNames[0]);
+      const holderBytes = fs.readFileSync(holder);
+      const names = fs.readdirSync(dir).sort();
+      const temps = names.filter(name => name.startsWith(".authority-") && name.endsWith(".tmp"));
+      assert.equal(temps.length, Number(expectsTemp), "crash reached the expected side of the temp write");
+      const tempBytes = temps.map(name => fs.readFileSync(path.join(dir, name)));
+      if (expectsTemp) {
+        const staged = JSON.parse(tempBytes[0]);
+        assert.equal(staged.commands[0].command.requestId, "console-1");
+        assert.equal(staged.authority.state.phase, "fill");
+      }
+
+      const replay = await startServer(t, base, "replay", "replay");
+      current = replay.client;
+      assert.equal((await ui.handle("retry")).at(-1), CONSOLE_COPY.confirmPrompt);
+      const [[refusal], reply] = await Promise.all([
+        once(replay.child.stdout, "data", { signal: t.signal }),
+        ui.handle("yes"),
+      ]);
+      assert.equal(String(refusal), "replay refused\n");
+      assert.deepEqual(reply, [CONSOLE_COPY.unknownOutcome]);
+      assert.equal(ui.kept().requestId, "console-1");
+      assert.equal(ids, 1);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[1], sent[0]);
+      assert.deepEqual(fs.readFileSync(file), original);
+      assert.deepEqual(fs.readdirSync(dir).sort(), names);
+      assert.deepEqual(fs.readdirSync(lock), lockNames);
+      assert.deepEqual(fs.readFileSync(holder), holderBytes);
+      assert.deepEqual(temps.map(name => fs.readFileSync(path.join(dir, name))), tempBytes);
+      assert.equal(record().authority.state.phase, "skeleton");
+      assert.equal(record().commands.length, 0);
+      assert.equal(record().authority.journal.length, 0);
+    });
+}
