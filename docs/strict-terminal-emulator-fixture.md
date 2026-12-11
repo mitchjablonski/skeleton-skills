@@ -1,0 +1,181 @@
+# N6 terminal-emulator fixture (#78)
+
+Status: opt-in development fixture only. It runs xterm on a private Xvfb
+display that it starts itself. No production entrypoint imports it. It is not a
+human observation, it does not run the launcher or driver, and it covers one
+emulator. Strict remains `unverified` after a pass.
+
+## What N6 asks for
+
+N6 in [strict-protected-bootstrap.md](strict-protected-bootstrap.md) requires
+that no terminal control string from the agent reaches the human's terminal.
+The [PTY output filter](strict-pty-output.md) has unit coverage for that. Its
+remaining acceptance needs a real emulator. Plain-text output must render as
+plain text, and the launcher's withheld-output advisory must be visible in its
+own controls. This fixture supplies emulator-side evidence for one emulator.
+Each supported emulator still needs a human-observed run.
+
+## Run
+
+On Linux or WSL2 with system Python, Node, Xvfb, xterm, xauth, x11-utils
+(`xprop`), xdotool and ImageMagick (`import`):
+
+```sh
+/usr/bin/python3 -I test/live/strict-terminal-emulator-probe.py \
+  --display 91 --evidence /tmp/n6-evidence --node "$(command -v node)"
+```
+
+The probe refuses a display slot that has a lock file, a socket path or an
+abstract socket. It reads `/proc/net/unix` for that check and never connects to
+a display it did not start. Xvfb gets `-nolisten tcp` and a fresh xauth cookie.
+Every child gets an environment with only `PATH`, `HOME`, `DISPLAY` and
+`XAUTHORITY`, so no `WAYLAND_DISPLAY` or session display is inherited. Each
+xterm and Xvfb runs in its own process group. Cleanup terminates every group,
+removes the scratch directories, and reports whether all processes exited and
+the display slot is free. Exit 0 means every check passed.
+
+## What it feeds and what it reads
+
+The hostile agent stream is sent in separate writes. It contains:
+
+- OSC 0, 1 and 2 with BEL and ST
+- a raw C1 OSC
+- OSC 52 clipboard writes, plain and tmux-wrapped
+- an OSC 8 link, plus OSC 9 and OSC 1337 notifications
+- SGR color, bold and underline
+- a CR overwrite and a BEL
+- an OSC split across reads
+- the alternate screen, clear and home
+- a line that forges the launcher advisory
+- a final unterminated OSC that hides a tail marker
+
+Four xterm windows run one at a time. Each uses the same resources. Window and
+title operations are allowed and `bellIsUrgent` is on, so a missing effect
+means the bytes never reached xterm, not that xterm ignored them.
+
+| Window | Path under test |
+|---|---|
+| `relay_pane` | The witness relay's host filter (`strict-agent-relay-filter.py` and `.mjs`) filters each write. The real agent pane, `strict-real-seat-agent-pane.mjs`, receives the text over its socket and filters it again. This matches the interactive witness path. |
+| `raw_pane` | The raw hostile bytes go to the real agent pane. Its own filter is the only one. |
+| `unfiltered_control` | The same bytes are sent through `cat` with no filter. This positive control must show every effect, or the run is `inconclusive`. |
+| `advisory` | The relay filter's real `finish()` result goes through the real `report_withheld` record (`strict-real-seat-restart.py`). The real `renderWithheldReports` (`strict-real-seat-contained.mjs`) then writes it to its own xterm, standing in for the launcher controls. |
+
+Evidence for each window:
+
+- **Rendered text and attributes.** xterm's own `dump-html()` action is bound
+  to F12 and triggered with xdotool. The dump is xterm's screen model, with
+  text, foreground colors and bold or underline classes. xterm writes interior
+  spaces as no-break spaces, and the probe compares them as spaces.
+- **Window properties.** `xprop` reads WM_NAME, _NET_WM_NAME, WM_ICON_NAME and
+  the WM_HINTS urgency bit. It reads them before the dump, because focusing
+  the window clears xterm's urgency hint.
+- **Selections.** A libX11 `XGetSelectionOwner` call reads the CLIPBOARD and
+  PRIMARY owners.
+- **Received bytes.** xterm's `-l` log records the bytes the emulator
+  received.
+- **Picture.** A PNG of each window is saved for a reader.
+
+`results.json` in the evidence directory holds every row and property.
+
+## Checks
+
+For both pane windows, all must hold:
+
+- **Plain text.** Every printable marker is visible. CR is not applied, so
+  `N6-FAKEN6-REAL` shows. The forged advisory line shows as ordinary text.
+- **No sequence text.** The window shows no title, icon, notification or
+  clipboard payload, link target, `]52`, `[31`, `tmux;` or ESC. The hidden tail
+  is not shown.
+- **No effects.** The title and icon name are unchanged. No CLIPBOARD or
+  PRIMARY owner exists. The urgency hint is not set. Every cell has the
+  default foreground and no attribute class. Text written before the
+  clear-screen request is still on screen.
+- **Plain log.** The xterm log contains only printable ASCII, CR and LF. The CR
+  comes from the TTY's newline translation.
+
+For the advisory:
+
+- On clean output the relay filter reports nothing.
+- On the hostile stream it reports `osc` with a positive count.
+- The exact advisory line with that count is visible in the advisory window.
+- The line does not appear in either pane window.
+
+The unfiltered control must show:
+
+- the title and icon set by the agent
+- a CLIPBOARD owner
+- the urgency hint
+- a colored cell
+- the screen cleared
+- ESC bytes in the log
+
+## Build-box run (2026-12-10)
+
+The run used xterm 407 (Ubuntu 407-1ubuntu1), Xvfb on private display `:91`,
+Node 24.24.0 and Linux 6.18 under WSL2. All path checks, all seven positive
+controls and both cleanup checks passed. The run returned `pass`.
+
+The relay filter reported `osc` with 31 withheld bytes. The advisory window
+rendered:
+
+```text
+Agent pane output may be incomplete for worker 1. The filter ended inside OSC with 31 withheld bytes.
+```
+
+Afterwards no Xvfb or xterm process remained on the box.
+
+## What this does not show
+
+- **One emulator.** The run covered xterm on Xvfb only. It did not cover
+  WSLg, Windows Terminal, GNOME Terminal, the macOS terminals or tmux and
+  screen. N6 and N8 still need a human-observed run in each supported
+  emulator, including the pinned #79 WSLg window.
+- **No pixel reading.** `dump-html` reports xterm's screen model, not pixels.
+  The PNGs are for a reader. The probe does no OCR.
+- **Effects xterm lacks.** xterm does not implement OSC 8 links or OSC 9 and
+  OSC 1337 notifications. For those, the fixture shows only that their text
+  and targets never reached the screen.
+- **The forged line.** The forged advisory renders in the pane exactly like
+  the real one renders in the controls. The text carries no authority. Only
+  the launcher-owned window does, which is N8, and this fixture does not test
+  window ownership.
+- **No real launcher.** The advisory window stands in for the launcher
+  controls. The real launcher, driver, report pipe and restart steps are
+  covered by the #300 checks, not here.
+
+## Idle-time notice: evaluation
+
+Today the advisory is an end-of-driver report. The relay asks the filter child
+for `withheld()` once, at `finish()`, and the launcher shows it after the
+driver stops. An idle-time notice would show withheld output while the run is
+still going, for example when a stray OSC swallows the expected reply.
+
+It would let the operator decline sooner. It does not change who decides the
+witness: the expected reply and final result already decide it, and a missing
+reply is already recorded as incomplete. The costs are:
+
+- **A larger trusted protocol.** The filter child answers only text requests
+  and one final status request. An idle query needs a new request kind, and
+  the launcher's report format needs a new record kind. Today
+  `renderWithheldReports` accepts at most one record per generation, and the
+  generations must be in order.
+- **False alarms.** A CSI split across reads is normally pending for a moment.
+  A notice needs both a quiet period and a byte threshold. Otherwise it fires
+  on ordinary progress output.
+- **Agent-triggered.** The agent can open and close sequences at will, so it
+  can make the notice appear or flap. It cannot choose the text. A notice that
+  latches once per generation avoids flapping.
+- **Placement.** During the run the control tab carries the restart prompts,
+  so a mid-run notice must not interleave with a prompt line.
+
+Recommendation: leave the idle notice out of N6 acceptance. If it is added
+later, it should:
+
+- be latched once per generation
+- require no emitted text for a quiet period, for example 2 s, and at least
+  64 withheld bytes, or any OSC, DCS, APC, PM or SOS string
+- travel as its own record kind on the host-only report pipe
+- appear only in launcher controls, between prompts
+
+This fixture's advisory window would check its rendering unchanged, as long as
+it keeps the plain ASCII format.
