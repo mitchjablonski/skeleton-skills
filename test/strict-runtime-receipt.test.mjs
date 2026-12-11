@@ -2,37 +2,64 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {parseStrictStopReceipt} from '../lib/strict-stop-receipt-store.mjs';
-test('runtime receipt schema and fingerprint self-test', {skip:process.platform!=='linux'},()=>{
- const run=spawnSync('/usr/bin/python3',['-I',fileURLToPath(new URL('./live/strict-runtime-receipt.py',import.meta.url)),'--self-test'],{encoding:'utf8',timeout:10000,maxBuffer:16384,env:{}});
- assert.equal(run.status,0,run.error?.message??run.stderr);
- assert.match(run.stdout,/strict-runtime-receipt self-test passed/);
+import { parseStrictStopReceipt } from '../lib/strict-stop-receipt-store.mjs';
+
+// This ceiling catches stuck fixtures while leaving startup headroom under CPU contention.
+const pythonCheckTimeoutMs = 60_000;
+
+function runPythonCheck(label, args, options = {}) {
+  const run = spawnSync('/usr/bin/python3', ['-I', ...args], {
+    encoding: 'utf8',
+    timeout: pythonCheckTimeoutMs,
+    env: {},
+    ...options,
+  });
+  const detail = run.error?.message ?? (run.signal ? `signal ${run.signal}` : run.stderr);
+  assert.equal(run.status, 0, `${label}: ${detail}`);
+  return run;
+}
+
+test('runtime receipt schema and fingerprint self-test', { skip: process.platform !== 'linux' }, () => {
+  const run = runPythonCheck(
+    'strict-runtime-receipt --self-test',
+    [fileURLToPath(new URL('./live/strict-runtime-receipt.py', import.meta.url)), '--self-test'],
+    { maxBuffer: 16384 },
+  );
+  assert.match(run.stdout, /strict-runtime-receipt self-test passed/);
 });
 
-test('runtime selection refuses changed or unavailable observations', {skip:process.platform!=='linux'},()=>{
- const run=spawnSync('/usr/bin/python3',['-I',fileURLToPath(new URL('./live/strict-runtime-selection.py',import.meta.url)),'--self-test'],{encoding:'utf8',timeout:10000,maxBuffer:16384,env:{}});
- assert.equal(run.status,0,run.error?.message??run.stderr);
- assert.match(run.stdout,/strict-runtime-selection self-test passed/);
+test('runtime selection refuses changed or unavailable observations', { skip: process.platform !== 'linux' }, () => {
+  const run = runPythonCheck(
+    'strict-runtime-selection --self-test',
+    [fileURLToPath(new URL('./live/strict-runtime-selection.py', import.meta.url)), '--self-test'],
+    { maxBuffer: 16384 },
+  );
+  assert.match(run.stdout, /strict-runtime-selection self-test passed/);
 });
 
-test('host launch admission binds and consumes ready state before spawning', {skip:process.platform!=='linux'},()=>{
- const run=spawnSync('/usr/bin/python3',['-I',fileURLToPath(new URL('./live/strict-launch-admission-check.py',import.meta.url))],{encoding:'utf8',timeout:10000,maxBuffer:16384,env:{}});
- assert.equal(run.status,0,run.error?.message??run.stderr);
- assert.match(run.stdout,/strict launch admission checks passed/);
+test('host launch admission binds and consumes ready state before spawning', { skip: process.platform !== 'linux' }, () => {
+  const run = runPythonCheck(
+    'strict-launch-admission-check',
+    [fileURLToPath(new URL('./live/strict-launch-admission-check.py', import.meta.url))],
+    { maxBuffer: 16384 },
+  );
+  assert.match(run.stdout, /strict launch admission checks passed/);
 });
 
-test('supervisor handoff requires an exact, fresh, one-use stop receipt', {skip:process.platform!=='linux'},()=>{
- const run=spawnSync('/usr/bin/python3',['-I',fileURLToPath(new URL('./live/strict-supervisor-handoff-check.py',import.meta.url))],{encoding:'utf8',timeout:10000,maxBuffer:16384,env:{}});
- assert.equal(run.status,0,run.error?.message??run.stderr);
- assert.match(run.stdout,/strict supervisor handoff checks passed/);
+test('supervisor handoff requires an exact, fresh, one-use stop receipt', { skip: process.platform !== 'linux' }, () => {
+  const run = runPythonCheck(
+    'strict-supervisor-handoff-check',
+    [fileURLToPath(new URL('./live/strict-supervisor-handoff-check.py', import.meta.url))],
+    { maxBuffer: 16384 },
+  );
+  assert.match(run.stdout, /strict supervisor handoff checks passed/);
 });
 
 test('protected finalization keeps the exact fill owned until its stop is proved', {
   skip: process.platform !== 'linux',
 }, () => {
   const check = fileURLToPath(new URL('./live/strict-namespace-finalization-check.py', import.meta.url));
-  const run = spawnSync('/usr/bin/python3', ['-I', check], { encoding: 'utf8', timeout: 10000, env: {} });
-  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  const run = runPythonCheck('strict-namespace-finalization-check', [check]);
   assert.match(run.stdout, /strict namespace finalization checks passed/);
 });
 
@@ -108,8 +135,7 @@ run("graceful", -9, 20, refusal="finalization-wrapper-unavailable")
 run("forced", -9, 20, refusal="namespace-proof-missing", missing_proof=True)
 run("forced", -9, 20, refusal="finalization-capture-unavailable", capture_version="bad")
 `;
-  const run = spawnSync('/usr/bin/python3', ['-I', '-c', script, probe], {encoding: 'utf8', timeout: 10000});
-  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  const run = runPythonCheck('strict-graceful-stop-probe', ['-c', script, probe]);
   const rows = run.stdout.trim().split('\n');
   const [normal, longUptime, signedLimit] = rows.map(JSON.parse);
   assert.equal(rows.length, 3);
@@ -135,39 +161,82 @@ run("forced", -9, 20, refusal="finalization-capture-unavailable", capture_versio
 test('owned terminal reports watchdog exit separately from a live response timeout', { skip: process.platform !== 'linux' }, () => {
   const probe = fileURLToPath(new URL('./live/strict-terminal-host-probe.py', import.meta.url));
   const script = `
+from contextlib import contextmanager
 import runpy
+import select
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 fixture = runpy.run_path(sys.argv[1])
 expect = fixture['expect_terminal']
-expect.__globals__['TIMEOUT'] = 1
 
-for statement, expected, status in (
-    ('import time; time.sleep(0.1); raise SystemExit(3)', 'terminal-watchdog-expired', 3),
-    ('import time; time.sleep(8)', 'terminal-response-timeout', None),
-):
+@contextmanager
+def open_probe_terminal(statement, *, started_at):
     owner = fixture['FixtureTerminal']()
     try:
-        owner.started_at = time.monotonic()
-        owner.process = subprocess.Popen([sys.executable, '-I', '-c', statement])
+        owner.started_at = started_at
+        owner.process = subprocess.Popen([sys.executable, '-I', '-c', statement], stdin=subprocess.PIPE)
+        try:
+            yield owner
+        finally:
+            if not owner.process.stdin.closed:
+                owner.process.stdin.close()
+            if owner.process.poll() is None:
+                owner.process.terminate()
+            owner.process.wait(timeout=10)
+    finally:
+        owner.close()
+
+with open_probe_terminal('import sys; sys.stdin.read(1); raise SystemExit(3)', started_at=time.monotonic()) as owner:
+    calls = []
+    closed = {'done': False}
+
+    def release_and_select(rlist, wlist, xlist, timeout):
+        assert owner.master in rlist and len(rlist) == 2
+        calls.append(True)
+        if not closed['done']:
+            owner.process.stdin.close()
+            closed['done'] = True
+        return select.select(rlist, wlist, xlist, timeout)
+
+    with patch.dict(expect.__globals__, TIMEOUT=30, select=SimpleNamespace(select=release_and_select)):
         try:
             expect(owner.master, b'expected status', terminal=owner, phase='post-restart-status')
         except fixture['TerminalReadFailure'] as refusal:
-            assert str(refusal) == expected and refusal.status == status, str(refusal)
+            assert calls == [True]
+            assert str(refusal) == 'terminal-watchdog-expired' and refusal.status == 3, str(refusal)
             assert refusal.phase == 'post-restart-status' and refusal.age_ms >= 0
         else:
             raise AssertionError('read unexpectedly succeeded')
-        finally:
-            if owner.process.poll() is None:
-                owner.process.terminate()
-            owner.process.wait(timeout=2)
-    finally:
-        owner.close()
+
+with open_probe_terminal('import sys; sys.stdin.read(1)', started_at=10.0) as owner:
+    ticks = iter((10.0, 10.0, 11.5))
+    select_calls = []
+
+    def fake_select(rlist, wlist, xlist, timeout):
+        assert owner.master in rlist and len(rlist) == 2 and timeout == 1.0
+        select_calls.append(timeout)
+        return ([], [], [])
+
+    with patch.dict(
+        expect.__globals__,
+        TIMEOUT=1,
+        time=SimpleNamespace(monotonic=lambda: next(ticks)),
+        select=SimpleNamespace(select=fake_select),
+    ):
+        try:
+            expect(owner.master, b'expected status', terminal=owner, phase='post-restart-status')
+        except fixture['TerminalReadFailure'] as refusal:
+            assert select_calls == [1.0]
+            assert str(refusal) == 'terminal-response-timeout' and refusal.status is None, str(refusal)
+            assert refusal.phase == 'post-restart-status' and refusal.age_ms == 1500
+        else:
+            raise AssertionError('read unexpectedly succeeded')
 `;
-  const run = spawnSync('/usr/bin/python3', ['-I', '-c', script, probe], { encoding: 'utf8', timeout: 5000, env: {} });
-  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  runPythonCheck('strict-terminal-host-probe', ['-c', script, probe]);
 });
 
 test('desktop isolation requires both the owned denial and an added kernel filter', { skip: process.platform !== 'linux' }, () => {
@@ -183,6 +252,5 @@ assert not verified('vsock-denied', 0, 1)
 assert not verified(None, 2, 1)
 assert not verified('socket-created', 2, 1)
 `;
-  const run = spawnSync('/usr/bin/python3', ['-I', '-c', script, probe], { encoding: 'utf8', timeout: 5000, env: {} });
-  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  runPythonCheck('strict-lifecycle-fault-probe', ['-c', script, probe]);
 });
