@@ -19,6 +19,7 @@ if (!["crash", "crash-under-lock", "crash-before-rename", "replay"].includes(mod
 const work = path.join(base, "work"), dir = path.join(base, "authority");
 const fd = fs.openSync(work, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
 const fail = name => () => { throw Error(`replay invoked protected callback ${name}`); };
+let attemptedObservation = false;
 function stopHere() {
   process.kill(process.pid, "SIGKILL");
   throw Error("fixture crash did not terminate the server");
@@ -33,16 +34,22 @@ const deps = mode !== "replay" ? {
 } : {
   captureStore: openCaptureStore(path.join(base, "captures"), { fsyncSync() {} }),
   storageOperations: { fsyncSync() {} },
-  observeUnderLock: fail("observeUnderLock"), clock: fail("clock"), keyBytes: fail("keyBytes"), epochId: fail("epochId"), roundId: fail("roundId"),
+  observeUnderLock() {
+    attemptedObservation = true;
+    throw Error("replay invoked protected callback observeUnderLock");
+  },
+  clock: fail("clock"), keyBytes: fail("keyBytes"), epochId: fail("epochId"), roundId: fail("roundId"),
 };
 if (mode === "crash-before-rename") deps.storageOperations = { renameSync: stopHere };
 const store = openHumanAuthorityStore(dir, { projectId: "p", sessionId: "s" }, deps);
 const authority = {
   verifyAndCommit(args) {
+    attemptedObservation = false;
     const result = store.verifyAndCommit(args);
     if (mode === "crash" && result.kind === "committed") stopHere();
-    if (mode === "replay" && result.kind === "rejected" && result.code === "unavailable") {
-      process.stdout.write("replay refused\n");
+    if (mode === "replay") {
+      const report = { kind: result.kind, code: result.code ?? null, attemptedObservation };
+      process.stdout.write(JSON.stringify(report) + "\n");
     }
     return result;
   },

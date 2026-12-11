@@ -163,9 +163,10 @@ for (const [mode, expectsTemp] of [["crash-under-lock", false], ["crash-before-r
       const lock = path.join(dir, ".authority-lock");
       assert.ok(fs.statSync(lock).isDirectory());
       const lockNames = fs.readdirSync(lock);
-      assert.equal(lockNames.length, 1, "the retained lock has a holder record");
-      const holder = path.join(lock, lockNames[0]);
+      assert.deepEqual(lockNames, ["holder.json"]);
+      const holder = path.join(lock, "holder.json");
       const holderBytes = fs.readFileSync(holder);
+      assert.equal(JSON.parse(holderBytes).pid, crash.child.pid);
       const names = fs.readdirSync(dir).sort();
       const temps = names.filter(name => name.startsWith(".authority-") && name.endsWith(".tmp"));
       assert.equal(temps.length, Number(expectsTemp), "crash reached the expected side of the temp write");
@@ -176,24 +177,42 @@ for (const [mode, expectsTemp] of [["crash-under-lock", false], ["crash-before-r
         assert.equal(staged.authority.state.phase, "fill");
       }
 
+      async function assertRefusedRetry(replay, attemptedObservation) {
+        current = replay.client;
+        assert.equal((await ui.handle("retry")).at(-1), CONSOLE_COPY.confirmPrompt);
+        const [[report], reply] = await Promise.all([
+          once(replay.child.stdout, "data", { signal: t.signal }),
+          ui.handle("yes"),
+        ]);
+        assert.deepEqual(JSON.parse(report), { kind: "rejected", code: "unavailable", attemptedObservation });
+        assert.deepEqual(reply, [CONSOLE_COPY.unknownOutcome]);
+        assert.equal(ui.kept().requestId, "console-1");
+        assert.equal(ids, 1);
+        assert.deepEqual(sent.at(-1), sent[0]);
+      }
+
       const replay = await startServer(t, base, "replay", "replay");
-      current = replay.client;
-      assert.equal((await ui.handle("retry")).at(-1), CONSOLE_COPY.confirmPrompt);
-      const [[refusal], reply] = await Promise.all([
-        once(replay.child.stdout, "data", { signal: t.signal }),
-        ui.handle("yes"),
-      ]);
-      assert.equal(String(refusal), "replay refused\n");
-      assert.deepEqual(reply, [CONSOLE_COPY.unknownOutcome]);
-      assert.equal(ui.kept().requestId, "console-1");
-      assert.equal(ids, 1);
+      await assertRefusedRetry(replay, false);
       assert.equal(sent.length, 2);
-      assert.deepEqual(sent[1], sent[0]);
       assert.deepEqual(fs.readFileSync(file), original);
       assert.deepEqual(fs.readdirSync(dir).sort(), names);
       assert.deepEqual(fs.readdirSync(lock), lockNames);
       assert.deepEqual(fs.readFileSync(holder), holderBytes);
       assert.deepEqual(temps.map(name => fs.readFileSync(path.join(dir, name))), tempBytes);
+      if (expectsTemp) {
+        // Simulate only the administrator's lock removal in our scratch store.
+        // Keep the staged file and verify it cannot answer the next retry.
+        replay.child.kill();
+        await replay.exited;
+        fs.unlinkSync(holder);
+        fs.rmdirSync(lock);
+        const unlocked = await startServer(t, base, "replay", "without-stale-lock");
+        await assertRefusedRetry(unlocked, true);
+        assert.equal(sent.length, 3);
+        assert.deepEqual(fs.readFileSync(file), original);
+        assert.deepEqual(fs.readdirSync(dir).sort(), names.filter(name => name !== ".authority-lock"));
+        assert.deepEqual(fs.readFileSync(path.join(dir, temps[0])), tempBytes[0]);
+      }
       assert.equal(record().authority.state.phase, "skeleton");
       assert.equal(record().commands.length, 0);
       assert.equal(record().authority.journal.length, 0);
