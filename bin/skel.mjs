@@ -236,9 +236,10 @@ const STOP_SERVER_TIMEOUT_MS = 5000;
  * Check whether the recorded review server PID is known to have exited.
  * Missing, non-integer, or `pid <= 1` values fail closed (`false`) so timeout
  * refusal stays active. If the server runs in another PID namespace (for
- * example a container), `process.kill(pid, 0)` reports `ESRCH`, falling back to
- * pre-#409 behavior (treating the server as absent) rather than locking the
- * user out.
+ * example a container), `process.kill(pid, 0)` may report `ESRCH` — which is
+ * treated as absent, falling back to pre-#409 behavior rather than locking the
+ * user out — or may expose an unrelated process at that number or another error
+ * (e.g. `EPERM`), which keeps the conservative refusal.
  */
 function recordedServerExited(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false;

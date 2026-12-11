@@ -4398,7 +4398,7 @@ test("skel serve refuses when a stalled server record has a missing or invalid p
     for (const candidate of [
       missingPid,
       { ...baseMarker, pid: 0 },
-      { ...baseMarker, pid: "12345" },
+      { ...baseMarker, pid: "999999999" },
     ]) {
       const mutated = Buffer.from(JSON.stringify(candidate));
       fs.writeFileSync(markerPath, mutated);
