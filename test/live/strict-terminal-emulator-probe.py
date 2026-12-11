@@ -73,8 +73,10 @@ class Probe:
         self.window_seconds = {}
         self.work = Path(tempfile.mkdtemp(prefix="skel-n6-emu-"))
         self.state = Path(tempfile.mkdtemp(prefix="skel-wslg-state-", dir="/tmp"))
-        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work), "DISPLAY": f":{display}",
-                    "XAUTHORITY": str(self.work / "xauth")}
+        self.xauthority = str(self.work / "xauth")
+        # Only x_client() and x_spawn() hand a child the display, each right after require_display().
+        self.host_env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work)}
+        self.env = {**self.host_env, "DISPLAY": f":{display}", "XAUTHORITY": self.xauthority}
 
     # --- display ---------------------------------------------------------------
     def slot_free(self):
@@ -88,11 +90,11 @@ class Probe:
     def start_display(self):
         if not self.slot_free():
             raise SystemExit(f"display :{self.display} is in use; choose another private slot")
-        os.close(os.open(self.env["XAUTHORITY"], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        subprocess.run([TOOLS["xauth"], "-q", "-f", self.env["XAUTHORITY"], "add", f":{self.display}",
-                        ".", secrets.token_hex(16)], env=self.env, check=True)
+        os.close(os.open(self.xauthority, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        subprocess.run([TOOLS["xauth"], "-q", "-f", self.xauthority, "add", f":{self.display}",
+                        ".", secrets.token_hex(16)], env=self.host_env, check=True)
         self.xvfb = self.spawn("xvfb", [TOOLS["Xvfb"], f":{self.display}", "-nolisten", "tcp", "-auth",
-                                        self.env["XAUTHORITY"], "-screen", "0", "1600x900x24"])
+                                        self.xauthority, "-screen", "0", "1600x900x24"])
         # Another process may take the slot between the check and Xvfb binding. Then our Xvfb
         # exits on the existing lock. No client connects until the lock names our Xvfb.
         deadline = time.monotonic() + 10
@@ -101,9 +103,7 @@ class Probe:
                 raise RuntimeError(f"private Xvfb did not take :{self.display} (exit {self.xvfb.poll()})")
             time.sleep(0.05)
         for _ in range(50):
-            self.require_display()
-            if subprocess.run([TOOLS["xprop"], "-root", "-len", "1"], env=self.env, capture_output=True,
-                              timeout=2).returncode == 0:
+            if self.x_client([TOOLS["xprop"], "-root", "-len", "1"], capture_output=True, timeout=2).returncode == 0:
                 return
             time.sleep(0.1)
         raise RuntimeError("private Xvfb did not start")
@@ -161,9 +161,20 @@ class Probe:
             raise RuntimeError(f"a listener for :{self.display} is not our Xvfb's; no client was started")
         return True
 
-    def spawn(self, label, command, cwd=None):
+    def x_client(self, command, **options):
+        """Every X client run goes through here, so ownership is checked right before each one."""
+        self.require_display()
+        return subprocess.run(command, env=self.env, **options)
+
+    def x_spawn(self, label, command, cwd):
+        """Every long-running X client starts here, right after the same check."""
+        self.require_display()
+        return self.spawn(label, command, cwd, display=True)
+
+    def spawn(self, label, command, cwd=None, display=False):
         log = open(self.work / f"{label}.stderr", "wb")
-        process = subprocess.Popen(command, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(command, cwd=cwd, env=self.env if display else self.host_env,
+                                   stdin=subprocess.DEVNULL,
                                    stdout=log, stderr=log, start_new_session=True)
         log.close()
         self.processes.append(process)
@@ -176,13 +187,12 @@ class Probe:
                 str(directory / "xterm.log")]
         for resource in RESOURCES:
             args += ["-xrm", resource]
-        self.require_display()
         started = time.monotonic()
-        process = self.spawn(label, args + ["-e", *command], cwd=directory)
+        process = self.x_spawn(label, args + ["-e", *command], directory)
         deadline = started + 30
         while time.monotonic() < deadline and process.poll() is None:
-            found = subprocess.run([TOOLS["xdotool"], "search", "--pid", str(process.pid)], env=self.env,
-                                   capture_output=True, text=True, timeout=5).stdout.split()
+            found = self.x_client([TOOLS["xdotool"], "search", "--pid", str(process.pid)],
+                                  capture_output=True, text=True, timeout=5).stdout.split()
             if found:
                 self.window_seconds[label] = round(time.monotonic() - started, 3)
                 return process, int(found[0]), directory
@@ -191,9 +201,8 @@ class Probe:
 
     # --- observation ------------------------------------------------------------
     def properties(self, window):
-        out = subprocess.run([TOOLS["xprop"], "-id", str(window), "WM_NAME", "_NET_WM_NAME", "WM_ICON_NAME",
-                              "_NET_WM_ICON_NAME", "WM_HINTS"], env=self.env, capture_output=True, text=True,
-                             timeout=2).stdout
+        out = self.x_client([TOOLS["xprop"], "-id", str(window), "WM_NAME", "_NET_WM_NAME", "WM_ICON_NAME",
+                             "_NET_WM_ICON_NAME", "WM_HINTS"], capture_output=True, text=True, timeout=2).stdout
         def value(name):
             match = re.search(rf"^{name}\([A-Z0-9_]+\) = \"(.*)\"$", out, re.M)
             return match.group(1) if match else None
@@ -206,14 +215,14 @@ class Probe:
                 "x.XGetSelectionOwner.argtypes=[ctypes.c_void_p,ctypes.c_ulong];x.XGetSelectionOwner.restype=ctypes.c_ulong\n"
                 "d=x.XOpenDisplay(os.environ['DISPLAY'].encode())\nassert d\n"
                 "print(json.dumps({n:x.XGetSelectionOwner(d,x.XInternAtom(d,n.encode(),0)) for n in ('CLIPBOARD','PRIMARY')}))")
-        out = subprocess.run([sys.executable, "-I", "-c", code], env=self.env, capture_output=True, text=True,
-                             timeout=5, check=True).stdout
+        out = self.x_client([sys.executable, "-I", "-c", code], capture_output=True, text=True,
+                            timeout=5, check=True).stdout
         return json.loads(out)
 
     def dump(self, label, window, directory):
         before = set(directory.glob("*.xhtml"))
-        subprocess.run([TOOLS["xdotool"], "windowfocus", "--sync", str(window)], env=self.env, timeout=5)
-        subprocess.run([TOOLS["xdotool"], "key", "F12"], env=self.env, timeout=5, check=True)
+        self.x_client([TOOLS["xdotool"], "windowfocus", "--sync", str(window)], timeout=5)
+        self.x_client([TOOLS["xdotool"], "key", "F12"], timeout=5, check=True)
         for _ in range(50):
             created = set(directory.glob("*.xhtml")) - before
             if created:
@@ -223,8 +232,7 @@ class Probe:
             time.sleep(0.1)
         else:
             raise RuntimeError(f"{label}: xterm wrote no screen dump")
-        subprocess.run([TOOLS["import"], "-window", str(window), str(self.evidence / f"{label}.png")],
-                       env=self.env, timeout=10)
+        self.x_client([TOOLS["import"], "-window", str(window), str(self.evidence / f"{label}.png")], timeout=10)
         body = path.read_text(encoding="utf-8", errors="replace")
         shutil.copy(path, self.evidence / f"{label}.xhtml")
         pre = re.search(r"<pre>(.*)</pre>", body, re.S).group(1)
@@ -259,7 +267,6 @@ class Probe:
         return result
 
     def observe(self, label, window, directory):
-        self.require_display()
         # Read properties first: focusing the window for the dump clears xterm's urgency hint.
         props, selections = self.properties(window), self.selection_owners()
         rows, styled = self.dump(label, window, directory)

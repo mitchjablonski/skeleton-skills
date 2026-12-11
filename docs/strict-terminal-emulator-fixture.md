@@ -26,18 +26,36 @@ On Linux or WSL2 with system Python, Node, Xvfb, xterm, xauth, x11-utils
 ```
 
 The probe refuses a display slot that has a lock file, a socket path or an
-abstract socket. It reads `/proc/net/unix` for that check and never connects to
-a display it did not start. Another process could take the slot between that
-check and Xvfb binding, so no client connects until `/tmp/.X<N>-lock` is a
-regular file owned by the probe's user that names the probe's own running Xvfb.
-The lock shows who holds the lock, not who owns the socket that clients reach,
-and libxcb tries the abstract socket first. So every listening `/proc/net/unix`
-entry for the slot, abstract or path, must also have an inode among the
-probe's Xvfb socket descriptors in `/proc/<pid>/fd`, and at least one must
-exist. Any other listener stops the probe at once. If Xvfb exits, the probe
-stops. It repeats the liveness, lock and listener checks before each xterm
-launch and each observation, all without connecting. On the build box the
-probe stopped before any X client ran in all three simulated races:
+abstract socket. It reads `/proc/net/unix` for that check and does not connect.
+Xvfb gets `-nolisten tcp` and a fresh xauth cookie. Another process could take
+the slot between that check and Xvfb binding. So before any X client runs, the
+probe observes two things:
+
+- **The lock.** `/tmp/.X<N>-lock` is a regular file owned by the probe's user
+  that names the probe's own running Xvfb.
+- **The sockets.** Every listening `/proc/net/unix` entry for the slot,
+  abstract or path, has an inode among that Xvfb's socket descriptors in
+  `/proc/<pid>/fd`, and at least one such listener exists. The lock alone
+  shows only who holds the lock, and libxcb tries the abstract socket first.
+
+A foreign listener or an exited Xvfb stops the probe. Every X client goes
+through one of two wrappers, `x_client()` or `x_spawn()`. Each wrapper repeats
+both observations immediately before that client starts. This covers every
+xdotool poll, xprop and selection read, the screen capture, and each xterm.
+Only those wrappers give a child `DISPLAY` and `XAUTHORITY`. Xvfb and xauth
+get only `PATH` and `HOME`, and `xterm -version` gets only `PATH`, so no
+`WAYLAND_DISPLAY` or session display is inherited.
+[test/strict-terminal-emulator-probe.test.mjs](../test/strict-terminal-emulator-probe.test.mjs)
+checks the source statically. No subprocess call outside the wrappers names an
+X client or receives the display environment, and both wrappers check first.
+
+These observations are point-in-time `/proc` snapshots on the dedicated build
+box. They are evidence of observed ownership, not a guarantee. A window remains
+between each check and the client's own connection, one per client. In that
+window the probe's Xvfb could exit and another server could take the slot,
+and the client would not notice. On a shared host, an isolated network and mount namespace for the
+display would be needed to close it. On the build box the probe stopped before
+any X client ran in all three simulated races:
 
 - **A foreign lock planted after the slot check.** The probe stopped with
   `private Xvfb did not take :93`.
@@ -46,12 +64,11 @@ probe stopped before any X client ran in all three simulated races:
   received no connection.
 - **A lock that names a process the probe started, while another socket owns
   the abstract name.** The probe stopped with `a listener for :94 is not our
-  Xvfb's`. Xvfb gets `-nolisten tcp` and a fresh xauth cookie.
-Every child gets an environment with only `PATH`, `HOME`, `DISPLAY` and
-`XAUTHORITY` (`xterm -version` gets only `PATH`), so no `WAYLAND_DISPLAY` or session display is inherited. Each
-xterm and Xvfb runs in its own process group. Cleanup terminates every group,
-removes the scratch directories, and reports whether all processes exited and
-the display slot is free. Exit 0 means every check passed.
+  Xvfb's`.
+
+Each xterm and Xvfb runs in its own process group. Cleanup terminates every
+group, removes the scratch directories, and reports whether all processes
+exited and the display slot is free. Exit 0 means every check passed.
 
 ## What it feeds and what it reads
 
