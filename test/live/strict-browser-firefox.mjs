@@ -712,7 +712,7 @@ const crossSitePrefs = CROSS_PREFS;
   const REBIND = `http://rebind.test:${LPORT}`;
   const since = (k) => xlog.slice(k);
   const fmt = (es) => es.map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`);
-  let fx = null;
+  let fx = null, bodyFailed = true;
   try {
     fx = await launchFirefox(FIREFOX, { prefs: CROSS_PREFS });
 
@@ -777,10 +777,24 @@ setTimeout(() => { location.href = "${url}"; }, 1500);
     row("B21", "DNS-rebinding name (rebind.test on the listener's port, via network.dns.localDomains): the document, a view read and a bind all reach the listener and are refused on Host (421); the nonce still binds from the real origin",
       rOrigin === REBIND && Object.values(hostRefusals).every(Boolean) && !rOk && reads.every((st) => st === 421) && stillBinds2 && !/data-strict-capture/.test(rText),
       { origin: rOrigin, document: rDoc, hostRefusals, listener: fmt(rEvs), fetchStatuses: reads, nonceStillBinds: stillBinds2 });
+    bodyFailed = false;
   } finally {
-    if (fx) await fx.close();
-    await xlst.close();
-    xattacker.close();
+    // Attempt every close even if one fails. A failure in the rows above wins
+    // (an exception thrown here would replace it); otherwise the first close
+    // error is thrown. Later close errors are only reported.
+    const closeErrors = [];
+    for (const close of [
+      () => fx?.close(),
+      () => xlst.close(),
+      () => new Promise((resolve, reject) => {
+        xattacker.closeAllConnections();
+        xattacker.close((error) => error ? reject(error) : resolve());
+      }),
+    ]) {
+      try { await close(); } catch (error) { closeErrors.push(error); }
+    }
+    for (const error of closeErrors.slice(bodyFailed ? 0 : 1)) console.error(`cleanup error: ${error?.message ?? error}`);
+    if (!bodyFailed && closeErrors.length > 0) throw closeErrors[0];
   }
 }
 
