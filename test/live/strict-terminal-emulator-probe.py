@@ -18,6 +18,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import stat
 import subprocess
 import sys
@@ -27,7 +28,7 @@ import time
 HERE = Path(__file__).resolve().parent
 PANE = HERE / "strict-real-seat-agent-pane.mjs"
 CONTAINED = HERE / "strict-real-seat-contained.mjs"
-TOOLS = {name: f"/usr/bin/{name}" for name in ("Xvfb", "xterm", "xauth", "xprop", "xdotool", "import")}
+TOOLS = {name: f"/usr/bin/{name}" for name in ("Xvfb", "xterm", "xprop", "xdotool", "import")}
 TITLE = "skel-n6-owned"
 ICON = "skel-n6-icon"
 DEFAULT_FG = "rgb(0.00%, 0.00%, 0.00%)"
@@ -71,9 +72,10 @@ class Probe:
         self.processes = []
         self.xvfb = None
         self.window_seconds = {}
+        self.emulator = None
         self.work = Path(tempfile.mkdtemp(prefix="skel-n6-emu-"))
         self.state = Path(tempfile.mkdtemp(prefix="skel-wslg-state-", dir="/tmp"))
-        self.xauthority = str(self.work / "xauth")
+        self.xauthority = str(self.work / "cookie")
         # Only x_client() and x_spawn() hand a child the display, each right after require_display().
         self.host_env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work)}
         self.env = {**self.host_env, "DISPLAY": f":{display}", "XAUTHORITY": self.xauthority}
@@ -90,9 +92,16 @@ class Probe:
     def start_display(self):
         if not self.slot_free():
             raise SystemExit(f"display :{self.display} is in use; choose another private slot")
-        os.close(os.open(self.xauthority, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        subprocess.run([TOOLS["xauth"], "-q", "-f", self.xauthority, "add", f":{self.display}",
-                        ".", secrets.token_hex(16)], env=self.host_env, check=True)
+        # One FamilyWild MIT-MAGIC-COOKIE-1 entry for this display, written directly so no
+        # X tool runs outside the checked wrappers.
+        field = lambda data: struct.pack(">H", len(data)) + data
+        entry = (struct.pack(">H", 0xFFFF) + field(b"") + field(str(self.display).encode())
+                 + field(b"MIT-MAGIC-COOKIE-1") + field(secrets.token_bytes(16)))
+        fd = os.open(self.xauthority, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, entry)
+        finally:
+            os.close(fd)
         self.xvfb = self.spawn("xvfb", [TOOLS["Xvfb"], f":{self.display}", "-nolisten", "tcp", "-auth",
                                         self.xauthority, "-screen", "0", "1600x900x24"])
         # Another process may take the slot between the check and Xvfb binding. Then our Xvfb
@@ -171,7 +180,7 @@ class Probe:
         self.require_display()
         return self.spawn(label, command, cwd, display=True)
 
-    def spawn(self, label, command, cwd=None, display=False):
+    def spawn(self, label, command, cwd=None, *, display=False):
         log = open(self.work / f"{label}.stderr", "wb")
         process = subprocess.Popen(command, cwd=cwd, env=self.env if display else self.host_env,
                                    stdin=subprocess.DEVNULL,
@@ -183,12 +192,11 @@ class Probe:
     def xterm(self, label, command):
         directory = self.work / label
         directory.mkdir()
-        args = [TOOLS["xterm"], "-T", TITLE, "-n", ICON, "-geometry", "160x40+0+0", "-l", "-lf",
-                str(directory / "xterm.log")]
+        options = ["-T", TITLE, "-n", ICON, "-geometry", "160x40+0+0", "-l", "-lf", str(directory / "xterm.log")]
         for resource in RESOURCES:
-            args += ["-xrm", resource]
+            options += ["-xrm", resource]
         started = time.monotonic()
-        process = self.x_spawn(label, args + ["-e", *command], directory)
+        process = self.x_spawn(label, [TOOLS["xterm"], *options, "-e", *command], directory)
         deadline = started + 30
         while time.monotonic() < deadline and process.poll() is None:
             found = self.x_client([TOOLS["xdotool"], "search", "--pid", str(process.pid)],
@@ -234,6 +242,8 @@ class Probe:
             raise RuntimeError(f"{label}: xterm wrote no screen dump")
         self.x_client([TOOLS["import"], "-window", str(window), str(self.evidence / f"{label}.png")], timeout=10)
         body = path.read_text(encoding="utf-8", errors="replace")
+        generator = re.search(r"<meta name='generator' content='([^']*)'", body)
+        self.emulator = generator.group(1) if generator else None
         shutil.copy(path, self.evidence / f"{label}.xhtml")
         pre = re.search(r"<pre>(.*)</pre>", body, re.S).group(1)
         spans = re.findall(r"<span class='([^']*)' style='color: ([^;]*); background: ([^']*)'>(.*?)</span>", pre, re.S)
@@ -427,7 +437,7 @@ def main(argv):
     parser.add_argument("--node", default=shutil.which("node"))
     args = parser.parse_args(argv)
     if not sys.platform.startswith("linux") or not all(os.path.exists(tool) for tool in TOOLS.values()):
-        print(json.dumps({"skipped": "needs Linux with Xvfb, xterm, xauth, x11-utils, xdotool and imagemagick"}))
+        print(json.dumps({"skipped": "needs Linux with Xvfb, xterm, x11-utils, xdotool and imagemagick"}))
         return 2
     if not args.node or not os.path.isabs(args.node) or not 10 <= args.display <= 999:
         raise SystemExit("--node must be absolute and --display a private slot number")
@@ -440,8 +450,8 @@ def main(argv):
         error = f"{type(exc).__name__}: {exc}"
     finally:
         cleanup = probe.cleanup()
-    summary = {"fixture": "n6-terminal-emulator", "emulator": subprocess.run(
-        [TOOLS["xterm"], "-version"], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True).stdout.strip(),
+    # The emulator version comes from xterm's own screen dump, so no X tool runs here.
+    summary = {"fixture": "n6-terminal-emulator", "emulator": probe.emulator,
         "cleanup": cleanup, "window_seconds": probe.window_seconds}
     if error:
         summary["error"] = error

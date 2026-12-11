@@ -17,8 +17,8 @@ Each supported emulator still needs a human-observed run.
 
 ## Run
 
-On Linux or WSL2 with system Python, Node, Xvfb, xterm, xauth, x11-utils
-(`xprop`), xdotool and ImageMagick (`import`):
+On Linux or WSL2 with system Python, Node, Xvfb, xterm, x11-utils (`xprop`),
+xdotool and ImageMagick (`import`):
 
 ```sh
 /usr/bin/python3 -I test/live/strict-terminal-emulator-probe.py \
@@ -27,7 +27,8 @@ On Linux or WSL2 with system Python, Node, Xvfb, xterm, xauth, x11-utils
 
 The probe refuses a display slot that has a lock file, a socket path or an
 abstract socket. It reads `/proc/net/unix` for that check and does not connect.
-Xvfb gets `-nolisten tcp` and a fresh xauth cookie. Another process could take
+Xvfb gets `-nolisten tcp` and a fresh random cookie. The probe writes the
+cookie file itself, so no xauth runs. Another process could take
 the slot between that check and Xvfb binding. So before any X client runs, the
 probe observes two things:
 
@@ -42,12 +43,27 @@ A foreign listener or an exited Xvfb stops the probe. Every X client goes
 through one of two wrappers, `x_client()` or `x_spawn()`. Each wrapper repeats
 both observations immediately before that client starts. This covers every
 xdotool poll, xprop and selection read, the screen capture, and each xterm.
-Only those wrappers give a child `DISPLAY` and `XAUTHORITY`. Xvfb and xauth
-get only `PATH` and `HOME`, and `xterm -version` gets only `PATH`, so no
-`WAYLAND_DISPLAY` or session display is inherited.
+Only those wrappers give a child `DISPLAY` and `XAUTHORITY`. Xvfb gets only
+`PATH` and `HOME`, so no `WAYLAND_DISPLAY` or session display is inherited. The
+xterm version comes from xterm's own screen dump, not from `xterm -version`.
+
+The self-check in
 [test/strict-terminal-emulator-probe.test.mjs](../test/strict-terminal-emulator-probe.test.mjs)
-checks the source statically. No subprocess call outside the wrappers names an
-X client or receives the display environment, and both wrappers check first.
+reads the probe source with Python `ast` and runs under `npm test`. It
+enforces:
+
+- **Explicit env.** Every `subprocess` call outside the wrappers passes an
+  explicit `env=`. That value is `host_env` or a literal dict without
+  `DISPLAY`, `WAYLAND_DISPLAY` or `XAUTHORITY`. The rule covers `run`,
+  `Popen`, `check_output`, `check_call`, `call` and any other function.
+- **No other way to start a process.** `os.system`, `os.exec*`,
+  `os.spawn*`, `os.popen` and `pty.spawn` are refused, and so are imported or
+  aliased subprocess names.
+- **Tool names.** No code outside the wrappers' arguments names a known X
+  client tool, whether as a literal name, a path or through `TOOLS[...]`.
+- **Keyword-only `display`.** `display` is keyword-only on `spawn`, and only
+  `x_spawn` passes it.
+- **Check first.** Both wrappers check ownership before anything else.
 
 These observations are point-in-time `/proc` snapshots on the dedicated build
 box. They are evidence of observed ownership, not a guarantee. A window remains
