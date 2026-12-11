@@ -10,6 +10,7 @@
 //   B1-B19  test/live/strict-browser-matrix.mjs           (same row ids)
 //   L1-L4   test/live/strict-decision-listener-browser.mjs (its runs 1-4)
 //   V1      test/live/strict-capture-view-browser.mjs
+//   B20-B21 test/live/strict-decision-listener-crosssite.mjs (same row ids)
 // Each row prints PASS, FAIL or NOT-APPLICABLE with evidence and a reason.
 // Headless only: DISPLAY and WAYLAND_DISPLAY are removed from Firefox's
 // environment. Fixture-only: throwaway loopback servers, fresh profiles, no
@@ -671,13 +672,125 @@ document.body.setAttribute("data-result", JSON.stringify(out));
   row("V1", "the browser view module renders a host-built model as a plain ES module under script-src 'self', keeps hostile text as text and refuses a tampered model",
     problems.length === 0, { result, served, problems });
 }
+// ---- B20-B21: port of strict-decision-listener-crosssite.mjs ----
+// Chrome maps the two names with --host-resolver-rules. Firefox has no such
+// switch; the profile pref network.dns.localDomains makes the listed names
+// resolve to loopback inside this browser only (no system DNS change):
+//   - evil.test   serves the hostile page, so it is cross-site to 127.0.0.1;
+//   - rebind.test is the name an attacker would rebind to the listener.
+// Same assertions as the Chrome rows, including the refusing layer (Fetch
+// Metadata for B20, the Host check with status 421 for B21).
+// devtools.jsonview.enabled is off so the refused 421 JSON document renders
+// as plain text in the rebind.test origin, as it does in Chrome. With the
+// viewer on, Firefox renders it in its built-in JSON viewer, whose page fails
+// every fetch with a NetworkError before it leaves the browser, so B21's view
+// read and bind would never reach the listener and the Host check would go
+// unexercised (the viewer fails closed; the pref keeps the response a plain
+// document so the probe can drive the reads from that page).
+const CROSS_PREFS = { "network.dns.localDomains": "evil.test,rebind.test", "devtools.jsonview.enabled": false };
+const crossSitePrefs = CROSS_PREFS;
+{
+  const xroot = path.join(base, "xroot"); fs.mkdirSync(xroot);
+  fs.writeFileSync(path.join(xroot, "a.js"), "// SKEL[1] add\nthrow new Error(\"SKEL_TODO\");\n// /SKEL[1]\n");
+  const xfd = fs.openSync(xroot, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  let xcap;
+  try { xcap = JSON.parse(JSON.stringify(captureStrictManifest(xfd, [{ path: "a.js", mode: "fenced" }]))); } finally { fs.closeSync(xfd); }
+  const xbinding = { ...binding, reviewVersion: xcap.shapeVersion, captureVersion: xcap.captureVersion };
+  const xlog = [];
+  const xlst = createDecisionListener({ provider: { read: () => ({ binding: xbinding, capture: xcap, codes: {} }) }, observe: (e) => xlog.push(e) });
+  const xorigin = (await xlst.start()).origin;
+  const LPORT = new URL(xorigin).port;
+  let xhostile = "";
+  const xhits = [];
+  const xattacker = http.createServer((req, res) => {
+    xhits.push({ url: req.url, host: req.headers.host });
+    if (req.url === "/") { res.writeHead(200, { "content-type": "text/html" }); return res.end(xhostile); }
+    res.writeHead(204); res.end();
+  });
+  await new Promise((r) => xattacker.listen(0, "127.0.0.1", r));
+  const EVIL = `http://evil.test:${xattacker.address().port}`;
+  const REBIND = `http://rebind.test:${LPORT}`;
+  const since = (k) => xlog.slice(k);
+  const fmt = (es) => es.map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`);
+  let fx = null;
+  try {
+    fx = await launchFirefox(FIREFOX, { prefs: CROSS_PREFS });
+
+    // B20: a hostile CROSS-SITE origin; the same attempts as B6, now cross-site.
+    const url = xlst.mintNavigation();
+    const nonce = new URL(url).hash.slice(3);
+    xhostile = `<!doctype html><body>
+<link rel="prefetch" href="${url}">
+<iframe name="sink"></iframe>
+<form id="f" method="POST" action="${xorigin}/api/bind" enctype="text/plain" target="sink"><input name='{"nonce":"${nonce}","x":"' value='"}'></form>
+<iframe src="${xorigin}/"></iframe>
+<script>
+navigator.sendBeacon("/ran");
+document.getElementById("f").submit();
+fetch("${xorigin}/api/view", { mode: "no-cors" }).catch(() => {});
+fetch("${xorigin}/api/bind", { method: "POST", mode: "no-cors", body: JSON.stringify({ nonce: "${nonce}" }) }).catch(() => {});
+fetch("${xorigin}/api/view", { headers: { "x-skel-tab": "${"A".repeat(43)}" } }).catch(() => {});
+setTimeout(() => { location.href = "${url}"; }, 1500);
+</script></body>`;
+    let k = xlog.length;
+    const tabE = await fx.newPage();
+    await tabE.goto(`${EVIL}/`);
+    const ran = await until(() => xhits.some((h) => h.url === "/ran" && /^evil\.test:/.test(h.host)));
+    const evilOrigin = await tabE.eval("location.origin").catch(() => "");
+    const navSeen = await tabE.waitUntil(`location.origin === ${JSON.stringify(xorigin)}
+      && /can only be opened from the launcher's control window/.test(document.body.innerText)`, 15000);
+    const tabText = await tabE.eval("document.body.innerText").catch(() => "");
+    const evs = since(k);
+    const okAny = evs.some((e) => e.status < 400 && !e.url.startsWith("/assets/"));
+    const has = (method, u, code) => evs.some((e) => e.method === method && e.url === u && (!code || e.code === code));
+    const tabF = await fx.newPage();
+    await tabF.goto(url);
+    const stillBinds = await tabF.waitUntil("!!document.querySelector('[data-strict-capture]')");
+    const expected = { ran, crossSiteOrigin: evilOrigin === EVIL, formOrBeaconBind: has("POST", "/api/bind", "same-origin-required"),
+      preflight: has("OPTIONS", "/api/view", "same-origin-required"), simpleView: has("GET", "/api/view", "same-origin-required"),
+      iframeRefused: has("GET", "/", "document-site"), topLevelNavigationRefused: navSeen };
+    row("B20", "hostile cross-site origin (evil.test via network.dns.localDomains): its script runs, and form POST, no-cors bind, simple and preflighted view reads, iframe and top-level navigation all reach the listener and are refused; the nonce still binds",
+      Object.values(expected).every(Boolean) && !okAny && stillBinds && !/data-strict-capture/.test(tabText),
+      { expected, evilOrigin, listener: fmt(evs), attackerHits: xhits.map((h) => `${h.host} ${h.url}`), nonceStillBinds: stillBinds });
+
+    // B21: a DNS-rebinding name on the listener's port. Host is the first
+    // refusing layer: the document, a view read and a bind get 421 "host".
+    const url2 = xlst.mintNavigation();
+    const nonce2 = new URL(url2).hash.slice(3);
+    k = xlog.length;
+    const tabR = await fx.newPage();
+    await tabR.goto(`${REBIND}/#n=${nonce2}`).catch(() => {});
+    const rText = await tabR.eval("document.body.innerText").catch(() => "");
+    const rOrigin = await tabR.eval("location.origin").catch(() => "");
+    const reads = await tabR.eval(`(async () => { const out = [];
+      for (const [p, init] of [["/api/view", {}], ["/api/bind", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ nonce: "${nonce2}" }) }]]) {
+        try { out.push((await fetch(p, init)).status); } catch (e) { out.push("network-error:" + e.message); } }
+      return out; })()`).catch((e) => ["eval-failed:" + e.message]);
+    const rEvs = since(k);
+    const hostRefused = (method, u) => rEvs.some((e) => e.method === method && e.url === u && e.status === 421 && e.code === "host");
+    const hostRefusals = { document: hostRefused("GET", "/"), view: hostRefused("GET", "/api/view"), bind: hostRefused("POST", "/api/bind") };
+    const rOk = rEvs.some((e) => e.status < 400);
+    const rDoc = await tabR.eval("({ contentType: document.contentType, title: document.title, body: document.body?.innerText?.slice(0, 120) ?? '' })").catch((e) => ({ evalFailed: e.message }));
+    const tabG = await fx.newPage();
+    await tabG.goto(url2);
+    const stillBinds2 = await tabG.waitUntil("!!document.querySelector('[data-strict-capture]')");
+    row("B21", "DNS-rebinding name (rebind.test on the listener's port, via network.dns.localDomains): the document, a view read and a bind all reach the listener and are refused on Host (421); the nonce still binds from the real origin",
+      rOrigin === REBIND && Object.values(hostRefusals).every(Boolean) && !rOk && reads.every((st) => st === 421) && stillBinds2 && !/data-strict-capture/.test(rText),
+      { origin: rOrigin, document: rDoc, hostRefusals, listener: fmt(rEvs), fetchStatuses: reads, nonceStillBinds: stillBinds2 });
+  } finally {
+    if (fx) await fx.close();
+    await xlst.close();
+    xattacker.close();
+  }
+}
+
 // C20's fresh-profile and agent-browser fixtures (strict-browser-fixture.mjs)
 // aren't ported: they pin a Chrome binary digest and sample Chrome's own
 // debugging surfaces (DevToolsActivePort, /json/list, the singleton lock),
 // which have no Firefox equivalent in this harness.
 let version = "";
 try { version = execFileSync(FIREFOX, ["--version"], { encoding: "utf8", env: { ...process.env, DISPLAY: "", WAYLAND_DISPLAY: "" } }).trim(); } catch {}
-console.log(JSON.stringify({ firefox: browser?.product, firefoxVersion: version, node: process.version, uid: process.getuid?.(), sandbox, rows }, null, 2));
+console.log(JSON.stringify({ firefox: browser?.product, firefoxVersion: version, node: process.version, uid: process.getuid?.(), sandbox, crossSitePrefs, rows }, null, 2));
 const failed = rows.filter((r) => r.result === "FAIL");
 for (const r of rows) console.log(`${r.result.padEnd(16)} ${r.id} ${r.name}${r.result === "NOT-APPLICABLE" ? ` (${r.evidence})` : ""}`);
 if (failed.length) { console.error(`FAIL ${failed.map((r) => r.id).join(", ")}`); process.exit(1); }

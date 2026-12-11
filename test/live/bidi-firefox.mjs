@@ -60,9 +60,10 @@ function remote(v) {
 /**
  * Launch headless Firefox on a fresh profile (or `profile`, kept on close) and
  * open a BiDi session. DISPLAY and WAYLAND_DISPLAY are removed from its
- * environment so it can only run headless.
+ * environment so it can only run headless. `prefs` adds probe-specific
+ * prefs to a fresh profile's user.js (callers record them in their evidence).
  */
-export async function launchFirefox(firefox, { profile: keepProfile = null, timeoutMs = 30000 } = {}) {
+export async function launchFirefox(firefox, { profile: keepProfile = null, timeoutMs = 30000, prefs = {} } = {}) {
   if (typeof WebSocket !== "function") throw new Error("global WebSocket missing: use Node 22+ or --experimental-websocket");
   // One temp root per launch holds the fresh profile and Firefox's own TMPDIR
   // (it repacks a built-in add-on as a ~4 MB tmp-*.xpi there); cleanup removes
@@ -72,7 +73,7 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
   const profile = keepProfile ?? path.join(root, "profile");
   if (!keepProfile) fs.mkdirSync(profile, { mode: 0o700 });
   if (!keepProfile) fs.writeFileSync(path.join(profile, "user.js"),
-    Object.entries(PREFS).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(""));
+    Object.entries({ ...PREFS, ...prefs }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(""));
   const env = { ...process.env, MOZ_CRASHREPORTER_DISABLE: "1", TMPDIR: tmp };
   delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
   // Firefox runs in its own process group (detached), so cleanup can signal
