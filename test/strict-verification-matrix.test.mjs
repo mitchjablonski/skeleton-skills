@@ -145,30 +145,27 @@ const INVOKED_PROBE_RE = /(?:^|[\s`])(?:(?:\/usr\/bin\/)?python3(?:\s+-[A-Za-z]+
 function invokedProbes(text) {
   return new Set([...text.matchAll(INVOKED_PROBE_RE)].map((m) => m[1]));
 }
-// strict-terminal-host-probe.py is invoked in ## Owned control-console host (#207) of
-// docs/strict-pty-separation.md, which currently shares the doc's Observed record rather
-// than carrying a section-local Observed line; dropping either the invocation or the
-// doc's Observed record still fails.
-const SHARED_DOC_COMPANIONS = new Map([
-  ["test/live/strict-terminal-host-probe.py", "docs/strict-pty-separation.md"],
+// Cited C-row probes that currently lack a recorded run of their own; asserting
+// the gap remains open forces removing the entry once a real run is recorded.
+const KNOWN_UNRECORDED_RUN_GAPS = new Map([
+  ["test/live/strict-terminal-host-probe.py", { bead: "sts-8be9", doc: "docs/strict-pty-separation.md" }],
 ]);
 function hasCompanionRun(docPath, probe, runRe) {
   if (!exists(docPath)) return false;
   const text = read(docPath);
   const allInvoked = invokedProbes(text);
   if (!allInvoked.has(probe)) return false;
+  if (allInvoked.size === 1 && runRe.test(text)) return true;
   const sections = text.split(/^(?=## )/m);
-  if (sections.some((sec) => invokedProbes(sec).has(probe) && runRe.test(sec))) return true;
-  if (allInvoked.size === 1 && invokedProbes(sections[0]).has(probe) && runRe.test(text)) return true;
-  if (SHARED_DOC_COMPANIONS.get(probe) === docPath && runRe.test(text)) return true;
-  return false;
+  return sections.some((sec) => invokedProbes(sec).has(probe) && runRe.test(sec));
 }
 
 test("live C rows have a Last runs entry or companion recorded run for every runnable probe", () => {
   const docFiles = fs.readdirSync(new URL("../docs", import.meta.url))
     .filter((f) => f.endsWith(".md") && f !== "strict-verification-matrix.md")
     .map((f) => `docs/${f}`);
-  const recordedRunRe = /(?:^(?:#{2,3}|\*\*)\s*(?:Measured|Observed|Recorded|Live\b)|^Observed\b[^\n]*\b\d{4}-\d{2}-\d{2}\b)/m;
+  const recordedRunRe = /(?:^(?:#{2,3}|\*\*)\s*(?:Measured|Observed|Recorded|Live\b)|^#{2,3}[^\n]*\b[Rr]un\b[^\n]*\b\d{4}-\d{2}-\d{2}\b|^Observed\b[^\n]*\b\d{4}-\d{2}-\d{2}\b)/m;
+  const seenKnownGaps = new Set();
 
   for (const r of rows.filter((x) => x.id.startsWith("C"))) {
     const kinds = r.kind.split(",").map((s) => s.trim());
@@ -182,7 +179,14 @@ test("live C rows have a Last runs entry or companion recorded run for every run
       if (probe.endsWith(".py")) {
         const candidateDocs = [...new Set([...citedDocs, ...docFiles])];
         const hasRecordedRun = candidateDocs.some((d) => hasCompanionRun(d, probe, recordedRunRe));
-        assert.ok(hasRecordedRun, `${r.id}: ${probe} has no companion docs/*.md recorded run`);
+        const knownGap = KNOWN_UNRECORDED_RUN_GAPS.get(probe);
+        if (knownGap) {
+          seenKnownGaps.add(probe);
+          assert.ok(!hasRecordedRun,
+            `${r.id}: ${probe} now has a recorded run; remove it from KNOWN_UNRECORDED_RUN_GAPS (${knownGap.bead} / ${knownGap.doc})`);
+        } else {
+          assert.ok(hasRecordedRun, `${r.id}: ${probe} has no companion docs/*.md recorded run`);
+        }
       } else if (probe.endsWith(".mjs")) {
         if (isHelperLibrary(probe)) continue;
         const hasLastRun = lastRunProbes.has(probe);
@@ -194,6 +198,10 @@ test("live C rows have a Last runs entry or companion recorded run for every run
         assert.fail(`${r.id}: unexpected live probe extension in ${probe}`);
       }
     }
+  }
+  for (const [probe, knownGap] of KNOWN_UNRECORDED_RUN_GAPS) {
+    assert.ok(seenKnownGaps.has(probe),
+      `${probe} in KNOWN_UNRECORDED_RUN_GAPS (${knownGap.bead}) is no longer cited in live C rows; remove the stale entry`);
   }
 });
 
