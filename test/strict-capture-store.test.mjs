@@ -21,6 +21,25 @@ linuxTest('immutable capture put/get survives reopen and idempotent put preserve
  assert.equal(fs.statSync(file()).nlink,1);assert.deepEqual(fs.readdirSync(dir),[capture.captureVersion+'.json']);
  assert.throws(()=>createCaptureStore(dir));for(const id of ['../escape','A'.repeat(64),'short','0'.repeat(64)])assert.throws(()=>store.get(id));
 });
+linuxTest('capture storage rejects 9p before enrollment and on existing handles', t => {
+ const {base, dir, capture, file} = fixture(t);
+ const store = createCaptureStore(dir);
+ store.put(capture);
+ const original = fs.readFileSync(file());
+ const missing = path.join(base, 'next-captures');
+ t.mock.method(fs, 'statfsSync', name => {
+  assert.ok([base, dir].includes(name));
+  return {type: 0x01021997};
+ });
+ const refusal = /refuse 9p\/DrvFS/;
+ assert.throws(() => createCaptureStore(missing), refusal);
+ assert.equal(fs.existsSync(missing), false);
+ assert.throws(() => openCaptureStore(dir), refusal);
+ assert.throws(() => store.get(capture.captureVersion), refusal);
+ assert.throws(() => store.put(capture), refusal);
+ assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
+ assert.deepEqual(fs.readFileSync(file()), original);
+});
 linuxTest('existing corrupt captures are never overwritten or repaired; tampered put refuses',t=>{
  const {dir,capture,file}=fixture(t);const store=createCaptureStore(dir);store.put(capture);
  const corrupt=JSON.parse(JSON.stringify(capture));corrupt.files[0].display[0].text='forged';assert.throws(()=>store.put(corrupt));

@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { createAuthorityStore, openAuthorityStore, inspectAuthorityStore } from "../lib/strict-authority-store.mjs";
-import { authorityFile } from "../lib/strict-authority-file.mjs";
+import { authorityFile, humanAuthorityFile, managedOutputDirectory, openPublicationPointerFile,
+  publicationJournalFile, stopReceiptFile } from "../lib/strict-authority-file.mjs";
 import { authorityInstanceId } from "../lib/strict-anchor-head.mjs";
 
 const storeTest = (name, options, fn) => typeof options === "function"
@@ -23,6 +24,36 @@ function fixture(t) {
   const dir = path.join(root, "private-authority");
   return { root, dir, record: () => JSON.parse(fs.readFileSync(path.join(dir, "authority.json"), "utf8")) };
 }
+
+storeTest("durable store adapters refuse 9p before creating or opening private data", t => {
+  const { root, dir } = fixture(t);
+  const parse = value => value;
+  const authority = authorityFile(dir, parse);
+  const human = humanAuthorityFile(dir);
+  const output = managedOutputDirectory(dir);
+  const journal = publicationJournalFile(dir);
+  const stop = stopReceiptFile(dir, parse);
+  t.mock.method(fs, "statfsSync", candidate => {
+    assert.ok([root, dir].includes(candidate));
+    return { type: 0x01021997 };
+  });
+  const refusal = /refuse 9p\/DrvFS/;
+  for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
+    () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
+    assert.throws(create, refusal);
+    assert.equal(fs.existsSync(dir), false);
+  }
+  fs.mkdirSync(dir, { mode: 0o700 });
+  for (const open of [authority.read, human.read, output.check, journal.read, stop.read,
+    () => openPublicationPointerFile(dir, "p")]) {
+    assert.throws(open, refusal);
+  }
+  for (const file of [authority, human]) {
+    assert.throws(() => file.replace({}), refusal);
+    assert.throws(() => file.sync(), refusal);
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
 
 storeTest("committed and terminal rejected outcomes survive reopened stores and lost replies", t => {
   const { dir, record } = fixture(t);
