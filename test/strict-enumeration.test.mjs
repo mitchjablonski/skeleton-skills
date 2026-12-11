@@ -93,31 +93,64 @@ linuxTest("a valid whole read changing to malformed fenced text remains observed
 linuxTest("fixed all-text coverage ignores project policy and reports exact directory exclusions",t=>{
  const {write,enumerate,fd,base}=fixture(t);
  write("z.unknown","all text");write("src/hidden.js","// SKEL[1] value\nreturn 1;\n// /SKEL[1]\n");
- write(".gitignore","*\n");write(".claude/settings.json","{}");write(".git/config","ignored");write("node_modules/pkg/a","ignored");write(".skeleton/state.json","ignored");write("Build/kept","text");
- const result=enumerate();assert.deepEqual(result.manifest.map(v=>v.path),[".claude/settings.json",".gitignore","Build/kept","src/hidden.js","z.unknown"]);
+ write(".gitignore","*\n");write(".git/info/exclude","*\nsrc/\nsrc/hidden.js\n");write(".skelignore","*\nsrc/\nsrc/hidden.js\n");
+ write(".claude/settings.json","{}");write(".git/config","ignored");write("node_modules/pkg/a","ignored");write(".skeleton/state.json","ignored");write("Build/kept","text");
+ const result=enumerate();assert.deepEqual(result.manifest.map(v=>v.path),[".claude/settings.json",".gitignore",".skelignore","Build/kept","src/hidden.js","z.unknown"]);
  assert.equal(result.manifest.find(v=>v.path==="src/hidden.js").mode,"fenced");
+ assert.equal(result.manifest.find(v=>v.path===".skelignore").mode,"whole");
+ assert.equal(result.manifest.some(v=>v.path===".git/info/exclude"),false);
  assert.deepEqual(result.exclusions.map(v=>v.path),[".git",".skeleton","node_modules"]);assert.match(result.policyIdentity,/^[a-f0-9]{64}$/);
- write(".gitignore","different ignores\n");assert.deepEqual(enumerate().manifest,result.manifest);
+ write(".gitignore","different ignores\n");write(".git/info/exclude","src/hidden.js\nz.unknown\n");write(".skelignore","Build/kept\n*.js\n");
+ assert.deepEqual(enumerate().manifest,result.manifest);
  const capture=captureStrictManifest(fd,result.manifest),dir=path.join(base,"captures");createCaptureStore(dir).put(capture);assert.deepEqual(openCaptureStore(dir).get(capture.captureVersion),capture);
  assert.ok(Object.isFrozen(result.manifest[0])&&Object.isFrozen(result.coverage));
+});
+linuxTest("hostile git config and executable hooks do not run during enumeration or capture",t=>{
+ const {base,write,enumerate,fd}=fixture(t);
+ const witness=path.join(base,"git-ran.witness");
+ write("src/app.js","// SKEL[1] step\nreturn 1;\n// /SKEL[1]\n");
+ write(".gitattributes","* filter=evil\n");
+ write(".git/config",`[core]\n\tfsmonitor = touch ${JSON.stringify(witness)}\n\thooksPath = .git/hooks\n[filter "evil"]\n\tclean = touch ${JSON.stringify(witness)}\n\tsmudge = touch ${JSON.stringify(witness)}\n`);
+ for(const hook of [".git/hooks/pre-commit",".git/hooks/fsmonitor-watchman"]) {
+  const file=write(hook,`#!/bin/sh\n: > ${JSON.stringify(witness)}\n`);
+  fs.chmodSync(file,0o755);
+ }
+ const result=enumerate();
+ assert.deepEqual(result.exclusions.map(v=>v.path),[".git"]);
+ assert.equal(result.manifest.some(v=>v.path.startsWith(".git/")),false);
+ const capture=captureStrictManifest(fd,result.manifest);
+ assert.ok(capture.files.some(f=>f.path==="src/app.js"&&f.mode==="fenced"));
+ assert.equal(fs.existsSync(witness),false);
 });
 linuxTest("visit, directory, depth, handle, name, byte and operation exhaustion never returns partial success",t=>{
  const {write,enumerate}=fixture(t);write("a/file","abc");write("b/file","abc");
  for(const cap of [{maxVisits:1},{maxDirectories:1},{maxDepth:1,maxOpenHandles:2},{maxOpenHandles:1},{maxFiles:1},{maxNameBytes:1},{maxPathBytes:2},{maxTotalNameBytes:2},{maxFileBytes:1},{maxTotalBytes:1},{maxOperations:1}])assert.throws(()=>enumerate(cap));
  assert.throws(()=>enumerate({unknown:1}));assert.throws(()=>enumerate({maxFiles:257}));
+ const nested=fixture(t);nested.write("a/b/c/file","abc");
+ assert.throws(()=>nested.enumerate({maxDepth:1,maxOpenHandles:10}),{code:"ENUM_LIMIT"});
 });
 linuxTest("malformed marker text, binary text, invalid raw UTF8 names and unsupported types refuse",t=>{
- for(const [name,setup] of [
+ for(const [name,setup,code] of [
   ["bad-marker",f=>f.write("file","// SKEL[1] unclosed")],
   ["binary",f=>f.write("file",Buffer.from([0xff]))],
   ["nul",f=>f.write("file","a\0b")],
   ["raw-name",f=>fs.writeFileSync(Buffer.concat([Buffer.from(f.root+"/"),Buffer.from([0xff])]),"x")],
   ["control-name",f=>f.write("a\nb","text")],
   ["format-name",f=>f.write("a\u202eb","text")],
-  ["symlink-excluded",f=>fs.symlinkSync(f.base,path.join(f.root,"node_modules"),"dir")],
-  ["hardlink",f=>fs.linkSync(f.write("file"),path.join(f.root,"alias"))],
-  ["fifo",f=>execFileSync("mkfifo",[path.join(f.root,"fifo")])],
- ]) {const f=fixture(t);setup(f);assert.throws(()=>f.enumerate(),undefined,name);}
+  ["symlink-excluded",f=>fs.symlinkSync(f.base,path.join(f.root,"node_modules"),"dir"),"ENUM_TYPE"],
+  ["symlink-file",f=>{const out=path.join(f.base,"outside");fs.mkdirSync(out);fs.writeFileSync(path.join(out,"secret"),"secret");fs.symlinkSync(path.join(out,"secret"),path.join(f.root,"link"));},"ENUM_TYPE"],
+  ["symlink-dir",f=>{const out=path.join(f.base,"outside");fs.mkdirSync(out);fs.writeFileSync(path.join(out,"file"),"secret");fs.symlinkSync(out,path.join(f.root,"linkdir"),"dir");},"ENUM_TYPE"],
+  ["hardlink",f=>fs.linkSync(f.write("file"),path.join(f.root,"alias")),"ENUM_TYPE"],
+  ["fifo",f=>execFileSync("mkfifo",[path.join(f.root,"fifo")]),"ENUM_TYPE"],
+ ]) {const f=fixture(t);setup(f);assert.throws(()=>f.enumerate(),code?{code}:undefined,name);}
+ const charFixture=fixture(t);charFixture.write("chardev","text");
+ const origLstat=fs.lstatSync;
+ fs.lstatSync=function(...args){
+  const value=origLstat(...args);
+  if(String(args[0]).endsWith("/chardev")) return Object.assign(Object.create(Object.getPrototypeOf(value)),value,{isFile:()=>false,isCharacterDevice:()=>true,isSymbolicLink:()=>false,isDirectory:()=>false});
+  return value;
+ };
+ try{assert.throws(()=>charFixture.enumerate(),{code:"ENUM_TYPE"});}finally{fs.lstatSync=origLstat;}
 });
 linuxTest("root pathname replacement stays pinned and does not read outside sentinel",t=>{
  const {base,root,write,enumerate}=fixture(t);write("file","pinned");
@@ -140,6 +173,21 @@ linuxTest("observed directory mutation, missing entry and fake cross-device meta
 });
 linuxTest("empty enumeration is explicit; a later capture pass can refuse a missing member",t=>{
  const f=fixture(t);assert.deepEqual(f.enumerate().manifest,[]);f.write("file");const manifest=f.enumerate().manifest;fs.unlinkSync(path.join(f.root,"file"));assert.throws(()=>captureStrictManifest(f.fd,manifest));
+});
+linuxTest("file renamed between walk and open or between enumerate and capture refuses without hanging",t=>{
+ const f=fixture(t),file=f.write("file","pinned");
+ const original=fs.openSync;let renamed=false;
+ fs.openSync=function(name,...args){
+  if(!renamed&&typeof name==="string"&&name.startsWith("/proc/self/fd/")&&name.endsWith("/file")){
+   renamed=true;fs.renameSync(file,path.join(f.root,"renamed"));
+  }
+  return original(name,...args);
+ };
+ try{assert.throws(()=>f.enumerate(),{code:"ENUM_UNAVAILABLE"});}finally{fs.openSync=original;}
+ assert.equal(renamed,true);
+ const f2=fixture(t),target=f2.write("file","pinned"),manifest=f2.enumerate().manifest;
+ fs.renameSync(target,path.join(f2.root,"renamed"));
+ assert.throws(()=>captureStrictManifest(f2.fd,manifest),{code:"CAPTURE_MISSING",path:"file"});
 });
 test("non-Linux refuses before inspecting policy, descriptors or options",{skip:process.platform==="linux"},()=>{
  let touched=false;const hostile=new Proxy({}, {get(){touched=true;throw Error();}});assert.throws(()=>enumerateStrictManifest(hostile,hostile,hostile),e=>e.code==="ENUM_UNSUPPORTED");assert.equal(touched,false);

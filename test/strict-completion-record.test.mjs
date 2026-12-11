@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
-import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
+import { enumerateStrictManifest, STRICT_ENUMERATION_POLICY, STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
 import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
 import {
   FINAL_OUTPUT_EVIDENCE_FIELDS, createMockFinalOutputEvidenceReader, createStrictCompletionRecord,
@@ -298,4 +298,107 @@ linuxTest("work is bounded: steps are counted first and captures rebuilt against
   const record = createStrictCompletionRecord(watched(), { limits: { maxSteps: 2, maxBytes: bytes * 3 + 64, maxLines: lines * 3 } });
   assert.equal(asked, true);
   assert.equal(record.steps.length, 2);
+});
+
+linuxTest("post-approval thinning mutations fail drift, capture or enumeration and cannot reach completion", t => {
+  const setup = () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-post-approval-"));
+    const root = path.join(base, "root");
+    fs.mkdirSync(root);
+    const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    t.after(() => { fs.closeSync(fd); fs.rmSync(base, { recursive: true, force: true }); });
+    fs.writeFileSync(path.join(root, "README.txt"), "unchanged\n");
+    fs.writeFileSync(path.join(root, "code.js"), source(TODO, TODO));
+    const manifest = enumerateStrictManifest(fd).manifest;
+    const approved = captureStrictManifest(fd, manifest);
+    return { base, root, fd, manifest, approved };
+  };
+
+  const assertCannotComplete = (approved, next) => {
+    let stopAsked = false;
+    assert.throws(() => createStrictCompletionRecord({
+      requestId: "request-1",
+      context,
+      captures: [approved, next],
+      fills: [{ path: "code.js", fenceId: "1" }],
+      coveragePolicyVersion: policy,
+      readStopEvidence: v => { stopAsked = true; return stopFor(next)(v); },
+    }), { code: "FILL_MEMBERS" });
+    assert.equal(stopAsked, false);
+  };
+
+  // 1. Grow past maxFileBytes (approved size + 1 byte excess)
+  {
+    const { root, fd, manifest, approved } = setup();
+    const maxFileBytes = approved.files.find(f => f.path === "code.js").byteLength;
+    fs.writeFileSync(path.join(root, "code.js"), source("x".repeat(TODO.length + 1), TODO));
+    assert.throws(() => enumerateStrictManifest(fd, STRICT_ENUMERATION_POLICY, { maxFileBytes }), { code: "ENUM_LIMIT" });
+    assert.throws(() => captureStrictManifest(fd, manifest, { maxFileBytes }), { code: "CAPTURE_LIMIT" });
+  }
+  // 2. Hard-link
+  {
+    const { root, fd, manifest } = setup();
+    fs.linkSync(path.join(root, "code.js"), path.join(root, "code-alias.js"));
+    assert.throws(() => enumerateStrictManifest(fd), { code: "ENUM_TYPE" });
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_LINK" });
+  }
+  // 3. Replace with symlink
+  {
+    const { base, root, fd, manifest } = setup();
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, "code.js"), source("return 1;", "return 2;"));
+    fs.unlinkSync(path.join(root, "code.js"));
+    fs.symlinkSync(path.join(outside, "code.js"), path.join(root, "code.js"));
+    assert.throws(() => enumerateStrictManifest(fd), { code: "ENUM_TYPE" });
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_LINK" });
+  }
+  // 4. Move under build/
+  {
+    const { root, fd, manifest, approved } = setup();
+    fs.mkdirSync(path.join(root, "build"), { recursive: true });
+    fs.renameSync(path.join(root, "code.js"), path.join(root, "build/code.js"));
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_MISSING" });
+    const next = captureStrictManifest(fd, enumerateStrictManifest(fd).manifest);
+    assertCannotComplete(approved, next);
+  }
+  // 5. Move under node_modules/
+  {
+    const { root, fd, manifest, approved } = setup();
+    fs.mkdirSync(path.join(root, "node_modules"), { recursive: true });
+    fs.renameSync(path.join(root, "code.js"), path.join(root, "node_modules/code.js"));
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_MISSING" });
+    const next = captureStrictManifest(fd, enumerateStrictManifest(fd).manifest);
+    assertCannotComplete(approved, next);
+  }
+  // 6. Add an unmatched marker
+  {
+    const { root, fd, manifest } = setup();
+    fs.writeFileSync(path.join(root, "code.js"), source("return 1;", "return 2;") + "// SKEL[99] unmatched\n");
+    assert.throws(() => enumerateStrictManifest(fd), { code: "ENUM_MARKERS" });
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_MARKERS" });
+  }
+  // 7. Add a NUL byte
+  {
+    const { root, fd, manifest } = setup();
+    fs.writeFileSync(path.join(root, "code.js"), source("return 1;\0", TODO));
+    assert.throws(() => enumerateStrictManifest(fd), { code: "ENUM_UNAVAILABLE" });
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_TEXT" });
+  }
+  // 8. Give it a binary extension .png
+  {
+    const { root, fd, manifest, approved } = setup();
+    fs.renameSync(path.join(root, "code.js"), path.join(root, "code.png"));
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_MISSING" });
+    const next = captureStrictManifest(fd, enumerateStrictManifest(fd).manifest);
+    assertCannotComplete(approved, next);
+  }
+  // 9. Delete it
+  {
+    const { root, fd, manifest, approved } = setup();
+    fs.unlinkSync(path.join(root, "code.js"));
+    assert.throws(() => captureStrictManifest(fd, manifest), { code: "CAPTURE_MISSING" });
+    const next = captureStrictManifest(fd, enumerateStrictManifest(fd).manifest);
+    assertCannotComplete(approved, next);
+  }
 });

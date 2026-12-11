@@ -347,3 +347,43 @@ test("C3: without frames or listeners the page says it can't tell, and claims no
     const page = await openPage(t, [() => json(200, servedBody())]);
     assert.equal(viewedText(page.ids), "This page can't tell which files you've scrolled through.");
   });
+
+test("notes toggle: selecting #notes-some holds the approve code with .code-held and #notes-none restores it",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const body = servedBody();
+    const page = await openPage(t, [() => json(200, body)]);
+    const byId = (id) => all(page.ids.decide).find((n) => n.attrs?.id === id);
+    const byClass = (cls) => all(page.ids.decide).filter((n) => (n.attrs?.class ?? "").split(" ").includes(cls));
+    const notesSome = byId("notes-some");
+    const notesNone = byId("notes-none");
+    const slot = all(page.ids.decide).find((n) => n.attrs?.["data-slot"] === "approve");
+    assert.ok(notesSome && notesNone && slot);
+    assert.equal(slot.children.length, 0);
+    assert.equal(byClass("decision-code").length, 0);
+    assert.equal(byClass("code-held").length, 0);
+
+    const change = (input) => {
+      assert.ok((input.listeners.change ?? []).length > 0);
+      for (const fn of input.listeners.change) fn();
+    };
+
+    change(notesSome);
+    assert.equal(byClass("code-held").length, 1);
+    assert.equal(byClass("code-held")[0].textContent,
+      "Send or copy your notes on the review page first. No approve code is shown while you have notes on this version.");
+    assert.equal(byClass("decision-code").length, 0);
+    assert.equal(all(page.ids.decide).filter((n) => n.attrs?.["data-code-action"] === "approve").length, 0);
+    assert.equal(all(page.ids.decide).filter((n) => n.tag === "button").length, 0);
+    assert.ok(!page.ids.decide.textContent.includes(body.codes.approve.code));
+
+    change(notesNone);
+    assert.equal(byClass("code-held").length, 0);
+    assert.equal(byClass("decision-code").length, 1);
+    assert.equal(byClass("decision-code")[0].textContent, `approve ${body.codes.approve.code}`);
+    assert.equal(all(page.ids.decide).filter((n) => n.attrs?.["data-code-action"] === "approve").length, 1);
+
+    change(notesSome);
+    assert.equal(byClass("code-held").length, 1);
+    assert.equal(byClass("decision-code").length, 0);
+    assert.ok(!page.ids.decide.textContent.includes(body.codes.approve.code));
+  });
