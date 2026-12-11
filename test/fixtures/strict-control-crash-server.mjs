@@ -3,7 +3,10 @@
 // process SIGKILLs itself right after a durable commit, before any reply is
 // written: a real process death, not a deliberate exit. In "replay" mode every
 // protected callback throws, so an exact retry must be answered from the
-// durable record alone.
+// durable record alone. Replay only reads the committed record, so its stores
+// skip fsync: with ten synchronous fsyncs per request, a loaded disk (about
+// 95 ms per fsync) made every reply miss the channel's 1 s cap (#416). The
+// crash server keeps real fsync, so the commit's durability is still real.
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -22,7 +25,8 @@ const deps = mode === "crash" ? {
   observeUnderLock: () => captureStrictManifest(fd, [{ path: "file", mode: "fenced" }]),
   clock: () => "2026-11-14T12:00:00.000Z", keyBytes: () => Buffer.alloc(32, 7), epochId: () => "epoch", roundId: () => "next-round",
 } : {
-  captureStore: openCaptureStore(path.join(base, "captures")),
+  captureStore: openCaptureStore(path.join(base, "captures"), { fsyncSync() {} }),
+  storageOperations: { fsyncSync() {} },
   observeUnderLock: fail("observeUnderLock"), clock: fail("clock"), keyBytes: fail("keyBytes"), epochId: fail("epochId"), roundId: fail("roundId"),
 };
 const store = openHumanAuthorityStore(dir, { projectId: "p", sessionId: "s" }, deps);
