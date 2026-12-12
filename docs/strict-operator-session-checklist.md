@@ -67,9 +67,9 @@ repeated on that exact commit.
 | Window | Accepts | Never |
 | --- | --- | --- |
 | The control tab, which started the launcher and prints `SKELETON STRICT CONTROL` before the approval prompt | Attestation and comparison answers (`yes`), `approve <code>` typed by hand, and Ctrl-C | A paste of the code, or anything from the agent pane |
-| The agent pane tab (B2 only) | The printed `/usr/bin/env -i …` command, pasted unchanged, then `witness` typed once | The approval code, the phrase |
-| The owned Chrome window | Nothing. It is read-only and has no decision control | Typing a code into it |
-| A scratch editor | The clipboard marker check, before and after | — |
+| The agent pane tab (B2 only) | The printed `/usr/bin/env -i …` command, pasted unchanged and run only after the marker check, then `witness` typed once | The approval code, the phrase |
+| The owned Chrome window | Local clicks and scrolling, the notes choice ("I have no unsent notes …" or "I have notes …") and Re-read. None of these sends a decision; the page has no decision control | Typing a code into it. Approval is typed only into the tab showing the `SKELETON STRICT CONTROL` banner |
+| A scratch editor (B2) | Copying the harmless marker, and pasting to check it | The phrase, the code, the attach command |
 
 ### How to stop
 
@@ -91,9 +91,11 @@ repeated on that exact commit.
 ### Repeating for a deliberate loss
 
 The loss run is a separate run on the same commit and receipt:
-- B1: close only the owned Chrome window after "A new contained worker is
-  running …" and before answering.
-- B2: close it during the second agent exchange.
+- **B1:** close only the owned Chrome window after "A new contained worker is
+  running …" and before answering the comparison prompt.
+- **B2:** close only the owned Chrome window during the second agent
+  exchange, after running the second attach command and before confirming
+  its reply in the control tab.
 
 The expected code is `wslg-owned-window-lost`. Record it as its own entry
 with its own WSLg line counts, and never merge it with the healthy run.
@@ -111,16 +113,21 @@ prompts, and keeps its own copy of the codes.
 - **Sees:** a fresh foreground WSL tab.
 - **Does:** checks out the selected commit and confirms `git status --porcelain`
   is empty. Notes the Windows Terminal and Node versions and the WSLg log line
-  count. Prepares the runtime receipt as the runbook shows. Puts a harmless
-  marker on the clipboard and notes both tab titles.
+  count. Prepares the runtime receipt as the runbook shows.
+- **B2 only:** puts a harmless marker on the clipboard from an empty scratch
+  editor and notes both tab titles.
 - **Checks for CLI drift before opening the desktop (B2):**
-  1. Resolve the executable with `readlink -f "$(command -v claude)"`.
-  2. Compare `sha256sum` of that path with the runbook pin, and note
-     `"$claude" --version`.
-  3. If no executable resolves, stop. The launcher would refuse the empty
-     path with `real-desktop-invocation-invalid`.
-  4. If the digest differs from the pin, stop before launching. A new
-     version needs its own review and pin, not a run against the old pin.
+  1. Selects the executable: either a separately kept pinned executable by
+     its absolute path, or the default from `readlink -f "$(command -v
+     claude)"`. The default on PATH may already be newer than the diagnostic
+     pin.
+  2. Checks that the path is non-empty and is a regular executable file. If
+     not, stop. The launcher would refuse an empty path with
+     `real-desktop-invocation-invalid`.
+  3. Compares `sha256sum` of that path with the pin. If it differs, stop
+     before launching. A new version needs its own review and pin, not a run
+     against the old pin.
+  4. Only after both checks pass, runs `"$claude" --version` and notes it.
 - **A receipt that no longer matches:** the runtime receipt has no clock
   expiry. It goes stale when anything it binds changes, such as Node,
   Bubblewrap, the kernel after a WSL update, the filesystem or the user. The
@@ -207,22 +214,40 @@ prompts, and keeps its own copy of the codes.
   6. "A new contained worker is running from the same approved capture."
   7. Another comparison prompt, and in the interactive run a second
      agent-pane exchange.
-- **Does:** pastes the printed pane command unchanged into a separate tab.
-  Types `witness` once in the agent pane. Checks that `DESKTOP-WITNESS` and
-  `LOCAL-FIXTURE-REPLY` appear there and nowhere else. Answers each prompt.
+- **Does (B1 and B2):** answers each prompt in the control tab.
+- **Does (B2 only), once per generation:**
+  1. Copies the printed attach command.
+  2. Pastes it unchanged into the separate agent tab **without pressing
+     Enter**.
+  3. Copies the marker again from the scratch editor, and pastes once there
+     to check it is back.
+  4. Only then presses Enter in the agent tab.
+  5. Types `witness` once and checks that `DESKTOP-WITNESS` and
+     `LOCAL-FIXTURE-REPLY` appear in the agent pane and nowhere else.
+  6. Pastes into the scratch editor again to check the marker is unchanged,
+     before copying the next generation's command.
+  7. Confirms the reply in the control tab.
+  
+  The operator never copies the phrase or the code, and never records the
+  attach command.
 - **Success:** the same window, phrase and capture before and after the
   restart, and the success code at the end:
   - `real-seat-contained-restart-passed` for the approval run;
   - `real-seat-interactive-restart-passed` for the interactive run.
-- **Records:** the Claude version shown in the pane, whether the window stayed
-  the same, both pane exchanges, tab titles, and the clipboard marker check.
+- **Records:** for B1 and B2, whether the window, phrase and capture stayed the
+  same. For B2 only, the Claude version shown in the pane, both pane
+  exchanges, tab titles and each marker check.
 
 ### Step 5: recover (separate runs)
 
 These are deliberate fault runs. Each gets its own B1 or B2 entry.
 
-- **Owned window lost.** Close only the owned Chrome window after the "new
-  worker" line and before answering. Expect `wslg-owned-window-lost`. Record
+- **Owned window lost.** Close only the owned Chrome window at the point
+  given in [Repeating for a deliberate loss](#repeating-for-a-deliberate-loss):
+  - B1: after the "new worker" line and before answering;
+  - B2: during the second agent exchange.
+  
+  Expect `wslg-owned-window-lost`. Record
   the refusal, whether the owned window and processes are gone, and the WSLg
   line counts.
 - **Teardown not proven.** A code starting `wslg-window-teardown-unproven`
