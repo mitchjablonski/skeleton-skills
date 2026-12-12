@@ -157,7 +157,8 @@ prompts, and keeps its own copy of the codes.
   operator's existing windows unchanged.
 - **Failure copy on the page:** "This page has no fresh link.", "This link was
   already used or has expired." or "The decision page couldn't start.", each
-  followed by "Reopen the decision page from the launcher's control window."
+  followed by "Reopen the decision page from the terminal tab showing the
+  SKELETON STRICT CONTROL banner."
   A refused attestation ends the run with its code, for example
   `operator-initiation-not-attested`.
 - **Records:** whether exactly one window appeared, and any refusal code.
@@ -165,9 +166,13 @@ prompts, and keeps its own copy of the codes.
 ### Step 2: compare the capture
 
 - **Sees:** in the control tab, "Match the review window phrase “…” and
-  capture `<capture version>`. Do both match? Type yes to continue."
-- **Does:** compares the phrase and the page's 12-character capture prefix with
-  the terminal's values.
+  capture `<12 characters>…` on the page's status line. Do both match? Type
+  yes to continue."
+- **Does:** compares the phrase, and the same 12-character capture prefix
+  that the page's status line shows. The launcher still binds the full capture
+  version; only the human comparison uses the prefix. The prefix is only a
+  human aid and isn't collision-resistant; the machine checks bind the full
+  value.
 - **Success:** both match and the operator answers `yes`. Anything else ends
   the run with `discriminating-phrase-mismatch`.
 - **Records:** "matched" or the refusal code. Not the phrase.
@@ -175,8 +180,10 @@ prompts, and keeps its own copy of the codes.
 ### Step 3: decide
 
 - **Sees:** on the page, the "Before approving" choice. "I have no unsent notes
-  on this version" reveals "To approve this snapshot, type in the SKELETON
-  STRICT CONTROL window:" with the code. "I have notes on this version" holds
+  on this version" reveals "To approve this snapshot, type in the terminal
+  tab showing the SKELETON STRICT CONTROL banner:" with the code. The page's
+  warning adds that a banner or tab title doesn't prove which tab it is:
+  type only in the tab that started the launcher. "I have notes on this version" holds
   the code back. The page also shows "Files whose last line has been fully on
   screen: n of m."
 - **Sees, in the control tab:** "Reveal the approval command on the page. Type
@@ -203,9 +210,10 @@ prompts, and keeps its own copy of the codes.
   selected capture." follows, the approval went through. Don't type the code
   again: the prompt has closed, and a second approval isn't part of this run.
   After the run, check the final JSON's `recorded` field. Record "echo
-  absent" and whether `recorded` was present. If neither line appears and
-  the run refuses, record the code and start a fresh run. Never re-approve
-  inside the same run.
+  absent" and whether `recorded` was present. A later failure can omit
+  `recorded` even after approval committed. If neither line appears and the
+  run refuses, stop and record the refusal code and the unknown outcome.
+  Never enter the same code again.
 - **Failure:** `protected-operator-approval-refused`. The page stays read-only
   throughout.
 - **Records:** the "n of m" count, whether the code was typed in the control
@@ -421,16 +429,21 @@ doesn't change D3.
 
 Each gap has a suggested bead title. No beads have been created.
 
-1. **The page names a window title the WSLg tab doesn't have.** The page says
-   "type in the SKELETON STRICT CONTROL window". The real-seat control tab
-   prints that banner as a line, and its title is whatever the operator's tab
-   shows. Bead: *Decision page: name the control window by its printed banner
-   on the WSLg control tab.*
-2. **Capture comparison lengths differ.** The page status shows 12 hex
-   characters, while the terminal's comparison prompt prints the whole capture
-   version. The operator compares a prefix against a longer string. Bead:
-   *Show the same capture-version prefix on the decision page and in the
-   control-terminal comparison.*
+1. **The page named a window title the WSLg tab doesn't have.** Addressed by
+   sts-sj8i (offline-tested only). The page now says "the terminal tab showing
+   the SKELETON STRICT CONTROL banner, the one that started the launcher", and
+   says that a banner or tab title doesn't prove which tab it is. No terminal
+   title is set. Anything that writes to that terminal could set an OSC 0/2
+   title, and terminals differ on whether they show it, so a title would add
+   a claim without adding proof.
+2. **Capture comparison lengths differed.** Addressed by sts-tij9
+   (offline-tested only). The page's status line and the terminal's comparison
+   prompt now show the same 12-character prefix, from one shared helper
+   (`capturePrefix` in `lib/strict-decision-codes.mjs`). The launcher's
+   machine checks and the committed record still bind the full capture
+   version. The human compared 12 characters before this change too, because
+   the page never showed more. The 12-character prefix is only a human aid and
+   isn't collision-resistant; the machine checks bind the full value.
 3. **No recovery path at the real-seat prompt.** The real-seat prompt accepts
    one attempt, so the console's `retry`, `recapture` and `end`, and the
    unknown-outcome copy, can't be reached on the real seat. Recovery means a

@@ -11,6 +11,7 @@ import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
 import { createDecisionListener } from "../lib/strict-decision-listener.mjs";
+import { capturePrefix, CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import http from "node:http";
 
 const APP = new URL("../lib/strict-decision-app.mjs", import.meta.url);
@@ -20,7 +21,7 @@ const TAB = "T".repeat(43);
 const KEY = randomBytes(32);
 const macOf = (key, status, tab, request, text, path = "/api/view") => createHmac("sha256", key)
   .update(`${status}\n${path}\n${tab}\n${request}\n`).update(text).digest("base64url");
-const REOPEN = "Reopen the decision page from the launcher's control window.";
+const REOPEN = "Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner.";
 const CONNECTION_FAILED = "The connection to the decision page failed, so nothing is shown and Re-read is held. "
   + `This page can't tell whether the service stopped or restarted. ${REOPEN}`;
 const MALFORMED = "The stored capture was malformed, so nothing is shown. Re-read to try again.";
@@ -518,6 +519,54 @@ test("C14: after the listener stops, a fake server on the old port answering the
     await settle();
     assert.equal(seen.length, 1, "a held Re-read sends nothing");
   });
+
+test("sts-sj8i and sts-tij9: the page names the control tab by its banner and shows the shared capture prefix",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const body = servedBody();
+    const page = await openPage(t, [() => json(200, body)]);
+    assert.equal(page.ids.status.textContent,
+      `Showing stored capture ${capturePrefix(body.binding.captureVersion)} for review round example-round.`);
+    assert.equal(CONTROL_TAB, "the terminal tab showing the SKELETON STRICT CONTROL banner");
+    const warning = all(page.ids.decide).find((n) => (n.attrs?.class ?? "").split(" ").includes("code-warning"));
+    assert.ok(warning.textContent.startsWith(`Type a code only in ${CONTROL_TAB}, the one that started the launcher.`));
+    assert.match(warning.textContent, /doesn't prove which tab it is/);
+    assert.match(warning.textContent, /If confirmation is missing, stop\. The decision may already be recorded\. Do not enter the code again\./);
+    assert.doesNotMatch(warning.textContent, /nothing is decided unless/i);
+    const notesNone = all(page.ids.decide).find((n) => n.attrs?.id === "notes-none");
+    for (const fn of notesNone.listeners.change) fn();
+    assert.ok(page.ids.decide.textContent.includes(`To approve this snapshot, type in ${CONTROL_TAB}:`));
+    assert.doesNotMatch(pageText(page.ids), /window titled|STRICT CONTROL window/);
+  });
+
+test("sts-sj8i: the rendered reshape code names the control tab",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const base = servedBody();
+    const { capture } = base;
+    const binding = { ...base.binding, phase: "fill",
+      approvedVersion: capture.shapeVersion, approvedCaptureVersion: capture.captureVersion };
+    const body = {
+      view: buildStrictCaptureViewModel({ binding, capture }),
+      codes: { reshape: { code: "R4ZN-8WQK", revision: 3, reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion } },
+      codesDropped: false,
+      windowPhrase: "amber river stone",
+    };
+    const page = await openPage(t, [() => json(200, body)]);
+    const byId = (id) => all(page.ids.decide).find((n) => n.attrs?.id === id);
+    const show = byId("show-reshape");
+    assert.ok(show, "the reshape panel rendered");
+    show.click();
+    const ack = byId("reshape-ack");
+    ack.checked = true;
+    for (const fn of ack.listeners.change) fn();
+    assert.ok(page.ids.decide.textContent.includes(`To reshape, type in ${CONTROL_TAB}:`));
+    assert.ok(page.ids.decide.textContent.includes("R4ZN-8WQK"));
+    assert.doesNotMatch(pageText(page.ids), /window titled|STRICT CONTROL window|control window/);
+  });
+
+test("sts-tij9: the page has no capture slice of its own", () => {
+  const source = fs.readFileSync(new URL("../lib/strict-decision-app.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /\.slice\(0, 12\)/);
+});
 
 test("C14: the request nonce is 32 bytes from crypto.getRandomValues, never Math.random",
   { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {

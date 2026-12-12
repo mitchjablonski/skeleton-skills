@@ -59,7 +59,7 @@ import { createDecisionListener } from "../../lib/strict-decision-listener.mjs";
 export const B22_NAME = "listener stops mid-request (during Re-read): the old tab shows the R7 reopen copy, clears the capture and holds Re-read; a watcher bound on the old port at the moment of the stop, answering 503, gets no connection after the copy or after a click on the held Re-read, and before the copy at most the browser's allowance (Chrome 0, Firefox 1), each carrying exactly the dropped GET /api/view with its tab; the listener saw one bind; a new listener serves a fresh tab";
 export const B22R_NAME = "B22 with the watcher resetting each connection (RST, no response) instead of answering 503, so a resend makes the page's fetch reject; same checks and per-browser allowance";
 
-const R7 = "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the launcher's control window.";
+const R7 = "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner.";
 const BIND_ERRORS = ["error", "EADDRINUSE", "EACCES"];
 // The watcher: binds 127.0.0.1:<old port> when asked, answers 503, and reports
 // every TCP connection and request, tagged with the phase in shared[1].
