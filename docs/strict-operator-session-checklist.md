@@ -215,6 +215,30 @@ prompts, and keeps its own copy of the codes.
   run refuses, stop and record the refusal code and the unknown outcome
   (section 4).
   Never enter the same code again.
+- **Outcome unknown, then recovery** (sts-y2ix, offline-tested only): if the
+  console kept the request because the answer left the outcome unknown, the
+  prompt stays open. It shows the console's own unknown-outcome copy, then
+  "The approval's outcome is unknown. Type retry to resend the same request,
+  or end to close new decisions and finish. …". The prompt accepts only
+  these exact words: `retry`, `end`, `status`, and `yes` or `no` to answer
+  the console's question. The console parses and handles each of them
+  (`lib/strict-control-console.mjs`).
+  - `retry`, then `yes`, resends the same kept request, with the same
+    request id and code. The service then returns its original answer
+    instead of deciding twice. A commit continues the run as above.
+  - `end`, then `yes`, closes new decisions in the store and finishes. The
+    outcome stays unknown, so the run ends with
+    `protected-operator-approval-outcome-unknown`.
+  - A resend that settles the request as not recorded (for example
+    `stale-review`) finishes as `protected-operator-approval-refused`.
+  - `recapture` is refused with "Recapture isn't available in this real-seat
+    run …", because the run reviews one fixed capture. Nothing is sent.
+  - Any other line, including a code, is refused and never echoed or sent.
+  - The prompt takes at most eight recovery lines. A ninth closes it, and
+    the outcome stays unknown.
+  - Each recovery prompt is its own `prompt` pair in the phase log. The
+    first `ack` aborts as `failed`, so a recovered run is never a timing
+    sample: the reader reports it as `invalid-markers`.
 - **Failure:** `protected-operator-approval-refused`, or
   `protected-operator-approval-outcome-unknown` when the authority was
   reached but its answer left the outcome unknown (see
@@ -306,10 +330,19 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
 - **Records:** the final JSON (sanitized), the line counts, and the cleanup
   observations. The result stays `strictState: unverified`.
 
-Finalize isn't part of this session. The
-[operator guide](strict-operator-guide.md#4-normal-finish) says the proposed
-v1 offers no finalize, and the protected finalization fixture (X9) isn't wired
-into the real-seat flow.
+**Cleanup is the finish (sts-qgmi).** This session has no finalize step, and
+step 6 is where it ends. The reasons:
+- The [operator guide](strict-operator-guide.md#4-normal-finish) says the
+  proposed v1 offers no finalize.
+- The protected finalization fixture (X9) isn't wired into the real-seat
+  flow.
+- The run's capture is a synthetic fixture in a private state directory
+  that cleanup removes. There is no project output to finalize.
+
+So a successful run ends with the approval recorded, the restart witnessed
+and teardown proven in the final JSON. Nothing is published or handed to a
+project. A real finish step belongs to the flow that adds protected
+finalization (#99), not to this witness.
 
 ## 3. X8 timing boundaries against the operator UI
 
@@ -522,8 +555,10 @@ may be alive. Never type a decision code again in a later prompt or run.**
     after the answer): the record has changed.
   - *Introduced by sts-h8ot,* and offline-tested only
     (`test/strict-operator-recovery.test.mjs`).
-  - *Safe action:* record the code and "outcome unknown". Check that the final
-    JSON has no `recorded` field. If cleanup is proven, the launcher removes
+  - *Safe action:* at the prompt, before the run ends, type `retry` then
+    `yes` to resend the same request (step 3). If retrying doesn't settle it,
+    type `end` then `yes` to finish. After the run, record the code and
+    "outcome unknown". Check that the final JSON has no `recorded` field. If cleanup is proven, the launcher removes
     the state directory with its store, lock and any staged record
     (`remove_run_dirs` in `test/live/strict-real-seat-launcher.py`, tested
     on temp directories in `test/strict-operator-recovery.test.mjs`). The next run
@@ -632,16 +667,14 @@ Each gap has a suggested bead title. Beads are named where one exists.
    version. The human compared 12 characters before this change too, because
    the page never showed more. The 12-character prefix is only a human aid and
    isn't collision-resistant; the machine checks bind the full value.
-3. **No recovery path at the real-seat prompt.** The real-seat prompt accepts
-   one attempt, so the console's `retry`, `recapture` and `end`, and the
-   unknown-outcome copy, can't be reached on the real seat. Recovery means a
-   refusal and a fresh run. Bead: *Real-seat witness: decide whether the
-   operator prompt offers the console's retry after an unknown outcome
-   (C12/C14 on the operator path).*
-4. **No finish step.** The checklist ends at cleanup, because finalize and
-   managed-output selection aren't in the real-seat flow. Bead: *Operator
-   checklist: add a finish step once protected finalization joins the
-   real-seat flow (#99).*
+3. **Recovery at the real-seat prompt.** Addressed by sts-y2ix (offline-tested
+   only). After an unknown outcome, the prompt offers the console's `retry`
+   and `end`, and refuses `recapture` because this run has one fixed
+   capture. The code is never re-entered. See step 3.
+4. **Finish step.** Addressed by sts-qgmi as a documented decision. The
+   cleanup in step 6 is the finish, because this witness has no finalize or
+   output to hand over. A real finish step waits for protected finalization
+   to join the flow (#99).
 5. **Timestamped phase markers.** This gap is addressed by sts-56mm and its
    follow-up, which add the opt-in host-only markers described in section 3:
    visible confirmation, the graceful-stop span and explicit aborts. They are
