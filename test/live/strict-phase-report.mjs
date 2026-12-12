@@ -6,6 +6,13 @@ const SUCCESS = new Map([
   ["synthetic-contained-restart", "real-seat-contained-restart-passed"],
   ["interactive-cli-local-fixture", "real-seat-interactive-restart-passed"],
 ]);
+const OUTCOMES = new Map([
+  ["real-seat-timeout", "timeout"],
+  ["real-seat-interrupted", "interrupted"],
+  ["wslg-owned-window-lost", "window-lost"],
+  ["protected-control-terminal-lost", "terminal-lost"],
+  ["protected-operator-approval-refused", "refused"],
+]);
 
 // Both writers emit this exact wire format. Parse the monotonic timestamp
 // directly as a bigint: after 104 days of uptime Number loses nanoseconds.
@@ -16,7 +23,7 @@ const excluded = status => ({ strictState: "unverified", status });
 export function reportTrial(log, result) {
   if (!result || result.strictState !== "unverified" || !SUCCESS.has(result.scope))
     return excluded("invalid-result");
-  if (result.ok === false) return excluded(result.code === "real-seat-timeout" ? "timeout" : "refused");
+  if (result.ok === false) return excluded(OUTCOMES.get(result.code) ?? "unsuccessful");
   if (result.ok !== true || result.code !== SUCCESS.get(result.scope) || Object.hasOwn(result, "leftover"))
     return excluded("invalid-result");
   if (typeof log !== "string" || !log.endsWith("\n")) return excluded("invalid-markers");

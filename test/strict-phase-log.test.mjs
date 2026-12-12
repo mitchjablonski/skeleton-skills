@@ -60,7 +60,11 @@ test('report uses monotonic deltas and excludes only the prompt inside restart',
 test('refusals, timeouts, leftovers and inconsistent logs never produce healthy timings', () => {
   const { lines, result } = trialFixture();
   const log = lines.join('');
-  for (const [code, status] of [['real-seat-timeout', 'timeout'], ['wslg-owned-window-lost', 'refused']]) {
+  for (const [code, status] of [
+    ['real-seat-timeout', 'timeout'], ['real-seat-interrupted', 'interrupted'],
+    ['wslg-owned-window-lost', 'window-lost'], ['protected-control-terminal-lost', 'terminal-lost'],
+    ['protected-operator-approval-refused', 'refused'], ['unknown-private-value', 'unsuccessful'],
+  ]) {
     assert.deepEqual(reportTrial(log, { ...result, ok: false, code }),
       { strictState: 'unverified', status });
   }
@@ -74,6 +78,19 @@ test('refusals, timeouts, leftovers and inconsistent logs never produce healthy 
     log.replace(/"t":\d+/, '"t":999999999999999999'), log.replace('"wall"', '"private"')]) {
     assert.deepEqual(reportTrial(bad, result), { strictState: 'unverified', status: 'invalid-markers' });
   }
+});
+
+test('CLI reports a timeout before any log exists and never prints input paths', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-report-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('./live/strict-phase-report.mjs', import.meta.url));
+  const { result } = trialFixture();
+  const file = path.join(dir, 'result.json');
+  fs.writeFileSync(file, JSON.stringify({ ...result, ok: false, code: 'real-seat-timeout' }));
+  const child = spawnSync(process.execPath, [cli, path.join(dir, 'absent'), file], { encoding: 'utf8' });
+  assert.equal(child.status, 2);
+  assert.equal(child.stderr, '');
+  assert.deepEqual(JSON.parse(child.stdout), { strictState: 'unverified', status: 'timeout' });
 });
 
 const RECORDED_LINE = 'Recorded: approve · shape 0123456789ab… · capture fedcba987654… · revision 1 · 2026-12-12T01:02:03.456Z.';

@@ -342,8 +342,10 @@ load and filesystem notes. The reader cannot authenticate their pairing.
 
 `hostMs` reports the four intervals below. Restart excludes the comparison
 prompt. `promptMs` includes every prompt, including `restartPromptMs`.
-Never subtract that wait twice. Refusals, timeouts and incomplete or combined
-logs produce no host timings and exit 2. Count these outcomes separately.
+Never subtract that wait twice. Approval refusals, timeouts, interruptions,
+window or terminal loss and incomplete or combined logs produce no host
+timings and exit 2. Count these outcomes separately. Other unsuccessful
+runs share the label `unsuccessful`. Keep the original result for diagnosis.
 A successful report is a single diagnostic observation. Keep human sessions
 out of offline benchmark percentiles.
 
