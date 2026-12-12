@@ -421,6 +421,9 @@ read the pair locally with
 `node test/live/strict-phase-report.mjs markers.jsonl result.json`.
 The files have no shared run ID, so keep them together with the commit, mode,
 load and filesystem notes. The reader cannot authenticate their pairing.
+For matched idle/CPU-load summaries of those reports, see the
+[offline paired X8 evidence guide](strict-phase-paired-evidence.md). It documents
+fixed pairing, excluded-outcome counts and the per-context percentile sample floors.
 
 `hostMs` reports the six intervals below. Restart excludes the comparison
 prompt. `promptMs` includes every prompt, including `restartPromptMs`.
