@@ -4,9 +4,36 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { connectionDetail, errorShape, runListenerStopRow, withinResendAllowance } from "./live/strict-listener-stop-row.mjs";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { connectionDetail, errorShape, withinResendAllowance } from "./live/strict-listener-stop-row.mjs";
 
 const STOP_ROW = new URL("./live/strict-listener-stop-row.mjs", import.meta.url);
+
+// Every test that runs the row does so in a child process that must exit on
+// its own within a bounded time (sts-h0t2 review). A leaked watcher worker,
+// listener, socket or timer keeps the child alive: it is killed and the test
+// fails, instead of leaving this file's process hanging. The child writes
+// its findings as JSON on stdout; the assertions stay here. A file, not
+// --input-type=module: eval workers inherit that flag, and the watcher's
+// source is CommonJS.
+const CHILD_TIMEOUT_MS = 20000;
+async function inChild(body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "b22-row-"));
+  const script = path.join(dir, "child.mjs");
+  fs.writeFileSync(script, `import { runListenerStopRow } from ${JSON.stringify(STOP_ROW.href)};\n${body}`);
+  try {
+    const { stdout, stderr } = await new Promise((resolve, reject) => {
+      execFile(process.execPath, [script], { timeout: CHILD_TIMEOUT_MS, killSignal: "SIGKILL" },
+        (error, stdout, stderr) => error
+          ? reject(new Error(`B22 child ${error.killed ? `still running after ${CHILD_TIMEOUT_MS} ms (a leaked handle)` : `exited ${error.code}`}: ${stderr.slice(0, 400)}`))
+          : resolve({ stdout, stderr }));
+    });
+    assert.equal(stderr, "", "the child reported no error (including B22 cleanup errors)");
+    return JSON.parse(stdout);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
 
 test("B22 requires one matching request per allowed watcher connection", () => {
   const get = { id: 1, method: "GET", url: "/api/view", tab: "same" };
@@ -46,11 +73,14 @@ test("B22 verdict calls withinResendAllowance on the early connections and reque
 });
 
 test("B22 exception evidence omits raw requests and private navigation details", async () => {
-  let navigated = null;
-  const result = await runListenerStopRow({
-    newPage: async () => ({ goto(url) { navigated = url; throw new Error("navigation failed: " + url); } }),
-    read() { throw new Error("unexpected read"); },
-  });
+  const { result, navigated } = await inChild(`
+let navigated = null;
+const result = await runListenerStopRow({
+  newPage: async () => ({ goto(url) { navigated = url; throw new Error("navigation failed: " + url); } }),
+  read() { throw new Error("unexpected read"); },
+});
+process.stdout.write(JSON.stringify({ result, navigated }));
+`);
   assert.deepEqual(result, { ok: false, evidence: { watcherMode: "503", error: "listener-stop-row-failed",
     step: "navigate", errorName: "Error", errorCode: null, watcherBind: "not-started", connections: [],
     connectionCounts: { "before-r7": 0, "after-r7": 0, "after-held-click": 0 }, connectionDetail: [], requestCount: 0 } });
@@ -62,12 +92,18 @@ test("B22 exception evidence omits raw requests and private navigation details",
 
 test("B22 exception evidence keeps the step, error name and code, but never a token or #n= value", async () => {
   const TOKEN = "Tk".repeat(21) + "Z", NONCE = "Nn".repeat(21) + "Q";
-  const secretError = Object.assign(new TypeError(`bad tab ${TOKEN} at http://127.0.0.1:1/#n=${NONCE}`),
-    { code: "ERR_SKEL_TEST", stack: `${TOKEN}\n#n=${NONCE}` });
-  const result = await runListenerStopRow({
-    newPage: async () => { throw secretError; },
-    read() { throw new Error("unexpected read"); },
-  });
+  const { result, shaped } = await inChild(`
+const TOKEN = ${JSON.stringify(TOKEN)}, NONCE = ${JSON.stringify(NONCE)};
+const secretError = Object.assign(new TypeError(\`bad tab \${TOKEN} at http://127.0.0.1:1/#n=\${NONCE}\`),
+  { code: "ERR_SKEL_TEST", stack: \`\${TOKEN}\\n#n=\${NONCE}\` });
+const result = await runListenerStopRow({ newPage: async () => { throw secretError; }, read() { throw new Error("unexpected read"); } });
+// A thrown error whose name and code carry the secrets records neither.
+const shaped = await runListenerStopRow({
+  newPage: async () => { throw Object.assign(new Error("x"), { name: TOKEN, code: \`#n=\${NONCE}\` }); },
+  read() { throw new Error("unexpected read"); },
+});
+process.stdout.write(JSON.stringify({ result, shaped }));
+`);
   assert.equal(result.ok, false);
   assert.equal(result.evidence.step, "open-tab");
   assert.equal(result.evidence.errorName, "TypeError");
@@ -76,10 +112,6 @@ test("B22 exception evidence keeps the step, error name and code, but never a to
   for (const secret of [TOKEN, NONCE, `#n=${NONCE}`, "bad tab", "127.0.0.1:1"]) assert.ok(!text.includes(secret), secret);
 
   // A thrown error whose name and code carry the secrets records neither.
-  const shaped = await runListenerStopRow({
-    newPage: async () => { throw Object.assign(new Error("x"), { name: TOKEN, code: `#n=${NONCE}` }); },
-    read() { throw new Error("unexpected read"); },
-  });
   assert.equal(shaped.evidence.errorName, "unrecognized");
   assert.equal(shaped.evidence.errorCode, "unrecognized");
   for (const secret of [TOKEN, NONCE]) assert.ok(!JSON.stringify(shaped).includes(secret), secret);
@@ -143,7 +175,6 @@ test("connectionDetail carries only phase, timing and a request count, never a t
 const START_CHILD = `
 import diagnostics from "node:diagnostics_channel";
 import http from "node:http";
-import { runListenerStopRow } from ${JSON.stringify(STOP_ROW.href)};
 const TOKEN = "Tk".repeat(21) + "Z";
 // A real refused bind: the listener tries a port this process already holds.
 const busy = http.createServer();
@@ -172,19 +203,7 @@ process.stdout.write(JSON.stringify({ refused, thrown, second, subscribed, close
 `;
 
 test("B22: a refused listener start returns sanitized evidence, releases the watcher and subscription, and a second run finishes", async () => {
-  const { execFile } = await import("node:child_process");
-  const os = await import("node:os"), path = await import("node:path");
-  // A file, not --input-type=module: eval workers inherit that flag, and the
-  // watcher's source is CommonJS.
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "b22-start-"));
-  const script = path.join(dir, "child.mjs");
-  fs.writeFileSync(script, START_CHILD);
-  const { stdout, stderr } = await new Promise((resolve, reject) => {
-    execFile(process.execPath, [script], { timeout: 20000, killSignal: "SIGKILL" },
-      (error, stdout, stderr) => error ? reject(Object.assign(error, { stdout, stderr })) : resolve({ stdout, stderr }));
-  }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
-  assert.equal(stderr, "", "cleanup reported no error");
-  const { refused, thrown, second, subscribed, closes, busyPort, TOKEN } = JSON.parse(stdout);
+  const { refused, thrown, second, subscribed, closes, busyPort, TOKEN } = await inChild(START_CHILD);
   const failed = (step, errorName, errorCode) => ({ ok: false, evidence: { watcherMode: "503", error: "listener-stop-row-failed",
     step, errorName, errorCode, watcherBind: "not-started", connections: [],
     connectionCounts: { "before-r7": 0, "after-r7": 0, "after-held-click": 0 }, connectionDetail: [], requestCount: 0 } });
@@ -197,35 +216,40 @@ test("B22: a refused listener start returns sanitized evidence, releases the wat
   for (const secret of [TOKEN, "#n=", "x-skel-tab", "http://", `:${busyPort}`, "listen ", "factory"]) assert.ok(!text.includes(secret), secret);
 });
 
+const CONNECTION_CHILD = `
+import http from "node:http";
+const TOKEN = "Tk".repeat(21) + "Z", NONCE = "Nn".repeat(21) + "Q";
+const free = http.createServer();
+await new Promise((r) => free.listen(0, "127.0.0.1", r));
+const port = free.address().port;
+await new Promise((r) => free.close(r));
+let provider = null;
+const listener = (options) => { provider = options.provider; return {
+  start: async () => ({ origin: \`http://127.0.0.1:\${port}\` }),
+  mintNavigation: () => \`http://127.0.0.1:\${port}/#n=\${NONCE}\`,
+  close: async () => {},
+}; };
+// After the stop the watcher holds the old port: one GET /api/view reaches
+// it before the R7 copy, then the wait for the copy fails.
+const viewAtWatcher = () => new Promise((resolve, reject) => {
+  http.get({ host: "127.0.0.1", port, path: "/api/view", agent: false, headers: { "x-skel-tab": TOKEN } }, (res) => {
+    res.resume(); res.on("end", () => resolve(res.statusCode));
+  }).on("error", reject);
+});
+let waits = 0, status = null;
+const page = { goto: async () => {}, eval: async (expr) => { if (expr.includes("reread').click()")) provider.read(); return true; },
+  waitUntil: async () => {
+    if (waits++ === 0) return true; // rendered
+    status = await viewAtWatcher();
+    await new Promise((r) => setTimeout(r, 300)); // let the watcher's reports arrive
+    throw new Error(\`no R7 at http://127.0.0.1:\${port}/#n=\${NONCE} x-skel-tab: \${TOKEN}\`);
+  } };
+const result = await runListenerStopRow({ newPage: async () => page, read: () => ({}), createListener: listener, keepAliveWaitMs: 0, quietMs: 0 });
+process.stdout.write(JSON.stringify({ result, status, port, TOKEN, NONCE }));
+`;
+
 test("B22 exception evidence counts a real watcher connection when the row fails after the stop", async () => {
-  const http = await import("node:http");
-  const TOKEN = "Tk".repeat(21) + "Z", NONCE = "Nn".repeat(21) + "Q";
-  const free = http.createServer();
-  await new Promise((r) => free.listen(0, "127.0.0.1", r));
-  const port = free.address().port;
-  await new Promise((r) => free.close(r));
-  let provider = null;
-  const listener = (options) => { provider = options.provider; return {
-    start: async () => ({ origin: `http://127.0.0.1:${port}` }),
-    mintNavigation: () => `http://127.0.0.1:${port}/#n=${NONCE}`,
-    close: async () => {},
-  }; };
-  // After the stop the watcher holds the old port: one GET /api/view reaches
-  // it before the R7 copy, then the wait for the copy fails.
-  const viewAtWatcher = () => new Promise((resolve, reject) => {
-    http.get({ host: "127.0.0.1", port, path: "/api/view", agent: false, headers: { "x-skel-tab": TOKEN } }, (res) => {
-      res.resume(); res.on("end", () => resolve(res.statusCode));
-    }).on("error", reject);
-  });
-  let waits = 0, status = null;
-  const page = { goto: async () => {}, eval: async (expr) => { if (expr.includes("reread').click()")) provider.read(); return true; },
-    waitUntil: async () => {
-      if (waits++ === 0) return true; // rendered
-      status = await viewAtWatcher();
-      await new Promise((r) => setTimeout(r, 300)); // let the watcher's reports arrive
-      throw new Error(`no R7 at http://127.0.0.1:${port}/#n=${NONCE} x-skel-tab: ${TOKEN}`);
-    } };
-  const result = await runListenerStopRow({ newPage: async () => page, read: () => ({}), createListener: listener, keepAliveWaitMs: 0, quietMs: 0 });
+  const { result, status, port, TOKEN, NONCE } = await inChild(CONNECTION_CHILD);
   assert.equal(status, 503);
   assert.equal(result.ok, false);
   const { evidence } = result;
