@@ -62,7 +62,9 @@ export async function readOperatorApproval({ input, output, interactive, console
       // Permit OS typing bursts, but never a batch with trailing commands or
       // partial input after Enter. Paste is refused even when printable.
       if (!isInteractive()) return lost();
-      if (submitted || !(chunk instanceof Uint8Array) || chunk.includes(27)) return fail();
+      // Extra input invalidates the exchange, but the handler may have committed.
+      if (submitted) return fail('failed');
+      if (!(chunk instanceof Uint8Array) || chunk.includes(27)) return fail();
       const enter = chunk.findIndex((byte) => byte === 13 || byte === 10);
       if (enter !== -1 && enter !== chunk.length - 1
           && !(enter === chunk.length - 2 && chunk[enter] === 13 && chunk[enter + 1] === 10)) return fail();

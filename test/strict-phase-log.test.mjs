@@ -438,6 +438,23 @@ test('without an echo, confirm stays open until the launcher writes "Approval re
   assert.match(source, /if \(step === "1"\) phaseStart\("stop"\);\s*child\.stdin\.write\("y"\);/);
 });
 
+test('extra input while a commit is pending leaves the outcome unknown', async (t) => {
+  const marked = recording(t);
+  let started;
+  const entered = new Promise((resolve) => { started = resolve; });
+  let complete;
+  const pending = new Promise((resolve) => { complete = resolve; });
+  const f = approval({ console: { banner: 'CONTROL', handle() { started(); return pending; } } });
+  f.feed('approve M3P8-4TWZ\r');
+  await entered;
+  f.feed('x');
+  complete([RECORDED_LINE]);
+  assert.equal(await f.promise, false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(!f.text().includes(RECORDED_LINE));
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:failed']);
+});
+
 test('a terminal lost during the commit is not an operator refusal', async (t) => {
   const marked = recording(t);
   let present = true, checked = false;

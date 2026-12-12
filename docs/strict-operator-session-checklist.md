@@ -359,7 +359,10 @@ out of offline benchmark percentiles.
 An aborted span is a failed sample, not a slow one. Leave it out of the
 percentiles and count it by phase and class. `ack` ends only when the
 approval committed. A refused commit aborts it with `refused`, and a store
-failure aborts it with `failed`. A prompt that times out, is refused,
+failure aborts it with `failed`. Extra input while a commit is pending
+also gives `failed`. Losing the terminal gives `lost`. Either can leave the
+commit outcome unknown. Do not enter the code again.
+A prompt that times out, is refused,
 cancelled (Ctrl-C or an interrupt) or loses its terminal aborts with that
 class. When the launcher fails, it aborts every span still open with the
 failure's class before cleanup starts, and again after `run` returns.
