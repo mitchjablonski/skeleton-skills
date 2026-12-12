@@ -389,8 +389,8 @@ wrapper before its watchdog starts. The run-directory refusal checks the path
 as given and its parent after realpath. A refused path ends the run with
 `real-seat-phase-log-invalid`.
 
-The Node launcher also requires the file to be a regular file on ext4,
-the same rule as the strict stores (F1; sts-66pc). Paths under `/proc`,
+Both the Python wrapper and the Node launcher also require the file to be
+a regular file on ext4, the same rule as the strict stores (F1; sts-66pc). Paths under `/proc`,
 `/sys` and `/dev` (including `/dev/shm`) are refused before any open,
 and so is any filesystem other than ext4 (tmpfs, procfs and the rest),
 checked by statfs and mountinfo through the open descriptor. An
@@ -399,10 +399,10 @@ owner-only regular file, so a device or FIFO is never opened. A new
 file is created with `O_EXCL`, and every open adds `O_NOCTTY`. After
 the open, the descriptor must be the same entry (device and inode), and
 `/proc/self/fd/<fd>` must name the checked path, outside every run
-directory. On a host whose `/tmp` is tmpfs, put the log under an ext4
-directory such as `/var/tmp`. The Python wrapper's own open doesn't
-check the filesystem type yet, but the Node launcher refuses the same
-file when it opens it. Both processes clear the variable from their
+directory. The Python wrapper reads the statfs magic through libc
+`fstatfs` and parses mountinfo with the same rule as the Node parser; if
+either can't be observed, it refuses. On a host whose `/tmp` is tmpfs,
+put the log under an ext4 directory such as `/var/tmp`. Both processes clear the variable from their
 own environment, so later spawns cannot pass it on. The bubblewrap driver
 and the agent are started with a fixed environment. Two spawns in
 `test/live/strict-browser-fixture.mjs` (the supervised re-exec and the

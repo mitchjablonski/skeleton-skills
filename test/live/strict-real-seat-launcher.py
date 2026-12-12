@@ -245,40 +245,139 @@ RECORDED = {}
 PHASE_LOG_ENV = "SKEL_STRICT_PHASE_LOG"
 PHASE_LOG = {"path": None, "fd": None}
 _RUN_DIRECTORIES = (re.compile(r"^/dev/shm/skel-wslg-"), re.compile(r"^/(?:var/)?tmp/skel-wslg-state-"))
+# Pseudo and device filesystems: never a phase log (sts-66pc).
+_SYSTEM_TREES = re.compile(r"^/(?:proc|sys|dev)(?:/|$)")
+_EXT4_MAGIC = 0xEF53
+_MOUNT_TYPE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
-def phase_log_path(value):
-    """The validated absolute path, or None. Run directories are refused on the
-    path as given and on its parent after realpath."""
+def _refused_path(candidate):
+    return bool(_SYSTEM_TREES.match(candidate)) or any(r.match(candidate) for r in _RUN_DIRECTORIES)
+
+
+def _resolve_phase_log_path(value):
+    """(value, parent-resolved path), or None."""
     if (not isinstance(value, str) or not os.path.isabs(value) or "\0" in value or len(value) > 4096
-            or os.path.normpath(value) != value or any(r.match(value) for r in _RUN_DIRECTORIES)):
+            or os.path.normpath(value) != value or _refused_path(value)):
         return None
     try:
         parent = os.path.realpath(os.path.dirname(value), strict=True)
     except (OSError, ValueError):
         return None
-    if any(r.match(os.path.join(parent, os.path.basename(value))) for r in _RUN_DIRECTORIES):
+    resolved = os.path.join(parent, os.path.basename(value))
+    if _refused_path(resolved):
         return None
-    return value
+    return value, resolved
+
+
+def phase_log_path(value):
+    """The validated absolute path, or None. Run directories, /proc, /sys and
+    /dev are refused on the path as given and on its parent after realpath."""
+    checked = _resolve_phase_log_path(value)
+    return checked[0] if checked else None
+
+
+def parse_mount_type(fd_info, mount_info):
+    """The same rule as parseMountType in lib/strict-storage-filesystem.mjs:
+    exactly one mnt_id line, exactly one mountinfo row with that id, and a
+    plain type name after the " - " separator. Anything else is None."""
+    ids = re.findall(r"^mnt_id:[ \t]*([0-9]+)$", fd_info, re.M)
+    if len(ids) != 1:
+        return None
+    rows = [row for row in mount_info.split("\n") if row.startswith(ids[0] + " ")]
+    if len(rows) != 1:
+        return None
+    fields = rows[0].split(" ")
+    try:
+        separator = fields.index("-", 6)
+    except ValueError:
+        return None
+    if len(fields) < separator + 4:
+        return None
+    name = fields[separator + 1]
+    return name if _MOUNT_TYPE.match(name) else None
+
+
+def descriptor_filesystem(fd):
+    """(statfs f_type, mountinfo type) for an open descriptor; either is None
+    when it can't be observed. f_type comes from libc fstatfs: f_type is the
+    first, word-sized field of struct statfs on Linux."""
+    magic = None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        buffer = ctypes.create_string_buffer(512)
+        if libc.fstatfs(ctypes.c_int(fd), buffer) == 0:
+            magic = ctypes.c_long.from_buffer(buffer).value & 0xFFFFFFFF
+    except (OSError, AttributeError, ImportError, ValueError):
+        magic = None
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info, open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+            mount_type = parse_mount_type(info.read(), mounts.read())
+    except (OSError, ValueError):
+        mount_type = None
+    return magic, mount_type
+
+
+def phase_log_host():
+    """The host gate: Linux, getuid, positive no-follow, non-blocking, no-ctty
+    and exclusive-create flags, and a usable uid. Returns the uid or None."""
+    flags = [getattr(os, name, None) for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY", "O_EXCL")]
+    if not sys.platform.startswith("linux") or not callable(getattr(os, "getuid", None)) \
+            or not all(isinstance(flag, int) and flag > 0 for flag in flags):
+        return None
+    uid = os.getuid()
+    return uid if isinstance(uid, int) and 0 <= uid < 2 ** 53 else None
 
 
 def open_phase_log(environment):
-    """Return True when off or opened; False when set but unusable."""
+    """Return True when off or opened; False when set but unusable.
+
+    The same rules as openPhaseLogFromEnvironment (sts-66pc): an ext4 regular
+    file only. An existing entry is lstat-ed first and must already be an
+    owner-only regular file, so a device or FIFO is never opened; a new file
+    is created with O_EXCL; O_NOCTTY always. After the open: same dev/ino,
+    /proc/self/fd/<fd> names the checked path outside the run directories,
+    and statfs magic plus mountinfo name say ext4."""
     value = environment.pop(PHASE_LOG_ENV, None)
     if value is None:
         return True
-    path = phase_log_path(value)
-    if path is None:
+    uid = phase_log_host()
+    if uid is None:
         return False
+    checked = _resolve_phase_log_path(value)
+    if checked is None:
+        return False
+    path, resolved = checked
+
+    def trusted(entry):
+        return stat.S_ISREG(entry.st_mode) and entry.st_uid == uid and not entry.st_mode & 0o077
+
     try:
-        # O_NONBLOCK: a FIFO with no reader fails with ENXIO instead of blocking
-        # before the watchdog exists. It has no effect on regular-file writes.
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-                     | os.O_NONBLOCK, 0o600)
+        before = os.lstat(path)
+    except FileNotFoundError:
+        before = None
     except OSError:
         return False
-    entry = os.fstat(fd)
-    if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
+    if before is not None and not trusted(before):
+        return False
+    # O_NONBLOCK and O_NOCTTY stay as defence in depth for an entry swapped
+    # after the lstat; the checks below then refuse it.
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(path, flags | (0 if before is not None else os.O_CREAT | os.O_EXCL), 0o600)
+    except OSError:
+        return False
+    try:
+        entry = os.fstat(fd)
+        same = before is None or (entry.st_dev == before.st_dev and entry.st_ino == before.st_ino)
+        opened = os.readlink(f"/proc/self/fd/{fd}")
+        magic, mount_type = descriptor_filesystem(fd)
+        if (not trusted(entry) or not same or opened != resolved or _refused_path(opened)
+                or magic != _EXT4_MAGIC or mount_type != "ext4"):
+            os.close(fd)
+            return False
+    except OSError:
         os.close(fd)
         return False
     PHASE_LOG.update(path=path, fd=fd)
