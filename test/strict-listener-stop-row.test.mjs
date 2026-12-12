@@ -103,10 +103,22 @@ test("errorShape: the character set and short caps refuse token-like names and c
     assert.equal(errorShape({ name }).name, "unrecognized", name.length);
   }
   assert.equal(errorShape({ name: "A" + "a".repeat(23) }).name, "A" + "a".repeat(23), "24 letters is the cap");
-  for (const code of ["ERR_INVALID_URL", "ECONNRESET", "EADDRINUSE", "EPIPE"]) assert.equal(errorShape({ code }).code, code);
-  for (const code of ["E", "EA", "ERR_", "E" + "A".repeat(16), "ERR_" + "A".repeat(41), "NOTE"]) {
+  for (const code of ["ERR_INVALID_URL", "ECONNRESET", "EADDRINUSE", "EPIPE", "ABORT_ERR", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"]) {
+    assert.equal(errorShape({ code }).code, code);
+  }
+  for (const code of ["E", "EA", "ERR_", "E" + "A".repeat(16), "ERR_" + "A".repeat(41), "NOTE", "UND_ERR_", "UND_ERR_" + "A".repeat(41),
+    "UND_ERR_SOCKET1", "UND_ERR_" + TOKEN.slice(0, 20), "ABORT_ERRX", "abort_err"]) {
     assert.equal(errorShape({ code }).code, "unrecognized", code);
   }
+});
+
+test("the exception path builds connectionDetail through the helper, never from raw records", () => {
+  const source = fs.readFileSync(STOP_ROW, "utf8");
+  const handler = source.slice(source.indexOf("} catch (error) {"), source.indexOf("} finally {", source.indexOf("} catch (error) {")));
+  assert.ok(handler.length > 0);
+  assert.match(handler, /\bconnectionDetail: connectionDetail\(connectionRecords, requests, stopAtMs\),/);
+  assert.equal(handler.match(/connectionRecords/g).length, 1, "raw records reach the evidence only through the helper");
+  assert.doesNotMatch(handler, /\brequests\.(map|filter|slice)\b|\.\.\.(c|r|requests|connectionRecords)\b|connectionLog/);
 });
 
 test("connectionDetail carries only phase, timing and a request count, never a tab, URL or port", () => {

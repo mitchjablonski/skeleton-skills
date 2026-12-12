@@ -94,13 +94,13 @@ const KEEP_ALIVE_WAIT_MS = 6000; // > Node's default server keepAliveTimeout (50
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Exception evidence keeps only an error's name and code, and only when each
 // has the shape of a JavaScript error name (letters only, at most 24) or a
-// Node or system error code (ERR_ plus capitals, digits and underscores, or E
-// plus 2 to 15 capitals). The protection is the narrow character set plus the
+// Node or system error code (ERR_ or undici's UND_ERR_ plus capitals, digits
+// and underscores, Node's ABORT_ERR, or E plus 2 to 15 capitals). The protection is the narrow character set plus the
 // short caps: a base64url tab token or nonce has lower case, digits or hyphens
 // and is 43 characters long, so neither it nor a usable prefix of it fits.
 // Messages and stacks are never recorded.
 const ERROR_NAME_RE = /^[A-Z][A-Za-z]{0,23}$/;
-const ERROR_CODE_RE = /^(?:ERR_[A-Z0-9_]{1,40}|E[A-Z]{2,15})$/;
+const ERROR_CODE_RE = /^(?:ERR_[A-Z0-9_]{1,40}|UND_ERR_[A-Z_]{1,40}|ABORT_ERR|E[A-Z]{2,15})$/;
 const shaped = (value, re) => value === undefined || value === null ? null
   : typeof value === "string" && re.test(value) ? value : "unrecognized";
 // Per-connection exception evidence: phase, ms since the stop, and how many
