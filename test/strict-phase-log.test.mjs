@@ -9,12 +9,13 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
-  configurePhaseLog, createPhaseSink, markedPrompt, openPhaseLogFromEnvironment, PHASE_LOG_ENV,
-  phaseLogActive, phaseLogPath, phaseMark,
+  abortReason, configurePhaseLog, createPhaseSink, markedPrompt, openPhaseLogFromEnvironment, PHASE_LOG_ENV,
+  phaseAbort, phaseAbortOpen, phaseEnd, phaseLogActive, phaseLogPath, phaseMark, phaseStart,
 } from './live/strict-phase-log.mjs';
+import { confirmAtTerminal } from './live/strict-real-seat-rehearsal.mjs';
 import { readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
 import { runNamespace } from './live/strict-real-seat-contained.mjs';
-import { reportTrial } from './live/strict-phase-report.mjs';
+import { countAborts, reportTrial } from './live/strict-phase-report.mjs';
 
 function trialFixture(interactive = false) {
   let now = 2n ** 55n;
@@ -31,7 +32,9 @@ function trialFixture(interactive = false) {
   prompt();
   prompt();
   pair('ack', 1000001n);
+  pair('confirm', 250000n);
   if (interactive) prompt();
+  pair('stop', 6000000n);
   sink.mark('restart', 'start');
   now += 2000000n;
   prompt();
@@ -51,7 +54,7 @@ test('report uses monotonic deltas and excludes only the prompt inside restart',
     const { lines, result } = trialFixture(interactive);
     assert.deepEqual(reportTrial(lines.join(''), result), {
       strictState: 'unverified', status: 'diagnostic', scope: result.scope,
-      hostMs: { launch: 4, ack: 1.000001, restart: 5, cleanup: 9 },
+      hostMs: { launch: 4, ack: 1.000001, confirm: 0.25, stop: 6, restart: 5, cleanup: 9 },
       promptMs: interactive ? 13000 : 11000, restartPromptMs: 1000,
     });
   }
@@ -66,7 +69,8 @@ test('refusals, timeouts, leftovers and inconsistent logs never produce healthy 
     ['protected-operator-approval-refused', 'refused'], ['unknown-private-value', 'unsuccessful'],
   ]) {
     assert.deepEqual(reportTrial(log, { ...result, ok: false, code }),
-      { strictState: 'unverified', status });
+      { strictState: 'unverified', status, aborts: {}, unpaired: {} });
+    assert.deepEqual(reportTrial('', { ...result, ok: false, code }), { strictState: 'unverified', status });
   }
   for (const extra of [{ leftover: ['private'] }, { code: 'other' }, { scope: 'unknown' }]) {
     assert.deepEqual(reportTrial(log, { ...result, ...extra }),
@@ -94,7 +98,7 @@ test('CLI reports a timeout before any log exists and never prints input paths',
 });
 
 const RECORDED_LINE = 'Recorded: approve · shape 0123456789ab… · capture fedcba987654… · revision 1 · 2026-12-12T01:02:03.456Z.';
-const LINE = /^\{"phase":"(launch|ack|restart|cleanup|prompt)","mark":"(start|end)","t":\d+,"wall":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"\}$/;
+const LINE = /^\{"phase":"(launch|ack|confirm|stop|restart|cleanup|prompt)","mark":"(start|end|abort)",(?:"reason":"(timeout|refused|cancelled|lost|failed)",)?"t":\d+,"wall":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"\}$/;
 
 /** A sink recording [phase, mark] pairs, installed for one test. */
 function recording(t) {
@@ -102,7 +106,7 @@ function recording(t) {
   let ns = 1000n;
   configurePhaseLog(createPhaseSink({ write: (line) => lines.push(line), clock: () => (ns += 5n), wall: () => '2026-12-12T00:00:00.000Z' }));
   t.after(() => configurePhaseLog(null));
-  return { lines, marks: () => lines.map((l) => { const v = JSON.parse(l); return `${v.phase}:${v.mark}`; }) };
+  return { lines, marks: () => lines.map((l) => { const v = JSON.parse(l); return `${v.phase}:${v.mark}${v.reason ? `:${v.reason}` : ''}`; }) };
 }
 
 function approval(options = {}) {
@@ -115,7 +119,7 @@ function approval(options = {}) {
   const promise = readOperatorApproval({ input, output, interactive: () => true,
     console: { banner: 'CONTROL', async handle() { return [RECORDED_LINE]; } },
     committed: () => true, timeout: 1000, ...options });
-  return { promise, feed: (value) => input.emit('data', Buffer.from(value)), text: () => text };
+  return { promise, input, output, feed: (value) => input.emit('data', Buffer.from(value)), text: () => text };
 }
 
 test('a sink writes one fixed-field JSON line per marker and ignores anything else', () => {
@@ -154,7 +158,7 @@ test('the approval prompt marks prompt open and close, then the acknowledgment',
   const f = approval();
   f.feed('approve M3P8-4TWZ\r');
   assert.equal(await f.promise, true);
-  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:end']);
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:end', 'confirm:start', 'confirm:end']);
   for (const line of marked.lines) assert.match(line.trimEnd(), LINE);
   assert.ok(!marked.lines.join('').includes('M3P8'), 'no code in the log');
 });
@@ -164,14 +168,14 @@ test('a refused approval closes the prompt and starts no acknowledgment', async 
   const f = approval();
   f.feed('status\r');
   assert.equal(await f.promise, false);
-  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end']);
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:abort:refused']);
 });
 
 test('markedPrompt closes the prompt even when the confirmation throws', async (t) => {
   const marked = recording(t);
   await assert.rejects(markedPrompt(async () => { throw new Error('refused'); }));
-  assert.equal(await markedPrompt(async () => 'yes'), 'yes');
-  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'prompt:start', 'prompt:end']);
+  assert.equal(await markedPrompt(async () => true), true);
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:abort:failed', 'prompt:start', 'prompt:end']);
 });
 
 test('restart starts at the first-worker stop and ends when the new worker runs', { timeout: 3000 }, async (t) => {
@@ -182,7 +186,8 @@ test('restart starts at the first-worker stop and ends when the new worker runs'
   child.stdio = [child.stdin, child.stdout, null];
   const output = [];
   let acked;
-  child.stdin.on('data', () => acked?.());
+  const marksAtAck = [];
+  child.stdin.on('data', () => { marksAtAck.push(marked.marks().join(' ')); acked?.(); });
   const run = runNamespace({
     scratch: '/fixture', review: { binding: {} }, output: { write(text) { output.push(text); } }, client: null,
     control: { signal: new AbortController().signal, windowCurrent: () => true,
@@ -197,7 +202,9 @@ test('restart starts at the first-worker stop and ends when the new worker runs'
   child.emit('exit', 0);
   child.emit('close', 0);
   await run;
-  assert.deepEqual(marked.marks(), ['restart:start', 'restart:end']);
+  assert.deepEqual(marked.marks(), ['stop:start', 'stop:end', 'restart:start', 'restart:end']);
+  // stop opens before the answer to "1" that releases the driver's graceful stop.
+  assert.deepEqual(marksAtAck, ['stop:start', 'stop:start stop:end restart:start', 'stop:start stop:end restart:start restart:end']);
   const text = output.join('');
   assert.ok(text.indexOf('The first worker stopped') < text.indexOf('A new contained worker'));
 });
@@ -235,12 +242,13 @@ test('the environment sink opens an owner-only file, unsets the variable and app
 
 test('the launcher wires launch, cleanup and prompt markers, and observes the listener only when on', () => {
   const source = fs.readFileSync(new URL('./live/strict-real-seat-launcher.mjs', import.meta.url), 'utf8');
-  assert.match(source, /method === "GET" && url === "\/api\/view" && status === 200\) \{\s*viewServed = true;\s*phaseMark\("launch", "end"\);/);
+  assert.match(source, /method === "GET" && url === "\/api\/view" && status === 200\) \{\s*viewServed = true;\s*phaseEnd\("launch"\);/);
   assert.match(source, /\.\.\.\(phaseLogActive\(\) \? \{ observe \} : \{\}\)/);
-  assert.match(source, /requireCode\(seat\.code, "real-seat-preflight-passed"\);\s*phaseMark\("launch", "start"\);/);
-  assert.match(source, /phaseMark\("cleanup", "start"\);\s*try \{\s*await listener\.close\(\);/);
-  assert.match(source, /confirm: \(prompt, signal = cancelled\.signal\) =>\s*markedPrompt\(/);
-  assert.match(source, /confirmAgent: \(prompt, signal\) => markedPrompt\(/);
+  assert.match(source, /requireCode\(seat\.code, "real-seat-preflight-passed"\);\s*phaseStart\("launch"\);/);
+  assert.match(source, /phaseAbortOpen\(!failed \? "failed" : signal\.aborted \? "cancelled" : abortReason\(failure\?\.label\)\);\s*phaseMark\("cleanup", "start"\);\s*try \{\s*await listener\.close\(\);/);
+  assert.match(source, /confirm: \(prompt, signal = cancelled\.signal\) =>\s*markedPrompt\(\(note\) => confirmAtTerminal\(input, output, prompt, 120_000, signal, note\)\)/);
+  assert.match(source, /confirmAgent: \(prompt, signal\) =>\s*markedPrompt\(\(note\) => confirmAtTerminal\(input, output, prompt, 120_000, signal, note\)\)/);
+  assert.match(source, /code = "real-seat-evidence-unavailable";\s*\}\s*\/\/[^\n]*\n\s*phaseAbortOpen\(abortReason\(code\)\);/);
   assert.match(source, /configurePhaseLog\(openPhaseLogFromEnvironment\(\)\)/);
 });
 
@@ -398,4 +406,170 @@ module["phase_mark"]("cleanup", "end")
     ['launch:start', 'cleanup:end', 'cleanup:start', 'cleanup:end', 'launch:end']);
   const ts = lines.map((l) => BigInt(l.t));
   for (let i = 1; i < ts.length; i += 1) assert.ok(ts[i] > ts[i - 1], `marker ${i} follows marker ${i - 1} on the shared clock`);
+});
+
+
+// sts-56mm follow-up: visible confirmation, the stop sub-phase and explicit aborts.
+test('confirm runs from the commit to the echoed Recorded line, and is separate from ack', async (t) => {
+  const marked = recording(t);
+  const order = [];
+  const f = approval({ console: { banner: 'CONTROL', async handle() { order.push(marked.marks().join(' ')); return [RECORDED_LINE]; } } });
+  const write = f.output.write.bind(f.output);
+  f.output.write = (value) => { if (value.startsWith('Recorded:')) order.push(marked.marks().join(' ')); write(value); };
+  f.feed('approve M3P8-4TWZ\r');
+  assert.equal(await f.promise, true);
+  assert.deepEqual(order, ['prompt:start prompt:end ack:start',
+    'prompt:start prompt:end ack:start ack:end confirm:start']);
+  assert.deepEqual(marked.marks().slice(-1), ['confirm:end']);
+});
+
+test('without an echo, confirm stays open until the launcher writes "Approval recorded"', async (t) => {
+  const marked = recording(t);
+  const f = approval({ console: { banner: 'CONTROL', async handle() { return ['Recorded: something else']; } } });
+  f.feed('approve M3P8-4TWZ\r');
+  assert.equal(await f.promise, true);
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:end', 'confirm:start']);
+  phaseEnd('confirm');
+  phaseEnd('confirm');
+  assert.deepEqual(marked.marks().slice(-1), ['confirm:end'], 'the first end wins');
+  assert.equal(marked.marks().filter((m) => m === 'confirm:end').length, 1);
+  const source = fs.readFileSync(new URL('./live/strict-real-seat-contained.mjs', import.meta.url), 'utf8');
+  assert.match(source, /output\.write\("Approval recorded for the selected capture\.\\n"\);\s*phaseEnd\("confirm"\);/);
+  assert.match(source, /if \(step === "1"\) phaseStart\("stop"\);\s*child\.stdin\.write\("y"\);/);
+});
+
+test('extra input while a commit is pending leaves the outcome unknown', async (t) => {
+  const marked = recording(t);
+  let started;
+  const entered = new Promise((resolve) => { started = resolve; });
+  let complete;
+  const pending = new Promise((resolve) => { complete = resolve; });
+  const f = approval({ console: { banner: 'CONTROL', handle() { started(); return pending; } } });
+  f.feed('approve M3P8-4TWZ\r');
+  await entered;
+  f.feed('x');
+  complete([RECORDED_LINE]);
+  assert.equal(await f.promise, false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(!f.text().includes(RECORDED_LINE));
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:failed']);
+});
+
+test('a terminal lost during the commit is not an operator refusal', async (t) => {
+  const marked = recording(t);
+  let present = true, checked = false;
+  const f = approval({
+    interactive: () => present,
+    console: { banner: 'CONTROL', async handle() { present = false; return [RECORDED_LINE]; } },
+    committed: () => { checked = true; return true; },
+  });
+  f.feed('approve M3P8-4TWZ\r');
+  assert.equal(await f.promise, false);
+  assert.equal(checked, false);
+  assert.ok(!f.text().includes(RECORDED_LINE));
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:lost']);
+});
+
+test('the approval prompt and ack end with an abort class instead of an unpaired start', async (t) => {
+  const cases = [
+    ['timeout', (f) => {}, { timeout: 20 }, ['prompt:start', 'prompt:abort:timeout']],
+    ['input lost', (f) => f.input.emit('end'), {}, ['prompt:start', 'prompt:abort:lost']],
+    ['Ctrl-C', (f) => f.feed('\x03'), {}, ['prompt:start', 'prompt:abort:cancelled']],
+    ['signal', (f, c) => c.abort(), {}, ['prompt:start', 'prompt:abort:cancelled']],
+    ['refused line', (f) => f.feed('approve nope\r'), {}, ['prompt:start', 'prompt:abort:refused']],
+    ['not committed', (f) => f.feed('approve M3P8-4TWZ\r'), { committed: () => false },
+      ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:refused']],
+    ['commit throws', (f) => f.feed('approve M3P8-4TWZ\r'),
+      { console: { banner: 'CONTROL', async handle() { throw new Error('store failed'); } } },
+      ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:failed']],
+  ];
+  for (const [name, act, options, expected] of cases) {
+    const marked = recording(t);
+    const controller = new AbortController();
+    const f = approval({ signal: controller.signal, ...options });
+    act(f, controller);
+    assert.equal(await f.promise, false, name);
+    assert.deepEqual(marked.marks(), expected, name);
+    for (const line of marked.lines) assert.match(line.trimEnd(), LINE, name);
+    configurePhaseLog(null);
+  }
+});
+
+test('yes-prompts end, or abort with the class confirmAtTerminal reports', async (t) => {
+  const prompt = async (act, options = {}) => {
+    const marked = recording(t);
+    const input = new PassThrough(), output = new PassThrough();
+    const controller = new AbortController();
+    const result = markedPrompt((note) => {
+      const pending = confirmAtTerminal(input, output, 'Continue?', options.timeout ?? 1000, controller.signal, note);
+      act(input, controller);
+      return pending;
+    });
+    await result;
+    const marks = marked.marks();
+    configurePhaseLog(null);
+    return marks;
+  };
+  assert.deepEqual(await prompt((input) => input.write('yes\n')), ['prompt:start', 'prompt:end']);
+  assert.deepEqual(await prompt((input) => input.write('no\n')), ['prompt:start', 'prompt:abort:refused']);
+  assert.deepEqual(await prompt(() => {}, { timeout: 20 }), ['prompt:start', 'prompt:abort:timeout']);
+  assert.deepEqual(await prompt((input) => input.emit('end')), ['prompt:start', 'prompt:abort:lost']);
+  assert.deepEqual(await prompt((_, controller) => controller.abort()), ['prompt:start', 'prompt:abort:cancelled']);
+});
+
+test('a failed run aborts every open span with its class; abort reasons carry no text', (t) => {
+  const marked = recording(t);
+  phaseStart('launch');
+  phaseStart('stop');
+  phaseAbortOpen(abortReason('wslg-owned-window-lost'));
+  phaseAbortOpen('lost');
+  assert.deepEqual(marked.marks(), ['launch:start', 'stop:start', 'launch:abort:lost', 'stop:abort:lost']);
+  for (const [code, reason] of [['real-seat-interrupted', 'cancelled'], ['real-seat-timeout', 'timeout'],
+    ['protected-control-terminal-lost', 'lost'], ['protected-operator-approval-refused', 'refused'],
+    ['discriminating-phrase-mismatch', 'refused'], ['contained-runtime-selection-invalid', 'failed'], [undefined, 'failed']])
+    assert.equal(abortReason(code), reason, code);
+  phaseStart('ack');
+  phaseAbort('ack', 'approve M3P8-4TWZ');
+  assert.match(marked.lines.at(-1), /"reason":"failed"/);
+  const lines = [];
+  const sink = createPhaseSink({ write: (l) => lines.push(l), clock: () => 1n, wall: () => '2026-12-12T00:00:00.000Z' });
+  sink.mark('ack', 'abort', 'M3P8-4TWZ');
+  sink.mark('ack', 'abort');
+  sink.mark('ack', 'end', 'timeout');
+  assert.deepEqual(lines, []);
+  sink.mark('ack', 'abort', 'timeout');
+  assert.deepEqual(lines, ['{"phase":"ack","mark":"abort","reason":"timeout","t":1,"wall":"2026-12-12T00:00:00.000Z"}\n']);
+});
+
+test('spans started while the sink is off never write later', (t) => {
+  configurePhaseLog(null);
+  phaseStart('restart');
+  const marked = recording(t);
+  phaseEnd('restart');
+  phaseAbortOpen('failed');
+  assert.deepEqual(marked.lines, []);
+});
+
+test('the reader reports confirm and stop, and counts aborts per phase for unsuccessful runs', () => {
+  const { lines, result } = trialFixture();
+  const at = (phase, mark, reason) => `{"phase":"${phase}","mark":"${mark}",${reason ? `"reason":"${reason}",` : ''}"t":5,"wall":"2026-12-12T00:00:00.000Z"}\n`;
+  // The wrapper can finish cleanup after a refusal before the launcher starts.
+  assert.deepEqual(countAborts(at('cleanup', 'end')), { aborts: {}, unpaired: {} });
+  assert.deepEqual(countAborts(at('cleanup', 'start')), { aborts: {}, unpaired: { cleanup: 1 } });
+  const failed = at('prompt', 'start') + at('prompt', 'abort', 'timeout') + at('launch', 'start') + at('launch', 'abort', 'lost')
+    + at('ack', 'start') + at('cleanup', 'start') + at('cleanup', 'end');
+  assert.deepEqual(countAborts(failed), { aborts: { prompt: { timeout: 1 }, launch: { lost: 1 } }, unpaired: { ack: 1 } });
+  assert.deepEqual(reportTrial(failed, { ...result, ok: false, code: 'real-seat-timeout' }),
+    { strictState: 'unverified', status: 'timeout', aborts: { prompt: { timeout: 1 }, launch: { lost: 1 } }, unpaired: { ack: 1 } });
+  assert.equal(countAborts(failed + '{"phase":"ack","mark":"abort","reason":"secret","t":5,"wall":"x"}\n'), null);
+  assert.deepEqual(reportTrial(failed + 'junk\n', { ...result, ok: false, code: 'real-seat-timeout' }),
+    { strictState: 'unverified', status: 'timeout' });
+  // A successful run must carry confirm and stop; an abort inside it is invalid.
+  const log = lines.join('');
+  for (const phase of ['confirm', 'stop']) {
+    const without = lines.filter((line) => !line.includes(`"${phase}"`)).join('');
+    assert.deepEqual(reportTrial(without, result), { strictState: 'unverified', status: 'invalid-markers' }, phase);
+  }
+  assert.deepEqual(reportTrial(log.replace('"mark":"end"', '"mark":"abort","reason":"timeout"'), result),
+    { strictState: 'unverified', status: 'invalid-markers' });
 });

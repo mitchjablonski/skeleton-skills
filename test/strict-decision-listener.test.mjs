@@ -261,6 +261,34 @@ lt("the window phrase is delivered only with its selected capture", async (t) =>
   assert.equal((await read("/api/view", plainHeaders)).windowPhrase, undefined);
 });
 
+lt("sts-tij9 review: the window check binds the full capture version, not the 12-character prefix", async (t) => {
+  const cap = realCapture();
+  const binding = bindingFor(cap);
+  const s = await setup(t, { provider: { read: () => ({ binding, capture: cap }) } });
+  const flip = (c) => (c === "0" ? "1" : "0");
+  const tail = binding.captureVersion.slice(12);
+  // Same first 12 characters as the served capture; one character differs after them.
+  const lookalike = { ...binding,
+    captureVersion: binding.captureVersion.slice(0, 12) + flip(tail[0]) + tail.slice(1) };
+  assert.notEqual(lookalike.captureVersion, binding.captureVersion);
+  assert.equal(lookalike.captureVersion.slice(0, 12), binding.captureVersion.slice(0, 12));
+  const phrase = "amber harbor cedar";
+  const navigation = s.l.mintWindowNavigation(lookalike, { windowPhrase: phrase });
+  // sts-sj8i: the shell names the control tab by its banner, never as a titled window.
+  const shell = await s.req("GET", "/", s.doc);
+  assert.ok(shell.text.includes("type it only in the terminal tab showing the SKELETON STRICT CONTROL banner."));
+  assert.doesNotMatch(shell.text, /control window|window titled/);
+  const bound = await s.bind(s.nonceOf(navigation.url));
+  assert.equal(bound.status, 200);
+  const headers = { ...s.api, [TAB_HEADER]: JSON.parse(bound.text).tab };
+  const view = await s.req("GET", "/api/view", headers);
+  assert.equal(view.status, 200, "the served capture itself renders");
+  assert.equal(JSON.parse(view.text).windowPhrase, undefined, "no phrase for a prefix-only match");
+  assert.ok(!view.text.includes(phrase));
+  assert.equal(navigation.takeView(), false);
+  assert.equal(navigation.isCurrent(), false);
+});
+
 lt("new mismatched or failed views clear an untaken window observation", async (t) => {
   const cap = realCapture();
   const binding = bindingFor(cap);
