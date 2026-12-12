@@ -39,6 +39,11 @@ const comment = (over = {}) => ({ file: "a.ts", line: 3, step: "1", text: "renam
 
 // ---- P2: approve with comments ----
 
+test("review verdicts describe the separate feedback step", () => {
+  assert.match(client, /"aria-describedby": "verdict-help"/);
+  assert.match(client, /id: "verdict-help" }, "Choosing a verdict only updates your draft\..*feedback button/);
+});
+
 test("#68 P2: an approval with comments reads APPROVED WITH COMMENTS and gets no approve hint", () => {
   const md = copy({ verdict: "approve", verdictVersion: B, general: "", comments: [comment()] }, page("scaffold"));
   assert.match(md, /\nVerdict: APPROVED WITH COMMENTS \(apply these, then ask me to approve the new version\)\n/);

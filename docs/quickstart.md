@@ -1,17 +1,17 @@
 # skel quickstart
 
-In default mode, the human sets up the project and reviews decisions. The
-agent runs the review and fill commands.
+The human reviews the plan. The agent runs the review and fill commands.
 
-1. **Human:** set up the project once with `skel install`, then restart
-   Claude Code so it loads the hooks and deny rules (see
-   [Install](../README.md#install)).
+1. **Human:** follow [Install](../README.md#install) to clone the CLI and install
+   the plugin. Run the guide's `node` command for `skel install` from your project,
+   then restart Claude Code. The plugin doesn't put `skel` on your PATH.
 2. **Agent:** `skel init "<title>"`, write the skeleton (real files and
    signatures, every body a fenced `SKEL_TODO` stub), then `skel serve` and
    give the human the whole URL, including `#t=…` (`skel review` writes a
    static page instead).
-3. **Human:** review the page and paste the copied feedback, or say yes in
-   chat.
+3. **Human:** click a line number to comment. Choosing a verdict only updates
+   your draft. Click **Copy feedback for Claude** and paste it into chat, or
+   give a clear yes in chat. After changes, review the new version again.
 4. **Agent:** apply every comment. After the human approves, run
    `skel approve`: bare when they said yes in chat, or
    `skel approve --reviewed <version>` with the version from the feedback

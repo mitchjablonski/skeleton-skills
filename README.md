@@ -39,7 +39,9 @@ Mermaid files in `.skeleton/diagrams/*.mmd` render above the code. Nodes with th
 
 ## Install
 
-skel ships as a Claude Code plugin, `skel` from the `skeleton-skills` marketplace (this repository). The plugin brings the two skills (`/skel:skeleton`, `/skel:skeleton-fill`), the `skel:skeleton-filler` subagent and the three hooks. A plugin can't ship permission rules, so a small `skel install` step in each project adds the deny rules. You still run that step, and any recovery, from a clone of this repository: the plugin doesn't put a `skel` command in your terminal (an npm package may come later).
+Install the `skel` plugin from the `skeleton-skills` marketplace for the two skills, the filler subagent and four hooks. The plugin doesn't add a `skel` command to your terminal. Keep a clone of this repository for setup and recovery.
+
+In each project, use the `node` command in step 3 to run `skel install`. It adds the permission rules the plugin can't ship.
 
 **Bash (macOS, Linux, or WSL):**
 
