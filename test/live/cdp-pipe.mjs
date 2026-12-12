@@ -27,13 +27,13 @@ function removeDir(dir) {
  * --no-sandbox (needed where user namespaces are unavailable); callers record
  * it in their evidence. The profile is removed on close or launch failure.
  */
-export async function launchChrome(chrome, { sandbox = true, extraArgs = [] } = {}) {
+export async function launchChrome(chrome, { sandbox = true, extraArgs = [], env = process.env } = {}) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "skel-cdp-"));
   let proc;
   try {
     proc = spawn(chrome, ["--headless=new", ...(sandbox ? [] : ["--no-sandbox"]), "--disable-gpu", "--no-first-run",
       "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", `--user-data-dir=${profile}`,
-      "--remote-debugging-pipe", ...extraArgs, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+      "--remote-debugging-pipe", ...extraArgs, "about:blank"], { env, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   } catch (e) { removeDir(profile); throw e; }
   const out = proc.stdio[3], inp = proc.stdio[4];
   let id = 0, buf = Buffer.alloc(0), dead = null;
@@ -110,7 +110,7 @@ export async function launchChrome(chrome, { sandbox = true, extraArgs = [] } = 
         proc.once("exit", () => { clearTimeout(t); r(); });
       });
     }
-    if (!removeDir(profile)) console.error(`warning: could not remove ${profile}`);
+    if (!removeDir(profile)) console.error("warning: could not remove temporary Chrome profile");
   }
 
   try {

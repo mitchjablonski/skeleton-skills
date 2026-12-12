@@ -13,6 +13,7 @@ import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mj
 import { createDecisionListener } from "../lib/strict-decision-listener.mjs";
 import { capturePrefix, CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import http from "node:http";
+import { completeView, renderClock, renderTrial } from "./live/strict-render-gap.mjs";
 
 const APP = new URL("../lib/strict-decision-app.mjs", import.meta.url);
 const NONCE = "A".repeat(43);
@@ -677,4 +678,63 @@ test("sts-p09u: the page withholds codes the body still carries, and treats any 
     const page = await openPage(t, [() => json(200, { ...body, outcome })]);
     assertLostOutcome(page, reason);
   }
+});
+
+test("headless render clock needs one successful served read and its current completed navigation", () => {
+  const served = { method: "GET", url: "/api/view", status: 200, code: null };
+  function trial({ requests = [served], signals = 1, early = false, current = true, available = true,
+    elapsed = 1_234_567n } = {}) {
+    let time = 0n;
+    const clock = renderClock(() => time);
+    clock.observe({ ...served, url: "/api/state" });
+    if (early) clock.complete();
+    for (const req of requests) clock.observe(req);
+    time = elapsed;
+    for (let i = 0; i < signals; i++) clock.complete();
+    return clock.sample({ isCurrent: () => current, takeView: () => available });
+  }
+  assert.equal(trial(), 1.234567);
+  for (const change of [{ status: 403 }, { status: 503 }, { method: "POST" }, { code: "error" }])
+    assert.equal(trial({ requests: [{ ...served, ...change }] }), null);
+  for (const opts of [{ requests: [] }, { requests: [served, served] }, { signals: 0 }, { signals: 2 },
+    { early: true }, { current: false }, { available: false }, { elapsed: -1n }, { elapsed: 15_000_000_000n }])
+    assert.equal(trial(opts), null);
+});
+
+test("headless render observation rejects a stale, incomplete or already revealed page", () => {
+  const expected = { paths: ["a", "b"], lines: 2, lastLine: "last", phrase: "phrase",
+    status: "ready", version: "version", round: "round" };
+  function check(overrides = {}) {
+    const state = { ...expected, ...overrides };
+    const label = (textContent, value) => ({ textContent, nextElementSibling: { textContent: value } });
+    const view = { querySelectorAll: selector => ({
+      "[data-capture-identity] dt": [label("Review round", state.round),
+        label("Raw capture version (bound and recomputed by the host)", state.version)],
+      "[data-capture-file]": state.paths.map(name => ({
+        querySelector: key => key === "h3 .path" && { textContent: name },
+        querySelectorAll: key => key === "[data-capture-source] .line-text" &&
+          Array.from({ length: state.lines }, () => ({ textContent: state.lastLine })),
+      })),
+    })[selector] };
+    return completeView({
+      getElementById: id => ({
+        "window-phrase": { textContent: state.phrase, hidden: state.hidden }, status: { textContent: state.status },
+      })[id],
+      querySelector: key => ({
+        "#view [data-strict-capture]": view, "#decide #notes-none": true,
+        "#decide #notes-some": !state.incomplete, "#decide .decision-code": state.revealed,
+      })[key],
+    }, expected);
+  }
+  assert.equal(check(), true);
+  for (const change of [{ version: "old" }, { round: "other" }, { phrase: "" }, { hidden: true },
+    { status: "lost" }, { incomplete: true }, { revealed: true }, { paths: ["a"] },
+    { paths: ["a", "c"] }, { lines: 1 }, { lastLine: "truncated" }]) assert.equal(check(change), false);
+});
+
+test("headless render fixture accepts only pinned, fixed-size synthetic trials", async () => {
+  const pin = ["--chrome-sha256", "a".repeat(64)];
+  for (const args of [[], ["--chrome-sha256", "bad", "--files", "1"], [...pin, "--files", "2"],
+    [...pin, "--files", "1", "--no-sandbox"], [...pin, "--url", "32"]])
+    assert.deepEqual(await renderTrial(args), { strictState: "unverified", ok: false, code: "invalid-input" });
 });
