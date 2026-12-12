@@ -163,7 +163,7 @@ test('an authority commit followed by a failed launcher check is outcome-unknown
 
 test('the contained run reports approvalRefusal, and reaching the authority is marked before the call', () => {
   const source = fs.readFileSync(new URL('./live/strict-real-seat-contained.mjs', import.meta.url), 'utf8');
-  assert.match(source, /if \(!accepted\) throw new Fail\(approvalRefusal\(reachedAuthority, console, authorityCommitted\)\);/);
+  assert.match(source, /if \(!accepted\) throw new Fail\(approvalRefusal\(reachedAuthority, console, authorityCommitted \|\| stillUnknown\)\);/);
   assert.match(source, /return REFUSED;\n\s*reachedAuthority = true;\n\s*const result = authority\.verifyAndCommit\(request\);\n(?:\s*\/\/[^\n]*\n)?\s*authorityCommitted = result\?\.kind === "committed";/);
   assert.equal(source.match(/authorityCommitted = result/g).length, 1);
   assert.equal(source.match(/reachedAuthority = true/g).length, 1);

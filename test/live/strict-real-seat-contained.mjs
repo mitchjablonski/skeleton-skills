@@ -250,7 +250,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
         const fd = fs.fstatSync(input.fd, { bigint: true });
         terminal = `${fd.dev}:${fd.ino}:${fd.rdev}`;
       }
-      let committed = false, reachedAuthority = false, authorityCommitted = false;
+      let committed = false, reachedAuthority = false, authorityCommitted = false, stillUnknown = false;
       return {
         review: { binding, read: () => ({ binding, capture, codes: committed ? {} : { approve } }) },
         async exercise(control) {
@@ -269,16 +269,25 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
                   && result.reviewVersion === binding.reviewVersion && result.captureVersion === binding.captureVersion;
                 return result;
               },
+              // One fixed capture: recapture is refused before the console
+              // (sts-y2ix), and this stays as the backstop.
               recapture: () => REFUSED,
-              endSession: () => REFUSED,
+              // end closes new decision admission in the real store, so a
+              // kept approval can be given up cleanly (sts-y2ix).
+              endSession(request) {
+                if (control.signal.aborted || !control.windowCurrent()) return REFUSED;
+                return authority.endSession(request);
+              },
             },
           });
+          // Set when a recovery ends with the approval still kept or given up by end.
+          const noteUnknown = (unknown) => { stillUnknown = unknown === true; };
           output.write("Reveal the approval command on the page. Type it in this terminal, then press Enter.\n");
           const accepted = await readOperatorApproval({
             input, output, interactive, console, signal: control.signal, committed: () => committed,
-            onRecorded: recorder.onRecorded,
+            onRecorded: recorder.onRecorded, recover: true, onOutcomeUnknown: noteUnknown,
           });
-          if (!accepted) throw new Fail(approvalRefusal(reachedAuthority, console, authorityCommitted));
+          if (!accepted) throw new Fail(approvalRefusal(reachedAuthority, console, authorityCommitted || stillUnknown));
           output.write("Approval recorded for the selected capture.\n");
           phaseEnd("confirm");
           await runNamespace({ scratch: workspace, receipt, terminalPin, review, output, control,
