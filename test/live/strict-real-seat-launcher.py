@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Operator entry for the synthetic WSLg window and retained checkpoint."""
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -90,9 +91,13 @@ def run(argv):
                 workspace = tempfile.mkdtemp(prefix="skel-wslg-state-", dir="/tmp")
                 LEFT.append(workspace)
                 args = [workspace, *args]
+            environment = {"DISPLAY": os.environ.get("DISPLAY", ""), "PATH": "/usr/bin:/bin"}
+            if PHASE_LOG["path"] is not None:
+                # Opt-in X8 markers (sts-56mm): the host launcher appends to the same file.
+                environment[PHASE_LOG_ENV] = PHASE_LOG["path"]
             child = subprocess.Popen(
                 [node, str(directory / "strict-real-seat-launcher.mjs"), flag, scratch, *args],
-                env={"DISPLAY": os.environ.get("DISPLAY", ""), "PATH": "/usr/bin:/bin"},
+                env=environment,
                 # This single-threaded wrapper keeps supervision as a fallback
                 # while the Node child samples its own adopted Chrome helpers.
                 preexec_fn=helpers["enable_child_supervision"],
@@ -204,6 +209,63 @@ LEFT = []
 # The approval's Recorded fields, reported only with the success code.
 RECORDED = {}
 
+# Opt-in, host-only X8 phase markers (#79, sts-56mm). Off unless the variable
+# names an absolute file; see test/live/strict-phase-log.mjs for the format.
+PHASE_LOG_ENV = "SKEL_STRICT_PHASE_LOG"
+PHASE_LOG = {"path": None, "fd": None}
+_RUN_DIRECTORIES = (re.compile(r"^/dev/shm/skel-wslg-"), re.compile(r"^/tmp/skel-wslg-state-"))
+
+
+def phase_log_path(value):
+    """The validated absolute path, or None. Run directories are refused on the
+    path as given and on its parent after realpath."""
+    if (not isinstance(value, str) or not os.path.isabs(value) or "\0" in value or len(value) > 4096
+            or os.path.normpath(value) != value or any(r.match(value) for r in _RUN_DIRECTORIES)):
+        return None
+    try:
+        parent = os.path.realpath(os.path.dirname(value), strict=True)
+    except (OSError, ValueError):
+        return None
+    if any(r.match(os.path.join(parent, os.path.basename(value))) for r in _RUN_DIRECTORIES):
+        return None
+    return value
+
+
+def open_phase_log(environment):
+    """Return True when off or opened; False when set but unusable."""
+    value = environment.pop(PHASE_LOG_ENV, None)
+    if value is None:
+        return True
+    path = phase_log_path(value)
+    if path is None:
+        return False
+    try:
+        # O_NONBLOCK: a FIFO with no reader fails with ENXIO instead of blocking
+        # before the watchdog exists. It has no effect on regular-file writes.
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+                     | os.O_NONBLOCK, 0o600)
+    except OSError:
+        return False
+    entry = os.fstat(fd)
+    if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
+        os.close(fd)
+        return False
+    PHASE_LOG.update(path=path, fd=fd)
+    return True
+
+
+def phase_mark(phase, mark, clock=time.monotonic_ns, wall=None):
+    """Append one marker line when the sink is on. Never affects the run."""
+    if PHASE_LOG["fd"] is None or phase not in ("launch", "ack", "restart", "cleanup", "prompt") \
+            or mark not in ("start", "end"):
+        return
+    when = wall() if wall else datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    line = '{"phase":"%s","mark":"%s","t":%d,"wall":%s}\n' % (phase, mark, clock(), json.dumps(when))
+    try:
+        os.write(PHASE_LOG["fd"], line.encode("ascii"))
+    except OSError:
+        pass
+
 
 if __name__ == "__main__":
     scope, success = {
@@ -211,12 +273,13 @@ if __name__ == "__main__":
         "--real-seat-interactive": ("interactive-cli-local-fixture", INTERACTIVE_SUCCESS),
     }.get(next(iter(sys.argv[1:2]), ""), ("synthetic-window-checkpoint", SUCCESS))
     try:
-        code = run(sys.argv[1:])
+        code = run(sys.argv[1:]) if open_phase_log(os.environ) else "real-seat-phase-log-invalid"
     except KeyboardInterrupt:
         code = "real-seat-interrupted"
     except (OSError, RuntimeError, ValueError):
         code = "real-seat-evidence-unavailable"
     leftover = [path for path in LEFT if os.path.lexists(path)]
+    phase_mark("cleanup", "end")
     print(json.dumps({
         "ok": code == success, "strictState": "unverified", "code": code,
         "scope": scope,

@@ -306,12 +306,46 @@ seat, because reading the DOM needs a debugging channel that the protected
 window must not have (C20). The DOM states are listed so that the headless
 browser rows can measure the render gap separately.
 
+**Host-only markers.** Each boundary below is also written as a
+timestamped marker, but only when `SKEL_STRICT_PHASE_LOG` names an absolute
+file. That file must be outside the run directories. With the variable unset,
+the run's behaviour and output are unchanged, and no file is opened.
+
+Only the host processes write the file: the Python wrapper and the Node
+launcher. Both open it with append, owner-only, no-follow and non-blocking.
+A FIFO with no reader is therefore refused at once instead of hanging the
+wrapper before its watchdog starts. The run-directory refusal checks the path
+as given and its parent after realpath. A refused path ends the run with
+`real-seat-phase-log-invalid`. Both processes clear the variable from their
+own environment, so later spawns cannot pass it on. The bubblewrap driver
+and the agent are started with a fixed environment. Two spawns in
+`test/live/strict-browser-fixture.mjs` (the supervised re-exec and the
+subreaper probe) inherit `process.env`. They are clean only because the
+launcher deletes the variable first, so keep that delete ahead of any spawn.
+
+Each marker is one JSON line,
+`{"phase":"launch|ack|restart|cleanup|prompt","mark":"start|end","t":<ns>,"wall":"<ISO UTC>"}`.
+`t` is CLOCK_MONOTONIC in nanoseconds, the same clock in both processes. The
+line carries no code, phrase, tab token, path or prompt text. The format is in
+`test/live/strict-phase-log.mjs`, and the offline tests are in
+`test/strict-phase-log.test.mjs`. `prompt` pairs wrap every
+`Type yes to continue.` prompt and the approval prompt, so think time can be
+subtracted.
+
+An `ack` start with no matching end is a failed sample, not a slow one.
+Enter was read, but `console.handle` never returned to the prompt, because
+of a refusal, a lost terminal, an interrupt or a timeout. Leave it out of the
+percentiles and count it with the refusals. The same applies to any start
+without an end, in any phase. A refused approval can still close its `ack`
+pair, so a complete pair counts only when the run's final JSON reports
+success.
+
 | Phase | Start | End | Human think time inside today |
 | --- | --- | --- | --- |
 | **Launch to usable review** | The control tab's answer to the last attestation | The listener's completed, authenticated read of `/api/view` for the selected navigation. This is the readiness condition the [protected browser window fixture](strict-namespace-admission.md#protected-browser-window) already uses, via the listener's `observe` callback. Page equivalent: `#status` reads "Showing stored capture …", `#decide` is populated and `#window-phrase` is visible | The seven attestations, if the timer starts at process launch. Each can take up to 120 s |
 | **Submit to durable acknowledgment** | The Enter keystroke that hands the line to `console.handle` | The return of `console.handle`, which comes after `verifyAndCommit` has synced the record. The operator sees its result as the echoed `Recorded: approve · …` line (offline-tested only; no live seat run has shown it yet). The launcher's later "Approval recorded for the selected capture." adds bookkeeping after the commit, so time to it is an upper bound, not the phase | None, if the timer starts at Enter. Choosing notes, revealing the code and typing are think time and stay outside. The page sends nothing under H3, so browser time isn't part of this phase |
 | **Restart to usable window** | "The first worker stopped. …", meaning the stop is proven | "A new contained worker is running from the same approved capture." | The restart prompt (seat recheck and comparison) sits between these two lines, and the agent-pane prompts sit nearby. Subtract the prompt intervals, or have the rehearsal answer them at once |
-| **Cleanup** | The end of the driver, or the launcher detecting loss in the loss run (not the operator's click) | The final JSON with teardown proofs | None in a healthy run. The fixed deadlines in the [runbook](strict-human-desktop.md#operator-run-for-the-real-wslg-window) apply: browser exit 4 s after SIGTERM, a 2 s window check, and an 800 ms inventory query |
+| **Cleanup** | The checkpoint body ends, before the listener closes | The wrapper finishes checking for leftover paths, just before it prints the final JSON | None in a healthy run. The fixed deadlines in the [runbook](strict-human-desktop.md#operator-run-for-the-real-wslg-window) apply: browser exit 4 s after SIGTERM, a 2 s window check, and an 800 ms inventory query |
 
 **The restart label.** The browser window is kept across a restart and isn't
 reloaded, so it stays usable throughout. The measured interval is really
@@ -390,13 +424,12 @@ Each gap has a suggested bead title. No beads have been created.
    managed-output selection aren't in the real-seat flow. Bead: *Operator
    checklist: add a finish step once protected finalization joins the
    real-seat flow (#99).*
-5. **No timestamped phase markers.** The launcher lines, prompt open and
-   answer, and the listener's `observe` events carry no timestamps. The
-   echoed `Recorded:` line and the JSON `recorded.at` carry the authority's
-   commit time (`r.at`), but nothing records when Enter was read. So X8 has
-   to infer phases. Bead: *X8: emit monotonic
-   phase markers (prompt open and answer, view served, `console.handle` return, worker ready,
-   teardown proven) in the launcher's final JSON.*
+5. **Timestamped phase markers.** This gap is addressed by sts-56mm, which
+   adds the opt-in host-only markers described in section 3. They are tested
+   offline only; no seat run has written them yet. The markers go to a
+   separate file, not the final JSON. One gap remains: the graceful-stop
+   sub-phase (stop request to stop proven) has no marker, because it happens
+   inside the driver.
 6. **The render gap isn't measured.** On the real seat, "usable review" can
    only be the listener's served read. The gap to the rendered DOM needs its
    own headless measurement. Bead: *X8: measure the served-read to rendered-DOM

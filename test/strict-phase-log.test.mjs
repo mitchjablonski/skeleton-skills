@@ -1,0 +1,323 @@
+// #79 X8 (sts-56mm): opt-in, host-only phase markers on the real-seat path.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import {
+  configurePhaseLog, createPhaseSink, markedPrompt, openPhaseLogFromEnvironment, PHASE_LOG_ENV,
+  phaseLogActive, phaseLogPath, phaseMark,
+} from './live/strict-phase-log.mjs';
+import { readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
+import { runNamespace } from './live/strict-real-seat-contained.mjs';
+
+const RECORDED_LINE = 'Recorded: approve · shape 0123456789ab… · capture fedcba987654… · revision 1 · 2026-12-12T01:02:03.456Z.';
+const LINE = /^\{"phase":"(launch|ack|restart|cleanup|prompt)","mark":"(start|end)","t":\d+,"wall":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"\}$/;
+
+/** A sink recording [phase, mark] pairs, installed for one test. */
+function recording(t) {
+  const lines = [];
+  let ns = 1000n;
+  configurePhaseLog(createPhaseSink({ write: (line) => lines.push(line), clock: () => (ns += 5n), wall: () => '2026-12-12T00:00:00.000Z' }));
+  t.after(() => configurePhaseLog(null));
+  return { lines, marks: () => lines.map((l) => { const v = JSON.parse(l); return `${v.phase}:${v.mark}`; }) };
+}
+
+function approval(options = {}) {
+  const input = new EventEmitter(), output = new EventEmitter();
+  Object.assign(input, { isTTY: true, isRaw: false, paused: true,
+    isPaused() { return this.paused; }, pause() { this.paused = true; },
+    resume() { this.paused = false; }, setRawMode(value) { this.isRaw = value; } });
+  let text = '';
+  Object.assign(output, { isTTY: true, write(value) { text += value; } });
+  const promise = readOperatorApproval({ input, output, interactive: () => true,
+    console: { banner: 'CONTROL', async handle() { return [RECORDED_LINE]; } },
+    committed: () => true, timeout: 1000, ...options });
+  return { promise, feed: (value) => input.emit('data', Buffer.from(value)), text: () => text };
+}
+
+test('a sink writes one fixed-field JSON line per marker and ignores anything else', () => {
+  const lines = [];
+  const sink = createPhaseSink({ write: (l) => lines.push(l), clock: () => 123456789012345678n, wall: () => '2026-12-12T01:02:03.004Z' });
+  sink.mark('ack', 'start');
+  sink.mark('approve M3P8-4TWZ', 'start');
+  sink.mark('ack', 'middle');
+  sink.mark('prompt', 'end');
+  assert.deepEqual(lines, [
+    '{"phase":"ack","mark":"start","t":123456789012345678,"wall":"2026-12-12T01:02:03.004Z"}\n',
+    '{"phase":"prompt","mark":"end","t":123456789012345678,"wall":"2026-12-12T01:02:03.004Z"}\n',
+  ]);
+});
+
+test('off by default: no marker is written and the approval output is unchanged', async (t) => {
+  configurePhaseLog(null);
+  assert.equal(phaseLogActive(), false);
+  const writes = t.mock.method(fs, 'writeSync');
+  const on = approval();
+  on.feed('approve M3P8-4TWZ\r');
+  assert.equal(await on.promise, true);
+  phaseMark('cleanup', 'start');
+  await markedPrompt(async () => true);
+  assert.equal(writes.mock.callCount(), 0);
+  const marked = recording(t);
+  const again = approval();
+  again.feed('approve M3P8-4TWZ\r');
+  assert.equal(await again.promise, true);
+  assert.equal(again.text(), on.text(), 'markers never reach the terminal');
+  assert.ok(marked.lines.length > 0);
+});
+
+test('the approval prompt marks prompt open and close, then the acknowledgment', async (t) => {
+  const marked = recording(t);
+  const f = approval();
+  f.feed('approve M3P8-4TWZ\r');
+  assert.equal(await f.promise, true);
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:end']);
+  for (const line of marked.lines) assert.match(line.trimEnd(), LINE);
+  assert.ok(!marked.lines.join('').includes('M3P8'), 'no code in the log');
+});
+
+test('a refused approval closes the prompt and starts no acknowledgment', async (t) => {
+  const marked = recording(t);
+  const f = approval();
+  f.feed('status\r');
+  assert.equal(await f.promise, false);
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end']);
+});
+
+test('markedPrompt closes the prompt even when the confirmation throws', async (t) => {
+  const marked = recording(t);
+  await assert.rejects(markedPrompt(async () => { throw new Error('refused'); }));
+  assert.equal(await markedPrompt(async () => 'yes'), 'yes');
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'prompt:start', 'prompt:end']);
+});
+
+test('restart starts at the first-worker stop and ends when the new worker runs', { timeout: 3000 }, async (t) => {
+  const marked = recording(t);
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stdio = [child.stdin, child.stdout, null];
+  const output = [];
+  let acked;
+  child.stdin.on('data', () => acked?.());
+  const run = runNamespace({
+    scratch: '/fixture', review: { binding: {} }, output: { write(text) { output.push(text); } }, client: null,
+    control: { signal: new AbortController().signal, windowCurrent: () => true,
+      confirmRestart: async () => {}, confirmRetained: async () => {} },
+  }, () => child);
+  for (const step of ['1', 'R', '2']) {
+    const ack = new Promise((resolve) => { acked = resolve; });
+    child.stdout.write(step);
+    await ack;
+  }
+  child.stdout.end();
+  child.emit('exit', 0);
+  child.emit('close', 0);
+  await run;
+  assert.deepEqual(marked.marks(), ['restart:start', 'restart:end']);
+  const text = output.join('');
+  assert.ok(text.indexOf('The first worker stopped') < text.indexOf('A new contained worker'));
+});
+
+test('the environment sink opens an owner-only file, unsets the variable and appends', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-'));
+  t.after(() => { configurePhaseLog(null); fs.rmSync(dir, { recursive: true, force: true }); });
+  const environment = {};
+  assert.equal(openPhaseLogFromEnvironment(environment), null);
+  const file = path.join(dir, 'phases.jsonl');
+  const set = { [PHASE_LOG_ENV]: file, OTHER: 'kept' };
+  const sink = openPhaseLogFromEnvironment(set);
+  assert.deepEqual(set, { OTHER: 'kept' }, 'children never inherit the variable');
+  configurePhaseLog(sink);
+  phaseMark('launch', 'start');
+  phaseMark('launch', 'end');
+  const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+  assert.equal(lines.length, 2);
+  for (const line of lines) assert.match(line, LINE);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  for (const bad of ['relative.jsonl', `${dir}/../x.jsonl`, '/dev/shm/skel-wslg-abcdefgh/p.jsonl', '/tmp/skel-wslg-state-abcdefgh/p.jsonl']) {
+    assert.equal(phaseLogPath(bad), null, bad);
+    assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: bad }));
+  }
+  if (process.platform === 'linux') {
+    const link = path.join(dir, 'link.jsonl');
+    fs.symlinkSync(file, link);
+    assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: link }));
+    const shared = path.join(dir, 'shared.jsonl');
+    fs.writeFileSync(shared, '', { mode: 0o660 });
+    fs.chmodSync(shared, 0o660);
+    assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: shared }));
+  }
+});
+
+test('the launcher wires launch, cleanup and prompt markers, and observes the listener only when on', () => {
+  const source = fs.readFileSync(new URL('./live/strict-real-seat-launcher.mjs', import.meta.url), 'utf8');
+  assert.match(source, /method === "GET" && url === "\/api\/view" && status === 200\) \{\s*viewServed = true;\s*phaseMark\("launch", "end"\);/);
+  assert.match(source, /\.\.\.\(phaseLogActive\(\) \? \{ observe \} : \{\}\)/);
+  assert.match(source, /requireCode\(seat\.code, "real-seat-preflight-passed"\);\s*phaseMark\("launch", "start"\);/);
+  assert.match(source, /phaseMark\("cleanup", "start"\);\s*try \{\s*await listener\.close\(\);/);
+  assert.match(source, /confirm: \(prompt, signal = cancelled\.signal\) =>\s*markedPrompt\(/);
+  assert.match(source, /confirmAgent: \(prompt, signal\) => markedPrompt\(/);
+  assert.match(source, /configurePhaseLog\(openPhaseLogFromEnvironment\(\)\)/);
+});
+
+test('the Python wrapper marks cleanup end only when on, and refuses an unusable path', { skip: process.platform !== 'linux' }, (t) => {
+  const entry = fileURLToPath(new URL('./live/strict-real-seat-launcher.py', import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-py-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'phases.jsonl');
+  const script = `
+import json, os, runpy, sys
+module = runpy.run_path(sys.argv[1])
+out = []
+env = {}
+out.append(module["open_phase_log"](env))
+module["phase_mark"]("cleanup", "end")
+out.append(os.path.exists(sys.argv[2]) or module["PHASE_LOG"] != {"path": None, "fd": None})
+env = {"SKEL_STRICT_PHASE_LOG": sys.argv[2], "OTHER": "kept"}
+out.append(module["open_phase_log"](env))
+out.append(sorted(env))
+module["phase_mark"]("cleanup", "end", clock=lambda: 42)
+module["phase_mark"]("code M3P8", "end")
+out.append(open(sys.argv[2]).read())
+for bad in ["relative", "/dev/shm/skel-wslg-abcdefgh/p", sys.argv[2] + "/../x"]:
+    out.append(module["open_phase_log"]({"SKEL_STRICT_PHASE_LOG": bad}))
+print(json.dumps(out))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, entry, file], { encoding: 'utf8', timeout: 5000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const [offOk, createdWhenOff, onOk, keys, contents, ...bad] = JSON.parse(child.stdout);
+  assert.equal(offOk, true);
+  assert.equal(createdWhenOff, false, 'no file and no marker while off');
+  assert.equal(onOk, true);
+  assert.deepEqual(keys, ['OTHER']);
+  assert.match(contents, /^\{"phase":"cleanup","mark":"end","t":42,"wall":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"\}\n$/);
+  assert.deepEqual(bad, [false, false, false]);
+  const source = fs.readFileSync(entry, 'utf8');
+  assert.match(source, /phase_mark\("cleanup", "end"\)\n    print\(json\.dumps\(\{/);
+  assert.match(source, /if PHASE_LOG\["path"\] is not None:\n(?:\s*#.*\n)?\s*environment\[PHASE_LOG_ENV\] = PHASE_LOG\["path"\]/);
+  assert.match(source, /code = run\(sys\.argv\[1:\]\) if open_phase_log\(os\.environ\) else "real-seat-phase-log-invalid"/);
+});
+
+// Review of #445: refusals run in a child with a timeout, so a blocking open fails the test instead of hanging it.
+const PY_ENTRY = fileURLToPath(new URL('./live/strict-real-seat-launcher.py', import.meta.url));
+const NODE_SINK = new URL('./live/strict-phase-log.mjs', import.meta.url).href;
+
+/** Unusable phase-log paths, each one existing on disk so only the check under test can refuse it. */
+function refusalCases(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-refuse-'));
+  // A real run-directory name, so the refusal can't rest on the directory being absent.
+  const runDir = fs.mkdtempSync('/tmp/skel-wslg-state-');
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(runDir, { recursive: true, force: true }); });
+  const owned = path.join(dir, 'owned.jsonl');
+  fs.writeFileSync(owned, '', { mode: 0o600 });
+  const fifo = path.join(dir, 'fifo.jsonl');
+  const made = spawnSync('/usr/bin/mkfifo', ['-m', '600', fifo]);
+  assert.equal(made.status, 0, 'mkfifo');
+  const link = path.join(dir, 'link.jsonl');
+  fs.symlinkSync(owned, link);
+  const shared = path.join(dir, 'shared.jsonl');
+  fs.writeFileSync(shared, '');
+  fs.chmodSync(shared, 0o660);
+  const viaParent = path.join(dir, 'run-link');
+  fs.symlinkSync(runDir, viaParent);
+  return {
+    owned,
+    refused: {
+      fifo,
+      symlink: link,
+      shared,
+      runDirectory: path.join(runDir, 'phases.jsonl'),
+      symlinkedParent: path.join(viaParent, 'phases.jsonl'),
+    },
+  };
+}
+
+test('the Node sink refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const { owned, refused } = refusalCases(t);
+  const script = `
+const { openPhaseLogFromEnvironment } = await import(process.argv[1]);
+const out = {};
+for (const [name, file] of JSON.parse(process.argv[2])) {
+  try { out[name] = openPhaseLogFromEnvironment({ SKEL_STRICT_PHASE_LOG: file }) ? 'opened' : 'off'; }
+  catch { out[name] = 'refused'; }
+}
+console.log(JSON.stringify(out));
+`;
+  const cases = [['owned', owned], ...Object.entries(refused)];
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, NODE_SINK, JSON.stringify(cases)],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const expected = Object.fromEntries(cases.map(([name]) => [name, name === 'owned' ? 'opened' : 'refused']));
+  assert.deepEqual(JSON.parse(child.stdout), expected);
+  assert.equal(fs.readdirSync(path.dirname(refused.runDirectory)).length, 0, 'nothing created in the run directory');
+});
+
+test('the Python wrapper refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const { owned, refused } = refusalCases(t);
+  const script = `
+import json, runpy, sys
+module = runpy.run_path(sys.argv[1])
+out = {}
+for name, file in json.loads(sys.argv[2]):
+    module["PHASE_LOG"].update(path=None, fd=None)
+    out[name] = "opened" if module["open_phase_log"]({"SKEL_STRICT_PHASE_LOG": file}) else "refused"
+    if module["PHASE_LOG"]["fd"] is not None and name != "owned":
+        out[name] = "fd-left-open"
+print(json.dumps(out))
+`;
+  const cases = [['owned', owned], ...Object.entries(refused)];
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, JSON.stringify(cases)],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const expected = Object.fromEntries(cases.map(([name]) => [name, name === 'owned' ? 'opened' : 'refused']));
+  assert.deepEqual(JSON.parse(child.stdout), expected);
+  assert.equal(fs.readdirSync(path.dirname(refused.runDirectory)).length, 0, 'nothing created in the run directory');
+});
+
+test('the Python wrapper reports real-seat-phase-log-invalid for a FIFO instead of hanging', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const { refused } = refusalCases(t);
+  const script = `
+import json, runpy, sys
+module = runpy.run_path(sys.argv[1])
+env = {"SKEL_STRICT_PHASE_LOG": sys.argv[2]}
+print(json.dumps("ran" if module["open_phase_log"](env) else "real-seat-phase-log-invalid"))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, refused.fifo], { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(JSON.parse(child.stdout), 'real-seat-phase-log-invalid');
+});
+
+test('Node and Python markers interleave on one monotonic clock', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-clock-'));
+  t.after(() => { configurePhaseLog(null); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = path.join(dir, 'phases.jsonl');
+  configurePhaseLog(openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: file }));
+  const python = () => {
+    const child = spawnSync('/usr/bin/python3', ['-I', '-c', `
+import runpy, sys
+module = runpy.run_path(sys.argv[1])
+assert module["open_phase_log"]({"SKEL_STRICT_PHASE_LOG": sys.argv[2]})
+module["phase_mark"]("cleanup", "end")
+`, PY_ENTRY, file], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, 0, child.stderr);
+  };
+  phaseMark('launch', 'start');
+  python();
+  phaseMark('cleanup', 'start');
+  python();
+  phaseMark('launch', 'end');
+  const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l.replace(/"t":(\d+)/, '"t":"$1"')));
+  assert.deepEqual(lines.map((l) => `${l.phase}:${l.mark}`),
+    ['launch:start', 'cleanup:end', 'cleanup:start', 'cleanup:end', 'launch:end']);
+  const ts = lines.map((l) => BigInt(l.t));
+  for (let i = 1; i < ts.length; i += 1) assert.ok(ts[i] > ts[i - 1], `marker ${i} follows marker ${i - 1} on the shared clock`);
+});

@@ -1,4 +1,5 @@
 import { createControlInput } from '../../lib/strict-control-input.mjs';
+import { phaseMark } from './strict-phase-log.mjs';
 
 // The caller owns terminal identity and the witness-bound console. TTY flags
 // and byte framing cannot establish human origin against terminal injection.
@@ -28,9 +29,11 @@ export async function readOperatorApproval({ input, output, interactive, console
   const wasPaused = input.isPaused();
   return new Promise((resolve) => {
     let done = false, submitted = false, swallowLF = false, timer, pasteEnabled = false, rawSet = false, echoing = false;
+    let promptOpen = false;
     function finish(result = false) {
       if (done) return;
       done = true;
+      if (promptOpen) { promptOpen = false; phaseMark('prompt', 'end'); }
       clearTimeout(timer);
       input.removeListener('data', data);
       input.removeListener('end', fail);
@@ -65,12 +68,17 @@ export async function readOperatorApproval({ input, output, interactive, console
       if (events.length !== 1 || event.type !== 'line'
           || !/^approve [0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/.test(event.text)) return fail();
       submitted = true;
+      // X8 (sts-56mm): Enter closes the prompt and starts the acknowledgment.
+      promptOpen = false;
+      phaseMark('prompt', 'end');
+      phaseMark('ack', 'start');
       swallowLF = chunk[chunk.length - 1] === 13;
       Promise.resolve().then(() => {
         if (!done && isInteractive()) return console.handle(event.text);
         throw new Error('Operator terminal unavailable');
       }).then((lines) => {
         if (done) return;
+        phaseMark('ack', 'end');
         const accepted = isInteractive() && committed() === true;
         const recorded = accepted ? parseRecordedLine(lines) : null;
         if (recorded) {
@@ -94,6 +102,8 @@ export async function readOperatorApproval({ input, output, interactive, console
       input.setRawMode(true);
       pasteEnabled = true;
       output.write(`\x1b[?2004h${console.banner}\r\nType approve CODE from the decision page, then Enter. Ctrl-C cancels.\r\n`);
+      promptOpen = true;
+      phaseMark('prompt', 'start');
       input.resume();
       if (signal?.aborted) fail();
     } catch { fail(); }
