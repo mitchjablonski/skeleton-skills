@@ -201,6 +201,17 @@ export async function windowTeardownUnproven(browser, windows, { wait = sleep, n
   return "window-remained";
 }
 
+/**
+ * The result packet strict-real-seat-launcher.py reads from this process's
+ * stderr: the code line, then on success the approval's Recorded fields
+ * (#78, sts-1j7b). One write keeps the packet whole.
+ */
+export function resultPacket(code, success, recorded) {
+  const fields = code === success && recorded
+    ? `recorded ${recorded.action} ${recorded.shapePrefix} ${recorded.capturePrefix} ${recorded.revision} ${recorded.at}\n` : "";
+  return `${code}\n${fields}`;
+}
+
 async function run(scratch, input, output, contained) {
   const interactive = bindControlTerminal(input, output);
   if (!interactive() || !isPrivateScratch(scratch)) return INVOCATION_REFUSED;
@@ -235,9 +246,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!full && !useClient && (process.argv.length !== 4 || flag !== "--supervised-wslg-window")) process.exit(2);
   let code;
   let success = SUCCESS;
+  let contained = null;
   try {
     if (!fs.fstatSync(2).isFIFO()) process.exit(2);
-    const contained = full || useClient
+    contained = full || useClient
       ? (await import("./strict-real-seat-contained.mjs")).configureContainedRun(
         workspace, receipt, terminalPin, useClient ? { path: client, pin: clientPin } : null) : null;
     success = contained?.success ?? SUCCESS;
@@ -245,6 +257,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } catch {
     code = "real-seat-evidence-unavailable";
   }
-  fs.writeSync(2, code + "\n");
+  let recorded = null;
+  try { recorded = contained?.recorded?.() ?? null; } catch {}
+  fs.writeSync(2, resultPacket(code, success, recorded));
   process.exit(code === success ? 0 : 1);
 }

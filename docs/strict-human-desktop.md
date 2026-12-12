@@ -396,8 +396,14 @@ wc -l /mnt/wslg/stderr.log
    attempt: Backspace and Ctrl-U edit, but a mistyped line, an arrow or
    other escape key, or the 120 s timeout ends the prompt as a refusal.
    Ctrl-C cancels, and the run reports that as an approval refusal, not an
-   interrupt. The browser page stays read-only. Wait for the approval and first-worker
-   messages.
+   interrupt. The browser page stays read-only. After Enter the control
+   terminal echoes the console's `Recorded: approve · shape … · capture … ·
+   revision 1 · <time>.` line. Check its capture prefix against the window,
+   then wait for the approval and first-worker messages. On success the final
+   JSON reports the same fields under `recorded`. The echo is offline-tested
+   only. If no `Recorded:` line appears but "Approval recorded for the
+   selected capture." does, the approval went through. Don't type the code
+   again; check `recorded` in the final JSON.
 3. When the launcher reports that the first worker stopped, compare the
    retained window and attest again. After the **new worker** message,
    confirm the same window, phrase and capture once more.
@@ -429,14 +435,34 @@ version and pin. On the measured WSL seat the candidate was Claude Code
 2.1.332 with SHA-256
 `a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026`.
 
+The default `claude` on PATH may already be newer than the pin. In that
+case, keep the pinned executable at its own absolute path and select it
+directly. Check that the path resolves to a regular executable file and that
+its digest matches **before** running `--version`. Stop on any mismatch: a
+new version needs its own review and pin.
+
+Choose exactly one way to select the executable before running the block.
+Edit the block so that only one `claude=` line is active:
+
 ```bash
-claude=$(readlink -f "$(command -v claude)")
 claude_pin=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
-wc -l /mnt/wslg/stderr.log
-/usr/bin/python3 -I test/live/strict-real-seat-launcher.py --real-seat-interactive \
-  "$receipt" "$terminal_pin" "$claude" "$claude_pin"
-wc -l /mnt/wslg/stderr.log
+claude=/absolute/path/to/pinned/claude              # A: a separately kept pinned executable
+# claude=$(readlink -f "$(command -v claude)")      # B: the default on PATH (use instead of A)
+if [ -n "$claude" ] && [ -f "$claude" ] && [ -x "$claude" ] \
+   && [ "$(sha256sum -- "$claude" | cut -d ' ' -f 1)" = "$claude_pin" ]; then
+  "$claude" --version   # runs only after both checks pass
+  wc -l /mnt/wslg/stderr.log
+  /usr/bin/python3 -I test/live/strict-real-seat-launcher.py --real-seat-interactive \
+    "$receipt" "$terminal_pin" "$claude" "$claude_pin"
+  wc -l /mnt/wslg/stderr.log
+else
+  echo "STOP: no pinned executable at that path; nothing was launched"
+fi
 ```
+
+The launcher runs only inside the `then` branch. Pasting the whole block
+after a mismatch prints STOP and launches nothing. The placeholder path in
+line A fails the checks until you replace it.
 
 The launcher starts the pinned interactive CLI on its own private PTY in
 each admitted namespace. The host relay removes terminal controls before
@@ -457,8 +483,12 @@ covers the fixture's pane exchange. Upstream provenance is a separate check.
 2. Compare the browser phrase and capture in the control tab. Enter the
    approval there only. Keep the approval code and phrase out of the
    agent tab, clipboard and report.
-3. When the control tab prints the attach command, paste it unchanged into
-   a **separate foreground WSL tab**. It uses absolute paths, and the relay
+3. When the control tab prints the attach command, copy it and paste it
+   unchanged into a **separate foreground WSL tab** without pressing Enter.
+   Copying it replaced your marker, so copy the marker again from the scratch
+   editor and paste it there once to check it is back. Only then press Enter
+   in the agent tab. Never copy the phrase or the approval code, and don't
+   record the attach command. The command uses absolute paths, and the relay
    accepts only that exact command: the launcher's Node running this
    checkout's pane filter on this run's socket. Any other client (another
    checkout's script, `socat`) gets no agent output. Wait for Claude's startup
@@ -466,12 +496,15 @@ covers the fixture's pane exchange. Upstream provenance is a separate check.
    agent pane shows `DESKTOP-WITNESS` and `LOCAL-FIXTURE-REPLY`. Check
    that the typed marker and reply never appear as agent output in the
    control tab or decision page. Leave the agent pane attached until the
-   launcher closes it. Confirm the observed reply in the control tab.
-4. Confirm the retained review after the first namespace stops. Repeat
-   the agent-pane exchange with the replacement namespace and confirm the
-   same browser window, capture and phrase.
-5. Check that both tab titles stayed as expected and that a paste into
-   your empty scratch editor still shows your own clipboard marker.
+   launcher closes it. Paste into the scratch editor to check the marker is
+   still on the clipboard. Confirm the observed reply in the control tab.
+4. Confirm the retained review after the first namespace stops. For the
+   replacement namespace, the control tab prints a new attach command.
+   Repeat step 3 with it: paste it without Enter, restore and check the
+   marker, then run it, do the exchange and check the marker again. Confirm
+   the same browser window, capture and phrase.
+5. Check that both tab titles stayed as expected and that a final paste into
+   your scratch editor still shows your own clipboard marker.
    Check that the owned browser and agent connections close and that
    existing windows stay open. In a separate run, close the owned browser
    during the second agent exchange to witness refusal and teardown.

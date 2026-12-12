@@ -4,8 +4,10 @@ import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
-import { runNamespace } from './live/strict-real-seat-contained.mjs';
+import { parseRecordedLine, readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
+import { resultPacket } from './live/strict-real-seat-launcher.mjs';
+import fs from 'node:fs';
+import { approvalRecorder, runNamespace } from './live/strict-real-seat-contained.mjs';
 
 const command = 'approve M3P8-4TWZ';
 function fixture(options = {}) {
@@ -29,7 +31,7 @@ function fixture(options = {}) {
     assert.ok(text.endsWith('\x1b[?2004l'));
     assert.ok(!text.includes('M3P8-4TWZ'));
   }
-  return { input, output, calls, promise, feed, result };
+  return { input, output, calls, promise, feed, result, text: () => text };
 }
 
 test('typed bursts require Enter and authoritative commit, without echo', async () => {
@@ -221,4 +223,141 @@ with ExitStack() as stack:
   const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, entry], { encoding: 'utf8', timeout: 5000 });
   assert.ifError(child.error);
   assert.equal(child.status, 0, child.stderr);
+});
+
+// #78 sts-1j7b: after a commit the operator sees the console's Recorded line.
+const RECORDED_LINE = 'Recorded: approve · shape 0123456789ab… · capture fedcba987654… · revision 1 · 2026-12-12T01:02:03.456Z.';
+
+test('a commit echoes the console Recorded line before the prompt closes, and reports it', async () => {
+  const seen = [];
+  const f = fixture({
+    console: { banner: 'CONTROL', async handle() { return [RECORDED_LINE]; } },
+    onRecorded: (value) => seen.push(value),
+  });
+  f.feed(command + '\r');
+  await f.result(true);
+  assert.ok(f.text().endsWith(`${RECORDED_LINE}\r\n\x1b[?2004l`), 'the Recorded line is shown to the operator');
+  assert.equal(seen.length, 1);
+  assert.deepEqual({ ...seen[0] }, { line: RECORDED_LINE, action: 'approve', shapePrefix: '0123456789ab',
+    capturePrefix: 'fedcba987654', revision: 1, at: '2026-12-12T01:02:03.456Z' });
+});
+
+test('no echo without an authoritative commit or a well-formed Recorded line; the result is unchanged', async () => {
+  for (const [options, expected] of [
+    [{ committed: () => false }, false],
+    [{ console: { banner: 'CONTROL', async handle() { return ['Recorded: approve']; } } }, true],
+    [{ console: { banner: 'CONTROL', async handle() { return [RECORDED_LINE, 'extra']; } } }, true],
+    [{ onRecorded: () => { throw new Error('caller failed'); } }, true],
+  ]) {
+    const seen = [];
+    const f = fixture({ console: { banner: 'CONTROL', async handle() { return [RECORDED_LINE]; } },
+      onRecorded: (value) => seen.push(value), ...options });
+    f.feed(command + '\r');
+    await f.result(expected);
+    if (!options.onRecorded) {
+      assert.equal(f.text().includes('Recorded: approve ·'), false);
+      assert.deepEqual(seen, []);
+    }
+  }
+});
+
+test('parseRecordedLine accepts only the console commit line', () => {
+  assert.equal(parseRecordedLine([RECORDED_LINE]).revision, 1);
+  assert.equal(parseRecordedLine([RECORDED_LINE.replace('.456Z', 'Z')]).at, '2026-12-12T01:02:03Z');
+  for (const lines of [null, [], [RECORDED_LINE, RECORDED_LINE], [RECORDED_LINE.replace('approve', 'reshape')],
+    [RECORDED_LINE.replace('0123456789ab', '0123456789AB')], [RECORDED_LINE.replace('revision 1', 'revision 0')],
+    [RECORDED_LINE.slice(0, -1)], [`${RECORDED_LINE}\n`], [RECORDED_LINE.replace('…', '...')]]) {
+    assert.equal(parseRecordedLine(lines), null, JSON.stringify(lines));
+  }
+});
+
+test('the result packet carries the Recorded fields only with the success code', () => {
+  const recorded = parseRecordedLine([RECORDED_LINE]);
+  assert.equal(resultPacket('done-passed', 'done-passed', recorded),
+    'done-passed\nrecorded approve 0123456789ab fedcba987654 1 2026-12-12T01:02:03.456Z\n');
+  assert.equal(resultPacket('some-refusal', 'done-passed', recorded), 'some-refusal\n');
+  assert.equal(resultPacket('done-passed', 'done-passed', null), 'done-passed\n');
+});
+
+test('the Python wrapper parses the packet into the JSON recorded field', { skip: process.platform !== 'linux' }, () => {
+  const entry = fileURLToPath(new URL('./live/strict-real-seat-launcher.py', import.meta.url));
+  const recorded = parseRecordedLine([RECORDED_LINE]);
+  const cases = [
+    resultPacket('ok-code', 'ok-code', recorded),
+    resultPacket('ok-code', 'ok-code', null),
+    'other-code\nrecorded approve 0123456789ab fedcba987654 1 2026-12-12T01:02:03.456Z\n',
+    resultPacket('ok-code', 'ok-code', recorded) + 'x\n',
+    resultPacket('ok-code', 'ok-code', recorded).replace('0123456789ab', '0123456789AB'),
+  ];
+  const script = `
+import json, runpy, sys
+module = runpy.run_path(sys.argv[1])
+print(json.dumps([module["parse_packet"](case.encode("utf-8"), "ok-code") for case in json.loads(sys.argv[2])]))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, entry, JSON.stringify(cases)], { encoding: 'utf8', timeout: 5000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), [
+    ['ok-code', { action: 'approve', shapePrefix: '0123456789ab', capturePrefix: 'fedcba987654', revision: 1, at: '2026-12-12T01:02:03.456Z' }],
+    ['ok-code', null],
+    null,
+    null,
+    null,
+  ]);
+});
+
+test('parseRecordedLine refuses terminal controls anywhere, including the time field', () => {
+  for (const line of [
+    RECORDED_LINE.replace('2026-12-12T01:02:03.456Z', '2026-12-12T01:02:03.456Z\x1b]0;spoof\x07'),
+    RECORDED_LINE.replace('2026-12-12T01:02:03.456Z', '\x1b[2J2026-12-12T01:02:03.456Z'),
+    RECORDED_LINE.replace('Recorded: ', 'Recorded:\x1b[1m '),
+    RECORDED_LINE.replace('revision 1', 'revision 1\r'),
+    `${RECORDED_LINE}\rRecorded: approve`,
+    `\r${RECORDED_LINE}`,
+  ]) assert.equal(parseRecordedLine([line]), null, JSON.stringify(line));
+});
+
+test('a failing echo write is not fatal: approval still returns true', async () => {
+  for (const mode of ['throw', 'error-event']) {
+    const seen = [];
+    const f = fixture({
+      console: { banner: 'CONTROL', async handle() { return [RECORDED_LINE]; } },
+      onRecorded: (value) => seen.push(value),
+    });
+    const write = f.output.write;
+    f.output.write = function (value) {
+      if (String(value).startsWith('Recorded:')) {
+        if (mode === 'throw') throw new Error('terminal write failed');
+        this.emit('error', new Error('terminal write failed'));
+        return false;
+      }
+      return write.call(this, value);
+    };
+    f.feed(command + '\r');
+    await f.result(true);
+    assert.equal(seen.length, 1, `${mode}: the parsed line still reaches the caller`);
+  }
+});
+
+test('approvalRecorder keeps the parsed Recorded line for the result packet', () => {
+  const recorder = approvalRecorder();
+  assert.equal(recorder.recorded(), null);
+  for (const bad of [null, 'Recorded: approve', { ...parseRecordedLine([RECORDED_LINE]), action: 'reshape' },
+    { ...parseRecordedLine([RECORDED_LINE]), revision: 0 }, { ...parseRecordedLine([RECORDED_LINE]), shapePrefix: 'XYZ' }]) {
+    recorder.onRecorded(bad);
+    assert.equal(recorder.recorded(), null, JSON.stringify(bad));
+  }
+  const recorded = parseRecordedLine([RECORDED_LINE]);
+  recorder.onRecorded(recorded);
+  assert.equal(recorder.recorded(), recorded);
+  assert.equal(resultPacket('ok', 'ok', recorder.recorded()),
+    'ok\nrecorded approve 0123456789ab fedcba987654 1 2026-12-12T01:02:03.456Z\n');
+});
+
+test('configureContainedRun wires its recorder into readOperatorApproval and the result', () => {
+  const source = fs.readFileSync(new URL('./live/strict-real-seat-contained.mjs', import.meta.url), 'utf8');
+  const body = source.slice(source.indexOf('export function configureContainedRun('));
+  assert.match(body, /const recorder = approvalRecorder\(\);/);
+  assert.match(body, /recorded: recorder\.recorded,/);
+  assert.match(body, /readOperatorApproval\(\{[^}]*onRecorded: recorder\.onRecorded,[^}]*\}\)/s);
 });
