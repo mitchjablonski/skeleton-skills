@@ -53,12 +53,16 @@ reads the probe source with Python `ast` and runs under `npm test`. It
 enforces:
 
 - **A fixed `host_env`.** `host_env` is a literal dict without `DISPLAY`,
-  `WAYLAND_DISPLAY` or `XAUTHORITY`. It is assigned exactly once, in
-  `__init__`. Nothing may reassign it, delete it, set an item on it or call a
-  method on it.
+  `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `XAUTHORITY` or `XDG_RUNTIME_DIR`. It is
+  assigned exactly once, in `__init__`, and may be read only as an explicit
+  `subprocess` `env=` value (`self.host_env` or `self.env if display else
+  self.host_env`) or inside the `{**self.host_env, ...}` unpack for
+  `self.env`. Nothing may reassign it, delete it, or pass it to any other
+  call or expression (such as `dict.update(self.host_env, ...)`).
 - **Explicit env.** Every `subprocess` call outside the wrappers passes an
   explicit `env=`. That value is `self.host_env` or a literal dict without
-  `DISPLAY`, `WAYLAND_DISPLAY` or `XAUTHORITY`. The rule covers `run`,
+  `DISPLAY`, `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `XAUTHORITY` or
+  `XDG_RUNTIME_DIR`. The rule covers `run`,
   `Popen`, `check_output`, `check_call`, `call` and any other function. An
   `env=self.host_env` call is display-free only because of the `host_env`
   rule above.
@@ -71,10 +75,12 @@ enforces:
 - **Keyword-only `display`.** `display` is keyword-only on `spawn`, and only
   `x_spawn` passes it.
 - **Check first.** Both wrappers check ownership before anything else.
+- **Verdict before saving `results.json`.** `results.json` is written only after
+  `summary["result"]` is assigned, so the saved file carries the final verdict.
 
 The self-check catches slips, not deliberate evasion. It does not catch a
-`getattr(subprocess, "run")` call or an `importlib` lookup. It also misses a
-copy of `host_env` that is changed under another name, and a tool name built
+`getattr(subprocess, "run")` call, an `importlib` lookup, `getattr(self,
+"host_env")` / `vars(self)["host_env"]` aliasing, or a tool name built
 from pieces at run time.
 
 The run itself fails unless the xterm version read from the dump starts with
