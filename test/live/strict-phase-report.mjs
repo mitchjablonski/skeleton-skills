@@ -44,7 +44,7 @@ export function countAborts(log) {
       aborts[phase][abort[2]] = (aborts[phase][abort[2]] ?? 0) + 1;
     }
   }
-  const unpaired = Object.fromEntries(Object.entries(open).filter(([phase, n]) => n > 0 && phase !== "cleanup"));
+  const unpaired = Object.fromEntries(Object.entries(open).filter(([, n]) => n > 0));
   return { aborts, unpaired };
 }
 

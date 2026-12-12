@@ -438,6 +438,21 @@ test('without an echo, confirm stays open until the launcher writes "Approval re
   assert.match(source, /if \(step === "1"\) phaseStart\("stop"\);\s*child\.stdin\.write\("y"\);/);
 });
 
+test('a terminal lost during the commit is not an operator refusal', async (t) => {
+  const marked = recording(t);
+  let present = true, checked = false;
+  const f = approval({
+    interactive: () => present,
+    console: { banner: 'CONTROL', async handle() { present = false; return [RECORDED_LINE]; } },
+    committed: () => { checked = true; return true; },
+  });
+  f.feed('approve M3P8-4TWZ\r');
+  assert.equal(await f.promise, false);
+  assert.equal(checked, false);
+  assert.ok(!f.text().includes(RECORDED_LINE));
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:lost']);
+});
+
 test('the approval prompt and ack end with an abort class instead of an unpaired start', async (t) => {
   const cases = [
     ['timeout', (f) => {}, { timeout: 20 }, ['prompt:start', 'prompt:abort:timeout']],
@@ -521,6 +536,9 @@ test('spans started while the sink is off never write later', (t) => {
 test('the reader reports confirm and stop, and counts aborts per phase for unsuccessful runs', () => {
   const { lines, result } = trialFixture();
   const at = (phase, mark, reason) => `{"phase":"${phase}","mark":"${mark}",${reason ? `"reason":"${reason}",` : ''}"t":5,"wall":"2026-12-12T00:00:00.000Z"}\n`;
+  // The wrapper can finish cleanup after a refusal before the launcher starts.
+  assert.deepEqual(countAborts(at('cleanup', 'end')), { aborts: {}, unpaired: {} });
+  assert.deepEqual(countAborts(at('cleanup', 'start')), { aborts: {}, unpaired: { cleanup: 1 } });
   const failed = at('prompt', 'start') + at('prompt', 'abort', 'timeout') + at('launch', 'start') + at('launch', 'abort', 'lost')
     + at('ack', 'start') + at('cleanup', 'start') + at('cleanup', 'end');
   assert.deepEqual(countAborts(failed), { aborts: { prompt: { timeout: 1 }, launch: { lost: 1 } }, unpaired: { ack: 1 } });

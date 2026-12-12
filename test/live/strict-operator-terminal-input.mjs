@@ -85,11 +85,13 @@ export async function readOperatorApproval({ input, output, interactive, console
         throw new Error('Operator terminal unavailable');
       }).then((lines) => {
         if (done) return;
-        const accepted = isInteractive() && committed() === true;
+        // Losing the terminal while the handler was pending leaves the
+        // outcome unknown, even if the handler returned a Recorded line.
+        if (!isInteractive()) return finish(false, 'lost');
         // ack ends only on a commit. Visible confirmation (confirm) runs from
         // the commit's return to the echoed Recorded line; without an echo the
         // launcher's "Approval recorded" line ends it.
-        if (!accepted) return finish(false, 'refused');
+        if (committed() !== true) return finish(false, 'refused');
         phaseEnd('ack');
         phaseStart('confirm');
         const recorded = parseRecordedLine(lines);

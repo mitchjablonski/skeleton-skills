@@ -364,9 +364,9 @@ cancelled (Ctrl-C or an interrupt) or loses its terminal aborts with that
 class. When the launcher fails, it aborts every span still open with the
 failure's class before cleanup starts, and again after `run` returns.
 
-A start with neither an end nor an abort means the process died first. For
-example, the wrapper's watchdog killed the launcher, which can't write after
-that. The final JSON code is then the only outcome. Count these starts as
+A start with neither an end nor an abort can mean a process died or a marker
+write failed. This includes cleanup if the wrapper's final marker is missing.
+Keep any final JSON code as the outcome. Count these starts as
 `unpaired`. A complete set of pairs still counts only when the run's final
 JSON reports success.
 
