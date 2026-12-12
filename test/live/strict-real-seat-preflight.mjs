@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { sha256Descriptor } from "./strict-browser-fixture.mjs";
 import { bindSeatMetadata } from "./strict-seat-metadata.mjs";
+import { checkDurableFilesystem, DirectoryRefusal } from "../../lib/strict-directories.mjs";
 
 export const CHROME_PATH = "/opt/google/chrome/chrome";
 const CHROME_PIN = "7ee5f9e4bf6674e3b19d8c7fb952aea78385e6ba6caa6330d62ed9821558cf6f";
@@ -100,6 +101,19 @@ export function bindRealSeat() {
   return Object.freeze({ code: "real-seat-preflight-passed", recheck });
 }
 
-export function preflightRealSeat() {
-  return { code: bindRealSeat().code };
+// The CLI reports independent blockers in one visit. bindRealSeat itself is
+// unchanged: neither this report nor its test seams supply a launcher binding.
+export function preflightRealSeat({ bind = bindRealSeat, checkStorage = checkDurableFilesystem } = {}) {
+  const { code: seat } = bind();
+  let stateStorage;
+  try {
+    checkStorage("/tmp"); // strict-real-seat-launcher.py creates its workspace here
+    stateStorage = "state-filesystem-allowed";
+  } catch (error) {
+    stateStorage = error instanceof DirectoryRefusal && error.code === "filesystem-not-allowed"
+      ? "state-filesystem-not-allowed" : "state-filesystem-unknown";
+  }
+  const code = seat === "real-seat-preflight-passed" && stateStorage !== "state-filesystem-allowed"
+    ? stateStorage : seat;
+  return { code, stateStorage };
 }

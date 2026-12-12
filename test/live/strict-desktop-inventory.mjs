@@ -53,9 +53,9 @@ function sessionBus() {
 }
 
 if (process.argv.length === 3 && process.argv[2] === "--real-seat-preflight") {
-  const { code } = preflightRealSeat();
+  const { code, stateStorage } = preflightRealSeat();
   const ok = code === "real-seat-preflight-passed";
-  finish({ ok, strictState: "unverified", code }, ok ? 0 : 2);
+  finish({ ok, strictState: "unverified", code, stateStorage }, ok ? 0 : 2);
 }
 if (process.argv.length === 3 && process.argv[2] === "--real-seat-rehearsal") {
   const code = await rehearseRealSeat({

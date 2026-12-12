@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
+import { prepareDurableHistory, createScratch, checkDurableFilesystem, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
+import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
@@ -13,6 +14,36 @@ import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/stric
 
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const refusal = (code) => (e) => e?.name === "DirectoryRefusal" && e.code === code;
+
+linux("passive seat preflight checks the launcher's state filesystem even after seat refusal", () => {
+  const passed = "real-seat-preflight-passed";
+  for (const [type, mountType, expected] of [
+    [FILESYSTEM_TYPES.ext, "ext4", "state-filesystem-allowed"],
+    [FILESYSTEM_TYPES.ext, "ext3", "state-filesystem-not-allowed"],
+    [FILESYSTEM_TYPES.tmpfs, "tmpfs", "state-filesystem-not-allowed"],
+    [0x01021997, "9p", "state-filesystem-not-allowed"],
+    [FILESYSTEM_TYPES.ext, null, "state-filesystem-unknown"],
+    [null, null, "state-filesystem-unknown"],
+  ]) {
+    for (const seat of [passed, "seat-anchor-mismatch"]) {
+      const observed = [];
+      const report = preflightRealSeat({
+        bind: () => ({ code: seat }),
+        checkStorage: dir => checkDurableFilesystem(dir, {
+          statfs(p) {
+            observed.push(p);
+            if (type === null) throw Error("unreadable private path");
+            return { type };
+          },
+          mountType: () => mountType,
+        }),
+      });
+      assert.deepEqual(observed, ["/tmp"]);
+      const code = seat === passed && expected !== "state-filesystem-allowed" ? expected : seat;
+      assert.deepEqual(report, { code, stateStorage: expected });
+    }
+  }
+});
 
 function base(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "strict-dirs-"));
