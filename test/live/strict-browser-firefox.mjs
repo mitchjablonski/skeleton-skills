@@ -479,7 +479,7 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
     if (req.url === "/api/view") {
       const body = JSON.stringify({ view: realView, codes: { approve: approveEntry(cap2) }, codesDropped: false });
       const request = req.headers["x-skel-req"];
-      const mac = createHmac("sha256", fakeKey).update(`200\n${fakeTab}\n${request}\n`).update(body).digest("base64url");
+      const mac = createHmac("sha256", fakeKey).update(`200\n/api/view\n${fakeTab}\n${request}\n`).update(body).digest("base64url");
       res.writeHead(200, { "content-type": "application/json", "x-skel-mac": mac });
       return res.end(body);
     }

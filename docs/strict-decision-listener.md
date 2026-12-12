@@ -99,8 +99,9 @@ closed, and it is never a decision credential.
 
 **Response authentication (#77/C14).** Every `/api/view` and `/api/state`
 response for a well-formed tab carries `x-skel-mac`: HMAC-SHA256 under that
-tab's view key over `"<status>\n<tab>\n<request>\n"` followed by the exact
-body bytes. `<request>` is a fresh 32-byte random nonce that the page generates
+tab's view key over `"<status>\n<path>\n<tab>\n<request>\n"` followed by the
+exact body bytes. `<path>` is the route answered (`/api/view` or
+`/api/state`), so a state answer can't pass as a view answer. `<request>` is a fresh 32-byte random nonce that the page generates
 for each load and sends as `x-skel-req`. The listener checks only its shape
 (43 base64url characters) and echoes nothing; a missing or malformed nonce
 gets an unauthenticated `400 request-nonce`.
@@ -127,6 +128,9 @@ Scope and limits:
   response recorded from an earlier load, for example an old view replayed
   after a recapture, gets the R7 copy. The nonce is chosen by the page, so
   freshness depends on the page's random source (`crypto.getRandomValues`).
+  The page takes the nonce from what it sent, never from the response, and a
+  unit test checks that the sent nonce is the bytes `crypto.getRandomValues`
+  returned and that `Math.random` is never called.
 
 **`close()`** stops the server and forgets the window navigation, the live
 tab, every pending nonce and the key secret. A `start()` after `close()`

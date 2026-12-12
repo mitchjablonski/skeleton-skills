@@ -375,11 +375,11 @@ lt("codes are served in the same response as the capture they bind; mismatched c
 
 // --- #77/C14: response authentication and close() ---------------------------------
 
-// Computed independently of the listener: HMAC-SHA256(key, "<status>\n<tab>\n<request>\n" + body).
-const expectedMac = (key, status, tab, text, request = REQ) => createHmac("sha256", Buffer.from(key, "base64url"))
-  .update(`${status}\n${tab}\n${request}\n`).update(Buffer.from(text, "utf8")).digest("base64url");
+// Computed independently of the listener: HMAC-SHA256(key, "<status>\n<path>\n<tab>\n<request>\n" + body).
+const expectedMac = (key, status, tab, text, request = REQ, path = "/api/view") => createHmac("sha256", Buffer.from(key, "base64url"))
+  .update(`${status}\n${path}\n${tab}\n${request}\n`).update(Buffer.from(text, "utf8")).digest("base64url");
 
-lt("C14: bind returns a view key; every view-route response carries a MAC over status, tab and the exact body", async (t) => {
+lt("C14: bind returns a view key; every view-route response carries a MAC over status, path, tab and the exact body", async (t) => {
   let fail = false;
   const cap = realCapture();
   const s = await setup(t, { provider: { read: () => {
@@ -393,7 +393,10 @@ lt("C14: bind returns a view key; every view-route response carries a MAC over s
   for (const route of ["/api/view", "/api/state"]) {
     const r = await s.req("GET", route, { ...s.api, [TAB_HEADER]: first.tab });
     assert.equal(r.status, 200, route);
-    assert.equal(r.headers[MAC_HEADER], expectedMac(first.key, 200, first.tab, r.text), route);
+    assert.equal(r.headers[MAC_HEADER], expectedMac(first.key, 200, first.tab, r.text, REQ, route), route);
+    // The MAC names the route, so a /api/state answer can't pass as a /api/view answer (or back).
+    const other = route === "/api/view" ? "/api/state" : "/api/view";
+    assert.notEqual(r.headers[MAC_HEADER], expectedMac(first.key, 200, first.tab, r.text, REQ, other), `${route} MAC names its path`);
     assert.notEqual(r.headers[MAC_HEADER], createHmac("sha256", Buffer.from(first.key, "base64url")).update(r.text).digest("base64url"),
       "the MAC covers more than the body");
   }
