@@ -707,10 +707,12 @@ test('procfs, sysfs and device paths are refused before any open', { skip: proce
     assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: bad }), /phase log path invalid/, bad);
   }
   assert.equal(opened.mock.callCount(), 0);
-  // Prefixes only match whole components.
-  assert.notEqual(phaseLogPath(path.join(storeRootOrTmp(), 'device-notes.jsonl')), null);
+  // Prefixes only match whole path components: these top-level names start
+  // with "dev", "proc" or "sys" but are not those trees. No open, no store root.
+  for (const ok of ['/device-notes.jsonl', '/proc-notes.jsonl', '/sys-notes.jsonl', '/devices.jsonl']) {
+    assert.equal(phaseLogPath(ok), ok, ok);
+  }
 });
-const storeRootOrTmp = () => { try { return storeRoot(); } catch { return os.tmpdir(); } };
 
 storeTest('only an ext4 regular file is admitted: tmpfs or any other filesystem is refused after the open', { skip: process.platform !== 'linux' }, (t) => {
   const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-fs-'));
@@ -834,6 +836,7 @@ def attempt(path):
 out["system"] = {p: attempt(p) for p in ["/dev/tty", "/dev/null", "/proc/self/mem", "/proc/self/clear_refs",
     "/sys/fs/cgroup/cgroup.procs", "/dev/shm/phases.jsonl", "/proc"]}
 out["system_opened"] = len(opened)
+out["component_boundary"] = [g["phase_log_path"](p) for p in ["/device-notes.jsonl", "/proc-notes.jsonl", "/sys-notes.jsonl", "/devices.jsonl"]]
 out["fifo"] = attempt(directory + "/fifo.jsonl")
 out["fifo_opened"] = any(p.endswith("fifo.jsonl") for p, _ in opened)
 del opened[:]
@@ -909,6 +912,8 @@ print(json.dumps(out))
   const out = JSON.parse(child.stdout);
   for (const [file, ok] of Object.entries(out.system)) assert.equal(ok, false, file);
   assert.equal(out.system_opened, 0, 'system paths are refused before any open');
+  // Whole path components only, as in Node.
+  assert.deepEqual(out.component_boundary, ['/device-notes.jsonl', '/proc-notes.jsonl', '/sys-notes.jsonl', '/devices.jsonl']);
   assert.equal(out.fifo, false);
   assert.equal(out.fifo_opened, false, 'a FIFO is refused by lstat, never opened');
   const { O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_CREAT, O_EXCL, O_APPEND } = fs.constants;
