@@ -339,6 +339,9 @@ refusal. If the result has a `leftover` list, usually after
 retain them until the owned process tree and its descendants have been
 independently verified stopped. Process-name searches and open-file listings
 can help diagnosis. Empty listings do not prove the process tree is gone.
+A retained `/tmp/skel-wslg-state-*` may hold a held authority lock or a
+staged record. Never remove either by hand. See the operator checklist's
+[recovery section](strict-operator-session-checklist.md#4-recovery-a-held-authority-lock-or-a-staged-record).
 The `/dev/shm/skel-wslg-*` scratch holds the Chrome profile. The contained
 and interactive runs' `/tmp/skel-wslg-state-*` holds the protected key
 snapshot and client transcripts. Never attach either to the issue.
@@ -407,7 +410,10 @@ wc -l /mnt/wslg/stderr.log
    JSON reports the same fields under `recorded`. The echo is offline-tested
    only. If no `Recorded:` line appears but "Approval recorded for the
    selected capture." does, the approval went through. Don't type the code
-   again; check `recorded` in the final JSON.
+   again; check `recorded` in the final JSON. A refusal with
+   `protected-operator-approval-outcome-unknown` means the authority was
+   reached but whether it recorded the approval is unknown. Follow the
+   checklist's [recovery section](strict-operator-session-checklist.md#4-recovery-a-held-authority-lock-or-a-staged-record).
 3. When the launcher reports that the first worker stopped, compare the
    retained window and attest again. After the **new worker** message,
    confirm the same window, phrase and capture once more.

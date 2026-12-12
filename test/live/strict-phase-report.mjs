@@ -12,6 +12,7 @@ const OUTCOMES = new Map([
   ["wslg-owned-window-lost", "window-lost"],
   ["protected-control-terminal-lost", "terminal-lost"],
   ["protected-operator-approval-refused", "refused"],
+  ["protected-operator-approval-outcome-unknown", "outcome-unknown"],
 ]);
 
 // Both writers emit this exact wire format. Parse the monotonic timestamp

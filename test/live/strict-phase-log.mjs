@@ -126,6 +126,8 @@ export function phaseAbortOpen(reason) {
 export function abortReason(code) {
   if (typeof code !== "string") return "failed";
   if (code === "real-seat-interrupted") return "cancelled";
+  // An approval whose outcome is unknown is not a refusal (#78, sts-h8ot).
+  if (code === "protected-operator-approval-outcome-unknown") return "failed";
   if (/timeout/.test(code)) return "timeout";
   if (/lost/.test(code)) return "lost";
   // Attestation refusals end in -not-excluded, -not-attested or -unconfirmed.
