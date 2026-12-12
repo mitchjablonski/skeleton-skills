@@ -221,6 +221,36 @@ test.describe('offline paired phase evidence', () => {
     assert.ok(!open.mock.calls.some(call=>call.arguments[0]===path.join(directory,oversized.markers)));
   });
 
+  test('damaged files and wrong scopes exclude only their own pairs and preserve known outcomes', async t => {
+    const { reportPhaseInputs } = await import('./live/strict-phase-inputs.mjs');
+    const { directory, selection, add } = selectedFixture(t);
+    const timeout = { ok: false, code: 'real-seat-timeout' };
+    const wrongScope = { scope: 'interactive-cli-local-fixture', code: 'real-seat-interactive-restart-passed' };
+    for (const [id, changes] of [
+      ['healthy', {}],
+      ['other-scope', { result: wrongScope }],
+      ['large-result', { rawResult: JSON.stringify({ ...trialFixture().result, padding: ' '.repeat(65536) }) }],
+      ['large-markers', { log: 'x'.repeat(65537), result: timeout }],
+      ['bad-utf8', { log: Buffer.from([0xff]), result: timeout }],
+    ]) {
+      add(id, 'idle');
+      add(id, 'cpu-load', changes);
+    }
+    const { counts, groups } = reportPhaseInputs(selection, { directory });
+    assert.equal(counts.matchedPairs, 5);
+    assert.equal(counts.healthyPairs, 1);
+    assert.equal(counts.excludedPairs, 4);
+    assert.equal(groups[0].matchedHealthyTrials, 1);
+    const excluded = groups[0].counts.excludedByCondition;
+    assert.equal(excluded.idle.statuses.diagnostic, 4);
+    const load = excluded['cpu-load'];
+    assert.equal(load.statuses['invalid-result'], 1);
+    assert.equal(load.statuses['invalid-input'], 1);
+    assert.equal(load.statuses.timeout, 2);
+    assert.deepEqual(load.aborts, {});
+    assert.deepEqual(load.unpaired, {});
+  });
+
   test('selected evidence cannot be reused across paths or file roles',async t=>{
     const {reportPhaseInputs}=await import('./live/strict-phase-inputs.mjs');
     const {directory,selection,add}=selectedFixture(t);
