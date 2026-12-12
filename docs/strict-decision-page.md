@@ -324,7 +324,7 @@ Recovery copy, per state:
 |---|---|---|---|
 | Public `.skeleton/` disagrees with the authority | Authority, at launch or Recapture | `unverified:state-diverged` | "This project's public review state doesn't match the strict record." Next: "Return to the terminal tab showing the SKELETON STRICT CONTROL banner. Don't edit, restore or delete `.skeleton/` to make it match." |
 | Record missing, corrupt or full | Authority | `unverified:authority-refusing` | One string for R3 and R4 until the record can tell them apart: "The strict record for this project can't be read or is full, so new decisions are refused across sessions." Next: "It needs recovery outside this session. Don't edit or delete `.skeleton/` to work around it." |
-| Listener not running while evidence is fresh | Launcher | Not a status state; shown on the control channel | "Reopen the decision page from the control window." |
+| Listener not running while evidence is fresh | Launcher | Not a status state; shown on the control channel | "Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner." |
 | Skill asked to approve in strict | Skill | n/a | Tell the human to decide on the decision page, then stop. Never run `skel approve`, never ask for a token (SKILL.md already says this) |
 
 **Needs from Sol.**
