@@ -2252,6 +2252,25 @@ test("snapshot comparison still checks required names for deletion and redirecti
   assert.match(result.items[1].note, /outside the project/);
 });
 
+test("snapshot comparison uses the host platform for every key, independent of its position", () => {
+  const root = mkTemp("skel-platform-");
+  const snap = recordSkeleton(root, { files: [] }, []);
+  const names = ["a.txt", "folder\\note.txt", "z:note.txt"];
+  // Exercise both spellings on Linux CI. Only the key policy is simulated,
+  // synchronously, with an empty directory and no file reads.
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  try {
+    for (const platform of ["win32", "linux"]) {
+      Object.defineProperty(process, "platform", { value: platform });
+      const read = [];
+      compareWith(snap, root, { files: [] }, names, rel => { read.push(rel); return null; });
+      assert.deepEqual(read, platform === "win32" ? ["a.txt"] : names, platform);
+    }
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+});
+
 test("S2: snapshot and rendered-store keys can't point outside the project", () => {
   for (const platform of ["linux", "win32"]) {
     for (const bad of ["../secret.txt", "src/../../secret.txt", "/etc/passwd", "", "a\u0000b"]) assert.equal(safeKey(bad, platform), false, `${platform} ${JSON.stringify(bad)}`);
