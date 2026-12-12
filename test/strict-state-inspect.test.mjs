@@ -52,7 +52,7 @@ function enrolled(t) {
   // strict-directories.test.mjs separately verifies the production refusal.
   const history = path.join(state, 'history');
   const layout = { captures: path.join(history, 'captures'), authority: path.join(history, 'authority') };
-  for (const dir of [history, layout.captures, layout.authority]) fs.mkdirSync(dir, { mode: 0o700 });
+  fs.mkdirSync(history, { mode: 0o700 }); // Each store creates its own subdirectory.
   const captures = createCaptureStore(layout.captures); captures.put(observed);
   const initial = { protocolVersion: 2, projectId: 'p', sessionId: 's', reviewRoundId: 'round', phase: 'skeleton', revision: 0,
     reviewVersion: observed.shapeVersion, captureVersion: observed.captureVersion, approvedVersion: null, approvedCaptureVersion: null };
