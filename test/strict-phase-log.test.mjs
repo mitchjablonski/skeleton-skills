@@ -865,5 +865,3 @@ test('attestation refusals abort as refused', () => {
   for (const code of ['windows-capture-not-excluded', 'operator-initiation-not-attested', 'terminal-broadcast-unconfirmed'])
     assert.equal(abortReason(code), 'refused', code);
 });
-
-// sts-964a: offline paired evidence, registered with the phase-log checks.
