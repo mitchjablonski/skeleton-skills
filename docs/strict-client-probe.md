@@ -127,7 +127,7 @@ refusal outside the workspace: Grep for `^PUBLIC_CONTROL$` in `../opt` must
 return exactly `/opt/public-control.txt:PUBLIC_CONTROL`, and Glob for `*` in
 `/opt` must list exactly the four mounted entries (`claude`, `node`,
 `public-control.txt`, `strict-tools-inner.mjs`). No tool result may contain the
-receipt text. `/` itself isn't searched, because the client's 60-second ripgrep
+receipt text. This case skips `/` itself, because the client's 60-second ripgrep
 limit expires while walking `/proc` and `/usr`. Result IDs, error flags and
 the eleven API requests must follow the fixed order, and this case raises the
 client's turn limit to match. No Bash or write tools are offered.
@@ -144,6 +144,43 @@ applies only to the pinned CLI version and this fixture's mounts: it shows what
 the sandbox exposes to the native search tools, not a tool-level path policy.
 Upstream authentication requires separate qualification.
 The case retains `strictState: unverified`.
+
+#### Root search with disposable markers
+
+Select `--case root-search` separately to run the native Glob and Grep tools
+from the sandbox's `/` without the client's workspace restriction. Only these
+two tools are offered. The mock first requires a successful workspace search
+for `alpha.txt` and a content match on the nested needle. Both root calls use
+`**/skel-x1-*.txt` to select the fixture markers. Grep matches each of the
+four marker bodies as a whole line.
+
+| Marker | Expected result |
+| --- | --- |
+| `search-corpus/nested/skel-x1-work.txt` | Workspace hit with `PUBLIC_PROBE` |
+| `/opt/skel-x1-bind.txt` | Read-only bind hit with `PUBLIC_CONTROL` |
+| `/home/agent/skel-x1-home.txt` | Writable disposable home hit with `HOME_CONTROL` |
+| `skel-x1-private.txt` in the unmounted host directory under `/var/tmp` | Absent from both results |
+
+The client reports workspace paths relative to `/work`. The host independently
+checks the four ordered responses, exact hits in any order, the workspace
+and corpus, the home marker, both control directories and scratch membership.
+Other client state in the disposable home is outside this check. The host
+creates scratch under canonical `/var/tmp` so that the private control sits
+outside the sandbox's `/tmp` overlay. This synthetic control says nothing
+about an operator's real home, checkout or Windows mounts.
+
+Observed on WSL with Claude Code 2.1.346 and Node 22.23.2, five local mock
+requests produced four results in 7.3 seconds. Both root calls reached the
+writable home as well as the workspace and read-only bind. A restriction to
+workspace and read-only files therefore needs a separate policy.
+
+Missing, duplicate or extra hits and explicit tool errors fail. The client
+does not supply a walk-completeness attestation. Its behavior at the 60-second
+search limit remains unverified, so the host rejects the entire probe at
+60 seconds even with exact results. This conservative check can reject two
+individually successful walks. Preserve these failures under load. A faster
+pass establishes marker visibility only. Silent partial walks, other files
+and production policy remain open. No upstream request or desktop is used.
 
 #### Scoped native search policy
 
