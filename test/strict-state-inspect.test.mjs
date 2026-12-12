@@ -283,6 +283,30 @@ test('the command prints one JSON line and exits 0, or 2 when it refuses', linux
   }
 });
 
+// Runs on every Linux host, including one whose /tmp is tmpfs (sts-ibcl): the
+// inspector reads a store only through the F1 check, so a tmpfs state
+// directory reports its lock and record as unknown and unreadable, never
+// absent or clean. statfs is mocked to tmpfs, so an ext4 /tmp checks the same
+// refusal, with the unmocked layout as its positive control.
+test('a state directory on tmpfs is refused by the F1 check, not reported as clean', linux, (t) => {
+  const state = stateDirectory(t);
+  fs.mkdirSync(path.join(state, 'history', 'authority'), { recursive: true, mode: 0o700 });
+  fs.chmodSync(path.join(state, 'history'), 0o700);
+  const authority = path.join(state, 'history', 'authority');
+  if (isExt4('/tmp')) {
+    assert.deepEqual([inspectStateDirectory(state).lock, inspectStateDirectory(state).record], ['absent', { status: 'absent' }]);
+  }
+  const statfs = fs.statfsSync;
+  const target = (p) => String(p).startsWith('/proc/self/fd/') ? fs.readlinkSync(p) : String(p);
+  t.mock.method(fs, 'statfsSync', (p, ...rest) => target(p).startsWith(state) ? { ...statfs(p, ...rest), type: 0x01021994 } : statfs(p, ...rest));
+  const report = inspectStateDirectory(state);
+  assert.equal(report.store, 'present');
+  assert.equal(report.lock, 'unknown');
+  assert.equal(report.stagedRecords, null);
+  assert.deepEqual(report.record, { status: 'unreadable' });
+  assert.equal(fs.existsSync(path.join(authority, '.authority-lock')), false);
+});
+
 test('the inspector source has no write, remove, rename or lock call', () => {
   const source = fs.readFileSync(SCRIPT, 'utf8');
   assert.doesNotMatch(source, /\b(writeFileSync|appendFileSync|unlinkSync|rmSync|rmdirSync|renameSync|mkdirSync|chmodSync|openSync|acquireLock|replace\(|sync\(\)|truncate)/);

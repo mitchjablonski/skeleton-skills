@@ -1,4 +1,6 @@
 import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,17 +12,17 @@ const NEW={"format":1,"shapeVersion":"67184eacd6a8603093886b2aa81525143a656cda2c
 const intent=(change={})=>({protocolVersion:2,requestId:'r',action:'recapture',projectId:'p',sessionId:'s',reviewRoundId:'round',reviewVersion:OLD.shapeVersion,captureVersion:OLD.captureVersion,expectedRevision:0,...change});
 const reply=(capture=NEW,change={})=>({kind:'recaptured',requestId:'r',action:'recapture',protocolVersion:2,reviewVersion:capture.shapeVersion,captureVersion:capture.captureVersion,revision:1,changed:true,...change});
 function memory(){const trace=[];const blobs=new Map([[OLD.captureVersion,OLD]]);let result=reply();const captures={get(id){trace.push('get:'+id);if(!blobs.has(id))throw Error();return blobs.get(id);},put(c){trace.push('put');blobs.set(c.captureVersion,c);return c;}};const authority={submit(i,f){trace.push(['submit',i,f]);return result;}};return {trace,blobs,captures,authority,setResult:r=>result=r,coordinator:createRecaptureCoordinator({authorityStore:authority,captureStore:captures})};}
-test('publication precedes authority; canonical facts and historical result use their own blobs',()=>{
+plainTest('publication precedes authority; canonical facts and historical result use their own blobs',()=>{
  const m=memory();assert.deepEqual(m.coordinator.recapture(intent(),NEW),reply());assert.equal(m.trace[0],'get:'+OLD.captureVersion);assert.equal(m.trace[1],'put');assert.deepEqual(m.trace[2][2],{contentVersion:NEW.shapeVersion,captureVersion:NEW.captureVersion,nextReviewRoundId:null,completionVerified:false});assert.equal(m.trace[3],'get:'+NEW.captureVersion);
  m.setResult(reply(OLD,{revision:0,changed:false}));assert.equal(m.coordinator.recapture(intent(),NEW).captureVersion,OLD.captureVersion);
  m.trace.length=0;assert.equal(m.coordinator.retry(intent()).captureVersion,OLD.captureVersion);assert.equal(m.trace[1][2],null);assert.equal(m.trace.some(x=>x==='put'),false);
 });
-test('bad input, prior blob or failed publication never reaches authority',()=>{
+plainTest('bad input, prior blob or failed publication never reaches authority',()=>{
  for(const setup of [m=>m.blobs.clear(),m=>m.captures.put=()=>{throw Error();}]){const m=memory();setup(m);assert.equal(m.coordinator.recapture(intent(),NEW).code,'unavailable');assert.equal(m.trace.some(Array.isArray),false);}
  for(const change of [{protocolVersion:1},{action:'approve'},{extra:true}]){const m=memory();assert.equal(m.coordinator.recapture(intent(change),NEW).code,'unavailable');assert.equal(m.trace.length,0);}
  const m=memory();const bad=JSON.parse(JSON.stringify(NEW));bad.files[0].display[0].text='forged';assert.equal(m.coordinator.recapture(intent(),bad).code,'unavailable');assert.equal(m.trace.length,0);
 });
-test('wrong replies and missing historical captures refuse; orphan blobs are retained',()=>{
+plainTest('wrong replies and missing historical captures refuse; orphan blobs are retained',()=>{
  for(const result of [reply(NEW,{requestId:'other'}),reply(NEW,{protocolVersion:1}),{kind:'rejected',code:'stale-review',requestId:'other'}]){const m=memory();m.setResult(result);assert.equal(m.coordinator.recapture(intent(),NEW).code,'unavailable');assert.ok(m.blobs.has(NEW.captureVersion));}
  const m=memory();m.setResult(reply(NEW));assert.equal(m.coordinator.retry(intent()).code,'unavailable');
  m.setResult({kind:'rejected',code:'revision-conflict',requestId:'r'});assert.equal(m.coordinator.recapture(intent(),NEW).code,'revision-conflict');assert.ok(m.blobs.has(NEW.captureVersion));
