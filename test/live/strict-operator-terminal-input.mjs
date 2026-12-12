@@ -23,9 +23,30 @@ export function outcomeUnknown(console, lines) {
   return kept !== null || parseRecordedLine(lines) !== null;
 }
 
+// Recovery after an unknown outcome (#78, sts-y2ix). When `recover` is set and
+// the console kept the approval request, the prompt stays open for the
+// console's own retry, end and status commands, and its yes/no answers. The
+// console parses and handles every line passed to it. This gate passes only
+// those exact words. It refuses recapture (this run reviews one fixed capture)
+// and anything else, including a code, which is never re-entered or echoed.
+const RECOVERY_WORDS = new Set(['retry', 'end', 'status', 'yes', 'no']);
+export const RECOVERY_LIMIT = 8;
+export const RECOVERY_COPY = Object.freeze({
+  enter: "The approval's outcome is unknown. Type retry to resend the same request, or end to close new decisions and finish. Type status to see the service's state. Never type the code again.",
+  recapture: "Recapture isn't available in this real-seat run, which reviews one fixed capture. Type retry or end. Nothing was sent.",
+  help: 'Commands here: retry (resend the same request), end (close new decisions and finish), status. Never type the code again.',
+  refused: 'Only retry, end, status, yes or no are accepted here. Nothing was sent. Never type the code again.',
+  limit: "That's the last recovery command for this run. The approval's outcome stays unknown. Stop and report this run.",
+});
+// Console replies are fixed copy; anything with a control character is dropped.
+const printable = (line) => typeof line === 'string' && !/[\x00-\x1f\x7f-\x9f]/.test(line);
+
 // After a commit the operator sees the console's Recorded line (#78, sts-1j7b),
 // and onRecorded receives it parsed. Echoing never changes the result.
-export async function readOperatorApproval({ input, output, interactive, console, committed, signal, timeout = 120_000, onRecorded = null }) {
+// onOutcomeUnknown(true|false) is called when a recovery ends without a commit:
+// true when the request is still kept, or was given up by end.
+export async function readOperatorApproval({ input, output, interactive, console, committed, signal, timeout = 120_000, onRecorded = null,
+  recover = false, onOutcomeUnknown = null }) {
   const isInteractive = () => { try { return typeof interactive === 'function' && interactive() === true; } catch { return false; } };
   if (!isInteractive() || input?.isTTY !== true || output?.isTTY !== true
       || typeof input.setRawMode !== 'function' || typeof console?.handle !== 'function'
@@ -37,6 +58,10 @@ export async function readOperatorApproval({ input, output, interactive, console
   const wasPaused = input.isPaused();
   return new Promise((resolve) => {
     let done = false, submitted = false, swallowLF = false, timer, pasteEnabled = false, rawSet = false, echoing = false;
+    let mode = 'approve', recoveryLines = 0, abandoned = false, lastCommand = null;
+    const keptNow = () => { try { return console.kept?.() != null; } catch { return false; } };
+    const endedNow = () => { try { return console.ended?.() === true; } catch { return false; } };
+    const arm = () => { clearTimeout(timer); timer = setTimeout(() => fail('timeout'), timeout); };
     // X8 (sts-56mm): a span this prompt opened and didn't end is aborted
     // with the class of what ended it. Ending spans first makes these no-ops.
     function finish(result = false, reason = 'failed') {
@@ -44,6 +69,7 @@ export async function readOperatorApproval({ input, output, interactive, console
       done = true;
       phaseAbort('prompt', reason);
       phaseAbort('ack', reason);
+      if (mode === 'recover' && !result) { try { onOutcomeUnknown?.(keptNow() || abandoned); } catch {} }
       clearTimeout(timer);
       input.removeListener('data', data);
       input.removeListener('end', lost);
@@ -61,6 +87,82 @@ export async function readOperatorApproval({ input, output, interactive, console
     function fail(reason = 'refused') { if (!echoing) finish(false, reason); }
     const lost = () => fail('lost');
     const cancelled = () => fail('cancelled');
+    // Write fixed lines, then reopen the recovery prompt (a new prompt span).
+    function reply(lines) {
+      for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
+      submitted = false;
+      phaseStart('prompt');
+      arm();
+    }
+    // The launcher's commit check passed: echo the Recorded line and succeed.
+    function succeed(lines) {
+      phaseEnd('ack');
+      phaseStart('confirm');
+      const recorded = parseRecordedLine(lines);
+      if (recorded) {
+        echoing = true;
+        try { output.write(`${recorded.line}\r\n`); phaseEnd('confirm'); } catch {} finally { echoing = false; }
+        try { onRecorded?.(recorded); } catch {}
+      }
+      finish(true);
+    }
+    function handled(text, then) {
+      let reason = 'failed';
+      Promise.resolve().then(() => {
+        if (!done && isInteractive()) return console.handle(text);
+        reason = 'lost';
+        throw new Error('Operator terminal unavailable');
+      }).then((lines) => {
+        if (done) return;
+        // Losing the terminal while the handler was pending leaves the
+        // outcome unknown, even if the handler returned a Recorded line.
+        if (!isInteractive()) return finish(false, 'lost');
+        then(lines);
+      }).catch(() => fail(reason));
+    }
+    function recoveryLine(text) {
+      phaseEnd('prompt');
+      if (++recoveryLines > RECOVERY_LIMIT) {
+        try { output.write(`${RECOVERY_COPY.limit}\r\n`); } catch {}
+        return finish(false, 'failed');
+      }
+      const word = text.trim().toLowerCase();
+      if (!RECOVERY_WORDS.has(word)) {
+        // Never leave an older yes/no question armed behind a local reply.
+        try { console.cancelConfirmation(); } catch { return finish(false, 'failed'); }
+        lastCommand = null;
+        return reply([word === 'recapture' ? RECOVERY_COPY.recapture :
+          word === 'help' ? RECOVERY_COPY.help : RECOVERY_COPY.refused]);
+      }
+      const answering = lastCommand;
+      lastCommand = word === 'retry' || word === 'end' ? word : null;
+      // A confirmed end gives up a kept request: its outcome stays unknown.
+      const givingUp = word === 'yes' && answering === 'end' && keptNow();
+      // The console clears kept before awaiting endSession. Loss or abort
+      // can finish this prompt before the reply callback ever runs.
+      if (givingUp) abandoned = true;
+      handled(word, (lines) => {
+        if (givingUp && keptNow()) abandoned = false; // no end dispatched
+        if (committed() === true) return succeed(lines);
+        // The console can recognize a commit for a different capture. The
+        // launcher must never echo it as confirmation for this review.
+        if (parseRecordedLine(lines) !== null) {
+          abandoned = true;
+          return finish(false, 'failed');
+        }
+        if (endedNow()) {
+          for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
+          return finish(false, 'cancelled');
+        }
+        // Without a kept request or a pending question there is nothing left
+        // to recover: a resend settled it as not recorded, or end gave it up.
+        if (!keptNow() && !abandoned && word === 'yes' && answering === 'retry') {
+          for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
+          return finish(false, 'refused');
+        }
+        reply(lines);
+      });
+    }
     function data(chunk) {
       if (done) return;
       if (submitted && swallowLF && chunk instanceof Uint8Array && chunk.length === 1 && chunk[0] === 10) {
@@ -81,6 +183,12 @@ export async function readOperatorApproval({ input, output, interactive, console
       if (!events.length) return;
       const event = events[0];
       if (event.type === 'interrupt') return cancelled();
+      if (mode === 'recover') {
+        if (events.length !== 1 || event.type !== 'line') return fail();
+        submitted = true;
+        swallowLF = chunk[chunk.length - 1] === 13;
+        return recoveryLine(event.text);
+      }
       if (events.length !== 1 || event.type !== 'line'
           || !/^approve [0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/.test(event.text)) return fail();
       submitted = true;
@@ -88,36 +196,26 @@ export async function readOperatorApproval({ input, output, interactive, console
       phaseEnd('prompt');
       phaseStart('ack');
       swallowLF = chunk[chunk.length - 1] === 13;
-      let reason = 'failed';
-      Promise.resolve().then(() => {
-        if (!done && isInteractive()) return console.handle(event.text);
-        reason = 'lost';
-        throw new Error('Operator terminal unavailable');
-      }).then((lines) => {
-        if (done) return;
-        // Losing the terminal while the handler was pending leaves the
-        // outcome unknown, even if the handler returned a Recorded line.
-        if (!isInteractive()) return finish(false, 'lost');
+      handled(event.text, (lines) => {
         // ack ends only on a commit. Visible confirmation (confirm) runs from
         // the commit's return to the echoed Recorded line; without an echo the
         // launcher's "Approval recorded" line ends it.
+        if (committed() === true) return succeed(lines);
+        // The console kept the request (outcome unknown): with recovery on,
+        // the operator may retry it or end, but never re-enter the code.
+        if (recover && keptNow() && parseRecordedLine(lines) === null) {
+          phaseAbort('ack', 'failed');
+          mode = 'recover';
+          return reply([...lines, RECOVERY_COPY.enter]);
+        }
         // Without the launcher's commit, ack aborts as refused only when the
         // console has settled the request without a commit. If the console
         // kept it (outcome unknown) or the authority answered with a Recorded
         // line that the launcher's check then rejected, the record may have
         // changed: that aborts as failed, matching the run's
         // protected-operator-approval-outcome-unknown (#78, sts-h8ot).
-        if (committed() !== true) return finish(false, outcomeUnknown(console, lines) ? 'failed' : 'refused');
-        phaseEnd('ack');
-        phaseStart('confirm');
-        const recorded = parseRecordedLine(lines);
-        if (recorded) {
-          echoing = true;
-          try { output.write(`${recorded.line}\r\n`); phaseEnd('confirm'); } catch {} finally { echoing = false; }
-          try { onRecorded?.(recorded); } catch {}
-        }
-        finish(true);
-      }).catch(() => fail(reason));
+        finish(false, outcomeUnknown(console, lines) ? 'failed' : 'refused');
+      });
     }
     try {
       input.on('data', data);
@@ -126,7 +224,7 @@ export async function readOperatorApproval({ input, output, interactive, console
       input.on('error', lost);
       output.on('error', lost);
       signal?.addEventListener('abort', cancelled, { once: true });
-      timer = setTimeout(() => fail('timeout'), timeout);
+      arm();
       // Set flags before mutations so partial failures still trigger cleanup.
       rawSet = true;
       input.setRawMode(true);
