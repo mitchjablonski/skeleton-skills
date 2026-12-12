@@ -14,6 +14,7 @@ import { deriveHumanCode } from "../../lib/strict-human-command.mjs";
 import { Fail } from "./strict-browser-fixture.mjs";
 import { FIXTURE_CONTEXT, FIXTURE_PLAN } from "./strict-candidate-inner.mjs";
 import { readOperatorApproval } from "./strict-operator-terminal-input.mjs";
+import { phaseMark } from "./strict-phase-log.mjs";
 
 const DRIVER = fileURLToPath(new URL("./strict-real-seat-restart.py", import.meta.url));
 const REFUSED = Object.freeze({ kind: "rejected", code: "unavailable" });
@@ -143,10 +144,12 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
       phase++;
       if (step === "1") output.write("First contained worker is running from the approved capture.\n");
       if (step === "R") {
+        phaseMark("restart", "start");
         output.write("The first worker stopped. Confirm the retained review before restart.\n");
         await confirmRestart(promptSignal);
       }
       if (step === "2") {
+        phaseMark("restart", "end");
         output.write("A new contained worker is running from the same approved capture.\n");
         await confirmRetained(promptSignal);
       }

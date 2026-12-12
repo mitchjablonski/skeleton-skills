@@ -7,6 +7,7 @@ import { createFixture, Fail, live, sleep, stat } from "./strict-browser-fixture
 import { CHROME_PATH } from "./strict-real-seat-preflight.mjs";
 import { bindControlTerminal, bindOperatorSeat, confirmAtTerminal } from "./strict-real-seat-rehearsal.mjs";
 import { bindDecisionWindows, WSLG_ENV } from "./strict-wslg-window.mjs";
+import { configurePhaseLog, markedPrompt, openPhaseLogFromEnvironment, phaseLogActive, phaseMark } from "./strict-phase-log.mjs";
 
 const MATCHED = "seat-metadata-matched";
 const SUCCESS = "real-seat-window-checkpoint-passed";
@@ -52,7 +53,16 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
   if (before.length) throw new Fail("wslg-decision-window-already-present");
 
   const fixed = review ?? captureFixture(scratch);
-  const listener = createDecisionListener({ provider: { read: fixed.read ?? (() => fixed) } });
+  // X8 (sts-56mm): launch ends when the listener has served the first view read.
+  let viewServed = false;
+  const observe = ({ method, url, status }) => {
+    if (!viewServed && method === "GET" && url === "/api/view" && status === 200) {
+      viewServed = true;
+      phaseMark("launch", "end");
+    }
+  };
+  const listener = createDecisionListener({ provider: { read: fixed.read ?? (() => fixed) },
+    ...(phaseLogActive() ? { observe } : {}) });
   const fixture = createFixture({ prefix: "skel-wslg-" });
   fixture.state.scratch = scratch;
   fixture.state.binary = CHROME_PATH;
@@ -161,6 +171,7 @@ export async function launchWindowCheckpoint({ seat, scratch, signal, environmen
     failed = true;
     failure = error;
   }
+  phaseMark("cleanup", "start");
   try {
     await listener.close();
   } catch (error) {
@@ -222,12 +233,14 @@ async function run(scratch, input, output, contained) {
   try {
     const seat = await bindOperatorSeat({
       interactive,
-      confirm: (prompt, signal = cancelled.signal) => confirmAtTerminal(input, output, prompt, 120_000, signal),
+      confirm: (prompt, signal = cancelled.signal) =>
+        markedPrompt(() => confirmAtTerminal(input, output, prompt, 120_000, signal)),
     });
     if (cancelled.signal.aborted) return "real-seat-interrupted";
     requireCode(seat.code, "real-seat-preflight-passed");
+    phaseMark("launch", "start");
     const options = contained ? contained.prepare({ input, output, interactive,
-      confirmAgent: (prompt, signal) => confirmAtTerminal(input, output, prompt, 120_000, signal) }) : {};
+      confirmAgent: (prompt, signal) => markedPrompt(() => confirmAtTerminal(input, output, prompt, 120_000, signal)) }) : {};
     await launchWindowCheckpoint({ seat, scratch, signal: cancelled.signal, environment: WSLG_ENV, ...options });
     return cancelled.signal.aborted ? "real-seat-interrupted" : contained?.success ?? SUCCESS;
   } catch (error) {
@@ -249,6 +262,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let contained = null;
   try {
     if (!fs.fstatSync(2).isFIFO()) process.exit(2);
+    try {
+      configurePhaseLog(openPhaseLogFromEnvironment());
+    } catch {
+      fs.writeSync(2, "real-seat-phase-log-invalid\n");
+      process.exit(1);
+    }
     contained = full || useClient
       ? (await import("./strict-real-seat-contained.mjs")).configureContainedRun(
         workspace, receipt, terminalPin, useClient ? { path: client, pin: clientPin } : null) : null;
