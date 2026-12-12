@@ -723,10 +723,10 @@ Each gap has a suggested bead title. Beads are named where one exists.
    tested offline only; no seat run has written them yet. The markers go to
    a separate file, not the final JSON. One gap remains: the driver's SIGTERM
    instant inside `stop` isn't marked, because the driver gets no phase log.
-6. **The render gap isn't measured.** On the real seat, "usable review" can
-   only be the listener's served read. The gap to the rendered DOM needs its
-   own headless measurement. Bead: *X8: measure the served-read to rendered-DOM
-   gap in the headless browser rows.*
+6. **The seat records the served read.** X8 measures the remaining interval
+   separately in the [headless render fixture](strict-render-gap.md).
+   Keep these synthetic observations separate from operator timings. The
+   protected window has no debugging channel.
 7. **Held locks and staged records are manual.** Addressed by sts-h8ot for
    what the operator can see: see [section 4](#4-recovery-a-held-authority-lock-or-a-staged-record).
    An unknown approval outcome now has its own code,
