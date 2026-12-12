@@ -210,7 +210,7 @@ fails it.
 ### F5 preflight (sts-pob6)
 
 `verifyExpectedStoreMount(directory, identity, expected)` in
-`lib/strict-storage-filesystem.mjs` checks an existing directory. Give it
+`lib/strict-store-mount.mjs` checks an existing directory. Give it
 the earlier ownership check's device and inode, plus an independent host
 expectation with `mountPoint`, `type` (ext4) and `source`. The path must be
 absolute and canonical. One open descriptor supplies the directory identity,
