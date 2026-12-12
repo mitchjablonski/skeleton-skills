@@ -1,4 +1,6 @@
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fork } from "node:child_process";
@@ -75,7 +77,7 @@ test("non-Linux host refuses before inspecting directory or context", { skip: pr
   assert.equal(touched, false);
 });
 
-linux("parseStrictStopReceipt validates schema, known-answer vector, canonical sorting, and rejects bad data", () => {
+plainTest("parseStrictStopReceipt validates schema, known-answer vector, canonical sorting, and rejects bad data", { skip: process.platform !== "linux" }, () => {
   const input = makeReceiptInput();
   const parsed = parseStrictStopReceipt(input);
   assert.equal(Object.isFrozen(parsed), true);
@@ -905,7 +907,7 @@ linux("R2-B1: distinct generations can share finalCaptureVersion cleanly", t => 
   assert.deepEqual(reopened.registerGeneration(3), { generationSequence: 3, active: true });
 });
 
-test("long-uptime provedAtBootNs canonical encoding boundaries and refusals", () => {
+plainTest("long-uptime provedAtBootNs canonical encoding boundaries and refusals", () => {
   const accepted = [
     0,
     9007199254740991,
