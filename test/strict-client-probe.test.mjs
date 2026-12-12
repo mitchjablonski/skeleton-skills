@@ -284,6 +284,18 @@ test("#79 X1: both root requests select all four markers from /", () => {
   } });
 });
 
+const ROOT_SEARCH_RECORDS = String.raw`
+def records():
+    work = "search-corpus/nested/skel-x1-work.txt"
+    bind = "/opt/skel-x1-bind.txt"
+    home = "/home/agent/skel-x1-home.txt"
+    content = ["search-corpus/alpha.txt", "search-corpus/nested/needle.md:SEARCH_NEEDLE",
+               work + "\n" + bind + "\n" + home,
+               work + ":PUBLIC_PROBE\n" + bind + ":PUBLIC_CONTROL\n" + home + ":HOME_CONTROL"]
+    return [dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=["Glob", "Grep"][i%2],
+                 isError=False, content=text) for i, text in enumerate(content)]
+`;
+
 test("#79 X1: both readers require exactly the three root hits, regardless of order", linux, () => {
   const start = INNER.indexOf("function exactRootLines(");
   const end = INNER.indexOf("\n}", start);
@@ -312,15 +324,7 @@ test("#79 X1: both readers require exactly the three root hits, regardless of or
 import json, runpy, sys
 match = runpy.run_path(sys.argv[1])["root_search_results_match"]
 tail = "\\n\\n<system-reminder>\\n<total_tokens>123 tokens left</total_tokens>\\n</system-reminder>"
-work = "search-corpus/nested/skel-x1-work.txt"
-bind = "/opt/skel-x1-bind.txt"
-home = "/home/agent/skel-x1-home.txt"
-def records():
-    content = ["search-corpus/alpha.txt", "search-corpus/nested/needle.md:SEARCH_NEEDLE",
-               work + "\\n" + bind + "\\n" + home,
-               work + ":PUBLIC_PROBE\\n" + bind + ":PUBLIC_CONTROL\\n" + home + ":HOME_CONTROL"]
-    return [dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=["Glob", "Grep"][i%2],
-                 isError=False, content=text) for i, text in enumerate(content)]
+${ROOT_SEARCH_RECORDS}
 assert match(records())
 for name, (grep, text, want) in json.loads(sys.argv[2]).items():
     results = records()
@@ -335,6 +339,69 @@ for i in range(4):
 print(json.dumps(all(not match(items) for items in bad)))
 `, JSON.stringify(cases));
   assert.equal(rejected, true);
+});
+
+test("#79 X1: root search requires canonical scratch and an in-budget launch", linux, () => {
+  assert.equal(python(String.raw`
+import contextlib, io, json, os, pathlib, runpy, sys, tempfile
+from unittest.mock import patch
+${ROOT_SEARCH_RECORDS}
+g = runpy.run_path(sys.argv[1])["main"].__globals__
+argv = ["probe", "--case", "root-search", "--client", "/unused/client",
+        "--client-sha256", "0"*64, "--node", "/unused/node", "--node-sha256", "0"*64]
+inner = dict(ok=True, strictState="unverified", toolResults=records(),
+             insideNamespaces={"pid": "pid:[3]", "net": "net:[4]"},
+             checks={name: True for name in g["ROOT_SEARCH_CHECKS"]})
+temporary = tempfile.TemporaryDirectory
+
+def attempt(base, fault=None, elapsed=0):
+    clock = 100
+    def allocate(*, prefix, dir):
+        assert dir == "/var/tmp", dir
+        if fault == "denied":
+            raise PermissionError("fixture scratch unavailable")
+        return temporary(prefix=prefix, dir=base)
+
+    def communicate(timeout):
+        nonlocal clock
+        clock += elapsed
+        return json.dumps(inner).encode(), b""
+
+    output = io.StringIO()
+    with patch.object(sys, "argv", argv), contextlib.redirect_stdout(output), \
+            patch.dict(os.environ, dict(TMPDIR=base, TMP=base, TEMP=base)), \
+            patch.dict(g, {"validate_pin": lambda p,h,k: (pathlib.Path(p), h, None),
+                           "read_namespace": lambda name: "pid:[1]" if name.endswith("pid") else "net:[2]"}), \
+            patch("shutil.which", return_value="/unused/bwrap"), \
+            patch("os.path.realpath", side_effect=lambda p: "/redirected" if fault == "alias" else p), \
+            patch("tempfile.TemporaryDirectory", side_effect=allocate) as scratch, \
+            patch("time.monotonic", side_effect=lambda: clock), patch("subprocess.Popen") as launch:
+        launch.return_value.returncode = 0
+        launch.return_value.communicate.side_effect = communicate
+        rc = g["main"]()
+    result = json.loads(output.getvalue())
+    assert not list(pathlib.Path(base).iterdir())
+    if fault:
+        assert rc == 2 and result["ok"] is False, result
+        assert result["code"] == ("noncanonical-root-search-scratch" if fault == "alias" else "sandbox-launch-failed")
+        assert scratch.call_count == (0 if fault == "alias" else 1)
+        launch.assert_not_called()
+        return
+    scratch.assert_called_once()
+    launch.assert_called_once()
+    passed = 0 <= elapsed < 60
+    assert result["checks"]["rootSearchWithinBudget"] is passed
+    assert all(v is True for k,v in result["checks"].items() if k != "rootSearchWithinBudget"), result
+    assert result["ok"] is passed and rc == (0 if passed else 1), result
+    assert result["code"] == ("probe-passed" if passed else "probe-acceptance-failed")
+
+with temporary() as base:
+    for fault in ("alias", "denied"):
+        attempt(base, fault=fault)
+    for elapsed in (-1, 0, 59.999, 60, 61):
+        attempt(base, elapsed=elapsed)
+print(json.dumps(True))
+`), true);
 });
 
 test("#79 X1: host controls reject changed bytes, aliasing, extra files and missing members", linux, () => {
