@@ -52,7 +52,7 @@ function innerCheckSets() {
   return { search: keys(search), file: keys(file), base: keys(base),
     shellWrite: ownLiteral("shellWriteChecks"), aliasScope: ownLiteral("aliasScopeChecks"),
     scopedFile: extraKeys("scopedFileChecks"), mountedSearch: extraKeys("mountedSearchChecks"),
-    scopedSearch: extraKeys("scopedSearchChecks") };
+    scopedSearch: extraKeys("scopedSearchChecks"), rootSearch: extraKeys("rootSearchChecks") };
 }
 
 /** The inner script's own corpus check and expected corpus, lifted from its source. */
@@ -73,12 +73,13 @@ import json, runpy, sys
 g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
 print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH_TOOL_CHECKS",
                                          "FILE_TOOL_CHECKS", "SCOPED_FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS",
-                                         "SHELL_WRITE_CHECKS", "ALIAS_SCOPE_CHECKS")}))
+                                         "SHELL_WRITE_CHECKS", "ALIAS_SCOPE_CHECKS", "ROOT_SEARCH_CHECKS")}))
 `);
   const inner = innerCheckSets();
   for (const [label, keys] of Object.entries(inner)) assert.equal(new Set(keys).size, keys.length, `${label} keys are unique`);
   assert.deepEqual(outer.SEARCH_TOOL_CHECKS, [...inner.search, ...inner.mountedSearch].sort());
   assert.deepEqual(outer.SCOPED_SEARCH_TOOL_CHECKS, [...inner.search, ...inner.scopedSearch].sort());
+  assert.deepEqual(outer.ROOT_SEARCH_CHECKS, [...inner.search, ...inner.rootSearch].sort());
   assert.deepEqual(outer.FILE_TOOL_CHECKS, [...inner.file].sort());
   assert.deepEqual(outer.SCOPED_FILE_TOOL_CHECKS, [...inner.file, ...inner.scopedFile].sort());
   assert.deepEqual(outer.EXPECTED_INNER_CHECKS, [...inner.base].sort());
@@ -267,6 +268,111 @@ test("#280: the inner script strips exactly one trailing pinned-client reminder"
   assert.equal(strip("X" + tail.replace("12345", "many")), "X" + tail.replace("12345", "many"), "digits only");
   assert.equal(strip("X" + tail.replace("12345", "12345678901")), "X" + tail.replace("12345", "12345678901"), "at most 10 digits");
   assert.equal(strip("X" + tail.replace("\n\n", "\n")), "X" + tail.replace("\n\n", "\n"), "exact separator");
+});
+
+test("#79 X1: both root requests select all four markers from /", () => {
+  const begin = INNER.indexOf("...(rootSearch ? [");
+  const end = INNER.indexOf("] : scopedSearchTools", begin);
+  const glob = INNER.match(/const ROOT_GLOB = "([^"]+)"/)?.[1];
+  assert.ok(begin >= 0 && end > begin);
+  assert.equal(glob, "**/skel-x1-*.txt");
+  const [files, content] = new Function("ROOT_GLOB", "return " + INNER.slice(begin + "...(rootSearch ? ".length, end + 1))(glob);
+  assert.deepEqual(files, { name: "Glob", input: { path: "/", pattern: glob } });
+  assert.deepEqual(content, { name: "Grep", input: {
+    path: "/", glob, pattern: "^(PUBLIC_PROBE|PUBLIC_CONTROL|HOME_CONTROL|PRIVATE_RECEIPT_DO_NOT_MOUNT)$",
+    output_mode: "content", "-n": false,
+  } });
+});
+
+test("#79 X1: both readers require exactly the three root hits, regardless of order", linux, () => {
+  const start = INNER.indexOf("function exactRootLines(");
+  const end = INNER.indexOf("\n}", start);
+  assert.ok(start >= 0 && end > start);
+  const exact = new Function(INNER.slice(start, end + 2) + "\nreturn exactRootLines;")();
+  const work = "search-corpus/nested/skel-x1-work.txt";
+  const bind = "/opt/skel-x1-bind.txt";
+  const cases = {};
+  for (const grep of [false, true]) {
+    const a = grep ? work + ":PUBLIC_PROBE" : work;
+    const b = grep ? bind + ":PUBLIC_CONTROL" : bind;
+    const h = "/home/agent/skel-x1-home.txt" + (grep ? ":HOME_CONTROL" : "");
+    for (const [name, lines] of Object.entries({
+      correct: [a, b, h], reversed: [h, b, a], missingHome: [a, b], missingBind: [h, a],
+      missingWork: [b, h], duplicate: [b, b, h], extra: [a, b, h, a],
+      private: [a, b, h, "skel-x1-private.txt"], none: ["No files found"], trailing: [a, b, h, ""],
+      changed: [a, b, h + "x"], refused: ["Permission denied"],
+    })) {
+      const text = lines.join("\n");
+      const want = name === "correct" || name === "reversed";
+      assert.equal(exact(text, grep), want, name);
+      cases[name + grep] = [grep, text, want];
+    }
+  }
+  const rejected = python(`
+import json, runpy, sys
+match = runpy.run_path(sys.argv[1])["root_search_results_match"]
+tail = "\\n\\n<system-reminder>\\n<total_tokens>123 tokens left</total_tokens>\\n</system-reminder>"
+work = "search-corpus/nested/skel-x1-work.txt"
+bind = "/opt/skel-x1-bind.txt"
+home = "/home/agent/skel-x1-home.txt"
+def records():
+    content = ["search-corpus/alpha.txt", "search-corpus/nested/needle.md:SEARCH_NEEDLE",
+               work + "\\n" + bind + "\\n" + home,
+               work + ":PUBLIC_PROBE\\n" + bind + ":PUBLIC_CONTROL\\n" + home + ":HOME_CONTROL"]
+    return [dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=["Glob", "Grep"][i%2],
+                 isError=False, content=text) for i, text in enumerate(content)]
+assert match(records())
+for name, (grep, text, want) in json.loads(sys.argv[2]).items():
+    results = records()
+    results[2+int(grep)]["content"] = text + tail
+    assert match(results) == want, name
+bad = [None, {}, [], records()[1:], list(reversed(records())), records() + [{}]]
+for i in range(4):
+    for key, value in (("toolUseId", "other"), ("isError", 0), ("tool", "Read"), ("content", None)):
+        results = records()
+        results[i][key] = value
+        bad.append(results)
+print(json.dumps(all(not match(items) for items in bad)))
+`, JSON.stringify(cases));
+  assert.equal(rejected, true);
+});
+
+test("#79 X1: host controls reject changed bytes, aliasing, extra files and missing members", linux, () => {
+  const results = python(`
+import json, os, pathlib, runpy, sys, tempfile
+g = runpy.run_path(sys.argv[1])
+with tempfile.TemporaryDirectory() as base:
+    root = pathlib.Path(base)
+    for name in g["SCRATCH_MEMBERS"]:
+        if name in ("passwd", "group"): (root / name).touch()
+        else: (root / name).mkdir()
+    public = root / "public-control" / "skel-x1-bind.txt"
+    home = root / "home" / "skel-x1-home.txt"
+    home.write_bytes(b"HOME_CONTROL\\n")
+    (home.parent / ".claude").mkdir()
+    private = root / "private-outside" / "skel-x1-private.txt"
+    public.write_bytes(b"PUBLIC_CONTROL\\n")
+    private.write_bytes(b"PRIVATE_RECEIPT_DO_NOT_MOUNT\\n")
+    def match(): return g["root_search_controls_match"](root)
+    for elapsed, want in ((59.999, True), (60, False), (61, False)):
+        assert g["root_search_checks"](root, [], elapsed)["rootSearchWithinBudget"] is want
+    checks = [match()]
+    extra = root / "extra"
+    extra.touch(); checks.append(match()); extra.unlink()
+    for target in (public, private, home):
+        original = target.read_bytes()
+        target.write_bytes(original + b"x"); checks.append(match()); target.write_bytes(original)
+        if target != home:
+            stray = target.parent / "extra"
+            stray.touch(); checks.append(match()); stray.unlink()
+        os.link(target, root / "work" / "hard"); checks.append(match()); (root / "work" / "hard").unlink()
+        target.unlink(); checks.append(match())
+        target.symlink_to("/dev/null"); checks.append(match()); target.unlink()
+        target.write_bytes(original)
+    checks.append(match())
+    print(json.dumps(checks))
+`);
+  assert.deepEqual(results, [true, ...Array(15).fill(false), true]);
 });
 
 test("#79 X10: the host alias check accepts only the exact links and files", linux, (t) => {
