@@ -24,6 +24,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
 import { createDecisionListener, DECISION_LISTENER_CSP } from "../../lib/strict-decision-listener.mjs";
+import { runListenerStopRow, B22_NAME } from "./strict-listener-stop-row.mjs";
 import { buildStrictCaptureViewModel } from "../../lib/strict-capture-view-model.mjs";
 import { launchFirefox } from "./bidi-firefox.mjs";
 
@@ -492,6 +493,19 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   fake.close();
   row("B18", "the page re-checks codes itself: codes for another capture sent as valid are not shown",
     k.panel === 0 && /don't match this capture/.test(k.status), k);
+
+  // B22 (#79/C14): the listener stops mid-request; see strict-listener-stop-row.mjs.
+  const b22 = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }) });
+  row("B22", B22_NAME, b22.ok, b22.evidence);
+  // B22b, diagnostic only: the same row in a second Firefox with transaction
+  // restarts off, which shows whether a B22 failure comes from Firefox's own
+  // resend of the dropped request rather than from the page.
+  const B22B_PREFS = { "network.http.request.max-attempts": 1 };
+  const restartsOff = await launchFirefox(FIREFOX, { prefs: B22B_PREFS });
+  try {
+    const b22b = await runListenerStopRow({ newPage: () => restartsOff.newPage(), read: () => ({ binding, capture: cap, codes: {} }) });
+    row("B22b", `diagnostic, not a matrix row: B22 with Firefox pref ${JSON.stringify(B22B_PREFS)} (no transaction restart)`, b22b.ok, { prefs: B22B_PREFS, ...b22b.evidence });
+  } finally { await restartsOff.close(); }
 
   // Rows that need a decision route (not in the prototype, on any browser).
   row("B9", "Approve arms late after focus/visibility and needs a separate confirm", null, "not applicable on any browser: no decision route in the prototype");

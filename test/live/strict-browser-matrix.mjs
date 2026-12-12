@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
 import { createDecisionListener, DECISION_LISTENER_CSP } from "../../lib/strict-decision-listener.mjs";
+import { runListenerStopRow, B22_NAME } from "./strict-listener-stop-row.mjs";
 import { launchChrome } from "./cdp-pipe.mjs";
 
 const argChrome = process.argv.indexOf("--chrome");
@@ -407,6 +408,10 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   fake.close();
   row("B18", "the page re-checks codes itself: codes for another capture sent as valid are not shown",
     k.panel === 0 && /don't match this capture/.test(k.status), k);
+
+  // B22 (#79/C14): the listener stops mid-request; see strict-listener-stop-row.mjs.
+  const b22 = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }) });
+  row("B22", B22_NAME, b22.ok, b22.evidence);
 
   // Rows that need a decision route (not in the prototype).
   row("B9", "Approve arms late after focus/visibility and needs a separate confirm", null, "no decision route in the prototype");
