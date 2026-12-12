@@ -13,6 +13,8 @@ import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mj
 import { createDecisionListener } from "../lib/strict-decision-listener.mjs";
 import { capturePrefix, CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import http from "node:http";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { completeView, renderClock, renderTrial } from "./live/strict-render-gap.mjs";
 
 const APP = new URL("../lib/strict-decision-app.mjs", import.meta.url);
@@ -731,6 +733,12 @@ test("headless render observation rejects a stale, incomplete or already reveale
     { status: "lost" }, { incomplete: true }, { revealed: true }, { paths: ["a"] },
     { paths: ["a", "c"] }, { lines: 1 }, { lastLine: "truncated" }]) assert.equal(check(change), false);
 });
+
+test("paired render collector preserves failed trials and checks cleanup offline",
+  { skip: process.platform !== "linux" }, () => {
+    const checks = fileURLToPath(new URL("./fixtures/strict-render-pairs-test.py", import.meta.url));
+    execFileSync("/usr/bin/python3", ["-I", "-B", checks], { stdio: "pipe", timeout: 15000 });
+  });
 
 test("headless render fixture accepts only pinned, fixed-size synthetic trials", async () => {
   const pin = ["--chrome-sha256", "a".repeat(64)];

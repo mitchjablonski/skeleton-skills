@@ -22,6 +22,46 @@ Chrome runs headless with a disposable home, a fresh profile, no desktop
 environment variables and a private debugging pipe. Only the synthetic
 fixture uses the pipe. Leave the protected launcher and its settings alone.
 
+## Collect a paired series
+
+Use a clean checkout and the same Chrome pin. On non-root Linux, put Node
+22 on `PATH` and choose a CPU the current process is allowed to use. The
+following example uses CPU 0 and Python 3.10 or newer. Each loaded trial
+intentionally keeps one additional thread busy on the chosen CPU. Run it
+on a development machine where that load is appropriate.
+
+```sh
+python3 -I test/live/strict-render-pairs.py --cpu 0 --pairs 30 \
+  --revision "$(git rev-parse HEAD)" --chrome-sha256 "$CHROME_SHA256" > render.jsonl
+```
+
+Start with `--pairs 1` for a smoke check. The collector accepts 1–30 pairs
+of 32-file trials. It pins itself to the chosen CPU, which Node and Chrome
+inherit. Each sample runs separately with a fresh private directory under
+`/tmp` to keep Chrome's socket paths short. Odd pairs start idle and even
+pairs start loaded. The load thread runs only during a loaded trial.
+
+Keep the complete JSON Lines output. The first line records the declared
+revision, Chrome pin, CPU, kernel and load recipe. The revision is supplied
+by the caller. Each sample is flushed as it finishes. The final summary
+counts outcomes by condition, including successful halves of excluded
+pairs. A missing summary means collection did not finish.
+
+- Exit 0 means every pair completed. It does not qualify a runtime.
+- Exit 1 means a pair failed or the series stopped. An incomplete view
+  excludes the pair and collection continues. Other failures, including
+  runtime changes, interruption or unproven cleanup, stop the series. No
+  failed sample is retried. Check `attemptedPairs` against `requestedPairs`.
+- Invalid arguments or unsupported collector prerequisites exit 2 before
+  sampling. A rejected Chrome pin during a trial is recorded and stops
+  collection with exit 1.
+
+Only pairs with two successful samples contribute to timings. No healthy
+pairs means no `ms` field. The collector computes loaded minus idle within
+each pair and reports nearest-rank p95 only at 30 complete pairs. These
+numbers describe the completed samples and can understate slow runs when
+timeouts occur. Never pool them with operator-phase reports.
+
 ## Read a result
 
 `servedToDomObservedMs` uses the same host monotonic clock for both events.
@@ -74,9 +114,9 @@ no exclusions. Keep these separate from the unrestricted smoke samples.
 | One competing busy loop | 81.74 | 96.72 | 114.38 |
 | Loaded minus idle within each pair | 33.01 | 53.51 | 59.99 |
 
-An external Python harness collected the pairs below. The repository's
-single-sample command does not change CPU affinity or create load. To
-repeat the experiment, use the Node and Chrome pins above. On WSL2
+An external Python harness collected the pairs below before the paired
+collector was added. To repeat its protocol, use the paired command above
+with the Node and Chrome pins from the smoke measurements. On WSL2
 kernel `6.6.87.2-microsoft-standard-WSL2`, the harness set its own affinity
 to CPU 0 before spawning Node, so Node and Chrome inherited it. Run the
 32-file command once per condition with a fresh private home and temporary
