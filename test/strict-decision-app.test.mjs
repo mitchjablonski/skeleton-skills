@@ -608,3 +608,73 @@ test("C14: each load sends a fresh request nonce, and an authenticated view repl
     assert.equal(page.ids.view.children.length, 0);
     assert.equal(page.ids.decide.children.length, 0);
   });
+
+// sts-p09u: a lost historical outcome (docs/strict-decision-page.md, R3 and
+// R6). Through the real listener and the real app: the page shows the current
+// capture with the unknown-outcome copy and its safe next step, never a code,
+// and never says how the earlier decision ended.
+const { LOST_OUTCOME_REASONS, lostOutcomeCopy } = await import("../lib/strict-decision-codes.mjs");
+// A settled claim about an earlier decision, or the console's Recorded line.
+const SETTLED = /\b(approved|denied|rejected|reshaped|succeeded)\b|Recorded:/i;
+function assertLostOutcome(page, reason) {
+  assert.equal(page.ids.status.textContent, lostOutcomeCopy({ reason }), reason);
+  assert.match(page.ids.status.textContent, /^An earlier decision's outcome is unknown\./);
+  assert.ok(page.ids.view.children.length > 0, "the current capture still renders");
+  assert.equal(page.ids.decide.children.length, 0, "no decision panel");
+  const nodes = all(page.ids.decide).concat(all(page.ids.view), all(page.ids.status));
+  assert.deepEqual(nodes.filter((n) => n.tag === "button" || n.tag === "input"), [], "no action control besides Re-read");
+  assert.ok(!nodes.some((n) => n.attrs?.["data-code-action"] !== undefined || n.attrs?.class === "decision-code"), "no code block");
+  assert.doesNotMatch(`${page.ids.status.textContent}\n${page.ids.decide.textContent}`, SETTLED);
+  assert.doesNotMatch(pageText(page.ids), /K7M2-QX9D/, "the provider's code is never shown");
+  assert.equal(page.ids.reread.disabled, false, "Re-read stays the recovery action");
+}
+
+test("sts-p09u: through the real listener, each lost-outcome reason shows the unknown state, its next step and no code",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const served = servedBody();
+    let outcome;
+    const listener = createDecisionListener({ provider: { read: () => ({ binding: served.binding, capture: served.capture,
+      codes: served.codes, ...(outcome === undefined ? {} : { outcome }) }) } });
+    const { origin } = await listener.start();
+    t.after(() => listener.close());
+    const port = Number(new URL(origin).port);
+    const open = () => openPage(t, [], { hash: new URL(listener.mintNavigation()).hash, transport: forwardTo(port) });
+
+    // Before: a decision is offered.
+    const before = await open();
+    assert.match(before.ids.status.textContent, /^Showing stored capture /);
+    assert.ok(all(before.ids.decide).some((n) => n.attrs?.class === "notes-declaration"), "the approve choice is offered");
+
+    // The page reloads after that decision, whose outcome record is now
+    // missing or unreadable; then the store reports the outcome as unknown;
+    // then history names a request the store no longer holds.
+    for (const reason of LOST_OUTCOME_REASONS) {
+      outcome = { state: "unknown", reason };
+      assertLostOutcome(await open(), reason);
+    }
+    // A Re-read in an open tab reaches the same state.
+    outcome = undefined;
+    const tab = await open();
+    assert.ok(tab.ids.decide.children.length > 0);
+    outcome = { state: "unknown", reason: "outcome-unknown" };
+    tab.ids.reread.click();
+    await settle();
+    assertLostOutcome(tab, "outcome-unknown");
+  });
+
+test("sts-p09u: the page withholds codes the body still carries, and treats any outcome field as unknown",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+  const body = servedBody();
+  for (const [outcome, reason] of [
+    [{ state: "unknown", reason: "request-missing" }, "request-missing"],
+    // A provider can't settle a historical outcome through this field.
+    [{ state: "approved", reason: "outcome-unknown" }, "unrecognized"],
+    [{ state: "unknown", reason: "approved" }, "unrecognized"],
+    [{ state: "unknown", reason: "outcome-unknown", extra: 1 }, "unrecognized"],
+    ["approved", "unrecognized"],
+    [null, "unrecognized"],
+  ]) {
+    const page = await openPage(t, [() => json(200, { ...body, outcome })]);
+    assertLostOutcome(page, reason);
+  }
+});
