@@ -1,9 +1,45 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { mountType, observeFilesystem } from "./live/strict-benchmark-root.mjs";
+
+test("benchmark reports cleanup after a failed marker write and never recurses into an unmarked root",
+  { skip: process.platform !== "linux" }, t => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "skel-marker-"));
+    t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+    // Keep the write fault confined to the benchmark subprocess.
+    const script = `
+      import fs from "node:fs";
+      const write = fs.writeFileSync;
+      const partial = process.argv[1] === "partial";
+      fs.writeFileSync = (file, data, options) => {
+        if (!String(file).endsWith("/.strict-perf-owner")) return write(file, data, options);
+        if (partial) write(file, "partial", options);
+        throw Object.assign(Error("fixture write failed"), { code: "ENOSPC" });
+      };
+      await import("./test/live/strict-capture-benchmark.mjs");
+    `;
+    for (const mode of ["empty", "partial"]) {
+      const result = JSON.parse(execFileSync(process.execPath,
+        ["--input-type=module", "--eval", script, mode, "--local-parent", parent],
+        { cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8", timeout: 30_000 }));
+      const [root] = result.roots;
+      assert.equal(root.status, "unsupported");
+      assert.equal(root.reason, "ENOSPC");
+      assert.ok(Number.isFinite(root.cleanupMs) && root.cleanupMs >= 0);
+      assert.equal(root.cleanupVerified, mode === "empty");
+      const entries = fs.readdirSync(parent);
+      assert.equal(entries.length, mode === "empty" ? 0 : 1);
+      if (mode === "partial") {
+        assert.match(root.cleanupReason, /ENOTEMPTY|EEXIST/);
+        assert.equal(fs.readFileSync(path.join(parent, entries[0], ".strict-perf-owner"), "utf8"), "partial");
+      }
+    }
+  });
 
 test("benchmark uses the open descriptor's mount, including stacked mounts and optional fields", () => {
   const rows = [

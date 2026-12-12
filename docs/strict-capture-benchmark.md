@@ -38,6 +38,8 @@ are not raw cached-file read timings. Unsupported
 operations retain explicit rows without success timings. Keep these separate
 from healthy samples. Each root's `cleanupMs` measures the owned-directory
 cleanup attempt, including verification, or is `null` if there was no attempt.
+If writing the ownership marker fails, cleanup only tries to remove an empty
+directory. A partial marker is retained and cleanup is reported as unverified.
 Check `cleanupVerified` separately. Native Windows reports unsupported. Linux errors
 or mounted-storage refusals provide no durability evidence. No thresholds are
 adopted. The harness does not test crash recovery, power loss or production

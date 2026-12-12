@@ -66,16 +66,20 @@ function fixtureText(token) {
   lines.push("// /SKEL[1]");
   return `${lines.join("\n")}\n`;
 }
-function ownedTemp(parent, label) {
+function allocateTemp(parent, label) {
   const realParent = fs.realpathSync(parent);
   if (!fs.statSync(realParent).isDirectory()) throw Error("fixture parent is not a directory");
-  const root = fs.mkdtempSync(path.join(realParent, `.strict-perf-${label}-`));
   const marker = randomUUID();
-  try { fs.writeFileSync(path.join(root, ".strict-perf-owner"), marker, { flag: "wx", mode: 0o600 }); }
-  catch (error) { fs.rmdirSync(root); throw error; }
-  return { root, realParent, marker };
+  const root = fs.mkdtempSync(path.join(realParent, `.strict-perf-${label}-`));
+  return { root, realParent, marker, marked: false };
 }
 function cleanupOwned(temp) {
+  // A marker write can fail after creating a partial file. Never recurse
+  // without a completed marker, even if the partial contents happen to match.
+  if (!temp.marked) {
+    fs.rmdirSync(temp.root);
+    return !fs.existsSync(temp.root);
+  }
   const root = fs.realpathSync(temp.root);
   if (!root.startsWith(`${temp.realParent}${path.sep}`)
     || !path.basename(root).startsWith(".strict-perf-")
@@ -279,7 +283,9 @@ async function main() {
     const rootResult = { name: entry.name, filesystem: null, operations: [], cleanupMs: null };
     let temp;
     try {
-      temp = ownedTemp(entry.parent, entry.name);
+      temp = allocateTemp(entry.parent, entry.name);
+      fs.writeFileSync(path.join(temp.root, ".strict-perf-owner"), temp.marker, { flag: "wx", mode: 0o600 });
+      temp.marked = true;
       rootResult.filesystem = observeFilesystem(temp.root);
       rootResult.status = "running";
       for (const count of DATASETS) {
