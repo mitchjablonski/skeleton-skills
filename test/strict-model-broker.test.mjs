@@ -468,7 +468,7 @@ test('files-resolver snapshots never write /etc/hosts or follow an existing targ
   const root='/tmp/strict-tls-resolver-abcdef',base='/proc/self/fd/17';
   const entry={dev:10,ino:20,uid:1234,mode:0o40700,isDirectory:()=>true};
   const mounts='7 1 0:9 / /etc rw - tmpfs tmpfs rw\n8 1 0:10 / /tmp rw - tmpfs tmpfs rw\n9 7 8:1 /nss /etc/nsswitch.conf ro - ext4 /dev/f ro\n10 7 8:1 /resolv /etc/resolv.conf ro - ext4 /dev/f ro\n';
-  let populated=false,escaped=false,collision=false,fd=18;
+  let populated=false,escaped=false,collision=false,closeFailure=false,fd=18;
   const closed=[],writes=[],renamed=[],removed=[],opened=[];
   t.mock.method(fs,'readlinkSync',p=>{
     if(p==='/proc/self/ns/net')return 'net:[2]';
@@ -499,7 +499,7 @@ test('files-resolver snapshots never write /etc/hosts or follow an existing targ
   t.mock.method(fs,'writeFileSync',(n,text)=>{assert.equal(typeof n,'number');writes.push([n,text]);});
   t.mock.method(fs,'renameSync',(from,to)=>{assert.ok(from.startsWith(`${base}/snapshot-`));assert.equal(to,`${base}/hosts`);renamed.push([from,to]);});
   t.mock.method(fs,'unlinkSync',p=>{removed.push(p);throw Object.assign(Error('renamed'),{code:'ENOENT'});});
-  t.mock.method(fs,'closeSync',n=>closed.push(n));
+  t.mock.method(fs,'closeSync',n=>{closed.push(n);if(closeFailure && n>=18)throw Error('injected close failure');});
   const options={hostNetworkNamespace:'net:[1]',hostMountNamespace:'mnt:[1]',resolverRoot:root};
   populated=true;assert.throws(()=>createNamespaceFilesResolver(options),/LAB_RESOLVER_ROOT/);
   assert.deepEqual(closed,[17]);populated=false;
@@ -508,12 +508,19 @@ test('files-resolver snapshots never write /etc/hosts or follow an existing targ
   resolver.select('provider');resolver.select('local');
   assert.deepEqual(writes,[[18,'8.8.8.8 api.anthropic.com\n'],[19,'127.0.0.1 api.anthropic.com\n']]);
   assert.equal(renamed.length,2);
+  assert.equal(removed.length,0,'a successful rename must not unlink the old staging name');
   const attempts=opened.length;
   escaped=true;assert.throws(()=>resolver.select('provider'),/LAB_RESOLVER_ROOT/);
   assert.equal(opened.length,attempts);escaped=false;
   collision=true;const cleanups=removed.length;
   assert.throws(()=>resolver.select('provider'),{code:'EEXIST'});
   assert.equal(removed.length,cleanups,'an entry we failed to create must never be removed');
+  collision=false;closeFailure=true;
+  const nextFd=fd,closes=closed.length;
+  assert.throws(()=>resolver.select('provider'),/injected close failure/);
+  assert.deepEqual(closed.slice(closes),[nextFd],'a failed close must not be retried');
+  assert.equal(removed.length,cleanups+1,'an unpublished staging entry is still cleaned up');
+  closeFailure=false;
   resolver.close();resolver.close();assert.equal(closed.filter(n=>n===17).length,3);
   assert.throws(()=>resolver.select('provider'),/LAB_FILES_RESOLVER/);
 });

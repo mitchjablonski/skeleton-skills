@@ -54,14 +54,15 @@ export function createNamespaceFilesResolver({hostNetworkNamespace,hostMountName
       // Never write /etc/hosts or follow its target. Only new exclusive staging
       // entries in the supervisor's fresh directory, pinned by this descriptor.
       const temporary=`${base}/snapshot-${sequence++}`;
-      let fd,created=false;
+      let owned=false;
       try {
-        fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);
-        created=true;fs.writeFileSync(fd,content);fs.closeSync(fd);fd=undefined;
+        const fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);
+        owned=true;
+        try{fs.writeFileSync(fd,content);}finally{fs.closeSync(fd);}
         fs.renameSync(temporary,`${base}/hosts`);
+        owned=false; // rename relinquishes this entry; never unlink its old name.
       } finally {
-        if(fd!==undefined)fs.closeSync(fd);
-        if(created)try{fs.unlinkSync(temporary);}catch(error){if(error.code!=='ENOENT')throw error;}
+        if(owned)try{fs.unlinkSync(temporary);}catch(error){if(error.code!=='ENOENT')throw error;}
       }
     },
     async resolve(host,{signal}) {
