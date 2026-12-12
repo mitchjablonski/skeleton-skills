@@ -1,0 +1,93 @@
+# Offline paired X8 phase evidence
+
+`node test/live/strict-phase-paired-report.mjs trials.json` reads a local JSON
+manifest and prints a JSON diagnostic summary. The module also exports
+`reportPairedTrials(manifest)`. It opens no desktop, invokes no command or
+network service, and needs no credentials. This is evidence aggregation, with
+no latency thresholds, pass/fail budget, or support claim. `strictState` stays
+`unverified`.
+
+Prepare each `report` with the existing offline reader:
+`node test/live/strict-phase-report.mjs markers.jsonl result.json`.
+Keep unsuccessful reports too, including exit-2 reports. Never replace a failed
+trial with a later successful retry under the same trial ID. Assign a fresh ID
+when collecting a new pair. Keep original evidence privately for diagnosis.
+
+The input has exactly these fields (repeat the record with `condition` set to
+`cpu-load` for its matching load trial):
+
+```json
+{
+  "schemaVersion": 1,
+  "trials": [{
+    "trialId": "trial-001",
+    "condition": "idle",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "dataset": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "environment": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "scope": "synthetic-contained-restart",
+    "report": {
+      "strictState": "unverified",
+      "status": "diagnostic",
+      "scope": "synthetic-contained-restart",
+      "hostMs": { "launch": 1, "ack": 2, "confirm": 3, "stop": 4, "restart": 5, "cleanup": 6 },
+      "promptMs": 100,
+      "restartPromptMs": 10
+    }
+  }]
+}
+```
+
+`sha` is the full lowercase Git commit ID (40 or 64 hex characters).
+`dataset` and `environment` are lowercase SHA-256 digests of separately retained,
+canonical fixture and host descriptions. The fixture description should identify
+the exact workload; the environment description should identify OS/runtime pins,
+CPU affinity, filesystem and CPU-load recipe. Use the same environment description
+for both conditions; condition identifies whether that recipe was active.
+Digesting descriptions avoids publishing host names, paths or freeform notes.
+The other accepted scope is `interactive-cli-local-fixture`. Trial IDs use 1–80
+ASCII letters, digits, underscores or hyphens and are never emitted.
+
+This tool cannot authenticate the supplied reports, digests or their provenance.
+The existing marker/result files have no common run ID. Associate them correctly
+before creating the manifest; assigning metadata later cannot prove that binding.
+Keep witnessed human sessions (B1/B2) out of offline benchmark datasets. Their
+wall-clock observations and refusals belong to the operator record. See the
+[timing boundaries](strict-operator-session-checklist.md#3-x8-timing-boundaries-against-the-operator-ui)
+for what the existing phase reader actually measures.
+
+Pairing is by trial ID, independent of array order. Duplicate ID/condition records
+are invalid input. A pair must have identical SHA, dataset, environment and scope.
+Metadata mismatches are counted and excluded. A missing opposite condition counts
+as one `unpairedTrials` record. `matchedPairs` counts metadata-matched pairs;
+`excludedPairs` counts those containing any unsuccessful report. Only two
+`diagnostic` reports form a healthy pair. Different matched contexts get separate
+output groups, so percentiles never pool different commits, datasets, environments
+or scopes. An empty manifest is valid and has no groups.
+
+`counts.byCondition` retains every fixed report status, plus per-phase `aborts`
+and marker `unpaired` counts from unsuccessful reports. These marker counts are
+separate from missing idle/load pairs. A refusal or failure, even in a matched
+pair, supplies no timing sample. Unknown fields, statuses, phases, abort classes,
+invalid numbers and malformed input reject the whole manifest: exit 2 and only
+`{"strictState":"unverified","status":"invalid-input"}`. No input path, trial
+ID, exception detail or unknown field is printed. Valid aggregation exits 0 even
+when all trials are excluded; that exit code does not mean a run succeeded.
+
+Each healthy group reports `hostMs` for launch, ack, confirm, stop, restart and
+cleanup. `operatorWaitMs.total` reports `promptMs`; `insideRestart` reports its
+`restartPromptMs` subset. The existing phase reader already subtracts restart
+prompt wait from host restart time. Do not subtract it again or add it to total
+prompt wait.
+
+Each metric has idle, CPU-load, and paired CPU-load-minus-idle distributions in
+milliseconds. Deltas may be negative. Each distribution reports `n`, median
+(the mean of the two middle values for even n) and maximum. p95 uses nearest rank
+`ceil(0.95*n)` only at 30 or more matched healthy trials **within that group**.
+p99 uses nearest rank `ceil(0.99*n)` only at 1000 or more. Smaller samples omit
+those fields entirely. Failed, mismatched and unpaired records never contribute
+to these sample counts. These sample floors are reporting rules, not evidence of
+statistical precision or acceptable latency.
+
+Run the offline checks with:
+`node --test test/strict-phase-paired-report.test.mjs test/strict-phase-log.test.mjs`.
