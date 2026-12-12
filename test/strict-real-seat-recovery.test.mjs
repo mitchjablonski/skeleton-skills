@@ -22,7 +22,7 @@ const UNAVAILABLE = Object.freeze({ kind: 'rejected', code: 'unavailable' });
  */
 function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke', loseOnEnd = false, abortOnEnd = false } = {}) {
   const controller = new AbortController();
-  const calls = { decide: [], recapture: 0, end: 0, handled: [] };
+  const calls = { decide: [], recapture: 0, end: 0, endIds: [], handled: [] };
   let launcherCommitted = false;
   const authority = {
     state: () => ({ phase: 'skeleton', revision: 0, reviewVersion: SHAPE, captureVersion: CAPTURE, admissions: 'live' }),
@@ -40,6 +40,7 @@ function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke', loseOnE
     recapture() { calls.recapture += 1; return UNAVAILABLE; },
     endSession(request) {
       calls.end += 1;
+      calls.endIds.push(request.requestId);
       if (abortOnEnd) controller.abort();
       return end === 'revoke' ? { kind: 'admissions-revoked', requestId: request.requestId, at: AT } : UNAVAILABLE;
     },
@@ -92,6 +93,28 @@ test('end closes new decisions and finishes; the outcome stays unknown', async (
   assert.equal(s.unknown(), true);
   assert.match(s.text(), /New decisions are now closed for this session/);
   assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
+});
+
+test('an unavailable end blocks approval retries and resends only the same close request', async () => {
+  const s = seat({ end: 'unavailable' });
+  await s.type(`approve ${CODE}`);
+  for (const word of [' End ', 'YES', 'retry', 'end', 'yes']) await s.type(word);
+  assert.equal(s.calls.decide.length, 1);
+  assert.deepEqual(s.calls.endIds, ['req-2', 'req-2']);
+  assert.equal(s.base.ended(), false);
+  assert.equal(s.base.kept(), null);
+  for (let i = 5; i <= RECOVERY_LIMIT; i++) await s.type('status');
+  assert.equal(await s.promise, false);
+  assert.equal(s.unknown(), true);
+});
+
+test('a cancelled end cannot turn a settled retry refusal into an unknown outcome', async () => {
+  const s = seat({ replies: [UNAVAILABLE, 'stale'] });
+  await s.type(`approve ${CODE}`);
+  for (const word of ['end', 'status', 'yes', 'retry', 'yes']) await s.type(word);
+  assert.equal(await s.promise, false);
+  assert.equal(s.calls.end, 0);
+  assert.equal(s.unknown(), false);
 });
 
 for (const interruption of ['loseOnEnd', 'abortOnEnd']) {

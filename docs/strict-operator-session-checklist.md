@@ -219,16 +219,18 @@ prompts, and keeps its own copy of the codes.
   console kept the request because the answer left the outcome unknown, the
   prompt stays open. It shows the console's own unknown-outcome copy, then
   "The approval's outcome is unknown. Type retry to resend the same request,
-  or end to close new decisions and finish. …". The prompt accepts only
-  these exact words: `retry`, `end`, `status`, and `yes` or `no` to answer
-  the console's question. The console parses and handles each of them
+  or end to close new decisions and finish. …". The prompt ignores case
+  and surrounding whitespace. It handles `help` locally and passes `retry`,
+  `end`, `status`, and the answers `yes` and `no` to the console
   (`lib/strict-control-console.mjs`).
   - `retry`, then `yes`, resends the same kept request, with the same
     request id and code. The service then returns its original answer
     instead of deciding twice. A commit continues the run as above.
-  - `end`, then `yes`, closes new decisions in the store and finishes. The
-    outcome stays unknown, so the run ends with
-    `protected-operator-approval-outcome-unknown`.
+  - `end`, then `yes`, asks the store to close new decisions. If the store
+    confirms, the run finishes with `protected-operator-approval-outcome-unknown`.
+    If the store is locked and cannot answer, the prompt stays open. Approval
+    retries are blocked. Repeat `end`, then `yes`, to resend the same close
+    request, or stop the run. The approval outcome remains unknown.
   - A resend that settles the request as not recorded (for example
     `stale-review`) finishes as `protected-operator-approval-refused`.
   - `recapture` is refused with "Recapture isn't available in this real-seat
