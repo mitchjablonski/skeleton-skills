@@ -24,7 +24,7 @@ linuxTest('immutable capture put/get survives reopen and idempotent put preserve
 function assertDisallowedGuidance(error, label, operation) {
  const expected = operation === 'create'
   ? new RegExp(`^strict stores refuse ${label}\\. No store directory was created\\. For a new strict setup, choose a Linux-native local filesystem directory .*separate from any future Windows-side anti-rollback anchor\\)\\.$`)
-  : new RegExp(`^strict stores refuse ${label}\\. Existing records were left untouched\\. Do not manually move or copy an enrolled store; leave it in place and run deliberate outside-host recovery \\(separate from any future Windows-side anti-rollback anchor\\)\\.$`);
+  : new RegExp(`^strict stores refuse ${label}\\. Could not verify the store\\. A write may already have completed\\. Do not manually move or copy the store\\. Verify its state through outside-host recovery before retrying\\.$`);
  assert.match(error.message, expected);
  assert.doesNotMatch(error.message, /decision page|weaker settings/i);
  return true;
@@ -32,11 +32,32 @@ function assertDisallowedGuidance(error, label, operation) {
 function assertUnavailableGuidance(error, operation) {
  const expected = operation === 'create'
   ? /^strict store filesystem is unavailable\. No store directory was created\. Verify the target path is on a readable Linux-native local filesystem before creating a new strict store\.$/
-  : /^strict store filesystem is unavailable\. Existing records were left untouched\. Do not manually move or copy an enrolled store; verify filesystem health and run deliberate outside-host recovery\.$/;
+  : /^strict store filesystem is unavailable\. Could not verify the store\. A write may already have completed\. Do not manually move or copy the store\. Verify its state through outside-host recovery before retrying\.$/;
  assert.match(error.message, expected);
  assert.doesNotMatch(error.message, /decision page|weaker settings/i);
  return true;
 }
+linuxTest('a refused capture readback can follow a completed publication', t => {
+ const {dir, capture, file} = fixture(t);
+ const store = createCaptureStore(dir);
+ const statfs = fs.statfsSync;
+ t.mock.method(fs, 'statfsSync', candidate => {
+  if (candidate === dir && fs.existsSync(file())) throw Error('readback unavailable');
+  return statfs(candidate);
+ });
+ assert.throws(() => store.put(capture), error => assertUnavailableGuidance(error, 'open'));
+ assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
+ assert.deepEqual(JSON.parse(fs.readFileSync(file(), 'utf8')), capture);
+});
+
+linuxTest('a capture directory may exist when its filesystem recheck refuses', t => {
+ const {dir} = fixture(t);
+ const statfs = fs.statfsSync;
+ t.mock.method(fs, 'statfsSync', candidate => candidate === dir ? {type: 0x6969} : statfs(candidate));
+ assert.throws(() => createCaptureStore(dir), error => assertDisallowedGuidance(error, 'NFS', 'open'));
+ assert.deepEqual(fs.readdirSync(dir), []);
+});
+
 linuxTest('capture storage rejects 9p before enrollment and on existing handles', t => {
  const {base, dir, capture, file} = fixture(t);
  const store = createCaptureStore(dir);
