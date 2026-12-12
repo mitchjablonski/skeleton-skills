@@ -28,7 +28,7 @@ const RELAY_REFUSALS = new Map([
 ]);
 const WITHHELD_REPORT_LIMIT = 64;
 
-function renderWithheldReports(buffer, output) {
+export function renderWithheldReports(buffer, output) {
   const lines = buffer.toString("latin1").split("\n");
   if (lines.pop() !== "" || lines.length > 2) return;
   const reports = lines.map((line) =>

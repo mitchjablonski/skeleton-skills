@@ -16,6 +16,7 @@
 // environment. Fixture-only: throwaway loopback servers, fresh profiles, no
 // credentials, no launcher.
 
+import { createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -466,12 +467,21 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
     let b = ""; res.on("data", (c) => { b += c; }); res.on("end", () => resolve(b)); }));
   const shellHtml = await fetchListener("/", { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" });
   const realView = JSON.parse(await fetchListener("/api/view", { "sec-fetch-site": "same-origin", "x-skel-tab": realTab })).view;
+  const fakeTab = "F".repeat(43), fakeKey = randomBytes(32);
   const fake = http.createServer((req, res) => {
     if (req.url === "/") { res.writeHead(200, { "content-type": "text/html" }); return res.end(shellHtml); }
     const m = /^\/assets\/([a-z-]+\.(?:mjs|css))$/.exec(req.url);
     if (m) { res.writeHead(200, { "content-type": m[1].endsWith(".css") ? "text/css" : "text/javascript" }); return res.end(fs.readFileSync(new URL(`../../lib/${m[1]}`, import.meta.url))); }
-    if (req.url === "/api/bind") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ tab: "F".repeat(43) })); }
-    if (req.url === "/api/view") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ view: realView, codes: { approve: approveEntry(cap2) }, codesDropped: false })); }
+    // B18 checks the page's own code re-check, so this fake authenticates its
+    // view the way a listener does: a view key at bind, then a MAC over the
+    // status, the tab and the body (#77/C14).
+    if (req.url === "/api/bind") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ tab: fakeTab, key: fakeKey.toString("base64url") })); }
+    if (req.url === "/api/view") {
+      const body = JSON.stringify({ view: realView, codes: { approve: approveEntry(cap2) }, codesDropped: false });
+      const mac = createHmac("sha256", fakeKey).update(`200\n${fakeTab}\n`).update(body).digest("base64url");
+      res.writeHead(200, { "content-type": "application/json", "x-skel-mac": mac });
+      return res.end(body);
+    }
     res.writeHead(404); res.end();
   });
   await new Promise((r) => fake.listen(0, "127.0.0.1", r));

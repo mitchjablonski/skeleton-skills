@@ -17,7 +17,7 @@ read-only capture view from [docs/strict-capture-view.md](strict-capture-view.md
 | File | Runs in | Job |
 | --- | --- | --- |
 | `lib/strict-decision-listener.mjs` | host (Node) | Loopback HTTP server: request checks, nonce/tab binding, fixed assets, view reads |
-| `lib/strict-decision-app.mjs` | browser | Consume the fragment nonce, bind the tab, fetch and render the view, Re-read. A network failure clears the page, holds Re-read and sends the human to the control window (R7); `test/strict-decision-app.test.mjs` runs it against a fake DOM |
+| `lib/strict-decision-app.mjs` | browser | Consume the fragment nonce, bind the tab, fetch and render the view, Re-read. A network failure, or a response without a valid MAC, clears the page, holds Re-read and sends the human to the control window (R7); `test/strict-decision-app.test.mjs` runs it against a fake DOM |
 | `lib/strict-decision.css` | browser | Fixed, project-independent styles |
 
 ```js
@@ -89,12 +89,64 @@ Every request:
 
 **Binding.** `POST /api/bind` consumes the one-time nonce. A nonce is valid
 for 2 minutes, only the latest minted one is valid, and comparison is
-constant-time. A successful bind returns a fresh tab binding. The page keeps
-that binding only in module memory and sends it as `x-skel-tab`. Only the
-latest bound tab is live: a new bind or mint revokes the old one.
+constant-time. A successful bind returns `{ tab, key }`: a fresh tab binding
+and a per-tab view key. The page keeps both only in module memory. It sends
+the tab as `x-skel-tab` and never sends the key. It imports the key as a
+non-extractable WebCrypto HMAC key. Only the latest bound tab is live: a new
+bind or mint revokes the old one. The tab is a bearer read token for this
+listener instance only. It is worthless once the instance stops or is
+closed, and it is never a decision credential.
+
+**Response authentication (#77/C14).** Every `/api/view` and `/api/state`
+response for a well-formed tab carries `x-skel-mac`: HMAC-SHA256 under that
+tab's view key over `"<status>\n<tab>\n"` followed by the exact body bytes.
+This covers 200 views, `503` provider failures and the `403` for a replaced
+tab. A malformed tab gets an unauthenticated `403`. The page verifies the MAC
+before it reads the status or the body. A missing, malformed or wrong MAC is
+handled like a network failure (R7): nothing is shown, Re-read is held, and
+nothing is retried. This matters when a request outlives the listener. A
+browser can resend it (Firefox does, see B22 on #430), and whoever has taken
+the freed port then answers. That process sees the tab header but never the
+key, so it can't produce a view, a `503` that re-enables Re-read, or codes
+that the page accepts. View keys are derived from a per-instance secret, and
+`close()` replaces it.
+
+Scope and limits:
+
+- **Only a page loaded from the real listener is protected.** The bind
+  response is trust on first use, because it carries the key. A process that
+  already holds the port when the browser navigates serves its own page and
+  script, so the MAC can't help. That case is out of scope here, and it
+  depends on the launcher opening the page right after the listener binds.
+- **No per-request freshness.** The MAC binds the status, the tab and the
+  body, but nothing unique to the request. An earlier authenticated response
+  for the same tab therefore verifies again for as long as that bind lasts.
+  For example, an old view replayed after a recapture would render. We rate
+  this low:
+  - Replaying needs a copy of an earlier response. Responses are `no-store`.
+    Getting one means sniffing loopback (root or `CAP_NET_RAW`) or reading the
+    browser's memory, and either of those already defeats this design.
+  - A squatter can't hold the port while the real listener does, so it never
+    sees the listener's responses.
+  - The page still shows codes only when they bind the capture it rendered,
+    and the host binds each code to its revision.
+
+  A per-load request nonce covered by the MAC would remove replay, and it is
+  tracked separately.
+
+**`close()`** stops the server and forgets the window navigation, the live
+tab, every pending nonce and the key secret. A `start()` after `close()`
+accepts no tab or nonce minted before it, and the old view key verifies none
+of its responses.
+
+**Should Firefox ever be supported**, the launcher-owned profile must also set
+`network.http.request.max-attempts=1` so that Necko doesn't resend a request
+whose connection dropped. Response authentication already keeps such a
+resend from changing the page. The preference removes the resend itself, but
+it doesn't cover resends on a reused keep-alive connection.
 
 **Reads.** `GET /api/view` returns `{ view, codes }`: the host-built view model and any decision codes (below). `GET /api/state`
-returns `{ binding }`. Both need the live tab binding. A provider failure
+returns `{ binding }`. Both need the live tab binding, and both are MACed as above. A provider failure
 returns `503 { error: "unavailable" }`, or the `VIEW_*` code for a capture or
 pair refusal. Exception text is never echoed.
 

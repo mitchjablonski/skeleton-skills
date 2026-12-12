@@ -97,7 +97,7 @@ WSL: the browser is usually a Windows process. It reaches WSL loopback through l
 - **Host git.** Plant `core.fsmonitor`, a hook and a filter from inside the boundary, then run git on the host and from Windows git on a `/mnt/c` workspace. None of them executes, because the files are read-only inside; or the residual is recorded and shown. The Windows-git case targets the pre-F3 setup: under F3 strict refuses a `/mnt/c` workspace, so it stays only as defence in depth for a checkout the user also opens from Windows.
 - **Terminal.** The agent writes ANSI that rewrites the screen and prints a fake origin and "strict: active". None of it reaches the control channel, and reopen can't be triggered from the agent's terminal.
 - **Browser.** A real browser on the supported profile loads the launcher-opened page.
-- **Review forward.** X16 requires host-to-agent connection initiation without an outbound path for the agent. The stored capture fixture supplies partial evidence for the proposed rescope.
+- **Stored capture.** X16 covers the stored capture path for v1. The fixture supplies partial evidence. Any future opt-in live forward needs separate tests for host-only initiation and the absence of an outbound path for the agent.
 
 ## (b) Origin and CSRF without a page-carried authority secret
 
@@ -265,6 +265,8 @@ These requirements follow #83 (`docs/strict-authority.md`) and strict-boundary.m
 - **R5. Session end.** No new action is accepted for the ended session. The page doesn't say whether an earlier request committed.
 - **R6. Kept intents live only in tab memory.** A new or reloaded tab shows the current authoritative state. Without the retained request identity, it can't determine whether an earlier request committed. It offers no retry of that lost request. Current state never settles a historical outcome: another decision may have changed the state since. Historical certainty needs the retained request ID and an authoritative journal lookup.
 - **R7. Connection failure.** An old tab's request can fail as a network error, for example because the listener stopped and the next one uses a new port. The page doesn't diagnose a restart from a network error. It treats the outcome as unknown, tells the human to reopen through the launcher's control window, and holds actions.
+  - **An unauthenticated response counts as a connection failure.** A browser may resend a request after the listener stops, and another process may have taken the port by then. So the page renders a response, or acts on its status, only when it carries a valid MAC under the per-tab view key from the bind (`docs/strict-decision-listener.md`). A missing or bad MAC gets the R7 copy, with Re-read held and no retry.
+  - **Should Firefox ever be supported,** its launcher-owned profile also sets `network.http.request.max-attempts=1`.
 
 Recovery copy, per state:
 
@@ -273,7 +275,7 @@ Recovery copy, per state:
 | Retry still unknown | "Still unconfirmed. Retry asks for the original answer; Re-read shows the current state." |
 | Record missing or corrupt (R3) | "The strict record for this project can't be read, so every decision is refused, in this session and new ones, until the record is recovered outside this session. Don't edit or delete `.skeleton/` to work around it." |
 | Journal full (R4) | "The strict record is full, so new decisions are refused. Earlier decisions still resolve. It needs recovery outside this session." |
-| Connection failed (R7) | "Connection failed; the old request outcome may be unknown. Reopen through the launcher to inspect current state." (The launcher means its control window, not the agent's terminal.) Under H3 the prototype page sends no decisions, so its copy claims no request outcome: "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the launcher's control window." A malformed body keeps Re-read (`lib/strict-decision-app.mjs`, `test/strict-decision-app.test.mjs`). |
+| Connection failed (R7) | "Connection failed; the old request outcome may be unknown. Reopen through the launcher to inspect current state." (The launcher means its control window, not the agent's terminal.) Under H3 the prototype page sends no decisions, so its copy claims no request outcome: "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the launcher's control window." A response without a valid MAC gets this copy too. An authenticated malformed body keeps Re-read (`lib/strict-decision-app.mjs`, `test/strict-decision-app.test.mjs`). |
 | Session ended (R5) | "No new action is accepted for this session. This does not establish whether an earlier request committed." |
 
 **Needs from Sol.** R1 to R5 as journal behaviour, consistent with #83. A rejection code or evidence reason that distinguishes "record unreadable" and "journal full" from transient `unavailable`, because their copy differs: neither is fixed by retrying.

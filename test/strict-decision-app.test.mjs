@@ -5,14 +5,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
+import { createDecisionListener } from "../lib/strict-decision-listener.mjs";
+import http from "node:http";
 
 const APP = new URL("../lib/strict-decision-app.mjs", import.meta.url);
 const NONCE = "A".repeat(43);
-const TAB = "tab-binding-for-tests";
+const TAB = "T".repeat(43);
+// The per-bind view key the listener would return; tests MAC replies with it.
+const KEY = randomBytes(32);
+const macOf = (key, status, tab, text) => createHmac("sha256", key).update(`${status}\n${tab}\n`).update(text).digest("base64url");
 const REOPEN = "Reopen the decision page from the launcher's control window.";
 const CONNECTION_FAILED = "The connection to the decision page failed, so nothing is shown and Re-read is held. "
   + `This page can't tell whether the service stopped or restarted. ${REOPEN}`;
@@ -54,13 +60,27 @@ function fakeDocument() {
   };
 }
 
-const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
-const json = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body });
+// WebCrypto finishes on the thread pool, not in a fixed number of turns, so
+// let timers run as well as immediates.
+const settle = async () => {
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    for (let j = 0; j < 5; j += 1) await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+// An authenticated listener reply: the fetch stub MACs it for the tab the request sent.
+const authed = (status, text, { key = KEY, macFor = macOf } = {}) => ({ scripted: true, status, text, key, macFor });
+const json = (status, body) => authed(status, JSON.stringify(body));
+// A reply from whoever holds the port, without the view key.
+const stranger = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+const asResponse = (reply, tab) => (reply?.scripted
+  ? new Response(reply.text, { status: reply.status, headers: { "x-skel-mac": reply.macFor(reply.key, reply.status, tab, reply.text) } })
+  : reply);
 let run = 0;
 const restoring = new WeakSet();
 
 /** Import a fresh copy of the app with stubbed globals; viewReplies answers each GET /api/view in turn. */
-async function openPage(t, viewReplies, { hash = `#n=${NONCE}` } = {}) {
+async function openPage(t, viewReplies, { hash = `#n=${NONCE}`, transport = null } = {}) {
   const doc = fakeDocument();
   const calls = [];
   if (!restoring.has(t)) {
@@ -80,11 +100,12 @@ async function openPage(t, viewReplies, { hash = `#n=${NONCE}` } = {}) {
   define("history", { replaceState: (...args) => calls.push({ history: args }) });
   define("fetch", async (url, init = {}) => {
     calls.push({ url, method: init.method ?? "GET", tab: init.headers?.["x-skel-tab"] });
-    if (url === "/api/bind") return json(200, { tab: TAB });
+    if (transport) return transport(url, init);
+    if (url === "/api/bind") return { status: 200, ok: true, json: async () => ({ tab: TAB, key: KEY.toString("base64url") }) };
     if (url !== "/api/view") throw new Error(`unexpected fetch ${url}`);
     const reply = viewReplies.shift();
     if (!reply) throw new Error("no scripted view reply");
-    return reply();
+    return asResponse(await reply(), init.headers?.["x-skel-tab"]);
   });
   await import(`${APP.href}?run=${run += 1}`);
   await settle();
@@ -108,7 +129,7 @@ test("R7: a network failure shows the reopen copy, clears the page and holds Re-
 });
 
 test("R7: a body cut off by the network is a connection failure, not a malformed capture", async (t) => {
-  const page = await openPage(t, [() => ({ status: 200, ok: true, json: () => Promise.reject(new TypeError("network error")) })]);
+  const page = await openPage(t, [() => ({ status: 200, ok: true, headers: new Headers(), arrayBuffer: () => Promise.reject(new TypeError("network error")) })]);
   assert.equal(page.ids.status.textContent, CONNECTION_FAILED);
   assert.equal(page.ids.reread.disabled, true);
 });
@@ -139,12 +160,14 @@ function servedBody(names = ["a.js"]) {
   const binding = { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
     reviewRoundId: "example-round", phase: "scaffold", reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
     approvedVersion: null, approvedCaptureVersion: null, pendingNotes: false };
-  return {
+  const served = {
     view: buildStrictCaptureViewModel({ binding, capture }),
     codes: { approve: { code: "K7M2-QX9D", revision: 3, reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion } },
     codesDropped: false,
     windowPhrase: "amber river stone",
   };
+  // The listener's inputs, kept out of the served JSON.
+  return Object.defineProperties(served, { binding: { value: binding }, capture: { value: capture } });
 }
 
 test("R7: a connection failure after a rendered capture removes the capture, codes and window phrase",
@@ -195,7 +218,7 @@ test("Re-read shows only a loading status while the next capture is pending",
 
 test("a malformed body or capture still offers Re-read", async (t) => {
   for (const reply of [
-    () => ({ status: 200, ok: true, json: () => Promise.reject(new SyntaxError("Unexpected token")) }),
+    () => authed(200, "{not json"),
     () => json(200, { view: { not: "a capture" } }),
   ]) {
     const page = await openPage(t, [reply, () => json(503, {})]);
@@ -386,4 +409,94 @@ test("notes toggle: selecting #notes-some holds the approve code with .code-held
     assert.equal(byClass("code-held").length, 1);
     assert.equal(byClass("decision-code").length, 0);
     assert.ok(!page.ids.decide.textContent.includes(body.codes.approve.code));
+  });
+
+// --- #77/C14: response authentication ------------------------------------------
+
+test("C14: a view without a valid MAC is a connection failure, whatever it says", async (t) => {
+  const body = { view: { not: "checked before the MAC" }, codes: {}, codesDropped: false };
+  const text = JSON.stringify(body);
+  const otherKey = randomBytes(32);
+  const cases = {
+    "no MAC, 200 view": () => stranger(200, body),
+    "no MAC, 503 (the Firefox watcher reply)": () => stranger(503, { error: "unavailable" }),
+    "no MAC, 403": () => stranger(403, { error: "tab-binding" }),
+    "malformed MAC": () => stranger(200, body, { "x-skel-mac": "not-a-mac" }),
+    "MAC under another key": () => authed(200, text, { key: otherKey }),
+    "MAC over the body only": () => authed(200, text, { macFor: (key, _s, _t, x) => createHmac("sha256", key).update(x).digest("base64url") }),
+    "MAC for another tab": () => authed(200, text, { macFor: (key, status, _t, x) => macOf(key, status, "U".repeat(43), x) }),
+    "MAC for another status": () => authed(503, text, { macFor: (key, _s, tab, x) => macOf(key, 200, tab, x) }),
+  };
+  for (const [name, reply] of Object.entries(cases)) {
+    const page = await openPage(t, [reply]);
+    assert.equal(page.ids.status.textContent, CONNECTION_FAILED, name);
+    assert.equal(page.ids.reread.disabled, true, name);
+    assert.equal(page.ids.view.children.length, 0, name);
+    assert.equal(page.ids.decide.children.length, 0, name);
+    page.ids.reread.click();
+    await settle();
+    assert.equal(page.views(), 1, `${name}: a held Re-read sends nothing`);
+  }
+});
+
+test("C14: the page sends neither the view key nor anything derived from it", async (t) => {
+  const page = await openPage(t, [() => json(503, {})]);
+  const sent = JSON.stringify(page.calls);
+  assert.doesNotMatch(sent, new RegExp(KEY.toString("base64url")));
+  assert.equal(page.ids.status.textContent, UNAVAILABLE, "an authenticated 503 still offers Re-read");
+});
+
+/** Real HTTP to 127.0.0.1:port with the headers a browser would send for these calls. */
+function forwardTo(port) {
+  const host = `127.0.0.1:${port}`;
+  return (url, init = {}) => new Promise((resolve, reject) => {
+    const headers = { host, "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", ...init.headers };
+    if (init.method === "POST") headers.origin = `http://${host}`;
+    const r = http.request({ host: "127.0.0.1", port, method: init.method ?? "GET", path: url, headers, agent: false }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode,
+        headers: Object.entries(res.headers).filter(([, v]) => typeof v === "string") })));
+    });
+    r.on("error", () => reject(new TypeError("Failed to fetch")));
+    if (init.body !== undefined) r.write(init.body);
+    r.end();
+  });
+}
+
+test("C14: after the listener stops, a fake server on the old port answering the resent view leaves the page in R7",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const served = servedBody();
+    const listener = createDecisionListener({ provider: { read: () => ({ binding: served.binding, capture: served.capture }) } });
+    const { origin } = await listener.start();
+    const port = Number(new URL(origin).port);
+    const hash = new URL(listener.mintNavigation()).hash;
+    const page = await openPage(t, [], { hash, transport: forwardTo(port) });
+    assert.match(page.ids.status.textContent, /^Showing stored capture /, "the real listener's view renders");
+    assert.equal(page.ids.reread.disabled, false);
+    await listener.close();
+
+    // Whoever takes the freed port sees the resent request, including the tab header,
+    // and answers with a well-formed view of its own.
+    const seen = [];
+    const fake = http.createServer((req, res) => {
+      seen.push({ url: req.url, tab: req.headers["x-skel-tab"] });
+      const text = JSON.stringify({ view: served.view, codes: served.codes, codesDropped: false });
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "x-skel-mac": "A".repeat(43) });
+      res.end(text);
+    });
+    await new Promise((resolve, reject) => { fake.once("error", reject); fake.listen(port, "127.0.0.1", resolve); });
+    t.after(() => new Promise((resolve) => { fake.closeAllConnections?.(); fake.close(() => resolve()); }));
+
+    page.ids.reread.click();
+    await settle();
+    assert.equal(seen.length, 1, "the fake server answered the page's request");
+    assert.match(seen[0].tab, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(page.ids.status.textContent, CONNECTION_FAILED);
+    assert.equal(page.ids.reread.disabled, true);
+    assert.equal(page.ids.view.children.length, 0);
+    assert.equal(page.ids.decide.children.length, 0);
+    page.ids.reread.click();
+    await settle();
+    assert.equal(seen.length, 1, "a held Re-read sends nothing");
   });
