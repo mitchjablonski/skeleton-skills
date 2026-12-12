@@ -15,6 +15,7 @@
 // so no child inherits it. Its descriptor is close-on-exec.
 import fs from "node:fs";
 import path from "node:path";
+import { STATE_PREFIX } from "./strict-real-seat-paths.mjs";
 
 export const PHASE_LOG_ENV = "SKEL_STRICT_PHASE_LOG";
 export const PHASES = Object.freeze(["launch", "ack", "confirm", "stop", "restart", "cleanup", "prompt"]);
@@ -22,7 +23,7 @@ const MARKS = Object.freeze(["start", "end", "abort"]);
 /** Abort classes (sts-56mm follow-up). Nothing finer is written. */
 export const ABORT_REASONS = Object.freeze(["timeout", "refused", "cancelled", "lost", "failed"]);
 // Run directories the launcher creates; the log must live outside them.
-const RUN_DIRECTORIES = [/^\/dev\/shm\/skel-wslg-/, /^\/tmp\/skel-wslg-state-/];
+const RUN_DIRECTORIES = [/^\/dev\/shm\/skel-wslg-/, STATE_PREFIX];
 
 let sink = null;
 

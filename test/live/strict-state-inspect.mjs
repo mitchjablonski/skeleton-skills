@@ -10,8 +10,8 @@
 // beside the record, and the committed record's phase and revision. It never
 // creates, removes, renames or writes anything, never takes the lock, and
 // never prints a decision code, key, capture content or file name. It refuses
-// any path that isn't exactly /tmp/skel-wslg-state-<8 chars> as the launcher
-// creates it, a symlink at any level it walks, and a directory that isn't
+// any path outside the two fixed /tmp or /var/tmp workspace shapes, a
+// symlink at any level it walks, and a directory that isn't
 // private to this user. "Abandoned" means the holder process is gone; it
 // doesn't prove the run's other processes stopped, so it is never permission
 // to delete anything. The checks are path-based: a process running as the
@@ -24,7 +24,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspectAuthorityStore, humanAuthorityFile } from "../../lib/strict-authority-file.mjs";
 
-export const STATE_DIRECTORY = /^\/tmp\/skel-wslg-state-[a-z0-9_]{8}$/;
+import { STATE_DIRECTORY } from "./strict-real-seat-paths.mjs";
+export { STATE_DIRECTORY };
 const TOOL = "strict-state-inspect";
 const refused = (reason) => Object.freeze({ strictState: "unverified", tool: TOOL, refused: reason });
 
