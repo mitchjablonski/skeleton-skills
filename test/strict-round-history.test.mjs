@@ -1,4 +1,6 @@
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -183,7 +185,7 @@ linux("the same rounds in another session derive a different digest", t => {
   assert.notEqual(a.roundHistoryVersion, b.roundHistoryVersion);
 });
 
-test("512 rounds at the core cap derive deterministically; a second approval is refused", () => {
+plainTest("512 rounds at the core cap derive deterministically; a second approval is refused", () => {
   const digest = n => n.toString(16).padStart(64, "0");
   const base = { protocolVersion: 2, projectId: "p", sessionId: "s" };
   const initialState = createAuthorityRecord({ ...base, reviewRoundId: "r0", phase: "skeleton", revision: 0,
@@ -259,7 +261,7 @@ test("512 rounds at the core cap derive deterministically; a second approval is 
 // binds (binding appends no command); one that fills before endSession never can.
 // Built with the pure planner; the repeated core-free endSession entries are
 // cloned (they differ only in request ID and identity) and validated by one parse.
-test("vector 11 binding: a log filled by endSession binds; a log full before endSession cannot", () => {
+plainTest("vector 11 binding: a log filled by endSession binds; a log full before endSession cannot", () => {
   const at = "2026-12-06T12:00:00.000Z", hex = n => n.toString(16).padStart(64, "0");
   const enrollment = commandCap => ({
     state: { protocolVersion: 2, projectId: "p", sessionId: "s", reviewRoundId: "r1", phase: "skeleton", revision: 0,

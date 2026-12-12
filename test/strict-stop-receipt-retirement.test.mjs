@@ -1,4 +1,6 @@
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fork } from "node:child_process";
@@ -123,7 +125,7 @@ test("non-Linux host refuses openStrictStopReceiptRetirement before inspecting d
   assert.equal(touched, false);
 });
 
-linux("1. parseStrictGenerationRetirement validates schema, known-answer vector, sorting, limits, and rejections", () => {
+plainTest("1. parseStrictGenerationRetirement validates schema, known-answer vector, sorting, limits, and rejections", { skip: process.platform !== "linux" }, () => {
   assert.equal(STOP_RETIREMENT_DOMAIN, "skel/strict-generation-retirement/v1\0");
   assert.equal(MAX_RETIRED_GENERATIONS, 1024);
   assert.equal(MAX_SINGLE_RETIREMENT_BYTES, MAX_SINGLE_RECEIPT_BYTES);

@@ -4,6 +4,8 @@
 // mock authority verifies with the same codec. Proves the three pieces agree;
 // proves nothing about the real adapter, isolation or human authentication.
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
@@ -181,7 +183,7 @@ lt("five wrong codes lock the round; recapture keeps the lock (candidate-no-reca
   assert.deepEqual(await con.handle(`approve ${(await page()).codes.approve.code}`), [C.locked["new-session"]]);
 });
 
-test("console and codec normalise admitted code spellings identically", () => {
+plainTest("console and codec normalise admitted code spellings identically", () => {
   const vectors = JSON.parse(fs.readFileSync(new URL("./fixtures/strict-human-code-vectors.json", import.meta.url), "utf8")).codeVectors;
   for (const v of vectors) {
     for (const spelling of [v.code, v.code.toLowerCase(), v.code.replace("-", ""), v.code.replace("-", " "), v.code.replaceAll("1", "l").replaceAll("0", "o")])
