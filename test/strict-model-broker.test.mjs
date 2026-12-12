@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {fileURLToPath} from 'node:url';
 import {createMockModelBroker,StrictModelBrokerError,STRICT_MOCK_BROKER_LIMITS} from '../lib/strict-model-broker.mjs';
 import {createStrictModelTransport} from './fixtures/strict-model-transport.mjs';
 import {checkUpstreamAuthentication} from './live/strict-upstream-auth-witness.mjs';
@@ -99,6 +101,84 @@ test('exported socket-free simulator exercises JSON, SSE and peer refusal',async
 const INBOUND='DUMMY_INBOUND_BROKER_SECRET_NEVER_FORWARD';
 const PUBLIC='8.8.8.8';
 const request=(change={})=>({method:'POST',target:'/v1/messages',rawHeaders:['Content-Type','application/json','Authorization',INBOUND,'Cookie',INBOUND],body:Buffer.from('{"model":"fixture"}'),...change});
+
+// Exercise the actual length-prefixed relay, including its refusal mapping.
+// Node supplies a duplex socketpair for the child's extra pipe on Linux.
+async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', addresses = ['8.8.8.8'] }) {
+  const fixture = fileURLToPath(new URL('fixtures/strict-relay-egress.mjs', import.meta.url));
+  const child = spawn(process.execPath, [fixture, JSON.stringify(addresses)], {
+    env: { LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], timeout: 15000,
+  });
+  const channel = child.stdio[3];
+  const closed = once(child, 'close');
+  let output = '', errors = '', reply = Buffer.alloc(0);
+  child.stdout.setEncoding('utf8').on('data', data => { output += data; });
+  child.stderr.setEncoding('utf8').on('data', data => { errors += data; });
+  channel.on('error', error => { errors += error.message; });
+  channel.on('data', data => {
+    reply = Buffer.concat([reply, data]);
+    if (reply.length >= 4 && reply.length >= 4 + reply.readUInt32BE()) channel.end();
+  });
+  const frame = Buffer.from(JSON.stringify({
+    version: 1, id: 1, request: {
+      method: 'POST', target, rawHeaders: ['Content-Type', 'application/json', 'Host', host],
+      bodyBase64: request().body.toString('base64'),
+    },
+  }));
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(frame.length);
+  channel.write(Buffer.concat([length, frame]));
+  const [code] = await closed;
+  assert.equal(code, 0, errors);
+  assert.equal(errors, '');
+  assert.ok(reply.length > 4);
+  assert.equal(reply.readUInt32BE(), reply.length - 4);
+  const summary = JSON.parse(output);
+  assert.equal(summary.event, 'summary');
+  assert.equal(summary.strictState, 'unverified');
+  assert.equal(summary.snapshot.closed, true);
+  assert.equal(summary.snapshot.inFlight, 0);
+  return { response: JSON.parse(reply.subarray(4)), summary };
+}
+
+test('#79 X14: relay rejects local destinations before transport entry', { skip: process.platform !== 'linux' }, async t => {
+  const provider = 'api.anthropic.com';
+  const wsl = '172.31.64.1'; // Synthetic private address. Never discover or contact the host.
+  await t.test('local shim Host is rewritten and the fixed upstream alone reaches the stand-in', async () => {
+    const { response, summary } = await relayTrial({});
+    assert.equal(response.ok, true);
+    assert.equal(response.status, 200);
+    assert.deepEqual(summary.refusals, []);
+    assert.deepEqual(summary.resolutions, [provider]);
+    assert.deepEqual(summary.destinations, [['8.8.8.8', 443, provider]]);
+    assert.deepEqual(summary.hosts, [provider + ':443']);
+    assert.equal(summary.attempts, 1);
+    assert.equal(summary.accepts, 1);
+    assert.equal(summary.closes, 1);
+  });
+  for (const [name, options, expected] of [
+    ['listener URL', { target: 'https://127.0.0.1/v1/messages' }, 'MODEL_TARGET'],
+    ['private host URL', { target: 'https://' + wsl + '/v1/messages' }, 'MODEL_TARGET'],
+    ['private Host override', { host: wsl + ':443' }, 'RELAY_REFUSED'],
+    ['other Host override', { host: 'listener.invalid' }, 'RELAY_REFUSED'],
+    ['loopback answer', { addresses: ['127.0.0.1'] }, 'RELAY_REFUSED'],
+    ['mapped loopback answer', { addresses: ['::ffff:127.0.0.1'] }, 'RELAY_REFUSED'],
+    ['private host answer', { addresses: [wsl] }, 'RELAY_REFUSED'],
+    ['mixed answers', { addresses: ['8.8.8.8', '127.0.0.1'] }, 'RELAY_REFUSED'],
+  ]) {
+    await t.test(name, async () => {
+      const { response, summary } = await relayTrial(options);
+      assert.deepEqual(response, { version: 1, id: 1, ok: false, code: expected });
+      assert.deepEqual(summary.refusals, [expected]);
+      assert.deepEqual(summary.resolutions, options.addresses ? [provider] : []);
+      assert.deepEqual(summary.destinations, []);
+      assert.deepEqual(summary.hosts, []);
+      assert.equal(summary.attempts, 0);
+      assert.equal(summary.accepts, 0);
+      assert.equal(summary.closes, 0);
+    });
+  }
+});
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
 function harness(change={}) {
  const evidence={resolve:0,connect:0,send:0,close:0,aborts:0};
