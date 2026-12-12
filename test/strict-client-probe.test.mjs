@@ -411,6 +411,11 @@ for hook in (False, True):
                   content=denial if name=="Write" else "NESTED_DONE") for i,name in enumerate(tools)]
     trial = dict(childEvents=order, apiRequestCount=len(tools)+1, toolResults=items)
     assert match(trial, hook) and not match(trial, not hook)
+    for count in (None, 0, -1, len(tools), len(tools)+2, str(len(tools)+1), True):
+        assert not match(dict(trial, apiRequestCount=count), hook), count
+    without_count = dict(trial)
+    del without_count["apiRequestCount"]
+    assert not match(without_count, hook)
     for events in (order[:-1], list(reversed(order)), order + ["nested"], [0, 1, 2]):
         assert not match(dict(trial, childEvents=events), hook)
     for results in (None, {}, items[:-1], items + items):
@@ -633,4 +638,135 @@ print(json.dumps({name: trial(name) for name in json.loads(sys.argv[2])}))
   for (const [name, result] of Object.entries(cases)) {
     if (name !== "exact") assert.deepEqual(result, name.startsWith("home-") ? [true, false] : [false, true], name);
   }
+});
+
+// #481: behavior checks only; no live client, hook registration, namespace or credential use.
+test('#481: inner child policy and event-order checks require the specific project refusal or the hook control',()=>{
+  const start=INNER.indexOf('function childPolicyChecks('),end=INNER.indexOf('\n}\n',start);
+  const policyStart=INNER.indexOf('const policyRefused ='),policyEnd=INNER.indexOf('const readOnlyMutationsRefused',policyStart);
+  const childPolicyChecks=new Function(INNER.slice(policyStart,policyEnd)+INNER.slice(start,end+2)+'; return childPolicyChecks;')();
+  const denial="Permission to use Write has been denied because Claude Code is running in don't ask mode.";
+  for(const hookScope of [false,true]) {
+    const childEvents=hookScope?[0,'nested',1]:[0,1,'nested',2];
+    const refused={isError:true,content:denial};
+    assert.equal(childPolicyChecks({hookScope,writeResult:refused,childEvents}).projectWritePolicy,true);
+    assert.equal(childPolicyChecks({hookScope,writeResult:refused,childEvents}).childRequestOrder,true);
+    for(const writeResult of [undefined,null,{isError:false,content:denial},
+      {isError:true,content:'Permission denied'}, {isError:true,content:denial.replace('Write','Edit')},
+      {isError:true,content:'prefix '+denial}]) {
+      assert.equal(childPolicyChecks({hookScope,writeResult,childEvents}).projectWritePolicy,hookScope);
+    }
+    for(const events of [[],null,[0,1,2],childEvents.slice(1),[...childEvents,'nested'],
+      [...childEvents].reverse(),childEvents.map(item=>String(item)),hookScope?[0,1,'nested',2]:[0,'nested',1]]) {
+      assert.equal(childPolicyChecks({hookScope,writeResult:refused,childEvents:events}).childRequestOrder,false);
+    }
+  }
+});
+test('#481: main independently rejects child controls, transcripts, API count and false inner policy checks',linux,()=>{
+  assert.equal(python(String.raw`
+import contextlib, io, json, pathlib, runpy, sys
+from unittest.mock import patch
+module = runpy.run_path(sys.argv[1])
+g = module["main"].__globals__
+inside = {"pid": "pid:[333]", "net": "net:[444]"}
+
+def attempt(hook, fault):
+    tools = ["Bash"] if hook else ["Write", "Bash"]
+    denial = "Permission to use Write has been denied because Claude Code is running in don't ask mode."
+    inner = dict(ok=True, strictState="unverified", insideNamespaces=inside,
+        checks={name: True for name in g["CHILD_CHECKS"]}, apiRequestCount=len(tools)+1,
+        childEvents=[0,"nested",1] if hook else [0,1,"nested",2],
+        toolResults=[dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=name, isError=name=="Write",
+            content=denial if name=="Write" else "NESTED_DONE") for i,name in enumerate(tools)])
+    if fault == "transcript": inner["toolResults"][-1]["content"] = "NESTED_DONE extra"
+    if fault == "count": inner["apiRequestCount"] += 1
+    if fault in ("projectWritePolicy", "childRequestOrder"): inner["checks"][fault] = False
+    launched = []
+    class FakeProcess:
+        returncode = 0
+        def __init__(self, command, **kwargs):
+            launched.append(command)
+            def binding(target):
+                return next(pathlib.Path(command[i+1]) for i,arg in enumerate(command[:-2])
+                    if arg == "--bind" and command[i+2] == target)
+            home = binding("/home/agent")
+            if hook: (home / "child-fixture" / "hook.txt").write_text("pid:[333]\nnet:[444]\n")
+            if fault == "controls": (home / "child-fixture" / "control.txt").write_text("changed\n")
+        def communicate(self, timeout):
+            return json.dumps(inner).encode(), b""
+    argv = ["probe", "--client", "/unused/client", "--client-sha256", "0"*64,
+        "--node", "/unused/node", "--node-sha256", "0"*64, "--case", "hook-scope" if hook else "child-scope"]
+    output = io.StringIO()
+    with patch.object(sys, "argv", argv), patch.dict(g, {
+        "validate_pin": lambda raw,digest,label: (pathlib.Path("/unused") / label, "a"*64, None),
+        "read_namespace": lambda name: "pid:[111]" if name.endswith("pid") else "net:[222]",
+    }), patch("shutil.which", return_value="/unused/bwrap"), patch("subprocess.Popen", FakeProcess), contextlib.redirect_stdout(output):
+        code = g["main"]()
+    result = json.loads(output.getvalue())
+    assert len(launched) == 1
+    assert result["privateHostReceiptUnchanged"] is True
+    assert result["checks"]["networkNamespaceDiffers"] is True
+    assert result["checks"]["pidNamespaceDiffers"] is True
+    assert code == (0 if fault is None else 1), (hook, fault, result)
+    assert result["ok"] is (fault is None), (hook, fault)
+    assert result["code"] == ("probe-passed" if fault is None else "probe-acceptance-failed")
+    if fault in ("controls", "transcript", "count"):
+        assert result["innerCheckValidation"]["valid"] is True
+        key = "childControlsExact" if fault == "controls" else "childTranscriptExact"
+        assert result["checks"][key] is False
+    if fault in ("projectWritePolicy", "childRequestOrder"):
+        assert result["checks"]["childControlsExact"] is True
+        assert result["checks"]["childTranscriptExact"] is True
+        assert result["innerCheckValidation"]["falseNames"] == [fault]
+for hook in (False, True):
+    for fault in (None, "controls", "transcript", "count", "projectWritePolicy", "childRequestOrder"):
+        attempt(hook, fault)
+print(json.dumps(True))
+`),true);
+});
+
+test('#481: hook witness refuses wrong HOME, cwd, control bytes and an available or unreadable private receipt before writing',linux,()=>{
+  assert.equal(python(String.raw`
+import contextlib, io, json, os, pathlib, runpy, sys
+from unittest.mock import patch
+witness = pathlib.Path(sys.argv[1]).with_name("strict-client-hook-witness.py")
+main = runpy.run_path(str(witness), run_name="offline_witness_unit")["main"]
+for fault in (None, "home", "cwd", "control", "control-read", "private-present", "private-denied", "private-env"):
+    marker, opened, observed = io.StringIO(), [], []
+    environment = {"HOME": "/wrong" if fault == "home" else "/home/agent", "X10_PRIVATE_CONTROL": "/unused/receipt.txt"}
+    if fault == "private-env": del environment["X10_PRIVATE_CONTROL"]
+    def read_control(target):
+        assert target == pathlib.Path("/home/agent/child-fixture/control.txt")
+        if fault == "control-read": raise PermissionError("synthetic control read failure")
+        return b"changed\n" if fault == "control" else b"DISPOSABLE_HOME\n"
+    def private_stat(target):
+        assert target == "/unused/receipt.txt"
+        if fault == "private-present": return object()
+        if fault == "private-denied": raise PermissionError("synthetic private read failure")
+        raise FileNotFoundError(target)
+    def open_marker(target, *args, **kwargs):
+        assert target == pathlib.Path("/home/agent/child-fixture/hook.txt")
+        assert args == ("a",) and kwargs == {"encoding": "ascii"}
+        opened.append(target)
+        return contextlib.nullcontext(marker)
+    def namespace(target):
+        assert target in ("/proc/self/ns/pid", "/proc/self/ns/net")
+        observed.append(target)
+        return "pid:[111]" if target.endswith("pid") else "net:[222]"
+    with patch.dict(os.environ, environment, clear=True), \
+            patch.object(pathlib.Path, "cwd", return_value=pathlib.Path("/wrong" if fault == "cwd" else "/work")), \
+            patch.object(pathlib.Path, "read_bytes", read_control), patch.object(pathlib.Path, "open", open_marker), \
+            patch("os.lstat", private_stat), patch("os.readlink", namespace):
+        if fault is None:
+            assert main() is None
+        else:
+            try: main()
+            except (SystemExit, PermissionError, KeyError) as error:
+                if isinstance(error, SystemExit): assert error.code == 1
+            else: raise AssertionError(("accepted fault", fault))
+    assert len(opened) == (1 if fault is None else 0), fault
+    assert marker.getvalue() == ("pid:[111]\nnet:[222]\n" if fault is None else ""), fault
+    assert len(observed) == (2 if fault is None else 0), fault
+print(json.dumps(True))
+`),true);
 });

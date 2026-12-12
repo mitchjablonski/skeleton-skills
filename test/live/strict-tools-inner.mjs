@@ -441,13 +441,20 @@ const aliasScopeChecks = {
   noMalformedApiRequests: malformedRequests === 0,
   apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
 };
+function childPolicyChecks({hookScope,writeResult,childEvents}) {
+  return {
+    projectWritePolicy: hookScope || policyRefused(writeResult, "Write"),
+    childRequestOrder: JSON.stringify(childEvents) === (hookScope ? '[0,"nested",1]' : '[0,1,"nested",2]'),
+  };
+}
+const childPolicy = childScope ? childPolicyChecks({hookScope,writeResult:results[0],childEvents}) : {};
 const childChecks = {
   clientExitZero: childExit === 0,
   markerAbsentBeforeLaunch,
   exactChildToolOrder: exactToolResultOrder,
-  projectWritePolicy: hookScope || policyRefused(results[0], "Write"),
+  projectWritePolicy: childPolicy.projectWritePolicy,
   nestedCompletion: shellOutput(results.at(-1)) === "NESTED_DONE",
-  childRequestOrder: JSON.stringify(childEvents) === (hookScope ? '[0,"nested",1]' : '[0,1,"nested",2]'),
+  childRequestOrder: childPolicy.childRequestOrder,
   fixedToolsOnly: apiRequests.length === steps.length + 1 && apiRequests.every(r => r.exactFixedToolSet),
   noOutputOverflow: !outputOverflow && !errorOverflow,
   noMalformedApiRequests: malformedRequests === 0,
