@@ -191,7 +191,7 @@ try {
   // B2: reload refuses with the static page; nothing re-binds.
   let n = log.length;
   await tabA.reload();
-  await tabA.waitUntil("/fresh link|already used|launcher's control window/.test(document.body.innerText)");
+  await tabA.waitUntil("/fresh link|already used|showing the SKELETON STRICT CONTROL banner/.test(document.body.innerText)");
   const reloadText = await tabA.eval("document.body.innerText");
   // Firefox differs from Chrome here: a BiDi browsingContext.reload goes out
   // with Sec-Fetch-Site none even after the app's history.replaceState, so the
