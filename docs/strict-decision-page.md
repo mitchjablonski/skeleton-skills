@@ -277,6 +277,7 @@ Recovery copy, per state:
 | Journal full (R4) | "The strict record is full, so new decisions are refused. Earlier decisions still resolve. It needs recovery outside this session." |
 | Connection failed (R7) | "Connection failed; the old request outcome may be unknown. Reopen through the launcher to inspect current state." (The launcher means its control window, not the agent's terminal.) Under H3 the prototype page sends no decisions, so its copy claims no request outcome: "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner." A response without a valid MAC gets this copy too. An authenticated malformed body keeps Re-read (`lib/strict-decision-app.mjs`, `test/strict-decision-app.test.mjs`). |
 | Session ended (R5) | "No new action is accepted for this session. This does not establish whether an earlier request committed." |
+| Lost historical outcome (R3, R6; prototype page) | "An earlier decision's outcome is unknown. This page can't tell whether it was recorded, so it shows no decision code, and the capture below is the current state, which doesn't settle that outcome." Then one next step per reason: the store reports the outcome unknown (type `status`, then `retry` only if the control tab says an earlier request's outcome is unknown); history names a request the store no longer holds (its original answer can't be asked for again; type `status`); the record is missing or unreadable (the R3 copy). The listener withholds every code beside it, and the page withholds any code a body still carries. Any malformed outcome field counts as unknown (`lib/strict-decision-codes.mjs`, sts-p09u; offline-tested only). |
 
 **Needs from Sol.** R1 to R5 as journal behaviour, consistent with #83. A rejection code or evidence reason that distinguishes "record unreadable" and "journal full" from transient `unavailable`, because their copy differs: neither is fixed by retrying.
 
@@ -289,7 +290,7 @@ Recovery copy, per state:
 - **Corrupt or delete the record:** every request refuses, a new session also refuses, and deleting `.skeleton/` doesn't change that.
 - **Full journal:** fill to 1024 entries; new requests refuse and old retries resolve.
 - **Listener stopped mid-request:** the old tab shows the R7 copy without claiming a restart. The new tab shows current state and makes no claim about the old request.
-- **Lost historical outcome:** an approve commits and its response is lost, then another reshape changes the round, then the tab reloads. The UI shows current state and doesn't claim to resolve the lost approve's outcome.
+- **Lost historical outcome:** an approve commits and its response is lost, then another reshape changes the round, then the tab reloads. The UI shows current state and doesn't claim to resolve the lost approve's outcome. Prototype page (offline only): when the provider reports the outcome as unknown, the page shows that state with no code (see the recovery copy table above). The real store doesn't report it yet.
 - **Reload after `unavailable`:** no Retry is offered.
 
 ## (e) Status and skills integration (#78)
