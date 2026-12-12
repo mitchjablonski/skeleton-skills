@@ -37,6 +37,7 @@ node test/live/strict-desktop-inventory.mjs [--chrome-sha256 <hex>]
 
 ```sh
 node test/live/strict-desktop-inventory.mjs --real-seat-preflight
+node test/live/strict-desktop-inventory.mjs --real-seat-preflight --state-root /var/tmp
 ```
 
 This opt-in check samples the x86-64 WSL2 seat before and after inspecting
@@ -48,6 +49,22 @@ its identity and the path chain. It only reads passive evidence. Root and
 filesystem trust, the isolation preflight, operator conditions and the
 actual window all have separate checks. Success still reports
 `strictState: "unverified"`.
+
+Check `stateStorage` even when the primary `code` reports a seat or browser
+failure. The first command checks the launcher's default `/tmp`. The second
+checks `/var/tmp` separately for planning. This diagnostic does not move
+state or change the launcher's selection. These are the only two accepted
+roots. There is no fallback. The preflight reports `stateRoot` and
+`stateFilesystem` from the selected directory without creating state.
+
+| `stateStorage` | Operator action |
+| --- | --- |
+| `state-filesystem-allowed` | Check the other preflight results. Enrollment checks the actual directories again. |
+| `state-filesystem-not-allowed` | Stop. Use a qualified seat where the state directory is on ext4. A memory-backed `/tmp` cannot hold durable history. |
+| `state-filesystem-unknown` | Stop. Have the host owner check directory access and mount evidence, then repeat the preflight. |
+
+The command exits 2 if either check refuses. A seat or browser refusal keeps
+its original `code`. Browser profile scratch still requires its own tmpfs.
 
 ### Interactive rehearsal
 

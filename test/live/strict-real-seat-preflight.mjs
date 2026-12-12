@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import { sha256Descriptor } from "./strict-browser-fixture.mjs";
 import { bindSeatMetadata } from "./strict-seat-metadata.mjs";
+import { checkDurableFilesystemEvidence, DirectoryRefusal } from "../../lib/strict-directories.mjs";
+import { observeStoreFilesystem } from "../../lib/strict-storage-filesystem.mjs";
 
 export const CHROME_PATH = "/opt/google/chrome/chrome";
 const CHROME_PIN = "7ee5f9e4bf6674e3b19d8c7fb952aea78385e6ba6caa6330d62ed9821558cf6f";
@@ -100,6 +102,23 @@ export function bindRealSeat() {
   return Object.freeze({ code: "real-seat-preflight-passed", recheck });
 }
 
-export function preflightRealSeat() {
-  return { code: bindRealSeat().code };
+// The CLI reports independent blockers in one visit. bindRealSeat itself is
+// unchanged: neither this report nor its test seams supply a launcher binding.
+const KNOWN_TYPES = new Set(["ext4", "ext3", "ext2", "tmpfs", "xfs", "btrfs", "overlay", "9p", "nfs", "nfs4", "cifs", "fuse"]);
+export function preflightRealSeat({ bind = bindRealSeat, observe = observeStoreFilesystem, stateRoot = "/tmp" } = {}) {
+  if (stateRoot !== "/tmp" && stateRoot !== "/var/tmp") return { code: "state-root-unsupported" };
+  const { code: seat } = bind();
+  let stateStorage, stateFilesystem = "unknown";
+  try {
+    const seen = observe(stateRoot);
+    if (seen.mountType != null) stateFilesystem = KNOWN_TYPES.has(seen.mountType) ? seen.mountType : "other";
+    checkDurableFilesystemEvidence(seen);
+    stateStorage = "state-filesystem-allowed";
+  } catch (error) {
+    stateStorage = error instanceof DirectoryRefusal && error.code === "filesystem-not-allowed"
+      ? "state-filesystem-not-allowed" : "state-filesystem-unknown";
+  }
+  const code = seat === "real-seat-preflight-passed" && stateStorage !== "state-filesystem-allowed"
+    ? stateStorage : seat;
+  return { code, stateRoot, stateFilesystem, stateStorage };
 }
