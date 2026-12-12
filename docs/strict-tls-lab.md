@@ -129,21 +129,20 @@ worker, browser or hostile runtime is exercised by this lab.
 An actual WSL run on 2026-11-12 with the pinned Node 20.20.0 passed all eight
 rows. Earlier missing namespace-local capabilities refused before serving TLS;
 the fixture did not relax its isolation. These observations are not production
-qualification and do not witness the new files-resolver case. Wire-DNS
+qualification and do not cover the files-resolver case. Wire-DNS
 resolution/pinning, launcher crossings, credential storage,
 streaming/backpressure, durable monetary reservations, human authentication,
 completion, publication and rollback protection remain separate gates.
 
-On 2026-12-12, an operator-run WSL trial of commit `1d5bddc` with pinned Node
+On 2026-12-12, an automated WSL trial of commit `cdd4ec6` with pinned Node
 22.23.2 (SHA-256
 `3517c2df0b2f8cd7f422b4b8450ef81c6889f08eb03e281d6de9079b15e6a327`)
 passed all eight original rows and the files-resolver case. The latter recorded
 exactly three provider/loopback/provider lookups, codes `null`,
 `MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED`, `null`, and exactly two for all six
-connection/request counters. The 41 offline matrix, broker and policy checks
-also passed. This witnesses files-backed OS lookup only, not wire DNS or X14.
-The subsequent exclusive symlink and descriptor-pinned snapshot hardening needs
-its own integrated namespace rerun; the recorded result applies to `1d5bddc`.
+connection/request counters. All 42 offline matrix, broker and policy checks
+also passed. No human desktop or upstream request was involved. This is
+files-backed OS lookup evidence, with no wire DNS proof or X14 qualification.
 
 Offline controls (no lookup or network activity):
 `node --test test/strict-model-broker.test.mjs test/strict-model-policy.test.mjs`.
