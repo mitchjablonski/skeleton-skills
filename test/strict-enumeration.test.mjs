@@ -1,4 +1,6 @@
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +14,7 @@ function candidateSource() {
  const source=fs.readFileSync(new URL("../lib/strict-enumeration.mjs",import.meta.url),"utf8");
  return source.slice(source.indexOf("function markerCandidate(text) {"),source.indexOf("\nfunction limits("));
 }
-test("linear candidate scan preserves conservative multiline Unicode and comment semantics",()=>{
+plainTest("linear candidate scan preserves conservative multiline Unicode and comment semantics",()=>{
  const candidate=vm.runInNewContext(candidateSource()+"\nmarkerCandidate");
  const legacy=/^\s*(?:\/\/|#|--|;|\/\*|<!--|\{\/\*)\s*\/?SKEL\[/m;
  const chunks=["", "text", " ", "\t", "\n", "\r\n", "\u2028", "\u2029", "\uFEFF", "\v", "//", "#", "--", ";", "/*", "<!--", "{/*", "SKEL[", "/SKEL[", "skel[", "x\n// SKEL["];
@@ -21,7 +23,7 @@ test("linear candidate scan preserves conservative multiline Unicode and comment
   assert.equal(candidate(text),legacy.test(text),JSON.stringify(text));
  }
 });
-test("newline and whitespace candidate scans finish in a bounded child",()=>{
+plainTest("newline and whitespace candidate scans finish in a bounded child",()=>{
  execFileSync(process.execPath,["--input-type=module","-e",`
   import assert from 'node:assert/strict';
   import vm from 'node:vm';

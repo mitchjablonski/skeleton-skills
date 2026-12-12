@@ -959,3 +959,57 @@ storeTest("readInstanceIdentity refuses UTF-8 BOM prefix on authority.json", t =
   assert.throws(() => store.readInstanceIdentity());
   assert.throws(() => authorityFile(dir, record => record).read());
 });
+
+// sts-27xi: every durable record adapter fsyncs the new file, renames it, then
+// fsyncs the directory holding the new name, and a failed directory fsync
+// surfaces as an error instead of an acknowledgement.
+storeTest("record adapters order file fsync, rename, then directory fsync, and a failed directory fsync refuses", t => {
+  const { root } = fixture(t);
+  const parse = value => value;
+  const record = { protocolVersion: 1, revision: 0 };
+  const cases = [
+    ["authority", dir => authorityFile(dir, parse, io), "authority.json", false],
+    ["human", dir => humanAuthorityFile(dir, io), "human-authority.json", false],
+    ["stop", dir => stopReceiptFile(dir, parse, io), "stop-evidence.json", true],
+  ];
+  let trace = [], failDirectoryAfterRename = false, renamed = false;
+  const io = {
+    fsyncSync(fd) {
+      const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      if (fs.fstatSync(fd).isDirectory()) {
+        trace.push(`dir:${path.relative(root, target) || "."}`);
+        if (failDirectoryAfterRename && renamed) throw Error("injected directory fsync");
+      } else {
+        trace.push(target.endsWith(".tmp") ? "file:temp" : `file:${path.basename(target)}`);
+      }
+      fs.fsyncSync(fd);
+    },
+    renameSync(from, to) {
+      trace.push(`rename:${path.basename(to)}`);
+      fs.renameSync(from, to);
+      renamed = true;
+    },
+  };
+  for (const [name, open, recordName, syncsParent] of cases) {
+    const dir = path.join(root, name);
+    const file = open(dir);
+    file.createDirectory();
+    trace = []; renamed = false;
+    file.replace(record);
+    const location = syncsParent ? [`dir:${name}`, "dir:."] : [`dir:${name}`];
+    assert.deepEqual(trace, ["file:temp", `rename:${recordName}`, ...location], `${name} replace`);
+    if (file.sync) {
+      trace = [];
+      file.sync();
+      assert.deepEqual(trace, [`file:${recordName}`, `dir:${name}`], `${name} sync`);
+    }
+    trace = []; renamed = false; failDirectoryAfterRename = true;
+    assert.throws(() => file.replace({ ...record, revision: 1 }), /injected directory fsync/, `${name} replace refuses`);
+    assert.deepEqual(trace.slice(0, 3), ["file:temp", `rename:${recordName}`, `dir:${name}`]);
+    if (file.sync) {
+      renamed = true;
+      assert.throws(() => file.sync(), /injected directory fsync/, `${name} sync refuses`);
+    }
+    failDirectoryAfterRename = false;
+  }
+});
