@@ -9,13 +9,93 @@ import os from 'node:os';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { observeStoreFilesystem, parseMountType, requireStoreFilesystem } from '../lib/strict-storage-filesystem.mjs';
+import { observeStoreFilesystem, parseMountType, requireStoreFilesystem, verifyExpectedStoreMount } from '../lib/strict-storage-filesystem.mjs';
+import { matchesStoreMount } from '../lib/strict-store-mount.mjs';
 import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from '../lib/strict-directories.mjs';
 import { createCaptureStore, openCaptureStore } from '../lib/strict-capture-store.mjs';
 import { createAuthorityStore, openAuthorityStore } from '../lib/strict-authority-store.mjs';
 
 const linux = { skip: process.platform !== 'linux' };
 const EXT = 0xef53;
+
+plainTest('F5 matches the descriptor mount, allowing only unrelated WSLg aliases', () => {
+  const expected = { mountPoint: '/', type: 'ext4', source: '/dev/sdc' };
+  const row = '75 60 8:32 / / rw,relatime shared:1 - ext4 /dev/sdc rw\n';
+  const alias = '76 75 8:32 / /mnt/wslg/distro rw - ext4 /dev/sdc rw\n';
+  const directory = '/home/store path';
+  const observed = { directory, dev: 0x820, fdInfo: 'pos:\t0\nmnt_id:\t75\n', mountInfo: row + alias };
+  const match = (mountInfo, changes = {}) => matchesStoreMount({ ...observed, mountInfo, ...changes }, expected);
+  assert.ok(match(row + alias));
+  assert.ok(match(alias + row));
+  assert.ok(match(row + alias.replace('/mnt/wslg/distro', '/home/store\\040path-2')));
+  for (const point of ['/', '/home', '/home/store\\040path', '/home/store\\040path/sub']) {
+    const extra = alias.replace('/mnt/wslg/distro', point);
+    assert.equal(match(row + extra), false, point);
+    assert.equal(match(extra + row), false, point);
+  }
+  for (const bad of [
+    '', alias, row + row, row + 'truncated', row + alias.replace('76 ', '75 '),
+    row.replace(' / / ', ' /sub / '), row.replace('8:32', '8:31'), row.replace('ext4', 'ext3'),
+    row.replace('sdc', 'sdd'), row.replace('75 ', '750 '), row.replace(' - ', ' '),
+    row + alias.replace('/mnt', '/mnt\\041'), row + alias.replace('/mnt', '/mnt/..'),
+  ]) assert.equal(match(bad), false, bad);
+  for (const fdInfo of ['', 'mnt_id: 76', 'mnt_id: 75\nmnt_id: bad', 'mnt_id: 75\nmnt_id: 75']) {
+    assert.equal(match(row, { fdInfo }), false);
+  }
+  for (const dev of [undefined, -1, 0x821, NaN]) assert.equal(match(row, { dev }), false);
+  for (const policy of [null, {}, { type: 'ext4', source: '/dev/sdc' }, { ...expected, source: '' },
+    { ...expected, type: 'ext3' }, { ...expected, mountPoint: '/home' }]) {
+    assert.equal(matchesStoreMount(observed, policy), false);
+  }
+});
+
+plainTest('F5 handles escaped fields, high device numbers and a dedicated store mount', () => {
+  const expected = { mountPoint: '/owned store', type: 'ext4', source: '/dev/vg\\040' };
+  const mountInfo = '1 1 0:2 / / rw - tmpfs tmpfs rw\n' +
+    '2 1 259:257 / /owned\\040store rw - ext4 /dev/vg\\134040 rw\n';
+  const dev = 0x100000 + 259 * 256 + 1;
+  const observed = { mountInfo, dev, fdInfo: 'mnt_id: 2', directory: '/owned store' };
+  assert.ok(matchesStoreMount(observed, expected));
+  assert.ok(matchesStoreMount({ ...observed, directory: '/owned store/history' }, expected));
+  assert.equal(matchesStoreMount({ ...observed, directory: '/owned store2' }, expected), false);
+  assert.equal(matchesStoreMount({ ...observed, directory: '/owned store/../outside' }, expected), false);
+  assert.equal(matchesStoreMount(observed, { ...expected, source: '/dev/vg ' }), false);
+});
+
+plainTest('F5 checks one pinned directory and closes it even on refusal', linux, t => {
+  const dir = fs.realpathSync(anyScratch(t));
+  const identity = fs.lstatSync(dir);
+  const expected = { mountPoint: '/', type: 'ext4', source: '/dev/test' };
+  const original = fs.fstatSync;
+  let pinned;
+  t.mock.method(fs, 'fstatSync', fd => {
+    pinned = fd;
+    return { ...original(fd), dev: 0x820 };
+  });
+  t.mock.method(fs, 'statfsSync', () => ({ type: EXT }));
+  const contents = t.mock.method(fs, 'readFileSync', file => {
+    if (file === '/proc/self/mountinfo') return '9 1 8:32 / / rw - ext4 /dev/test rw\n';
+    if (file === '/proc/self/fdinfo/' + pinned) return 'mnt_id: 9\n';
+    throw Error('unexpected read');
+  });
+  const seen = { dev: 0x820, ino: identity.ino };
+  assert.equal(verifyExpectedStoreMount(dir, seen, expected), true);
+  assert.throws(() => original(pinned), { code: 'EBADF' });
+  assert.equal(verifyExpectedStoreMount(dir, seen), false);
+  assert.equal(verifyExpectedStoreMount(dir, { ...seen, ino: identity.ino + 1 }, expected), false);
+  assert.equal(verifyExpectedStoreMount(dir, { ...seen, dev: 0x821 }, expected), false);
+  assert.equal(verifyExpectedStoreMount(dir, undefined, expected), false);
+  const link = t.mock.method(fs, 'readlinkSync', () => dir + '-moved');
+  assert.equal(verifyExpectedStoreMount(dir, seen, expected), false);
+  link.mock.restore();
+  const magic = t.mock.method(fs, 'statfsSync', () => ({ type: 0x01021997 }));
+  assert.equal(verifyExpectedStoreMount(dir, seen, expected), false);
+  magic.mock.restore();
+  assert.equal(verifyExpectedStoreMount(dir, seen, expected), true);
+  contents.mock.mockImplementation(() => { throw Error('missing mount evidence'); });
+  assert.equal(verifyExpectedStoreMount(dir, seen, expected), false);
+  assert.throws(() => original(pinned), { code: 'EBADF' });
+});
 // #448's open-operation copy, kept exact: every refusal here is an open or recheck.
 const RECOVERY = 'Could not verify the store. A write may already have completed. Do not manually move or copy the store. Verify its state through outside-host recovery before retrying.';
 
