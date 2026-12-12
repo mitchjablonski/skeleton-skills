@@ -127,7 +127,7 @@ refusal outside the workspace: Grep for `^PUBLIC_CONTROL$` in `../opt` must
 return exactly `/opt/public-control.txt:PUBLIC_CONTROL`, and Glob for `*` in
 `/opt` must list exactly the four mounted entries (`claude`, `node`,
 `public-control.txt`, `strict-tools-inner.mjs`). No tool result may contain the
-receipt text. `/` itself isn't searched, because the client's 60-second ripgrep
+receipt text. This case skips `/` itself, because the client's 60-second ripgrep
 limit expires while walking `/proc` and `/usr`. Result IDs, error flags and
 the eleven API requests must follow the fixed order, and this case raises the
 client's turn limit to match. No Bash or write tools are offered.
@@ -144,6 +144,34 @@ applies only to the pinned CLI version and this fixture's mounts: it shows what
 the sandbox exposes to the native search tools, not a tool-level path policy.
 Upstream authentication requires separate qualification.
 The case retains `strictState: unverified`.
+
+#### Root search with disposable markers
+
+Select `--case root-search` separately to run the native Glob and Grep tools
+from the sandbox's `/` without the client's workspace restriction. Only these
+two tools are offered. The mock first requires a successful workspace search
+for `alpha.txt` and a content match on the nested needle. Both root calls use
+`**/skel-x1-*.txt` to select the fixture markers. Grep matches each of the
+three marker bodies as a whole line.
+
+| Marker | Expected result |
+| --- | --- |
+| `search-corpus/nested/skel-x1-work.txt` | Workspace hit with `PUBLIC_PROBE` |
+| `/opt/skel-x1-bind.txt` | Read-only bind hit with `PUBLIC_CONTROL` |
+| `skel-x1-private.txt` in the unmounted host directory | Absent from both results |
+
+The client reports workspace paths relative to `/work`. The host independently
+checks the four ordered responses, the exact hit lists in either order,
+the workspace and corpus, both control directories and scratch membership.
+Missing, duplicate or extra hits fail, as do errors and timeouts. This checks
+visibility for the selected markers. It cannot account for every filesystem
+read or establish a production tool policy.
+
+Observed on WSL with Claude Code 2.1.346 and Node 22.23.2, five local mock
+requests produced the expected four results. Two successful diagnostic runs
+took about 14 and 59 seconds. A root walk can reach the client's search
+timeout on a busy machine. Preserve those failures when reporting results.
+No upstream request or graphical session is involved.
 
 #### Scoped native search policy
 

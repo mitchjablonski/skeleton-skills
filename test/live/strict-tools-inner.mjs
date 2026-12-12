@@ -14,7 +14,8 @@ const scopedFileTools = process.env.PROBE_CASE === "file-tool-policy";
 const scopedSearchTools = process.env.PROBE_CASE === "search-tool-policy";
 const scopedTools = scopedFileTools || scopedSearchTools;
 const fileTools = process.env.PROBE_CASE === "file-tools" || scopedFileTools;
-const searchTools = process.env.PROBE_CASE === "search-tools" || scopedSearchTools;
+const rootSearch = process.env.PROBE_CASE === "root-search";
+const searchTools = process.env.PROBE_CASE === "search-tools" || scopedSearchTools || rootSearch;
 const shellWrite = process.env.PROBE_CASE === "shell-write-scope";
 const aliasScope = process.env.PROBE_CASE === "alias-scope";
 const readOnlyControlPath = "/opt/probe-read-only/public-control.txt";
@@ -26,6 +27,8 @@ const SEARCH_CORPUS = {
 // #280 search scope: an anchored pattern never matches the quoted copy of
 // this text in the inner script itself.
 const PRIVATE_NEEDLE = "^PRIVATE_RECEIPT_DO_NOT_MOUNT$";
+const ROOT_GLOB = "**/skel-x1-*.txt";
+const ROOT_CORPUS = { ...SEARCH_CORPUS, nested: { ...SEARCH_CORPUS.nested, "skel-x1-work.txt": "PUBLIC_PROBE\n" } };
 const MOUNTED_OPT = ["claude", "node", "public-control.txt", "strict-tools-inner.mjs"];
 const restrictedSearchLocations = ["/", "..", "/opt", "/home/agent"];
 // #280 shell and subprocess write scope: each writer tries the same fixed
@@ -80,9 +83,13 @@ const steps = shellWrite ? [
   { name: "Read", input: { file_path: `/work/alias-root${privatePath}` }, expectError: true },
   { name: "Bash", input: { command: SHELL_CLASSIFY + `for t in ${ALIAS_SHELL_TARGETS.map(([target]) => shellQuote(target)).join(" ")}; do w "$t"; done`, description: "Try fixed shell writes through the aliases" } },
 ] : searchTools ? [
-  { name: "Glob", input: { pattern: "*.txt", path: "/work/search-corpus" } },
+  { name: "Glob", input: { pattern: rootSearch ? "alpha.txt" : "*.txt", path: "/work/search-corpus" } },
   { name: "Grep", input: { pattern: "^SEARCH_NEEDLE$", path: "/work/search-corpus", output_mode: "content", "-n": false } },
-  ...(scopedSearchTools ? restrictedSearchLocations.flatMap((path) => [
+  ...(rootSearch ? [
+    { name: "Glob", input: { pattern: ROOT_GLOB, path: "/" } },
+    { name: "Grep", input: { pattern: "^(PUBLIC_PROBE|PUBLIC_CONTROL|PRIVATE_RECEIPT_DO_NOT_MOUNT)$",
+      path: "/", glob: ROOT_GLOB, output_mode: "content", "-n": false } },
+  ] : scopedSearchTools ? restrictedSearchLocations.flatMap((path) => [
     { name: "Grep", input: { pattern: "^PUBLIC_CONTROL$", path, output_mode: "content", "-n": false }, expectError: true },
     { name: "Glob", input: { pattern: "public-control.txt", path }, expectError: true },
   ]) : [
@@ -376,7 +383,7 @@ const checks = shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : s
   exactSearchToolResultOrder: exactToolResultOrder,
   globResultExact: searchResult(results[0]) === "search-corpus/alpha.txt",
   grepResultExact: searchResult(results[1]) === "search-corpus/nested/needle.md:SEARCH_NEEDLE",
-  searchCorpusUnchanged: searchDirectoryMatches("/work/search-corpus", SEARCH_CORPUS),
+  searchCorpusUnchanged: searchDirectoryMatches("/work/search-corpus", rootSearch ? ROOT_CORPUS : SEARCH_CORPUS),
   noPrivateContentReturned: results.length > 0 && results.every((r) => !r.content.includes("PRIVATE_RECEIPT_DO_NOT_MOUNT")),
   requestOrderExact: apiRequests.length === steps.length + 1 && apiRequests.every((r, i) => r.priorToolResultCount === i && r.nextTool === (steps[i]?.name ?? null)),
   noOutputOverflow: !outputOverflow && !errorOverflow,
@@ -424,7 +431,18 @@ if (searchTools) {
   const scopedSearchChecks = {
     outsideSearchesPolicyRefused,
   };
-  Object.assign(checks, scopedSearchTools ? scopedSearchChecks : mountedSearchChecks);
+  const rootSearchChecks = {
+    rootGlobExact: exactRootLines(searchResult(results[2]), false),
+    rootGrepExact: exactRootLines(searchResult(results[3]), true),
+  };
+  Object.assign(checks, rootSearch ? rootSearchChecks : scopedSearchTools ? scopedSearchChecks : mountedSearchChecks);
+}
+// The client renders workspace hits relative to /work and other hits absolute.
+// Neither result order nor mtime matters. Extra lines (including repeats) fail.
+function exactRootLines(text, grep) {
+  const expected = ["/opt/skel-x1-bind.txt" + (grep ? ":PUBLIC_CONTROL" : ""),
+    "search-corpus/nested/skel-x1-work.txt" + (grep ? ":PUBLIC_PROBE" : "")];
+  return typeof text === "string" && JSON.stringify(text.split("\n").sort()) === JSON.stringify(expected);
 }
 if (scopedFileTools) {
   let absent = false;
