@@ -1,4 +1,6 @@
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -97,7 +99,7 @@ function fixture(t) {
   return { base, dir, file: path.join(dir, "stop-evidence.json"), lock: path.join(dir, ".stop-lock") };
 }
 
-test("exports match contract constants", () => {
+plainTest("exports match contract constants", () => {
   assert.equal(STOP_RECEIPT_CHILD_FORMAT, 1);
   assert.equal(STOP_RECEIPT_REQUEST_MAX_BYTES, MAX_SINGLE_RECEIPT_BYTES + 1024);
   assert.equal(STOP_RECEIPT_REQUEST_MAX_BYTES, 41984);
@@ -729,7 +731,7 @@ linux("4b. pre-rename fault, post-rename parent-fsyncSync fault reconciliation, 
   }
 });
 
-test("5. parseStopReceiptChildReply validates replies strictly", () => {
+plainTest("5. parseStopReceiptChildReply validates replies strictly", () => {
   const recorded = {
     kind: "recorded",
     generationSequence: 1,
@@ -802,7 +804,7 @@ test("5. parseStopReceiptChildReply validates replies strictly", () => {
   assert.equal(getterCalled, false);
 });
 
-test("6. non-Linux host refuses cleanly before inspecting enrollment/options and destroys input", async () => {
+plainTest("6. non-Linux host refuses cleanly before inspecting enrollment/options and destroys input", async () => {
   const originalDesc = Object.getOwnPropertyDescriptor(process, "platform");
   Object.defineProperty(process, "platform", { value: "win32", configurable: true });
   try {
