@@ -2,19 +2,22 @@
 // adapters and durable history admit ext4 only, by statfs magic and the
 // mountinfo filesystem name. Everything else, including an unknown type, is
 // refused. Also sts-cqmf: a sign-extended 32-bit f_type is normalised.
-import test from 'node:test';
+import { storeTest as test, storeRoot, isExt4 } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { observeStoreFilesystem, parseMountType, requireStoreFilesystem } from '../lib/strict-storage-filesystem.mjs';
 import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from '../lib/strict-directories.mjs';
+import { createCaptureStore, openCaptureStore } from '../lib/strict-capture-store.mjs';
+import { createAuthorityStore, openAuthorityStore } from '../lib/strict-authority-store.mjs';
 
 const linux = { skip: process.platform !== 'linux' };
 const EXT = 0xef53;
+// #448's open-operation copy, kept exact: every refusal here is an open or recheck.
+const RECOVERY = 'Could not verify the store. A write may already have completed. Do not manually move or copy the store. Verify its state through outside-host recovery before retrying.';
 
 function scratch(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-fs-'));
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'store-fs-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -44,10 +47,11 @@ function as(t, dir, magic, mounted) {
 }
 
 test('the test host keeps its stores on ext4', linux, (t) => {
-  // Everything below assumes os.tmpdir() is ext4, as on the CI runner and WSL's root filesystem.
+  // Everything below runs in the ext4 scratch root (test/ext4-store-root.mjs); a host without one skips.
   const dir = scratch(t);
   assert.equal(fs.statfsSync(dir).type, EXT);
-  assert.deepEqual(observeStoreFilesystem(dir), { type: EXT, mountType: 'ext4' });
+  const { dev, ino } = fs.lstatSync(dir);
+  assert.deepEqual(observeStoreFilesystem(dir), { type: EXT, mountType: 'ext4', dev, ino });
 });
 
 test('F1: statfs and the mountinfo lookup observe one O_NOFOLLOW descriptor', linux, (t) => {
@@ -56,7 +60,7 @@ test('F1: statfs and the mountinfo lookup observe one O_NOFOLLOW descriptor', li
   const statfs = fs.statfsSync, read = fs.readFileSync;
   t.mock.method(fs, 'statfsSync', (p, ...rest) => { seen.push(['statfs', String(p)]); return statfs(p, ...rest); });
   t.mock.method(fs, 'readFileSync', (p, ...rest) => { seen.push(['read', String(p)]); return read(p, ...rest); });
-  assert.doesNotThrow(() => requireStoreFilesystem(dir));
+  assert.doesNotThrow(() => requireStoreFilesystem(dir, { operation: 'open' }));
   const fd = /^\/proc\/self\/fd\/([0-9]+)$/.exec(seen.find(([kind]) => kind === 'statfs')[1])?.[1];
   assert.ok(fd, 'statfs runs on the descriptor, not the path');
   assert.deepEqual(seen, [['statfs', `/proc/self/fd/${fd}`], ['read', `/proc/self/fdinfo/${fd}`], ['read', '/proc/self/mountinfo']]);
@@ -64,7 +68,7 @@ test('F1: statfs and the mountinfo lookup observe one O_NOFOLLOW descriptor', li
   const alias = path.join(dir, 'alias');
   fs.mkdirSync(path.join(dir, 'real'));
   fs.symlinkSync(path.join(dir, 'real'), alias);
-  assert.throws(() => requireStoreFilesystem(alias), { message: 'strict store filesystem is unavailable' });
+  assert.throws(() => requireStoreFilesystem(alias, { operation: 'open' }), { message: `strict store filesystem is unavailable. ${RECOVERY}` });
 });
 
 test('F1: the descriptor is closed on every path', linux, (t) => {
@@ -86,14 +90,14 @@ test('F1: the descriptor is closed on every path', linux, (t) => {
   for (const next of ['ok', 'statfs-throws', 'refused', 'bigint', 'mountinfo-throws']) {
     mode = next;
     for (let i = 0; i < 20; i += 1) {
-      try { requireStoreFilesystem(dir); } catch { /* refused or unavailable */ }
+      try { requireStoreFilesystem(dir, { operation: 'open' }); } catch { /* refused or unavailable */ }
       try { prepareDurableHistory(path.join(dir, 'history'), { firstEnrollment: true }); } catch { /* refused */ }
       fs.rmSync(path.join(dir, 'history'), { recursive: true, force: true });
     }
     assert.equal(open(), before, `${next}: no descriptor left open`);
   }
   mode = 'ok';
-  for (let i = 0; i < 20; i += 1) assert.throws(() => requireStoreFilesystem(path.join(dir, 'missing')));
+  for (let i = 0; i < 20; i += 1) assert.throws(() => requireStoreFilesystem(path.join(dir, 'missing'), { operation: 'open' }));
   assert.equal(open(), before, 'open failure: no descriptor left open');
 });
 
@@ -131,7 +135,7 @@ test('F1: the directory manager refuses a mountType seam that throws, returns no
 test('F1: ext4 (magic and mountinfo) is the only type a store adapter admits', linux, (t) => {
   const dir = scratch(t);
   as(t, dir, EXT, 'ext4');
-  assert.doesNotThrow(() => requireStoreFilesystem(dir));
+  assert.doesNotThrow(() => requireStoreFilesystem(dir, { operation: 'open' }));
 });
 
 test('F1: ext2 and ext3 share the ext4 magic and are refused by their mountinfo name', linux, async (t) => {
@@ -139,7 +143,7 @@ test('F1: ext2 and ext3 share the ext4 magic and are refused by their mountinfo 
     await t.test(name, (st) => {
       const dir = scratch(st);
       as(st, dir, EXT, name);
-      assert.throws(() => requireStoreFilesystem(dir), { message: `strict stores refuse ${name} (only ext4 is allowed)` });
+      assert.throws(() => requireStoreFilesystem(dir, { operation: 'open' }), { message: `strict stores refuse ${name} (only ext4 is allowed). ${RECOVERY}` });
     });
   }
 });
@@ -154,7 +158,7 @@ test('F1: every previously denied type, other named types and an unknown magic a
     await t.test(name, (st) => {
       const dir = scratch(st);
       as(st, dir, magic, 'ext4'); // even when mountinfo would say ext4, the magic decides first
-      assert.throws(() => requireStoreFilesystem(dir), { message: `strict stores refuse ${name} (only ext4 is allowed)` });
+      assert.throws(() => requireStoreFilesystem(dir, { operation: 'open' }), { message: `strict stores refuse ${name} (only ext4 is allowed). ${RECOVERY}` });
     });
   }
 });
@@ -165,7 +169,7 @@ test('sts-cqmf: a sign-extended 32-bit f_type is normalised before the lookup', 
       assert.ok(magic < 0);
       const dir = scratch(st);
       as(st, dir, magic);
-      assert.throws(() => requireStoreFilesystem(dir), { message: `strict stores refuse ${name} (only ext4 is allowed)` });
+      assert.throws(() => requireStoreFilesystem(dir, { operation: 'open' }), { message: `strict stores refuse ${name} (only ext4 is allowed). ${RECOVERY}` });
     });
   }
 });
@@ -175,7 +179,7 @@ test('F1: an unreadable or missing mountinfo entry makes the filesystem unavaila
     await t.test(mounted, (st) => {
       const dir = scratch(st);
       as(st, dir, EXT, mounted);
-      assert.throws(() => requireStoreFilesystem(dir), { message: 'strict store filesystem is unavailable' });
+      assert.throws(() => requireStoreFilesystem(dir, { operation: 'open' }), { message: `strict store filesystem is unavailable. ${RECOVERY}` });
     });
   }
 });
@@ -198,4 +202,58 @@ test('F1: durable history admits ext4 only; scratch still admits tmpfs, XFS and 
     const s = createScratch(path.join(dir, `scratch-${type}`), { statfs: statfs(type) });
     s.remove({ writersStopped: true });
   }
+});
+
+test('F1: scratch ignores the mountinfo name, so tmpfs or an unreadable entry still admits scratch', linux, (t) => {
+  const dir = scratch(t);
+  for (const [name, type, mountType] of [['null', FILESYSTEM_TYPES.tmpfs, () => null], ['tmpfs', FILESYSTEM_TYPES.tmpfs, () => 'tmpfs'],
+    ['xfs', FILESYSTEM_TYPES.xfs, () => 'xfs'], ['ext-null', EXT, () => null]]) {
+    const s = createScratch(path.join(dir, `scratch-${name}`), { statfs: () => ({ type }), mountType });
+    s.remove({ writersStopped: true });
+  }
+});
+
+test('the store check refuses when the observed directory is not the one the caller lstat-ed', linux, (t) => {
+  const dir = scratch(t);
+  const other = scratch(t);
+  const stat = fs.lstatSync(dir);
+  assert.doesNotThrow(() => requireStoreFilesystem(dir, { operation: 'open', identity: stat }));
+  const changed = { message: `strict store directory changed while it was checked. ${RECOVERY}` };
+  assert.throws(() => requireStoreFilesystem(dir, { operation: 'open', identity: fs.lstatSync(other) }), changed);
+  assert.throws(() => requireStoreFilesystem(dir, { operation: 'open', identity: { dev: stat.dev, ino: stat.ino + 1 } }), changed);
+  assert.throws(() => requireStoreFilesystem(dir, { operation: 'open', identity: { dev: stat.dev + 1, ino: stat.ino } }), changed);
+  assert.throws(() => requireStoreFilesystem(dir, { operation: 'open', identity: null }), changed);
+  // Through the adapters: a directory swapped after the ownership lstat is refused.
+  const store = path.join(dir, 'captures');
+  createCaptureStore(store);
+  const authority = path.join(dir, 'authority');
+  createAuthorityStore(authority, { projectId: 'p', sessionId: 's', reviewRoundId: 'round1', phase: 'skeleton',
+    reviewVersion: 'v1', approvedVersion: null, revision: 0 });
+  const lstat = fs.lstatSync;
+  let swapped = null;
+  t.mock.method(fs, 'lstatSync', (p, ...rest) => p === swapped ? lstat(other, ...rest) : lstat(p, ...rest));
+  swapped = store;
+  assert.throws(() => openCaptureStore(store), changed);
+  swapped = authority;
+  assert.throws(() => openAuthorityStore(authority), changed);
+});
+
+test('F1 refusals use the create copy before mkdir, which names ext4', linux, async (t) => {
+  const created = 'No store directory was created.';
+  for (const [mounted, message] of [
+    ['ext2', `strict stores refuse ext2 (only ext4 is allowed). ${created} For a new strict setup, choose a directory on ext4 (for example inside your Linux/WSL filesystem, separate from any future Windows-side anti-rollback anchor).`],
+    ['missing', `strict store filesystem is unavailable. ${created} Verify the target path is on a readable ext4 filesystem before creating a new strict store.`],
+  ]) {
+    await t.test(mounted, (st) => {
+      const dir = scratch(st);
+      as(st, dir, EXT, mounted);
+      assert.throws(() => requireStoreFilesystem(dir, { operation: 'create' }), { message });
+    });
+  }
+});
+
+test('store tests take an ext4 scratch root and never a tmpfs one', linux, () => {
+  assert.equal(isExt4(storeRoot()), true);
+  if (fs.statfsSync('/dev/shm').type === 0x01021994) assert.equal(isExt4('/dev/shm'), false);
+  assert.equal(isExt4('/nonexistent-store-root'), false);
 });

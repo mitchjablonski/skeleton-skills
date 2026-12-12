@@ -1,7 +1,6 @@
-import { test } from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { openPublicationPointerFile } from "../lib/strict-authority-file.mjs";
 
@@ -11,7 +10,7 @@ const first = { projectId: project, publicationId: "pub-1", sequence: 1, outputV
 const next = { projectId: project, publicationId: "pub-2", sequence: 2, outputVersion: "b".repeat(64) };
 
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-publication-"));
+  const root = fs.mkdtempSync(path.join(storeRoot(), "skel-publication-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, "publication");
   fs.mkdirSync(dir, { mode: 0o700 });

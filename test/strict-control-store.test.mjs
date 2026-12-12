@@ -1,7 +1,6 @@
-import test from 'node:test';
+import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {captureStrictManifest} from '../lib/strict-capture.mjs';
 import {createCaptureStore,openCaptureStore} from '../lib/strict-capture-store.mjs';
@@ -11,7 +10,7 @@ import {deriveHumanCode} from '../lib/strict-human-command.mjs';
 import {createControlConsole,CONSOLE_COPY} from '../lib/strict-control-console.mjs';
 
 test('console recovers lost durable approval and end replies with the original identities',{skip:process.platform!=='linux'},async t=>{
- const base=fs.mkdtempSync(path.join(os.tmpdir(),'control-store-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+ const base=fs.mkdtempSync(path.join(storeRoot(),'control-store-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
  const work=path.join(base,'work');fs.mkdirSync(work);fs.writeFileSync(path.join(work,'file'),'// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n');
  const fd=fs.openSync(work,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);t.after(()=>fs.closeSync(fd));
  const capture=()=>captureStrictManifest(fd,[{path:'file',mode:'fenced'}]),observed=capture();

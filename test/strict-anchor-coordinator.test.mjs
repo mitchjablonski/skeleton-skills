@@ -234,7 +234,7 @@ test("independent contexts: two projects and two sessions of one project do not 
   assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idB1, contextKey: "projB/s1", snapshot: valid(authority(4)), locked: true, prove: () => {} }),
     { action: "accept" });
 
-  // Stalled pending enrollment in another session of projA does not block projA/s2 or projB/s2.
+  // Stalled pending enrollment in another session of projA does not block other enrollments (projB/s2, projA/r1, projA/pub).
   assert.throws(() => c.enroll({ kind: "authority", contextKey: "projA/s3", instanceId: "f".repeat(64), token: T1,
     initialRecord: authority(0), create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
   assert.deepEqual(c.enroll({ kind: "authority", contextKey: "projB/s2", instanceId: "4".repeat(64), token: T2,

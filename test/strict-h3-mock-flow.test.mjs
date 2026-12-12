@@ -3,11 +3,10 @@
 // page-side code check -> human types the code into the real console ->
 // mock authority verifies with the same codec. Proves the three pieces agree;
 // proves nothing about the real adapter, isolation or human authentication.
-import { test } from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createDecisionListener, REQUEST_HEADER, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -27,7 +26,7 @@ const KEY = Buffer.from("000102030405060708090a0b0c0d0e0f101112131415161718191a1
 const PAGE_PHASE = { skeleton: "scaffold", fill: "fill", finalized: "done" };
 
 function captureOf(text) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-h3-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "skel-h3-"));
   const root = path.join(base, "root"); fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, "a.js"), text);
   const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -306,7 +305,7 @@ function mutateWorkspaceToB(workDir) {
 }
 
 lt("C13: approval binds stored capture A while the workspace changes to B", async (t) => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-h3-c13-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "skel-h3-c13-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   fs.chmodSync(base, 0o700);
 
@@ -456,7 +455,7 @@ lt("C13: approval binds stored capture A while the workspace changes to B", asyn
 });
 
 lt("C13: hostile page and swapped-code refusals reject A/B cross-pairings and commit only the bound capture", async (t) => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-h3-c13-hostile-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "skel-h3-c13-hostile-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   fs.chmodSync(base, 0o700);
 

@@ -3,12 +3,11 @@
 // by a separate process. A SIGKILL right after the durable commit loses the
 // reply; a fresh server process answers the console's exact retry from the
 // record alone. Fixture only: no launcher, no protected process, no human input.
-import test from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
@@ -23,7 +22,7 @@ import { createControlConsole, CONSOLE_COPY } from "../lib/strict-control-consol
 const SERVER = fileURLToPath(new URL("./fixtures/strict-control-crash-server.mjs", import.meta.url));
 
 function fixture(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "control-composed-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "control-composed-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const work = path.join(base, "work"); fs.mkdirSync(work);
   fs.writeFileSync(path.join(work, "file"), "// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n");

@@ -256,7 +256,13 @@ test("in-boundary transitions: a strict-requested project ALWAYS refuses approve
       }
       assert.doesNotMatch(msg, /until status shows active/, "never suggests active would let the CLI through");
     }
+    const initMsg = refuseInBoundaryTransition(status, "init");
+    assert.ok(initMsg, `${name} init`);
+    assert.match(initMsg, new RegExp(`^refused: skel init can't replace an existing skeleton in a strict project yet \\(strict status is ${status.state}`), `${name} init`);
+    assert.match(initMsg, /No project or store changes were made\. The protected human decision page does not perform setup or migration; leave existing records in place and ask the operator to check the project from the strict launcher\./, `${name} init`);
+    assert.doesNotMatch(initMsg, /--force|go only through the protected human decision page/, `${name} init`);
   }
+  assert.equal(refuseInBoundaryTransition(classifyEvidence({ kind: "unsupported" }, { ...CONTEXT, requested: false }), "init"), null);
   // The difference from refusePrivileged, which is a copy helper and allows when active.
   const active = classifyEvidence(ACTIVE, CONTEXT);
   assert.equal(active.state, "active");
@@ -643,3 +649,130 @@ test("#76: with strict requested (stand-in), skel init --force and skel migrate 
   assert.equal(okMig.status, 0, okMig.stderr);
   assert.match(okMig.stdout, /moved \d+ of this project's records/);
 });
+
+test("#76: with strict requested (stand-in), plain skel init over an existing project (done, in-progress, or corrupt) refuses without suggesting --force; fresh dir and default mode unchanged", () => {
+  const copy = makeRequestedStandin(path.join(HERE, ".."), mkTemp("skel-strict-mq5k-"), ["bin", "lib", "package.json"]);
+  const strictSkel = path.join(copy, "bin", "skel.mjs");
+  const expectedCopy = /refused: skel init can't replace an existing skeleton in a strict project yet \(strict status is unsupported\)\. No project or store changes were made\. The protected human decision page does not perform setup or migration; leave existing records in place and ask the operator to check the project from the strict launcher\./;
+
+  // 1. In-progress project (scaffold and fill): refuses without suggesting --force; store and .skeleton/ stay byte-identical.
+  const inProg = approvedProject(strictSkel);
+  for (const phase of ["fill", "scaffold"]) {
+    const stateJsonPath = path.join(inProg.dir, ".skeleton", "state.json");
+    if (phase === "scaffold") {
+      fs.writeFileSync(stateJsonPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateJsonPath, "utf8")), phase: "scaffold" }));
+    }
+    const beforeSkel = snapshotTree(path.join(inProg.dir, ".skeleton"));
+    const beforeStore = snapshotTree(path.join(inProg.dir, ".xdg", "skel"));
+    const refused = inProg("init", "replacement");
+    assert.equal(refused.status, 1, `plain init in ${phase} must exit 1 in strict project`);
+    assert.match(refused.stderr, expectedCopy);
+    assert.doesNotMatch(refused.stderr, /--force/);
+    assert.deepEqual(snapshotTree(path.join(inProg.dir, ".skeleton")), beforeSkel);
+    assert.deepEqual(snapshotTree(path.join(inProg.dir, ".xdg", "skel")), beforeStore);
+
+    // Invoking plain init from a subdirectory resolves the parent root and refuses too.
+    const subdir = path.join(inProg.dir, "sub");
+    fs.mkdirSync(subdir, { recursive: true });
+    const subRefused = spawnSync(process.execPath, [strictSkel, "init", "sub"], {
+      cwd: subdir,
+      env: { ...process.env, XDG_STATE_HOME: path.join(inProg.dir, ".xdg"), CLAUDE_PROJECT_DIR: "" },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.equal(subRefused.status, 1, `plain init from subdir in ${phase} must exit 1`);
+    assert.match(subRefused.stderr, expectedCopy);
+    assert.deepEqual(snapshotTree(path.join(inProg.dir, ".skeleton")), beforeSkel);
+
+    // Default mode still prints the --force hint for an in-progress skeleton.
+    const defRefused = inProg.real("init", "replacement");
+    assert.equal(defRefused.status, 1);
+    assert.match(defRefused.stderr, /Use --force to replace it/);
+  }
+
+  // 2. Finalized project (phase: "done"): plain init refuses and leaves state.json/stores byte-identical; default mode succeeds.
+  const stateJsonPath = path.join(inProg.dir, ".skeleton", "state.json");
+  fs.writeFileSync(stateJsonPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateJsonPath, "utf8")), phase: "done", activeStep: null }));
+  const doneBeforeSkel = snapshotTree(path.join(inProg.dir, ".skeleton"));
+  const doneBeforeStore = snapshotTree(path.join(inProg.dir, ".xdg", "skel"));
+  const refusedDone = inProg("init", "second skeleton");
+  assert.equal(refusedDone.status, 1, "plain init over phase done must exit 1 in strict project");
+  assert.match(refusedDone.stderr, expectedCopy);
+  assert.doesNotMatch(refusedDone.stderr, /--force/);
+  assert.deepEqual(snapshotTree(path.join(inProg.dir, ".skeleton")), doneBeforeSkel);
+  assert.deepEqual(snapshotTree(path.join(inProg.dir, ".xdg", "skel")), doneBeforeStore);
+
+  const defaultDone = inProg.real("init", "second skeleton");
+  assert.equal(defaultDone.status, 0, defaultDone.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(stateJsonPath, "utf8")).title, "second skeleton");
+
+  // 3. Corrupt existing .skeleton/state.json: plain init refuses without overwriting the corrupt file.
+  const corruptDir = mkTemp("skel-strict-mq5k-corrupt-");
+  const corruptEnv = { ...process.env, XDG_STATE_HOME: path.join(corruptDir, ".xdg"), CLAUDE_PROJECT_DIR: "" };
+  fs.mkdirSync(path.join(corruptDir, ".skeleton"));
+  fs.writeFileSync(path.join(corruptDir, ".skeleton", "state.json"), "{corrupt");
+  const corruptBefore = snapshotTree(path.join(corruptDir, ".skeleton"));
+  const refusedCorrupt = spawnSync(process.execPath, [strictSkel, "init", "fresh"], { cwd: corruptDir, env: corruptEnv, encoding: "utf8", timeout: 60_000 });
+  assert.equal(refusedCorrupt.status, 1);
+  assert.match(refusedCorrupt.stderr, expectedCopy);
+  assert.deepEqual(snapshotTree(path.join(corruptDir, ".skeleton")), corruptBefore);
+
+  // 4. Brand-new directory with no .skeleton/state.json: plain init succeeds.
+  const freshDir = mkTemp("skel-strict-mq5k-fresh-");
+  const freshEnv = { ...process.env, XDG_STATE_HOME: path.join(freshDir, ".xdg"), CLAUDE_PROJECT_DIR: "" };
+  const okFresh = spawnSync(process.execPath, [strictSkel, "init", "brand new"], { cwd: freshDir, env: freshEnv, encoding: "utf8", timeout: 60_000 });
+  assert.equal(okFresh.status, 0, okFresh.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(freshDir, ".skeleton", "state.json"), "utf8")).title, "brand new");
+});
+
+for (const scenario of ["state lookup denied", "corrupt state from a subdirectory", "dangling state symlink"]) {
+  test("#76: plain strict init refuses and preserves the project with " + scenario, (t) => {
+    const copy = makeRequestedStandin(path.join(HERE, ".."), mkTemp("skel-strict-lookup-bin-"), ["bin", "lib", "package.json"]);
+    const dir = mkTemp("skel-strict-lookup-");
+    const state = path.join(dir, ".skeleton", "state.json");
+    const store = path.join(dir, ".xdg", "skel");
+    const env = { ...process.env, XDG_STATE_HOME: path.dirname(store), CLAUDE_PROJECT_DIR: "" };
+    fs.mkdirSync(path.dirname(state));
+    fs.mkdirSync(store, { recursive: true });
+    fs.writeFileSync(path.join(store, "sentinel"), "keep store");
+    const beforeStore = snapshotTree(store);
+    const args = [];
+    let cwd = dir;
+    if (scenario === "state lookup denied") {
+      // Model a non-ENOENT failure even when CI runs with elevated privileges.
+      const preload = path.join(copy, "lookup.cjs");
+      fs.writeFileSync(preload, [
+        'const fs = require("node:fs"), lstat = fs.lstatSync;',
+        'fs.lstatSync = (p, ...rest) => {',
+        '  if (p === ' + JSON.stringify(state) + ') throw Object.assign(Error("denied"), {code:"EACCES"});',
+        '  return lstat(p, ...rest);',
+        '};',
+      ].join("\n"));
+      args.push("--require", preload);
+    } else if (scenario === "corrupt state from a subdirectory") {
+      fs.writeFileSync(state, "{corrupt");
+      cwd = path.join(dir, "child");
+      fs.mkdirSync(cwd);
+    } else {
+      try { fs.symlinkSync("missing.json", state, "file"); }
+      catch (error) {
+        if (["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) return t.skip(error.code);
+        throw error;
+      }
+    }
+    const result = spawnSync(process.execPath, [...args, path.join(copy, "bin", "skel.mjs"), "init", "replacement"],
+      { cwd, env, encoding: "utf8", timeout: 60_000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /refused: skel init can't replace an existing skeleton in a strict project/);
+    assert.doesNotMatch(result.stderr, /--force/);
+    assert.deepEqual(snapshotTree(store), beforeStore);
+    if (scenario === "state lookup denied") assert.deepEqual(fs.readdirSync(path.dirname(state)), []);
+    else if (scenario === "corrupt state from a subdirectory") {
+      assert.equal(fs.readFileSync(state, "utf8"), "{corrupt");
+      assert.deepEqual(fs.readdirSync(cwd), []);
+    } else {
+      assert.equal(fs.readlinkSync(state), "missing.json");
+      assert.equal(fs.existsSync(path.join(path.dirname(state), "missing.json")), false);
+    }
+  });
+}
