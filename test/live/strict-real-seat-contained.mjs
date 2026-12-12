@@ -205,6 +205,20 @@ export function approvalRecorder() {
   });
 }
 
+// The approval refusal code. After Enter, an authority answer that leaves the
+// console holding the request (unavailable, record-unreadable, a throw or a
+// malformed reply) means the outcome is unknown: the store may be locked,
+// staged or unreadable. That gets its own code, so the operator doesn't take
+// it for a mistyped or cancelled line. Anything else, including a refusal by
+// the wrapper before the authority is reached, stays a plain refusal.
+export const APPROVAL_REFUSED = "protected-operator-approval-refused";
+export const APPROVAL_OUTCOME_UNKNOWN = "protected-operator-approval-outcome-unknown";
+export function approvalRefusal(reachedAuthority, console) {
+  let kept = null;
+  try { kept = console?.kept?.() ?? null; } catch { kept = null; }
+  return reachedAuthority === true && kept !== null ? APPROVAL_OUTCOME_UNKNOWN : APPROVAL_REFUSED;
+}
+
 export function configureContainedRun(workspace, receipt, terminalPin, client = null) {
   if (!/^\/tmp\/skel-wslg-state-[a-z0-9_]{8}$/.test(workspace ?? "")
       || !path.isAbsolute(receipt ?? "") || !/^[0-9a-f]{64}$/.test(terminalPin ?? "")
@@ -226,7 +240,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
         const fd = fs.fstatSync(input.fd, { bigint: true });
         terminal = `${fd.dev}:${fd.ino}:${fd.rdev}`;
       }
-      let committed = false;
+      let committed = false, reachedAuthority = false;
       return {
         review: { binding, read: () => ({ binding, capture, codes: committed ? {} : { approve } }) },
         async exercise(control) {
@@ -237,6 +251,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
               verifyAndCommit(request) {
                 if (control.signal.aborted || !control.windowCurrent() || committed || request.action !== "approve")
                   return REFUSED;
+                reachedAuthority = true;
                 const result = authority.verifyAndCommit(request);
                 committed = result.kind === "committed" && result.action === "approve" && result.revision === 1
                   && result.reviewVersion === binding.reviewVersion && result.captureVersion === binding.captureVersion;
@@ -251,7 +266,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
             input, output, interactive, console, signal: control.signal, committed: () => committed,
             onRecorded: recorder.onRecorded,
           });
-          if (!accepted) throw new Fail("protected-operator-approval-refused");
+          if (!accepted) throw new Fail(approvalRefusal(reachedAuthority, console));
           output.write("Approval recorded for the selected capture.\n");
           await runNamespace({ scratch: workspace, receipt, terminalPin, review, output, control,
             client, terminal, confirmAgent });

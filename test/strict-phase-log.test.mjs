@@ -64,6 +64,7 @@ test('refusals, timeouts, leftovers and inconsistent logs never produce healthy 
     ['real-seat-timeout', 'timeout'], ['real-seat-interrupted', 'interrupted'],
     ['wslg-owned-window-lost', 'window-lost'], ['protected-control-terminal-lost', 'terminal-lost'],
     ['protected-operator-approval-refused', 'refused'], ['unknown-private-value', 'unsuccessful'],
+    ['protected-operator-approval-outcome-unknown', 'outcome-unknown'],
   ]) {
     assert.deepEqual(reportTrial(log, { ...result, ok: false, code }),
       { strictState: 'unverified', status });

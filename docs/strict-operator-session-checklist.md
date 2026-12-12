@@ -212,10 +212,14 @@ prompts, and keeps its own copy of the codes.
   After the run, check the final JSON's `recorded` field. Record "echo
   absent" and whether `recorded` was present. A later failure can omit
   `recorded` even after approval committed. If neither line appears and the
-  run refuses, stop and record the refusal code and the unknown outcome.
+  run refuses, stop and record the refusal code and the unknown outcome
+  (section 4).
   Never enter the same code again.
-- **Failure:** `protected-operator-approval-refused`. The page stays read-only
-  throughout.
+- **Failure:** `protected-operator-approval-refused`, or
+  `protected-operator-approval-outcome-unknown` when the authority was
+  reached but its answer left the outcome unknown (see
+  [section 4](#4-recovery-a-held-authority-lock-or-a-staged-record)). The
+  page stays read-only throughout.
 - **Records:** the "n of m" count, whether the code was typed in the control
   tab only, and the result line without the code.
 
@@ -285,6 +289,8 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
 - **Decision page connection lost.** The page shows the R7 copy ("The
   connection to the decision page failed, so nothing is shown and Re-read is
   held. …"). Reopen only from the launcher's control window.
+- **Held lock, staged record or unknown approval outcome:** see
+  [section 4](#4-recovery-a-held-authority-lock-or-a-staged-record).
 - **Records:** the code, what the operator saw, and the cleanup observations.
   A refusal or a rise in WSLg log lines is investigated before any retry.
 
@@ -425,9 +431,117 @@ doesn't change D3.
 - **Sample counts.** The 1,000 samples per condition for p99 can only come
   from an offline harness. A witnessed run produces a handful.
 
-## 4. Gaps
+## 4. Recovery: a held authority lock or a staged record
 
-Each gap has a suggested bead title. No beads have been created.
+This section covers checklist gap 7 (sts-h8ot). It describes what exists in
+code today and claims nothing beyond that. Strict remains `unverified`.
+
+### Where the lock and the staged record live
+
+- **Location.** On the real seat, the human authority store lives in the run's
+  own state directory, `/tmp/skel-wslg-state-*/history/authority/`.
+  - The Python launcher creates a fresh state directory for each run
+    (`tempfile.mkdtemp(prefix="skel-wslg-state-")` in
+    `test/live/strict-real-seat-launcher.py`).
+  - The contained run enrolls a new store there
+    (`prepareReview(workspace)` and `createHumanAuthorityStore` in
+    `test/live/strict-real-seat-contained.mjs`).
+  - No run reopens an earlier run's store.
+- **The lock.** It is the directory `.authority-lock`, holding `holder.json`
+  (pid, boot id and start time). It is created with `mkdir`, so a second
+  writer is refused, with no expiry or retry (`acquireLock` in
+  `lib/strict-authority-file.mjs`).
+- **The staged record.** It is an `.authority-<uuid>.tmp` file. It is written
+  and synced before being renamed over `human-authority.json`
+  (`replaceRecordFile` in the same file). A writer removes only its own temp
+  file, and never a lock or another writer's temp.
+- **No automatic recovery.** Neither is ever recovered automatically. The file
+  header says "Never recover a leftover lock automatically", and
+  `inspectLockStore` only reports. A test checks that the store leaves a held
+  lock and its holder untouched (`test/strict-operator-recovery.test.mjs`).
+- **A staged file blocks nothing.** A stranger's staged file doesn't block a
+  commit and isn't read or removed (same test file).
+
+### What the operator can see
+
+Each entry gives the code, what it means, the safe action, and what never to
+do. In every case: **never delete `.authority-lock`, `holder.json` or an
+`.authority-*.tmp` file by hand while a launcher, or any process it started,
+may be alive. Never type a decision code again in a later prompt or run.**
+
+- **`protected-operator-approval-outcome-unknown`**
+  - *Means:* you pressed Enter, the launcher passed the approval to the
+    authority, and its answer didn't settle whether the approval was
+    recorded. The store returns its fixed `unavailable` answer for every
+    failure (`lib/strict-human-authority-store.mjs`), so this covers a held
+    lock, an unreadable record and a failed write alike.
+  - *Introduced by sts-h8ot,* and offline-tested only
+    (`test/strict-operator-recovery.test.mjs`).
+  - *Safe action:* record the code and "outcome unknown". Check that the final
+    JSON has no `recorded` field. If cleanup is proven, the launcher removes
+    the state directory with its store, lock and any staged record
+    (`shutil.rmtree(workspace)` in `test/live/strict-real-seat-launcher.py`;
+    the code is cited here, and no offline test covers it). The next run
+    starts a fresh store. If the code comes back on a fresh run, **stop and
+    report**: a fresh store has no earlier writer.
+  - *Never:* type the code again, or remove anything under the state
+    directory.
+- **`protected-operator-approval-refused`**
+  - *Means:* the prompt ended before an answer could leave the outcome
+    unknown. That covers a mistyped line, a marked paste, an arrow or escape
+    key, Ctrl-C, the 120 s timeout, a code that didn't match ("Nothing was
+    recorded" in the console's mismatch copy), or the launcher refusing
+    before it reached the authority (`approvalRefusal` in
+    `test/live/strict-real-seat-contained.mjs`, tested in
+    `test/strict-operator-recovery.test.mjs`).
+  - *Safe action:* record the code and start a fresh run.
+  - *Never:* type the code into another prompt.
+- **`real-seat-evidence-unavailable` without a `leftover` list**
+  - *Means:* among other causes, the Node child can die mid-commit without
+    sending its result. The composed fixture shows what a kill under the lock
+    or just before the rename leaves behind: the lock with the dead holder,
+    and possibly a staged record, with the canonical record unchanged
+    (`test/strict-control-composed-recovery.test.mjs`, "a server killed in
+    crash-under-lock" and "crash-before-rename").
+  - *What the launcher does:* with cleanup proven, it removes the whole state
+    directory, so nothing is left to recover. That store is never reopened.
+  - *Safe action:* record the code and start a fresh run.
+- **`real-seat-cleanup-unproven` with a `leftover` list naming
+  `/tmp/skel-wslg-state-*`**
+  - *Means:* the launcher couldn't show that its processes stopped, so it
+    deliberately kept the state directory (the `LEFT` comment in
+    `test/live/strict-real-seat-launcher.py`). A process from that run may
+    still be writing to it.
+  - *Safe action:* keep the directory private and retained, as for any
+    `leftover`. **Stop and report.** Today no tool shows the operator whether
+    the lock there is held or abandoned, or which temp files are staged.
+    `inspectAuthorityStore` can classify this without changing anything
+    (`test/strict-authority-store.test.mjs`), but it is a library function,
+    not an operator command. Bead sts-wlpe tracks that missing read-only
+    tool.
+  - *Never:* remove the lock or a temp file, and never attach the directory
+    to an issue.
+
+### Recovery the code already does
+
+- **A crash after a durable commit and before the reply.** A fresh server
+  answers the console's exact retry from the record and doesn't decide
+  twice. See "a server killed after the durable commit loses only the reply"
+  in `test/strict-control-composed-recovery.test.mjs`, and
+  `test/strict-control-store.test.mjs`. This runs only through the H3
+  console's `retry`, which the real-seat prompt doesn't offer (gap 3).
+- **A crash under the lock or before the rename.** A fresh server refuses and
+  leaves the lock, the holder, any staged bytes and the canonical record
+  unchanged (same composed test). Recovery from there is manual, and it is
+  not an operator step.
+- **The console after a held lock.** It shows the unknown-outcome copy, "Type
+  retry to resend the same request", and a retry can't succeed while the
+  lock is held. This isn't reachable on the real seat today. Bead sts-qe9v
+  tracks a distinct reply.
+
+## 5. Gaps
+
+Each gap has a suggested bead title. Beads are named where one exists.
 
 1. **The page named a window title the WSLg tab doesn't have.** Addressed by
    sts-sj8i (offline-tested only). The page now says "the terminal tab showing
@@ -464,10 +578,14 @@ Each gap has a suggested bead title. No beads have been created.
    only be the listener's served read. The gap to the rendered DOM needs its
    own headless measurement. Bead: *X8: measure the served-read to rendered-DOM
    gap in the headless browser rows.*
-7. **Held locks and staged records are manual.** C14 records that host lock
-   and temp recovery are manual, and no operator procedure exists for a held
-   authority lock or a staged record. Bead: *Document operator recovery for a
-   held authority lock or staged temp record (C14).*
+7. **Held locks and staged records are manual.** Addressed by sts-h8ot for
+   what the operator can see: see [section 4](#4-recovery-a-held-authority-lock-or-a-staged-record).
+   An unknown approval outcome now has its own code,
+   `protected-operator-approval-outcome-unknown` (offline-tested only).
+   Lock and temp recovery stays manual and isn't an operator step. Two
+   beads are open: sts-wlpe for a read-only inspection command for a
+   retained state directory, and sts-qe9v for the console's copy after a
+   held lock.
 8. **The commit wasn't echoed (addressed by sts-1j7b).** The real seat used
    to discard the console's `Recorded:` line, so the operator never saw which
    capture was committed. It now echoes that line to the control tab. On
