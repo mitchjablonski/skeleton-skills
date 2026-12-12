@@ -21,6 +21,22 @@ linuxTest('immutable capture put/get survives reopen and idempotent put preserve
  assert.equal(fs.statSync(file()).nlink,1);assert.deepEqual(fs.readdirSync(dir),[capture.captureVersion+'.json']);
  assert.throws(()=>createCaptureStore(dir));for(const id of ['../escape','A'.repeat(64),'short','0'.repeat(64)])assert.throws(()=>store.get(id));
 });
+function assertDisallowedGuidance(error, label, operation) {
+ const expected = operation === 'create'
+  ? new RegExp(`^strict stores refuse ${label}\\. No store directory was created\\. For a new strict setup, choose a Linux-native local filesystem directory .*separate from any future Windows-side anti-rollback anchor\\)\\.$`)
+  : new RegExp(`^strict stores refuse ${label}\\. Existing records were left untouched\\. Do not manually move or copy an enrolled store; leave it in place and run deliberate outside-host recovery \\(separate from any future Windows-side anti-rollback anchor\\)\\.$`);
+ assert.match(error.message, expected);
+ assert.doesNotMatch(error.message, /decision page|weaker settings/i);
+ return true;
+}
+function assertUnavailableGuidance(error, operation) {
+ const expected = operation === 'create'
+  ? /^strict store filesystem is unavailable\. No store directory was created\. Verify the target path is on a readable Linux-native local filesystem before creating a new strict store\.$/
+  : /^strict store filesystem is unavailable\. Existing records were left untouched\. Do not manually move or copy an enrolled store; verify filesystem health and run deliberate outside-host recovery\.$/;
+ assert.match(error.message, expected);
+ assert.doesNotMatch(error.message, /decision page|weaker settings/i);
+ return true;
+}
 linuxTest('capture storage rejects 9p before enrollment and on existing handles', t => {
  const {base, dir, capture, file} = fixture(t);
  const store = createCaptureStore(dir);
@@ -30,26 +46,25 @@ linuxTest('capture storage rejects 9p before enrollment and on existing handles'
  const statfs = fs.statfsSync;
  let mounted = base;
  t.mock.method(fs, 'statfsSync', name => name === mounted ? {type: 0x01021997} : statfs(name));
- const refusal = /refuse 9p\/DrvFS/;
- assert.throws(() => createCaptureStore(missing), refusal);
+ assert.throws(() => createCaptureStore(missing), err => assertDisallowedGuidance(err, '9p\\/DrvFS', 'create'));
  assert.equal(fs.existsSync(missing), false);
  mounted = dir;
- assert.throws(() => openCaptureStore(dir), refusal);
- assert.throws(() => store.get(capture.captureVersion), refusal);
- assert.throws(() => store.put(capture), refusal);
+ assert.throws(() => openCaptureStore(dir), err => assertDisallowedGuidance(err, '9p\\/DrvFS', 'open'));
+ assert.throws(() => store.get(capture.captureVersion), err => assertDisallowedGuidance(err, '9p\\/DrvFS', 'open'));
+ assert.throws(() => store.put(capture), err => assertDisallowedGuidance(err, '9p\\/DrvFS', 'open'));
  assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
  assert.deepEqual(fs.readFileSync(file()), original);
 });
 linuxTest('capture storage refuses NFS, SMB/CIFS, and FUSE on create and open', t => {
  const cases = [
-  [0x6969, /strict stores refuse NFS/],
-  [0x517b, /strict stores refuse SMB/],
-  [0xff534d42, /strict stores refuse CIFS\/SMB/],
-  [0xfe534d42, /strict stores refuse SMB2/],
-  [0x65735546, /strict stores refuse FUSE/],
+  [0x6969, 'NFS'],
+  [0x517b, 'SMB'],
+  [0xff534d42, 'CIFS\\/SMB'],
+  [0xfe534d42, 'SMB2'],
+  [0x65735546, 'FUSE'],
  ];
  const statfs = fs.statfsSync;
- for (const [magic, refusal] of cases) {
+ for (const [magic, fsLabel] of cases) {
   const {base, dir, capture, file} = fixture(t);
   const store = createCaptureStore(dir);
   store.put(capture);
@@ -58,12 +73,12 @@ linuxTest('capture storage refuses NFS, SMB/CIFS, and FUSE on create and open', 
   let mounted = base;
   const mock = t.mock.method(fs, 'statfsSync', candidate => candidate === mounted ? {type: magic} : statfs(candidate));
   try {
-   assert.throws(() => createCaptureStore(missing), refusal);
+   assert.throws(() => createCaptureStore(missing), err => assertDisallowedGuidance(err, fsLabel, 'create'));
    assert.equal(fs.existsSync(missing), false);
    mounted = dir;
-   assert.throws(() => openCaptureStore(dir), refusal);
-   assert.throws(() => store.get(capture.captureVersion), refusal);
-   assert.throws(() => store.put(capture), refusal);
+   assert.throws(() => openCaptureStore(dir), err => assertDisallowedGuidance(err, fsLabel, 'open'));
+   assert.throws(() => store.get(capture.captureVersion), err => assertDisallowedGuidance(err, fsLabel, 'open'));
+   assert.throws(() => store.put(capture), err => assertDisallowedGuidance(err, fsLabel, 'open'));
    assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
    assert.deepEqual(fs.readFileSync(file()), original);
   } finally {
@@ -77,14 +92,14 @@ linuxTest('capture storage refuses unavailable filesystem evidence on create and
  const original = fs.readFileSync(file());
  const missing = path.join(base, 'next-captures');
  const statfs = fs.statfsSync;
- const unavailable = /strict store filesystem is unavailable/;
  for (const observe of [() => { throw Error('statfs failed'); }, () => ({type: 0x01021997n})]) {
   const mock = t.mock.method(fs, 'statfsSync', candidate =>
    candidate === base || candidate === dir ? observe() : statfs(candidate));
   try {
-   assert.throws(() => createCaptureStore(missing), unavailable);
+   assert.throws(() => createCaptureStore(missing), err => assertUnavailableGuidance(err, 'create'));
    assert.equal(fs.existsSync(missing), false);
-   assert.throws(() => openCaptureStore(dir), unavailable);
+   assert.throws(() => openCaptureStore(dir), err => assertUnavailableGuidance(err, 'open'));
+   assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
    assert.deepEqual(fs.readFileSync(file()), original);
   } finally {
    mock.mock.restore();
