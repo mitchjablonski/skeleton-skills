@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import { sha256Descriptor } from "./strict-browser-fixture.mjs";
 import { bindSeatMetadata } from "./strict-seat-metadata.mjs";
-import { checkDurableFilesystem, DirectoryRefusal } from "../../lib/strict-directories.mjs";
+import { checkDurableFilesystemEvidence, DirectoryRefusal } from "../../lib/strict-directories.mjs";
+import { observeStoreFilesystem } from "../../lib/strict-storage-filesystem.mjs";
 
 export const CHROME_PATH = "/opt/google/chrome/chrome";
 const CHROME_PIN = "7ee5f9e4bf6674e3b19d8c7fb952aea78385e6ba6caa6330d62ed9821558cf6f";
@@ -103,11 +104,15 @@ export function bindRealSeat() {
 
 // The CLI reports independent blockers in one visit. bindRealSeat itself is
 // unchanged: neither this report nor its test seams supply a launcher binding.
-export function preflightRealSeat({ bind = bindRealSeat, checkStorage = checkDurableFilesystem } = {}) {
+const KNOWN_TYPES = new Set(["ext4", "ext3", "ext2", "tmpfs", "xfs", "btrfs", "overlay", "9p", "nfs", "nfs4", "cifs", "fuse"]);
+export function preflightRealSeat({ bind = bindRealSeat, observe = observeStoreFilesystem, stateRoot = "/tmp" } = {}) {
+  if (stateRoot !== "/tmp" && stateRoot !== "/var/tmp") return { code: "state-root-unsupported" };
   const { code: seat } = bind();
-  let stateStorage;
+  let stateStorage, stateFilesystem = "unknown";
   try {
-    checkStorage("/tmp"); // strict-real-seat-launcher.py creates its workspace here
+    const seen = observe(stateRoot);
+    if (seen.mountType != null) stateFilesystem = KNOWN_TYPES.has(seen.mountType) ? seen.mountType : "other";
+    checkDurableFilesystemEvidence(seen);
     stateStorage = "state-filesystem-allowed";
   } catch (error) {
     stateStorage = error instanceof DirectoryRefusal && error.code === "filesystem-not-allowed"
@@ -115,5 +120,5 @@ export function preflightRealSeat({ bind = bindRealSeat, checkStorage = checkDur
   }
   const code = seat === "real-seat-preflight-passed" && stateStorage !== "state-filesystem-allowed"
     ? stateStorage : seat;
-  return { code, stateStorage };
+  return { code, stateRoot, stateFilesystem, stateStorage };
 }

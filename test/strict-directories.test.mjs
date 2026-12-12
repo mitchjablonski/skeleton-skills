@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { prepareDurableHistory, createScratch, checkDurableFilesystem, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
+import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
@@ -22,6 +22,7 @@ linux("passive seat preflight checks the launcher's state filesystem even after 
     [FILESYSTEM_TYPES.ext, "ext3", "state-filesystem-not-allowed"],
     [FILESYSTEM_TYPES.tmpfs, "tmpfs", "state-filesystem-not-allowed"],
     [0x01021997, "9p", "state-filesystem-not-allowed"],
+    [100, "private-device", "state-filesystem-not-allowed"],
     [FILESYSTEM_TYPES.ext, null, "state-filesystem-unknown"],
     [null, null, "state-filesystem-unknown"],
   ]) {
@@ -29,20 +30,33 @@ linux("passive seat preflight checks the launcher's state filesystem even after 
       const observed = [];
       const report = preflightRealSeat({
         bind: () => ({ code: seat }),
-        checkStorage: dir => checkDurableFilesystem(dir, {
-          statfs(p) {
-            observed.push(p);
-            if (type === null) throw Error("unreadable private path");
-            return { type };
-          },
-          mountType: () => mountType,
-        }),
+        observe(dir) {
+          observed.push(dir);
+          if (type === null) throw Error("unreadable private path");
+          return { type, mountType };
+        },
       });
       assert.deepEqual(observed, ["/tmp"]);
       const code = seat === passed && expected !== "state-filesystem-allowed" ? expected : seat;
-      assert.deepEqual(report, { code, stateStorage: expected });
+      const stateFilesystem = mountType === "private-device" ? "other" : mountType ?? "unknown";
+      assert.deepEqual(report, { code, stateStorage: expected, stateRoot: "/tmp", stateFilesystem });
     }
   }
+});
+
+test("state preflight probes only the selected fixed root and never falls back", () => {
+  const seen = [];
+  const options = {
+    bind: () => ({ code: "real-seat-preflight-passed" }),
+    observe(dir) { seen.push(dir); return { type: FILESYSTEM_TYPES.tmpfs, mountType: "tmpfs" }; },
+  };
+  const result = preflightRealSeat({ ...options, stateRoot: "/var/tmp" });
+  assert.equal(result.code, "state-filesystem-not-allowed");
+  assert.equal(result.stateRoot, "/var/tmp");
+  for (const stateRoot of ["/var/tmp/", "/var/../tmp", "/home/private", "", null]) {
+    assert.deepEqual(preflightRealSeat({ ...options, stateRoot }), { code: "state-root-unsupported" });
+  }
+  assert.deepEqual(seen, ["/var/tmp"]);
 });
 
 function base(t) {
