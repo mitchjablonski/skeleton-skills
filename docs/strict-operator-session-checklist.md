@@ -210,9 +210,10 @@ prompts, and keeps its own copy of the codes.
   selected capture." follows, the approval went through. Don't type the code
   again: the prompt has closed, and a second approval isn't part of this run.
   After the run, check the final JSON's `recorded` field. Record "echo
-  absent" and whether `recorded` was present. If neither line appears and
-  the run refuses, record the code and start a fresh run. Never re-approve
-  inside the same run.
+  absent" and whether `recorded` was present. A later failure can omit
+  `recorded` even after approval committed. If neither line appears and the
+  run refuses, stop and record the refusal code and the unknown outcome.
+  Never enter the same code again.
 - **Failure:** `protected-operator-approval-refused`. The page stays read-only
   throughout.
 - **Records:** the "n of m" count, whether the code was typed in the control
