@@ -3,6 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
 
 const exists = (p) => fs.existsSync(new URL(`../${p}`, import.meta.url));
 const read = (p) => fs.readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
@@ -203,8 +205,72 @@ test("live C rows have a Last runs entry or companion recorded run for every run
   }
 });
 
+function npmTestPaths(script) {
+  const tokens = typeof script === "string" ? script.trim().split(/\s+/) : [];
+  assert.ok(tokens[0] === "node" && tokens[1] === "--test" && tokens.length > 2,
+    "npm test must use node --test followed by explicit top-level test/*.test.mjs paths");
+  const paths = tokens.slice(2);
+  const unexpected = paths.filter((p) => !/^test\/[A-Za-z0-9._-]+\.test\.mjs$/.test(p));
+  assert.equal(unexpected.length, 0, `npm test has non-explicit or non-top-level tokens: ${unexpected.join(", ")}`);
+  return paths;
+}
+
+function offlineSuiteInventory(root) {
+  const script = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).scripts.test;
+  const paths = npmTestPaths(script), counts = new Map();
+  for (const p of paths) counts.set(p, (counts.get(p) ?? 0) + 1);
+  const files = fs.readdirSync(path.join(root, "test"), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.mjs")).map((entry) => `test/${entry.name}`).sort();
+  const onDisk = new Set(files);
+  const missed = files.filter((p) => !counts.has(p));
+  const duplicate = [...counts].filter(([, n]) => n > 1).map(([p, n]) => `${p} (${n} times)`).sort();
+  const stale = [...counts.keys()].filter((p) => !onDisk.has(p)).sort();
+  const issues = [["missed", missed], ["duplicate", duplicate], ["stale", stale]]
+    .filter(([, names]) => names.length).map(([kind, names]) => `${kind}: ${names.join(", ")}`);
+  assert.equal(issues.length, 0, `npm test inventory mismatch:\n${issues.join("\n")}`);
+  return new Set(paths);
+}
+
+function assertUnitCitations(evidenceRows, registered) {
+  for (const r of evidenceRows.filter((x) => x.kind.split(",").map((s) => s.trim()).includes("unit")))
+    for (const m of r.evidence.matchAll(/`(test\/[a-z0-9-]+\.test\.mjs)`/g))
+      assert.ok(registered.has(m[1]), `${r.id}: ${m[1]} not in npm test`);
+}
+
+test("npm test registers every top-level offline test exactly once", () => {
+  offlineSuiteInventory(fileURLToPath(new URL("../", import.meta.url)));
+});
+
+test("offline test inventory catches omitted, duplicate, stale and substring registrations in temporary fixtures", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-suite-inventory-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "test"));
+  const paths = ["test/sample.test.mjs", "test/sample.test.mjs-extra.test.mjs"], first = paths[0];
+  for (const p of paths) fs.writeFileSync(path.join(root, p), "throw new Error('inventory must not execute tests');\n");
+  const writeScript = (tokens) => fs.writeFileSync(path.join(root, "package.json"),
+    JSON.stringify({ scripts: { test: `node --test ${tokens.join(" ")}` } }));
+  writeScript(paths);
+  assert.equal(offlineSuiteInventory(root).size, paths.length);
+  for (const [kind, tokens, name] of [
+    ["missed", paths.slice(0, 1), paths[1]],
+    ["duplicate", [...paths, first], first],
+    ["stale", [...paths, "test/stale-not-real.test.mjs"], "test/stale-not-real.test.mjs"],
+  ]) {
+    writeScript(tokens);
+    assert.throws(() => offlineSuiteInventory(root), (error) => error.message.includes(`${kind}: ${name}`));
+  }
+  const substring = [paths[1]];
+  writeScript(substring);
+  assert.throws(() => offlineSuiteInventory(root), (error) => error.message.includes(`missed: ${first}`));
+  const rows = [{ id: "Xtest", kind: "unit", evidence: `\`${first}\`` }];
+  assert.throws(() => assertUnitCitations(rows, new Set(npmTestPaths(`node --test ${substring.join(" ")}`))), /Xtest: .*not in npm test/);
+  writeScript([...paths, "test/live/not-offline.test.mjs"]);
+  assert.throws(() => offlineSuiteInventory(root), /non-explicit or non-top-level tokens: test\/live\/not-offline.test.mjs/);
+  writeScript(paths);
+  assert.equal(offlineSuiteInventory(root).size, paths.length);
+});
+
 test("unit-kind rows cite test files that npm test runs", () => {
   const script = JSON.parse(read("package.json")).scripts.test;
-  for (const r of rows.filter((x) => x.kind.split(",").map((s) => s.trim()).includes("unit")))
-    for (const m of r.evidence.matchAll(/`(test\/[a-z0-9-]+\.test\.mjs)`/g)) assert.ok(script.includes(m[1]), `${r.id}: ${m[1]} not in npm test`);
+  assertUnitCitations(rows, new Set(npmTestPaths(script)));
 });

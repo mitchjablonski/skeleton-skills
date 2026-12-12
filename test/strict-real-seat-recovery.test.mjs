@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { createControlConsole } from '../lib/strict-control-console.mjs';
+import { CONSOLE_COPY, createControlConsole } from '../lib/strict-control-console.mjs';
 import { RECOVERY_COPY, RECOVERY_LIMIT, readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
 import { APPROVAL_OUTCOME_UNKNOWN, APPROVAL_REFUSED, approvalRefusal, configureContainedRun } from './live/strict-real-seat-contained.mjs';
 import { isAgentSocket, STATE_DIRECTORY } from './live/strict-real-seat-paths.mjs';
@@ -187,6 +187,45 @@ test('retry resends the same kept request and a commit then succeeds', async () 
   assert.deepEqual(s.calls.handled, [`approve ${CODE}`, 'retry', 'yes'], 'the code was typed once');
   assert.match(s.text(), /Recorded: approve · shape aaaaaaaaaaaa… · capture bbbbbbbbbbbb… · revision 1/);
   assert.equal(s.unknown(), 'not-called');
+});
+
+test('a second unavailable answer warns about storage and keeps the same approval for recovery', async () => {
+  const s = seat({ replies: [UNAVAILABLE, UNAVAILABLE, 'commit'] });
+  await s.type(`approve ${CODE}`);
+  assert.ok(s.text().includes(CONSOLE_COPY.unknownOutcome));
+  assert.ok(!s.text().includes(CONSOLE_COPY.stillUnavailable));
+  await s.type('retry');
+  assert.equal(s.calls.decide.length, 1, 'a retry needs confirmation');
+  await s.type('yes');
+  assert.ok(s.text().includes(CONSOLE_COPY.stillUnavailable));
+  assert.ok(!s.text().includes('Recorded:'));
+  assert.deepEqual(s.calls.decide[1], s.calls.decide[0]);
+  await s.type('retry');
+  await s.type('yes');
+  assert.equal(await s.promise, true);
+  assert.equal(s.calls.decide.length, 3);
+  assert.deepEqual(s.calls.decide[2], s.calls.decide[0]);
+  assert.deepEqual(s.calls.handled, [`approve ${CODE}`, 'retry', 'yes', 'retry', 'yes']);
+  assert.ok(!s.text().includes(CODE));
+  assert.equal(s.text().split('Recorded:').length - 1, 1);
+});
+
+test('an over-limit confirmation cannot send a pending retry or claim an outcome', async () => {
+  const s = seat();
+  await s.type(`approve ${CODE}`);
+  await s.type('retry');
+  await s.type('yes');
+  for (let i = 2; i < RECOVERY_LIMIT - 1; i++) await s.type('status');
+  await s.type('retry');
+  assert.equal(s.calls.handled.at(-1), 'retry');
+  await s.type('yes');
+  assert.equal(await s.promise, false);
+  assert.equal(s.calls.handled.length, 1 + RECOVERY_LIMIT);
+  assert.equal(s.calls.decide.length, 2);
+  assert.ok(s.text().includes(RECOVERY_COPY.limit));
+  assert.ok(!s.text().includes(CODE) && !s.text().includes('Recorded:'));
+  assert.equal(s.unknown(), true);
+  assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
 });
 
 test('end closes new decisions and finishes; the outcome stays unknown', async () => {
