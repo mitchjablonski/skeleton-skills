@@ -231,14 +231,22 @@ test("in-boundary transitions: the cases cover every state and reason", () => {
 });
 
 test("in-boundary transitions: a strict-requested project ALWAYS refuses approve, reshape, finalize, init-force and migrate, even when active", () => {
+  const unavailableCommands = { "init-force": "skel init --force", "migrate": "skel migrate" };
   for (const { name, evidence } of EVERY_STATUS) {
     const status = classifyEvidence(evidence, { ...CONTEXT, requested: true });
     assert.equal(status.requested, true, name);
     for (const action of IN_BOUNDARY_TRANSITIONS) {
       const msg = refuseInBoundaryTransition(status, action);
       assert.ok(msg, `${name} ${action}`);
-      assert.match(msg, new RegExp(`^refused: ${action} can't run from inside the session in a strict project, even when strict status is active \\(strict status is ${status.state}`), `${name} ${action}`);
-      assert.match(msg, /go only through the protected human decision page/, `${name} ${action}`);
+      if (Object.hasOwn(unavailableCommands, action)) {
+        const cliName = unavailableCommands[action];
+        assert.match(msg, new RegExp(`^refused: ${cliName} isn't available in a strict project yet \\(strict status is ${status.state}`), `${name} ${action}`);
+        assert.match(msg, /No project or store changes were made\. The protected human decision page does not perform setup or migration; leave existing records in place and ask the operator to check the project from the strict launcher\./, `${name} ${action}`);
+        assert.doesNotMatch(msg, /init-force|go only through the protected human decision page/, `${name} ${action}`);
+      } else {
+        assert.match(msg, new RegExp(`^refused: ${action} can't run from inside the session in a strict project, even when strict status is active \\(strict status is ${status.state}`), `${name} ${action}`);
+        assert.match(msg, /go only through the protected human decision page/, `${name} ${action}`);
+      }
       assert.doesNotMatch(msg, /until status shows active/, "never suggests active would let the CLI through");
     }
   }
@@ -567,8 +575,8 @@ test("#76: with strict requested (stand-in), skel init --force and skel migrate 
 
   const refusedInit = initCase("init", "--force", "replaced");
   assert.equal(refusedInit.status, 1, "init --force must exit 1 in strict-requested project");
-  assert.match(refusedInit.stderr, /refused: init-force can't run from inside the session in a strict project/);
-  assert.match(refusedInit.stderr, /\(strict status is unsupported\)/);
+  assert.match(refusedInit.stderr, /refused: skel init --force isn't available in a strict project yet \(strict status is unsupported\)\. No project or store changes were made\. The protected human decision page does not perform setup or migration; leave existing records in place and ask the operator to check the project from the strict launcher\./);
+  assert.doesNotMatch(refusedInit.stderr, /init-force|go only through the protected human decision page/);
   assert.deepEqual(snapshotTree(stateDir), beforeSkeleton, ".skeleton/ must be byte-identical after refused init --force");
   assert.deepEqual(snapshotTree(xdgState), beforeStore, "store dir must be byte-identical after refused init --force");
 
@@ -606,16 +614,16 @@ test("#76: with strict requested (stand-in), skel init --force and skel migrate 
   for (const args of [["migrate"], ["migrate", "--dry-run"]]) {
     const res = runAs(strictSkel, ...args);
     assert.equal(res.status, 1, `${args.join(" ")} must exit 1 in strict-requested project`);
-    assert.match(res.stderr, /refused: migrate can't run from inside the session in a strict project/);
-    assert.match(res.stderr, /\(strict status is unsupported\)/);
+    assert.match(res.stderr, /refused: skel migrate isn't available in a strict project yet \(strict status is unsupported\)\. No project or store changes were made\. The protected human decision page does not perform setup or migration; leave existing records in place and ask the operator to check the project from the strict launcher\./);
+    assert.doesNotMatch(res.stderr, /init-force|go only through the protected human decision page/);
     assert.deepEqual(snapshotTree(path.join(dir, ".skeleton")), migSkeletonBefore, ".skeleton/ must be byte-identical");
     assert.deepEqual(snapshotTree(oldDir), migOldBefore, "old config dir must be byte-identical");
     assert.deepEqual(snapshotTree(newDir), migNewBefore, "new state dir must be byte-identical");
   }
   const outsideMig = spawnSync(process.execPath, [strictSkel, "migrate", dir], { cwd: path.dirname(dir), env, encoding: "utf8", timeout: 60_000 });
   assert.equal(outsideMig.status, 1, "migrate <projectDir> from outside cwd must exit 1 in strict-requested project");
-  assert.match(outsideMig.stderr, /refused: migrate can't run from inside the session in a strict project/);
-  assert.match(outsideMig.stderr, /\(strict status is unsupported\)/);
+  assert.match(outsideMig.stderr, /refused: skel migrate isn't available in a strict project yet \(strict status is unsupported\)\. No project or store changes were made\. The protected human decision page does not perform setup or migration; leave existing records in place and ask the operator to check the project from the strict launcher\./);
+  assert.doesNotMatch(outsideMig.stderr, /init-force|go only through the protected human decision page/);
   assert.deepEqual(snapshotTree(path.join(dir, ".skeleton")), migSkeletonBefore, ".skeleton/ must be byte-identical from outside cwd");
   assert.deepEqual(snapshotTree(oldDir), migOldBefore, "old config dir must be byte-identical from outside cwd");
   assert.deepEqual(snapshotTree(newDir), migNewBefore, "new state dir must be byte-identical from outside cwd");
