@@ -58,12 +58,22 @@ for what the existing phase reader actually measures.
 
 Pairing is by trial ID, independent of array order. Duplicate ID/condition records
 are invalid input. A pair must have identical SHA, dataset, environment and scope.
-Metadata mismatches are counted and excluded. A missing opposite condition counts
+Metadata mismatches are counted and excluded globally, without creating a context
+group. A missing opposite condition also has only a global count and counts
 as one `unpairedTrials` record. `matchedPairs` counts metadata-matched pairs;
 `excludedPairs` counts those containing any unsuccessful report. Only two
 `diagnostic` reports form a healthy pair. Different matched contexts get separate
 output groups, so percentiles never pool different commits, datasets, environments
-or scopes. An empty manifest is valid and has no groups.
+or scopes. Every metadata-matched context has a group, even when none of its pairs
+are healthy. Such a group has counts and `matchedHealthyTrials: 0`, with no
+`hostMs` or `operatorWaitMs` fields. An empty manifest has no groups.
+
+Each group's `counts.matchedPairs` and `counts.excludedPairs` retain its own
+matched and excluded pair totals. Its `counts.excludedByCondition` records the
+fixed report statuses and abort/marker-unpaired sums for both reports in each
+excluded pair. A `diagnostic` count there is the successful half of an excluded
+pair; it still supplies no healthy timing sample. These per-context counters do
+not include metadata mismatches or missing opposite-condition records.
 
 `counts.byCondition` retains every fixed report status, plus per-phase `aborts`
 and marker `unpaired` counts from unsuccessful reports. These marker counts are
@@ -88,6 +98,11 @@ p99 uses nearest rank `ceil(0.99*n)` only at 1000 or more. Smaller samples omit
 those fields entirely. Failed, mismatched and unpaired records never contribute
 to these sample counts. These sample floors are reporting rules, not evidence of
 statistical precision or acceptable latency.
+
+These are completion-conditional distributions: timeouts and other aborted trials
+censor the slow tail. Always read their exclusion counts beside the percentiles.
+A healthy-only p95 or p99 cannot estimate the full latency tail when failures are
+excluded; meeting the sample floor does not correct that censoring.
 
 Run the offline checks with:
 `node --test test/strict-phase-log.test.mjs`.

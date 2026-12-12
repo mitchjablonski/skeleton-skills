@@ -99,19 +99,31 @@ export function reportPairedTrials(input) {
     if (!pair.idle || !pair['cpu-load']) { counts.unpairedTrials++; continue; }
     if (contextKey(pair.idle) !== contextKey(pair['cpu-load'])) { counts.metadataMismatchPairs++; continue; }
     counts.matchedPairs++;
-    if (CONDITIONS.some(condition => pair[condition].report.status !== 'diagnostic')) { counts.excludedPairs++; continue; }
-    counts.healthyPairs++;
     const key = contextKey(pair.idle);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(pair);
+    if (!groups.has(key)) groups.set(key, { trial: pair.idle, pairs: [],
+      counts: { matchedPairs: 0, excludedPairs: 0,
+        excludedByCondition: Object.fromEntries(CONDITIONS.map(condition => [condition, outcomeCounts()])) } });
+    const group = groups.get(key);
+    group.counts.matchedPairs++;
+    if (CONDITIONS.some(condition => pair[condition].report.status !== 'diagnostic')) {
+      counts.excludedPairs++;
+      group.counts.excludedPairs++;
+      for (const condition of CONDITIONS) addCounts(group.counts.excludedByCondition[condition], pair[condition].report);
+      continue;
+    }
+    counts.healthyPairs++;
+    group.pairs.push(pair);
   }
   return { schemaVersion: 1, strictState: 'unverified', status: 'diagnostic', counts,
-    groups: [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, pairs]) => ({
-      ...Object.fromEntries(META.map(key => [key, pairs[0].idle[key]])),
-      matchedHealthyTrials: pairs.length,
-      hostMs: Object.fromEntries(HOST.map(phase => [phase, comparison(pairs, report => report.hostMs[phase])])),
-      operatorWaitMs: { total: comparison(pairs, report => report.promptMs),
-        insideRestart: comparison(pairs, report => report.restartPromptMs) },
+    groups: [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, group]) => ({
+      ...Object.fromEntries(META.map(key => [key, group.trial[key]])),
+      counts: group.counts,
+      matchedHealthyTrials: group.pairs.length,
+      ...(group.pairs.length ? {
+        hostMs: Object.fromEntries(HOST.map(phase => [phase, comparison(group.pairs, report => report.hostMs[phase])])),
+        operatorWaitMs: { total: comparison(group.pairs, report => report.promptMs),
+          insideRestart: comparison(group.pairs, report => report.restartPromptMs) },
+      } : {}),
     })) };
 }
 

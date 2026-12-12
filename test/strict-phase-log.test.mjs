@@ -694,8 +694,18 @@ describe('offline paired phase evidence', () => {
     const result = reportPairedTrials(manifest(records));
     assert.equal(result.counts.excludedPairs, outcomes.length);
     assert.equal(result.counts.healthyPairs, 0);
-    assert.deepEqual(result.groups, []);
-    for (const [, status] of outcomes) assert.equal(result.counts.byCondition.idle.statuses[status], 1);
+    assert.equal(result.groups.length, 1);
+    const group = result.groups[0];
+    assert.equal(group.counts.matchedPairs, outcomes.length);
+    assert.equal(group.counts.excludedPairs, outcomes.length);
+    assert.equal(group.matchedHealthyTrials, 0);
+    assert.equal(Object.hasOwn(group, 'hostMs'), false);
+    assert.equal(Object.hasOwn(group, 'operatorWaitMs'), false);
+    for (const [, status] of outcomes) {
+      assert.equal(result.counts.byCondition.idle.statuses[status], 1);
+      assert.equal(group.counts.excludedByCondition.idle.statuses[status], 1);
+    }
+    assert.equal(group.counts.excludedByCondition['cpu-load'].statuses.diagnostic, outcomes.length);
   });
   test('pairs by trial ID despite ordering and separates host time, operator wait and paired deltas', () => {
     const input = manifest([trial('b', 'cpu-load', 7), trial('a', 'idle', 2), trial('b', 'idle', 3), trial('a', 'cpu-load', 1)]);
@@ -746,6 +756,52 @@ describe('offline paired phase evidence', () => {
     assert.equal(reportPairedTrials(input).groups.length, 2);
   });
 
+  test('matched context counts isolate exclusions and sum repeated aborts without mismatch groups', () => {
+    const input = paired(1);
+    input.trials.push(trial('failed', 'idle', 1, { report: { strictState: 'unverified', status: 'timeout' } }), trial('failed', 'cpu-load'));
+    for (const [i, n] of [2, 3].entries()) {
+      input.trials.push(trial(`other-${i}`, 'idle', 1, { environment: 'e'.repeat(64),
+        report: { strictState: 'unverified', status: 'timeout', aborts: { ack: { failed: n } }, unpaired: { cleanup: n } } }),
+      trial(`other-${i}`, 'cpu-load', 1, { environment: 'e'.repeat(64),
+        report: { strictState: 'unverified', status: 'refused', aborts: { prompt: { refused: n } } } }));
+    }
+    input.trials.push(trial('mismatch'), trial('mismatch', 'cpu-load', 1, { dataset: 'd'.repeat(64) }),
+      trial('missing', 'idle', 1, { environment: 'f'.repeat(64) }));
+    const result = reportPairedTrials(input);
+    assert.equal(result.counts.matchedPairs, 4);
+    assert.equal(result.counts.excludedPairs, 3);
+    assert.equal(result.counts.healthyPairs, 1);
+    assert.equal(result.counts.metadataMismatchPairs, 1);
+    assert.equal(result.counts.unpairedTrials, 1);
+    assert.equal(result.groups.length, 2);
+    const healthy = result.groups.find(group => group.environment === 'c'.repeat(64));
+    assert.equal(healthy.counts.matchedPairs, 2);
+    assert.equal(healthy.counts.excludedPairs, 1);
+    assert.equal(healthy.hostMs.launch.idle.n, 1);
+    assert.equal(healthy.counts.excludedByCondition.idle.statuses.timeout, 1);
+    assert.equal(healthy.counts.excludedByCondition['cpu-load'].statuses.diagnostic, 1);
+    const excluded = result.groups.find(group => group.environment === 'e'.repeat(64));
+    assert.equal(excluded.counts.matchedPairs, 2);
+    assert.equal(excluded.counts.excludedPairs, 2);
+    assert.equal(excluded.counts.excludedByCondition.idle.statuses.timeout, 2);
+    assert.equal(excluded.counts.excludedByCondition['cpu-load'].statuses.refused, 2);
+    assert.deepEqual(excluded.counts.excludedByCondition.idle.aborts, { ack: { failed: 5 } });
+    assert.deepEqual(excluded.counts.excludedByCondition.idle.unpaired, { cleanup: 5 });
+    assert.deepEqual(excluded.counts.excludedByCondition['cpu-load'].aborts, { prompt: { refused: 5 } });
+    assert.deepEqual(result.counts.byCondition.idle.aborts, { ack: { failed: 5 } });
+    assert.equal(excluded.matchedHealthyTrials, 0);
+    assert.equal(Object.hasOwn(excluded, 'hostMs'), false);
+    assert.equal(Object.hasOwn(excluded, 'operatorWaitMs'), false);
+  });
+
+  test('skewed samples use the median and anti-correlated samples retain per-pair deltas', () => {
+    const idle = [1, 10, 100], load = [100, 30, 2];
+    const input = manifest(idle.flatMap((value, i) => [trial(`skew-${i}`, 'idle', value), trial(`skew-${i}`, 'cpu-load', load[i])]));
+    const metric = reportPairedTrials(input).groups[0].hostMs.launch;
+    assert.deepEqual(metric.idle, { n: 3, median: 10, max: 100 });
+    assert.deepEqual(metric.cpuLoad, { n: 3, median: 30, max: 100 });
+    assert.deepEqual(metric.deltaCpuLoadMinusIdle, { n: 3, median: 20, max: 99 });
+  });
   test('nearest-rank p95 starts at 30 matched healthy pairs and p99 starts at 1000', () => {
     for (const n of [0, 1, 29, 30, 999, 1000]) {
       const result = reportPairedTrials(paired(n));
@@ -777,6 +833,10 @@ describe('offline paired phase evidence', () => {
       manifest([trial('x', 'idle', 1, { report: { strictState: 'unverified', status: 'timeout', aborts: { ack: { failed: -1 } } } })])];
     bad.push(manifest([trial('large-a', 'idle', 1, { report: { strictState: 'unverified', status: 'timeout', unpaired: { ack: Number.MAX_SAFE_INTEGER } } }),
       trial('large-b', 'idle', 1, { report: { strictState: 'unverified', status: 'timeout', unpaired: { ack: 1 } } })]));
+    for (const trialId of ['', 'with space', 'x'.repeat(81)]) bad.push(manifest([trial(trialId)]));
+    bad.push(manifest([trial('uppercase', 'idle', 1, { sha: 'A'.repeat(40) })]));
+    const negative = trial(); negative.report.hostMs.launch = -0.5; bad.push(manifest([negative]));
+    const scopeMismatch = trial(); scopeMismatch.report.scope = 'interactive-cli-local-fixture'; bad.push(manifest([scopeMismatch]));
     const missing = trial(); delete missing.report.hostMs.confirm; bad.push(manifest([missing]));
     const wait = trial(); wait.report.restartPromptMs = 100; bad.push(manifest([wait]));
     const injected = trial(); injected.report.private = 'secret'; bad.push(manifest([injected]));
