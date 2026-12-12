@@ -2,6 +2,8 @@
 // authority store is locked, staged or refuses. Offline only; strict stays
 // unverified. See docs/strict-operator-session-checklist.md, "Recovery".
 import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -132,7 +134,7 @@ print(json.dumps([module["remove_run_dirs"](c[0], c[1].encode("ascii"), c[2], c[
     [[false, false], [false, false], [true, true], [true, true], [true, true]], 'kept when unproven; removed, lock and staged record included, when proven');
 });
 
-test('a mismatched code, or a refusal before the authority is reached, stays a plain refusal', async () => {
+plainTest('a mismatched code, or a refusal before the authority is reached, stays a plain refusal', async () => {
   const mismatch = seat({ verifyAndCommit: ({ requestId }) => ({ kind: 'mismatch', requestId, revision: 0,
     reviewVersion: 'a'.repeat(64), captureVersion: 'b'.repeat(64), attemptsLeft: 1 }) });
   await mismatch.console.handle('approve 0000-0000');
@@ -148,7 +150,7 @@ test('a mismatched code, or a refusal before the authority is reached, stays a p
   assert.equal(approvalRefusal(true, null), APPROVAL_REFUSED);
 });
 
-test('an authority commit followed by a failed launcher check is outcome-unknown, not refused', async () => {
+plainTest('an authority commit followed by a failed launcher check is outcome-unknown, not refused', async () => {
   const s = seat({ verifyAndCommit: ({ requestId }) => ({ kind: 'committed', requestId, action: 'approve', revision: 2,
     reviewVersion: 'a'.repeat(64), captureVersion: 'b'.repeat(64), at: '2026-12-12T12:00:00.000Z' }) });
   const lines = await s.console.handle('approve 0000-0000');
@@ -160,7 +162,7 @@ test('an authority commit followed by a failed launcher check is outcome-unknown
   assert.equal(approvalRefusal(false, s.console, true), APPROVAL_REFUSED, 'a commit flag without reaching the authority is impossible and stays refused');
 });
 
-test('the contained run reports approvalRefusal, and reaching the authority is marked before the call', () => {
+plainTest('the contained run reports approvalRefusal, and reaching the authority is marked before the call', () => {
   const source = fs.readFileSync(new URL('./live/strict-real-seat-contained.mjs', import.meta.url), 'utf8');
   assert.match(source, /if \(!accepted\) throw new Fail\(approvalRefusal\(reachedAuthority, console, authorityCommitted \|\| stillUnknown\)\);/);
   assert.match(source, /return REFUSED;\n\s*reachedAuthority = true;\n\s*const result = authority\.verifyAndCommit\(request\);\n(?:\s*\/\/[^\n]*\n)?\s*authorityCommitted = result\?\.kind === "committed";/);
