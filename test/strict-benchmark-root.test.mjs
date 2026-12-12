@@ -1,11 +1,92 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { mountType, observeFilesystem } from "./live/strict-benchmark-root.mjs";
+
+const guard = fileURLToPath(new URL("./live/strict-guard-benchmark.mjs", import.meta.url));
+function benchmarkParent(t) {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "skel-guard-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  return parent;
+}
+
+function measure(parent, args, injection) {
+  const entry = injection ? ["--input-type=module", "--eval", injection, guard] : [guard];
+  const result = spawnSync(process.execPath, [...entry, "--parent", parent, ...args], {
+    cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8", timeout: 60_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.stderr, "");
+  assert.ok(!result.stdout.includes(parent));
+  const report = JSON.parse(result.stdout);
+  assert.equal(result.status, report.status === "ok" ? 0 : 1);
+  return report;
+}
+
+test("guard benchmark times a complete sequence in a disposable project", { skip: process.platform !== "linux" }, t => {
+  const parent = benchmarkParent(t);
+  const report = measure(parent, ["--files", "1"]);
+  assert.equal(report.status, "ok", report.stage);
+  assert.equal(report.strictState, "unverified");
+  assert.equal(report.completed, 1);
+  assert.equal(report.initialBytes, 4096);
+  assert.equal(report.cleanupVerified, true);
+  assert.deepEqual(fs.readdirSync(parent), []);
+  const [row] = report.samplesMs;
+  assert.deepEqual(Object.keys(row), ["nodeStartup", "guardInside", "guardOutside",
+    "stopFirstClean", "stopClean", "stopDrift", "stopRepeat", "doneDrift", "stopRepaired", "doneClean"]);
+  for (const [key, value] of Object.entries(row)) {
+    assert.ok(Number.isFinite(value) && value > 0);
+    assert.deepEqual(report.summaryMs[key], { median: value, max: value, p95: null });
+  }
+});
+
+test("guard benchmark refuses project ancestors and unbounded work", { skip: process.platform !== "linux" }, t => {
+  const parent = benchmarkParent(t);
+  const child = path.join(parent, "scratch");
+  fs.mkdirSync(child);
+  for (const args of [["--trials", "31"], ["--files", "0"], ["--unknown"]]) {
+    assert.equal(measure(child, args).stage, "options");
+  }
+  for (const marker of [".git", ".skeleton"]) {
+    const link = path.join(parent, marker);
+    fs.symlinkSync("missing", link);
+    const report = measure(child, []);
+    assert.equal(report.stage, "parent");
+    assert.equal(report.cleanupVerified, null);
+    assert.deepEqual(fs.readdirSync(child), []);
+    fs.unlinkSync(link);
+  }
+});
+
+test("silent Stop on drift invalidates even earlier trials", { skip: process.platform !== "linux" }, t => {
+  const parent = benchmarkParent(t);
+  const report = measure(parent, ["--files", "1", "--trials", "3"], `
+    import cp from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawn = cp.spawnSync;
+    let setups = 0;
+    cp.spawnSync = (exe, argv, opts) => {
+      if (argv[1] === "init") setups++;
+      if (setups === 2 && argv[0].endsWith("/skel-stop.mjs"))
+        return { status: 0, signal: null, stdout: "", stderr: "" };
+      return spawn(exe, argv, opts);
+    };
+    syncBuiltinESMExports();
+    await import("./test/live/strict-guard-benchmark.mjs");
+  `);
+  assert.equal(report.status, "failed");
+  assert.equal(report.completed, 1);
+  assert.equal(report.stage, "stopDrift");
+  assert.equal(report.cleanupVerified, true);
+  assert.equal(report.samplesMs, undefined);
+  assert.equal(report.summaryMs, undefined);
+  assert.deepEqual(fs.readdirSync(parent), []);
+});
 
 test("benchmark reports cleanup after a failed marker write and never recurses into an unmarked root",
   { skip: process.platform !== "linux" }, t => {
