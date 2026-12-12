@@ -74,7 +74,9 @@ no exclusions. Keep these separate from the unrestricted smoke samples.
 | One competing busy loop | 81.74 | 96.72 | 114.38 |
 | Loaded minus idle within each pair | 33.01 | 53.51 | 59.99 |
 
-To repeat the experiment, use the same Node and Chrome pins above. On WSL2
+An external Python harness collected the pairs below. The repository's
+single-sample command does not change CPU affinity or create load. To
+repeat the experiment, use the Node and Chrome pins above. On WSL2
 kernel `6.6.87.2-microsoft-standard-WSL2`, the harness set its own affinity
 to CPU 0 before spawning Node, so Node and Chrome inherited it. Run the
 32-file command once per condition with a fresh private home and temporary
