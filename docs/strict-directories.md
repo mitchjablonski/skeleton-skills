@@ -69,15 +69,19 @@ after that returns `released`. Durable history is never touched.
   and not writable by others unless sticky.
 - **The directory:** it is ours, private (no group or other permissions) and
   not a symlink.
-- **Filesystem allowlist** (`statfs` type):
-  - durable history: ext2/3/4, XFS or Btrfs only;
-  - scratch: those, plus tmpfs.
+- **Filesystem allowlist:**
+  - durable history: ext4 only, by `statfs` magic (`0xef53`) and the
+    mountinfo filesystem name of the mount holding it, because that magic
+    also covers ext2 and ext3. Both come from one `O_NOFOLLOW` descriptor:
+    statfs on `/proc/self/fd/<fd>` and the mountinfo row for that fd's
+    `mnt_id`. This is F1
+    ([strict-filesystem-boundary.md](strict-filesystem-boundary.md)),
+    implemented by sts-nvi6;
+  - scratch: ext2/3/4, XFS, Btrfs or tmpfs, unchanged.
 
-  WSL's `/mnt/*` (9p/drvfs), NFS, SMB and FUSE are refused.
-
-  F1 ([strict-filesystem-boundary.md](strict-filesystem-boundary.md)) is
-  decided (agent-aligned, Mitch-approved 2026-12-11): durable history narrows to ext4 only, identified through mountinfo.
-  This module doesn't do that yet.
+  WSL's `/mnt/*` (9p/drvfs), NFS, SMB and FUSE are refused, and so is any
+  type not on the list. The store adapters themselves
+  (`lib/strict-storage-filesystem.mjs`) apply the same ext4-only rule.
 
 Every refusal, including a wrapped filesystem error (`io-error`), is a
 `DirectoryRefusal` with a fixed `code`, and includes no path or input in the

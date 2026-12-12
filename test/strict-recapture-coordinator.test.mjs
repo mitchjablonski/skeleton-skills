@@ -1,7 +1,6 @@
-import test from 'node:test';
+import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {createRecaptureCoordinator} from '../lib/strict-recapture-coordinator.mjs';
 import {createAuthorityStore,openAuthorityStore} from '../lib/strict-authority-store.mjs';
@@ -28,7 +27,7 @@ test('wrong replies and missing historical captures refuse; orphan blobs are ret
  m.authority.submit=()=>{throw Error();};assert.equal(m.coordinator.recapture(intent(),NEW).code,'unavailable');assert.ok(m.blobs.has(NEW.captureVersion));
 });
 test('real stores reopen exact unchanged and changed results after lost replies and later approval',{skip:process.platform!=='linux'},t=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'skel-coordinator-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));const cp=path.join(root,'captures'),ap=path.join(root,'authority');const captures=createCaptureStore(cp);captures.put(OLD);
+ const root=fs.mkdtempSync(path.join(storeRoot(),'skel-coordinator-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));const cp=path.join(root,'captures'),ap=path.join(root,'authority');const captures=createCaptureStore(cp);captures.put(OLD);
  const authority=createAuthorityStore(ap,{projectId:'p',sessionId:'s',reviewRoundId:'round',phase:'skeleton',reviewVersion:OLD.shapeVersion,captureVersion:OLD.captureVersion,approvedVersion:null,approvedCaptureVersion:null,revision:0,protocolVersion:2});
  const lost=createRecaptureCoordinator({captureStore:captures,authorityStore:{submit(i,f){authority.submit(i,f);throw Error('lost reply');}}});assert.equal(lost.recapture(intent(),OLD).code,'unavailable');
  const reopen=()=>createRecaptureCoordinator({captureStore:openCaptureStore(cp),authorityStore:openAuthorityStore(ap)});const unchanged=reopen().retry(intent());assert.equal(unchanged.changed,false);assert.equal(unchanged.revision,0);

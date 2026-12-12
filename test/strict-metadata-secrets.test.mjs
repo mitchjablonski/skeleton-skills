@@ -9,10 +9,9 @@
 // The authority's own durable record keeps its keys and the command ledger by
 // design (same-id replay). It is authority-private history, not metadata; the
 // contract says so, and the scan's positive control runs against it.
-import test from 'node:test';
+import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {captureStrictManifest} from '../lib/strict-capture.mjs';
 import {createCaptureStore} from '../lib/strict-capture-store.mjs';
@@ -24,7 +23,7 @@ const linux = (name, fn) => test(name, {skip: process.platform !== 'linux'}, fn)
 const SKEL = (body) => `// SKEL[1] body\n${body}\n// /SKEL[1]\n`;
 
 function fixture(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'strict-n11-'));
+  const base = fs.mkdtempSync(path.join(storeRoot(), 'strict-n11-'));
   t.after(() => fs.rmSync(base, {recursive: true, force: true}));
   const work = path.join(base, 'work');
   fs.mkdirSync(work);

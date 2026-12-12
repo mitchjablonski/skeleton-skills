@@ -1,8 +1,7 @@
-import test from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
@@ -23,7 +22,7 @@ const projectId = "p", sessionId = "s";
 
 /** Two approved rounds (approve, reshape, approve), a filled final capture, admissions revoked. */
 function fixture(t, { rounds = 2 } = {}) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "round-history-binding-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "round-history-binding-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const work = path.join(base, "work");
   fs.mkdirSync(work);
@@ -184,7 +183,7 @@ linux("legacy v2 records keep their outcome, refuse a digest and refuse new outp
 const unavailable = { kind: "unavailable" };
 
 function publicationFixture(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "round-history-binding-pub-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "round-history-binding-pub-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const captureDirectory = path.join(base, "captures");
   const outputDirectory = path.join(base, "outputs");

@@ -1,7 +1,6 @@
-import test from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { createAuthorityStore, openAuthorityStore, inspectAuthorityStore } from "../lib/strict-authority-store.mjs";
@@ -9,6 +8,8 @@ import { authorityFile, humanAuthorityFile, managedOutputDirectory, openPublicat
   publicationJournalFile, stopReceiptFile } from "../lib/strict-authority-file.mjs";
 import { authorityInstanceId } from "../lib/strict-anchor-head.mjs";
 import { requireStoreFilesystem } from "../lib/strict-storage-filesystem.mjs";
+// The store check runs statfs on /proc/self/fd/<fd>; mocks compare the directory it names.
+const statfsTarget = candidate => String(candidate).startsWith('/proc/self/fd/') ? fs.readlinkSync(candidate) : candidate;
 
 const storeTest = (name, options, fn) => typeof options === "function"
   ? test(name, { skip: process.platform !== "linux" }, options)
@@ -20,7 +21,7 @@ const request = (changes = {}) => ({ protocolVersion: 1, requestId: "req1", acti
   projectId: "p", sessionId: "s", reviewRoundId: "round1", reviewVersion: "v1", expectedRevision: 0, ...changes });
 const facts = (changes = {}) => ({ contentVersion: "v1", nextReviewRoundId: null, completionVerified: false, ...changes });
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-authority-store-"));
+  const root = fs.mkdtempSync(path.join(storeRoot(), "skel-authority-store-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const dir = path.join(root, "private-authority");
   return { root, dir, record: () => JSON.parse(fs.readFileSync(path.join(dir, "authority.json"), "utf8")) };
@@ -28,8 +29,8 @@ function fixture(t) {
 
 function assertDisallowedGuidance(error, label, operation) {
   const expected = operation === "create"
-    ? new RegExp(`^strict stores refuse ${label}\\. No store directory was created\\. For a new strict setup, choose a Linux-native local filesystem directory .*separate from any future Windows-side anti-rollback anchor\\)\\.$`)
-    : new RegExp(`^strict stores refuse ${label}\\. Could not verify the store\\. A write may already have completed\\. Do not manually move or copy the store\\. Verify its state through outside-host recovery before retrying\\.$`);
+    ? new RegExp(`^strict stores refuse ${label} \\(only ext4 is allowed\\)\\. No store directory was created\\. For a new strict setup, choose a directory on ext4 .*separate from any future Windows-side anti-rollback anchor\\)\\.$`)
+    : new RegExp(`^strict stores refuse ${label} \\(only ext4 is allowed\\)\\. Could not verify the store\\. A write may already have completed\\. Do not manually move or copy the store\\. Verify its state through outside-host recovery before retrying\\.$`);
   assert.match(error.message, expected);
   assert.doesNotMatch(error.message, /decision page|weaker settings/i);
   return true;
@@ -39,7 +40,7 @@ storeTest("managed output can create a directory before the filesystem recheck f
   const { dir } = fixture(t);
   const statfs = fs.statfsSync;
   t.mock.method(fs, "statfsSync", candidate => {
-    if (candidate === dir) throw Error("filesystem unavailable");
+    if (statfsTarget(candidate) === dir) throw Error("filesystem unavailable");
     return statfs(candidate);
   });
   assert.throws(() => managedOutputDirectory(dir).initialize(), error => assertUnavailableGuidance(error, "open"));
@@ -48,7 +49,7 @@ storeTest("managed output can create a directory before the filesystem recheck f
 
 function assertUnavailableGuidance(error, operation) {
   const expected = operation === "create"
-    ? /^strict store filesystem is unavailable\. No store directory was created\. Verify the target path is on a readable Linux-native local filesystem before creating a new strict store\.$/
+    ? /^strict store filesystem is unavailable\. No store directory was created\. Verify the target path is on a readable ext4 filesystem before creating a new strict store\.$/
     : /^strict store filesystem is unavailable\. Could not verify the store\. A write may already have completed\. Do not manually move or copy the store\. Verify its state through outside-host recovery before retrying\.$/;
   assert.match(error.message, expected);
   assert.doesNotMatch(error.message, /decision page|weaker settings/i);
@@ -65,7 +66,7 @@ storeTest("durable store adapters refuse 9p before creating or opening private d
   const stop = stopReceiptFile(dir, parse);
   const statfs = fs.statfsSync;
   let mounted = root;
-  t.mock.method(fs, "statfsSync", candidate => candidate === mounted ? { type: 0x01021997 } : statfs(candidate));
+  t.mock.method(fs, "statfsSync", candidate => statfsTarget(candidate) === mounted ? { type: 0x01021997 } : statfs(candidate));
   for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
     () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
     assert.throws(create, err => assertDisallowedGuidance(err, "9p\\/DrvFS", "create"));
@@ -109,7 +110,7 @@ storeTest("durable store adapters refuse NFS, SMB/CIFS, and FUSE by filesystem t
     fs.mkdirSync(emptyDir, { mode: 0o700 });
 
     let mounted = root;
-    const mock = t.mock.method(fs, "statfsSync", candidate => candidate === mounted ? { type: magic } : statfs(candidate));
+    const mock = t.mock.method(fs, "statfsSync", candidate => statfsTarget(candidate) === mounted ? { type: magic } : statfs(candidate));
     try {
       for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
         () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
@@ -146,7 +147,7 @@ storeTest("authority storage refuses unavailable filesystem evidence on create a
   const statfs = fs.statfsSync;
   for (const observe of [() => { throw Error("statfs failed"); }, () => ({ type: 0x01021997n })]) {
     const mock = t.mock.method(fs, "statfsSync", candidate =>
-      candidate === root || candidate === dir ? observe() : statfs(candidate));
+      statfsTarget(candidate) === root || statfsTarget(candidate) === dir ? observe() : statfs(candidate));
     try {
       assert.throws(() => createAuthorityStore(missing, initial()), err => assertUnavailableGuidance(err, "create"));
       assert.equal(fs.existsSync(missing), false);
@@ -356,6 +357,7 @@ storeTest("process crash after temporary fsync preserves inspectable lock and ow
   const worker = path.join(root, "crash.mjs");
   fs.writeFileSync(worker, `import fs from 'node:fs';
 import {openAuthorityStore} from ${JSON.stringify(new URL("../lib/strict-authority-store.mjs", import.meta.url).href)};
+
 const store=openAuthorityStore(process.argv[2], {fsyncSync(fd) { fs.fsyncSync(fd); const name=fs.readlinkSync('/proc/self/fd/'+fd); if(name.endsWith('.tmp')) process.exit(71); }});
 store.submit(${JSON.stringify(request())}, ${JSON.stringify(facts())});`);
   const child = fork(worker, [dir], { stdio: "ignore" });

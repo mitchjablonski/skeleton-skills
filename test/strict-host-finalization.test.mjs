@@ -1,8 +1,7 @@
-import { test } from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -40,7 +39,7 @@ function fixtureStopReceipt(generationSequence, finalCaptureVersion, stopContext
 
 /** One or more approved rounds with a pending fence, filled once, and admissions revoked. */
 function fixture(t, { fileName = "file.js", deferFinalCapture = false, rounds = 1 } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-host-finalize-"));
+  const root = fs.mkdtempSync(path.join(storeRoot(), "skel-host-finalize-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const authorityDirectory = path.join(root, "authority");
   const captureDirectory = path.join(root, "captures");
@@ -370,7 +369,7 @@ linux("host options are exact trusted data", t => {
   t.after(() => process.chdir(cwd));
   process.chdir(f.root);
   const relative = openStrictHostFinalization(f.options({ stopDirectory: path.basename(f.stopDirectory) }));
-  process.chdir(os.tmpdir());
+  process.chdir(storeRoot());
   assert.equal(relative.completion("request-1").stopEvidenceVersion, completion.stopEvidenceVersion);
   process.chdir(cwd);
   assert.equal(host.record(f.intentFor(completion.completionEvidenceVersion)), true);
@@ -508,7 +507,7 @@ function spawnFailureDetail(role, result) {
 }
 
 function stageManagedFinalization(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "skel-protected-finalize-"));
+  const directory = fs.mkdtempSync(path.join(storeRoot(), "skel-protected-finalize-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const identity = "offline-finalization";
   const history = path.join(directory, "history");

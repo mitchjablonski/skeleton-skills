@@ -1,8 +1,7 @@
-import test from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
@@ -24,7 +23,7 @@ const DIGEST = /^[0-9a-f]{64}$/;
 
 /** A human authority store over one fenced file whose body the test rewrites. */
 function fixture(t, { sessionId = "s" } = {}) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "round-history-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "round-history-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const work = path.join(base, "work");
   fs.mkdirSync(work);

@@ -1,8 +1,7 @@
-import { test } from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { publicationJournalFile } from "../lib/strict-authority-file.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -43,7 +42,7 @@ const hostOptions = {
 };
 
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-managed-journal-"));
+  const root = fs.mkdtempSync(path.join(storeRoot(), "skel-managed-journal-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, "publication");
   const options = { ...hostOptions, projectKey: Buffer.alloc(32, 7) };

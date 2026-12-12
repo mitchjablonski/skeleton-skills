@@ -1,10 +1,9 @@
 // #78 / C14 (sts-h8ot): what the real-seat operator sees when the human
 // authority store is locked, staged or refuses. Offline only; strict stays
 // unverified. See docs/strict-operator-session-checklist.md, "Recovery".
-import test from 'node:test';
+import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { captureStrictManifest } from '../lib/strict-capture.mjs';
 import { createCaptureStore } from '../lib/strict-capture-store.mjs';
@@ -18,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { APPROVAL_OUTCOME_UNKNOWN, APPROVAL_REFUSED, approvalRefusal } from './live/strict-real-seat-contained.mjs';
 
 function store(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'operator-recovery-'));
+  const base = fs.mkdtempSync(path.join(storeRoot(), 'operator-recovery-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const work = path.join(base, 'work'); fs.mkdirSync(work);
   fs.writeFileSync(path.join(work, 'file'), '// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n');
@@ -96,7 +95,7 @@ test('a staged temp record alone blocks nothing: the approval commits and the st
   });
 
 test('the launcher removes its run directories only after proven cleanup', { skip: process.platform !== 'linux' }, (t) => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'run-dirs-'));
+  const base = fs.mkdtempSync(path.join(storeRoot(), 'run-dirs-'));
   t.after(() => { fs.chmodSync(base, 0o700); fs.rmSync(base, { recursive: true, force: true }); });
   const entry = fileURLToPath(new URL('./live/strict-real-seat-launcher.py', import.meta.url));
   // Each case gets a workspace holding a held lock and a staged record, and a scratch directory.

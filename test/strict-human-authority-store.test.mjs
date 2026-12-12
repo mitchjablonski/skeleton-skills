@@ -1,7 +1,6 @@
-import test from 'node:test';
+import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {fork} from 'node:child_process';
 import {captureStrictManifest} from '../lib/strict-capture.mjs';
@@ -12,7 +11,7 @@ import {deriveHumanCode} from '../lib/strict-human-command.mjs';
 import {humanRecordInstanceId} from '../lib/strict-anchor-head.mjs';
 const linux=(name,fn)=>test(name,{skip:process.platform!=='linux'},fn);
 function fixture(t,caps={}){
- const base=fs.mkdtempSync(path.join(os.tmpdir(),'human-writer-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+ const base=fs.mkdtempSync(path.join(storeRoot(),'human-writer-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
  const work=path.join(base,'work');fs.mkdirSync(work);fs.writeFileSync(path.join(work,'file'),'// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n');
  const fd=fs.openSync(work,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);t.after(()=>fs.closeSync(fd));
  const observe=()=>captureStrictManifest(fd,[{path:'file',mode:'fenced'}]);const capture=observe();
