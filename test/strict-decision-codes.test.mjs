@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseDecisionCodes, commandFor, bindingLine, CONTROL_BANNER, DECISION_CODE_RE } from "../lib/strict-decision-codes.mjs";
+import { parseDecisionCodes, commandFor, bindingLine, CONTROL_BANNER, DECISION_CODE_RE, LOST_OUTCOME_REASONS, lostOutcomeCopy, parseLostOutcome } from "../lib/strict-decision-codes.mjs";
 
 const A = "a".repeat(64), B = "b".repeat(64), C = "c".repeat(64), D = "d".repeat(64);
 const scaffold = (o = {}) => ({ binding: { protocolVersion: 2, projectId: "p", sessionId: "s", reviewRoundId: "r", phase: "scaffold",
@@ -51,4 +51,25 @@ test("the codes module is browser-safe and never sends, derives or stores codes"
   const src = readFileSync(new URL("../lib/strict-decision-codes.mjs", import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, "");
   for (const bad of [/^import /m, /fetch\(/, /XMLHttpRequest/, /sendBeacon/, /localStorage|sessionStorage|document\.cookie/, /crypto|hmac/i, /\bBuffer\b|\bprocess\./])
     assert.doesNotMatch(src, bad);
+});
+
+test("sts-p09u: parseLostOutcome never yields a settled outcome, and its copy never claims one", () => {
+  assert.equal(parseLostOutcome(undefined), undefined);
+  for (const reason of LOST_OUTCOME_REASONS) assert.deepEqual(parseLostOutcome({ state: "unknown", reason }), { state: "unknown", reason });
+  for (const raw of [null, "unknown", [], {}, { state: "unknown" }, { state: "approved", reason: "outcome-unknown" },
+    { state: "unknown", reason: "approved" }, { state: "unknown", reason: "outcome-unknown", at: 1 }, Object.create({ state: "unknown", reason: "outcome-unknown" })]) {
+    const parsed = parseLostOutcome(raw);
+    assert.deepEqual(parsed, { state: "unknown", reason: "unrecognized" }, JSON.stringify(raw));
+    assert.ok(Object.isFrozen(parsed));
+  }
+  const copies = [...LOST_OUTCOME_REASONS, "unrecognized"].map((reason) => lostOutcomeCopy({ reason }));
+  assert.equal(new Set(copies).size, copies.length, "each reason has its own next step");
+  for (const copy of copies) {
+    assert.match(copy, /^An earlier decision's outcome is unknown\. .*shows no decision code/);
+    assert.doesNotMatch(copy, /\b(approved|denied|rejected|reshaped|succeeded)\b|Recorded:/i);
+  }
+  assert.match(lostOutcomeCopy({ reason: "outcome-unknown" }), /type retry to ask for the original answer/);
+  assert.doesNotMatch(lostOutcomeCopy({ reason: "request-missing" }), /type retry/, "no retry for a request the store no longer holds");
+  assert.match(lostOutcomeCopy({ reason: "record-unreadable" }), /every decision is refused/);
+  assert.equal(lostOutcomeCopy({ reason: "nonsense" }), lostOutcomeCopy({ reason: "unrecognized" }));
 });
