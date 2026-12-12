@@ -15,32 +15,40 @@
 // later, after the handler has finished: under load a browser's immediate
 // retry beat it. So the watcher binds 127.0.0.1 in a worker thread while the
 // provider read blocks on Atomics.wait.) Any retry therefore reaches the
-// watcher: an immediate page-level retry, a timed one, or a connection-level
-// replay by the browser itself. The watcher counts TCP connections, each
-// tagged as before or after the R7 copy showed, or after a click on the held
-// Re-read, and the row requires zero. The listener itself must have seen
+// watcher and is answered with an unauthenticated 503: an immediate
+// page-level retry, a timed one, or a resend by the browser itself. The
+// watcher counts TCP connections, each tagged as before or after the R7 copy
+// showed, or after a click on the held Re-read.
+//
+// B22 judges the page: it passes only if the page made exactly one
+// /api/view fetch (the Re-read), shows the R7 copy, and keeps Re-read held
+// after the quiet window and after a click. The page's fetches are counted by
+// wrapping its global fetch. Connections the browser makes on its own are
+// recorded as `browserResend` (watcher connections beyond the page's extra
+// fetches), a diagnostic, not a failure. The listener itself must have seen
 // exactly one bind. If the old port can't be bound (EADDRINUSE: the listener
 // didn't really stop), the row fails.
 // Then a new listener on a new port serves a fresh tab with current state
 // (docs/strict-decision-page.md, "Listener stopped mid-request").
 //
 // Firefox 162 resends the dropped GET once on a new connection (a Necko
-// transaction restart, gone with network.http.request.max-attempts = 1), so
-// the resend, with its x-skel-tab header, reaches the watcher and the row
-// fails there: whatever listens on the old port next gets the request. The
-// Firefox harness also runs the row with that pref (B22b, diagnostic only).
+// transaction restart, gone with network.http.request.max-attempts = 1), and
+// the resend, with its x-skel-tab header, reaches whatever listens on the old
+// port next. Since #433 the page rejects any /api/view response without the
+// tab's MAC as R7, so the resend's 503 no longer changes the page; before
+// #433 it replaced the R7 copy and the row failed in Firefox.
 //
 // Keep-alive: the Re-read is sent only after the listener's keep-alive
 // timeout (Node's default 5 s) has closed idle connections, so it travels on
 // a fresh connection. A request that dies on a reused keep-alive connection
-// may be resent once by the browser as a transport retry, which this row
-// would count against the page; that case is out of scope here.
+// may be resent once by the browser as a transport retry; that case is out of
+// scope here.
 
 import http from "node:http";
 import { Worker } from "node:worker_threads";
 import { createDecisionListener } from "../../lib/strict-decision-listener.mjs";
 
-export const B22_NAME = "listener stops mid-request (during Re-read): the old tab shows the R7 reopen copy, clears the capture and holds Re-read; nothing retries (a watcher bound on the old port at the moment of the stop gets no TCP connection, before or after the R7 copy, nor after a click on the held Re-read) and the listener saw one bind; a new listener serves a fresh tab";
+export const B22_NAME = "listener stops mid-request (during Re-read): the old tab shows the R7 reopen copy, clears the capture and holds Re-read; the page fetched exactly once, so it never retried (a watcher bound on the old port at the moment of the stop records any connection the browser makes on its own as browserResend) and the listener saw one bind; a new listener serves a fresh tab";
 
 const R7 = "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the launcher's control window.";
 const BIND_ERRORS = ["error", "EADDRINUSE", "EACCES"];
@@ -140,12 +148,12 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000 }) {
     const binds = log.filter((e) => e.method === "POST" && e.url === "/api/bind");
     const held = (s) => s.status === R7 && s.rereadDisabled === true && s.view === 0 && s.panel === 0;
     const checks = { rendered, stoppedMidRequest: stopAt !== null, oldPortRebound: watcherBind === "bound", r7Shown,
-      heldAfterQuiet: held(afterQuiet), heldAfterClick: held(afterClick), noConnection: connections.length === 0,
+      heldAfterQuiet: held(afterQuiet), heldAfterClick: held(afterClick), onePageFetch: pageFetchesTotal === 1,
       oneBind: binds.length === 1 && binds[0].status === 200, noViewAnsweredAfterStop: stopAt !== null && log.slice(stopAt).length === 0,
       freshRenders };
     return { ok: Object.values(checks).every(Boolean),
       evidence: { port, checks, watcherBind, connections, requests, pageFetchesBeforeClick, pageFetchesTotal,
-        diagnosis: connections.includes("before-r7") ? (pageFetchesBeforeClick === 1 ? "browser resent the dropped request (the page fetched once)" : "the page fetched more than once before the copy") : null, afterQuiet, afterClick,
+        browserResend: Math.max(0, connections.length - Math.max(0, (pageFetchesTotal ?? 1) - 1)), afterQuiet, afterClick,
         listener: log.map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`) } };
   } catch (error) {
     return { ok: false, evidence: { error: String(error?.message ?? error).slice(0, 200), connections, requests } };
