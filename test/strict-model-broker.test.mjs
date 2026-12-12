@@ -107,7 +107,7 @@ const request=(change={})=>({method:'POST',target:'/v1/messages',rawHeaders:['Co
 async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', addresses = ['8.8.8.8'] }) {
   const fixture = fileURLToPath(new URL('fixtures/strict-relay-egress.mjs', import.meta.url));
   const child = spawn(process.execPath, [fixture, JSON.stringify(addresses)], {
-    stdio: ['pipe', 'pipe', 'pipe', 'pipe'], timeout: 15000,
+    env: { LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], timeout: 15000,
   });
   const channel = child.stdio[3];
   const closed = once(child, 'close');
