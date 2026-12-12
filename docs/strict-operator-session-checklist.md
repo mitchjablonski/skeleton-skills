@@ -306,6 +306,25 @@ seat, because reading the DOM needs a debugging channel that the protected
 window must not have (C20). The DOM states are listed so that the headless
 browser rows can measure the render gap separately.
 
+**Host-only markers.** Each boundary below is also written as a
+timestamped marker, but only when `SKEL_STRICT_PHASE_LOG` names an absolute
+file. That file must be outside the run directories. With the variable unset,
+the run's behaviour and output are unchanged, and no file is opened.
+
+Only the host processes write the file: the Python wrapper and the Node
+launcher. Both open it with append, owner-only and no-follow, and clear the
+variable from their own environment. The bubblewrap driver, the agent and the
+browser are started with a fixed environment, so they never receive it.
+
+Each marker is one JSON line,
+`{"phase":"launch|ack|restart|cleanup|prompt","mark":"start|end","t":<ns>,"wall":"<ISO UTC>"}`.
+`t` is CLOCK_MONOTONIC in nanoseconds, the same clock in both processes. The
+line carries no code, phrase, tab token, path or prompt text. The format is in
+`test/live/strict-phase-log.mjs`, and the offline tests are in
+`test/strict-phase-log.test.mjs`. `prompt` pairs wrap every
+`Type yes to continue.` prompt and the approval prompt, so think time can be
+subtracted.
+
 | Phase | Start | End | Human think time inside today |
 | --- | --- | --- | --- |
 | **Launch to usable review** | The control tab's answer to the last attestation | The listener's completed, authenticated read of `/api/view` for the selected navigation. This is the readiness condition the [protected browser window fixture](strict-namespace-admission.md#protected-browser-window) already uses, via the listener's `observe` callback. Page equivalent: `#status` reads "Showing stored capture …", `#decide` is populated and `#window-phrase` is visible | The seven attestations, if the timer starts at process launch. Each can take up to 120 s |
@@ -390,13 +409,12 @@ Each gap has a suggested bead title. No beads have been created.
    managed-output selection aren't in the real-seat flow. Bead: *Operator
    checklist: add a finish step once protected finalization joins the
    real-seat flow (#99).*
-5. **No timestamped phase markers.** The launcher lines, prompt open and
-   answer, and the listener's `observe` events carry no timestamps. The
-   echoed `Recorded:` line and the JSON `recorded.at` carry the authority's
-   commit time (`r.at`), but nothing records when Enter was read. So X8 has
-   to infer phases. Bead: *X8: emit monotonic
-   phase markers (prompt open and answer, view served, `console.handle` return, worker ready,
-   teardown proven) in the launcher's final JSON.*
+5. **Timestamped phase markers.** This gap is addressed by sts-56mm, which
+   adds the opt-in host-only markers described in section 3. They are tested
+   offline only; no seat run has written them yet. The markers go to a
+   separate file, not the final JSON. One gap remains: the graceful-stop
+   sub-phase (stop request to stop proven) has no marker, because it happens
+   inside the driver.
 6. **The render gap isn't measured.** On the real seat, "usable review" can
    only be the listener's served read. The gap to the rendered DOM needs its
    own headless measurement. Bead: *X8: measure the served-read to rendered-DOM

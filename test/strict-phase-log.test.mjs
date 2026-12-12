@@ -178,7 +178,7 @@ out = []
 env = {}
 out.append(module["open_phase_log"](env))
 module["phase_mark"]("cleanup", "end")
-out.append(os.path.exists(sys.argv[2]))
+out.append(os.path.exists(sys.argv[2]) or module["PHASE_LOG"] != {"path": None, "fd": None})
 env = {"SKEL_STRICT_PHASE_LOG": sys.argv[2], "OTHER": "kept"}
 out.append(module["open_phase_log"](env))
 out.append(sorted(env))
