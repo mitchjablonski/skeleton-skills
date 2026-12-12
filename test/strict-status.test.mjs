@@ -714,3 +714,55 @@ test("#76: with strict requested (stand-in), plain skel init over an existing pr
   assert.equal(okFresh.status, 0, okFresh.stderr);
   assert.equal(JSON.parse(fs.readFileSync(path.join(freshDir, ".skeleton", "state.json"), "utf8")).title, "brand new");
 });
+
+for (const scenario of ["state lookup denied", "corrupt state from a subdirectory", "dangling state symlink"]) {
+  test("#76: plain strict init refuses and preserves the project with " + scenario, (t) => {
+    const copy = makeRequestedStandin(path.join(HERE, ".."), mkTemp("skel-strict-lookup-bin-"), ["bin", "lib", "package.json"]);
+    const dir = mkTemp("skel-strict-lookup-");
+    const state = path.join(dir, ".skeleton", "state.json");
+    const store = path.join(dir, ".xdg", "skel");
+    const env = { ...process.env, XDG_STATE_HOME: path.dirname(store), CLAUDE_PROJECT_DIR: "" };
+    fs.mkdirSync(path.dirname(state));
+    fs.mkdirSync(store, { recursive: true });
+    fs.writeFileSync(path.join(store, "sentinel"), "keep store");
+    const beforeStore = snapshotTree(store);
+    const args = [];
+    let cwd = dir;
+    if (scenario === "state lookup denied") {
+      // Model a non-ENOENT failure even when CI runs with elevated privileges.
+      const preload = path.join(copy, "lookup.cjs");
+      fs.writeFileSync(preload, [
+        'const fs = require("node:fs"), lstat = fs.lstatSync;',
+        'fs.lstatSync = (p, ...rest) => {',
+        '  if (p === ' + JSON.stringify(state) + ') throw Object.assign(Error("denied"), {code:"EACCES"});',
+        '  return lstat(p, ...rest);',
+        '};',
+      ].join("\n"));
+      args.push("--require", preload);
+    } else if (scenario === "corrupt state from a subdirectory") {
+      fs.writeFileSync(state, "{corrupt");
+      cwd = path.join(dir, "child");
+      fs.mkdirSync(cwd);
+    } else {
+      try { fs.symlinkSync("missing.json", state, "file"); }
+      catch (error) {
+        if (["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) return t.skip(error.code);
+        throw error;
+      }
+    }
+    const result = spawnSync(process.execPath, [...args, path.join(copy, "bin", "skel.mjs"), "init", "replacement"],
+      { cwd, env, encoding: "utf8", timeout: 60_000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /refused: skel init can't replace an existing skeleton in a strict project/);
+    assert.doesNotMatch(result.stderr, /--force/);
+    assert.deepEqual(snapshotTree(store), beforeStore);
+    if (scenario === "state lookup denied") assert.deepEqual(fs.readdirSync(path.dirname(state)), []);
+    else if (scenario === "corrupt state from a subdirectory") {
+      assert.equal(fs.readFileSync(state, "utf8"), "{corrupt");
+      assert.deepEqual(fs.readdirSync(cwd), []);
+    } else {
+      assert.equal(fs.readlinkSync(state), "missing.json");
+      assert.equal(fs.existsSync(path.join(path.dirname(state), "missing.json")), false);
+    }
+  });
+}
