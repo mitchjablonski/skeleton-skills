@@ -75,6 +75,10 @@ after that returns `released`. Durable history is never touched.
 
   WSL's `/mnt/*` (9p/drvfs), NFS, SMB and FUSE are refused.
 
+  F1 ([strict-filesystem-boundary.md](strict-filesystem-boundary.md)) is
+  decided (agent-aligned, Mitch-approved 2026-12-11): durable history narrows to ext4 only, identified through mountinfo.
+  This module doesn't do that yet.
+
 Every refusal, including a wrapped filesystem error (`io-error`), is a
 `DirectoryRefusal` with a fixed `code`, and includes no path or input in the
 message.

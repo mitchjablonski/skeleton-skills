@@ -267,5 +267,10 @@ above is still the only model-behaviour evidence for C9.
   human-readable status.
 
 `test/strict-skills-agent-grade.test.mjs` replays both observed S2 failure
-shapes as data and checks that the grader fails them. A live re-run, at N=2
-per scenario, makes paid API calls and waits for the maintainer's approval.
+shapes as data and checks that the grader fails them. C9's next step is decided (agent-aligned, Mitch-approved 2026-12-11):
+1. review the confirmed #395 hardening (the skill text changes above);
+2. then one live re-run, capped at N=4 per scenario.
+
+The re-run makes paid API calls. It is subject to Mitch's paid-run
+authorization, which **has not been given yet**, so it has not run. Its
+results would still be model-behaviour evidence, not enforcement.

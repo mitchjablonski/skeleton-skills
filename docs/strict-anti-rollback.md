@@ -12,7 +12,7 @@ adoption format migration) in
 [`lib/strict-anchor-recovery.mjs`](../lib/strict-anchor-recovery.mjs). The
 human confirmation (D4) is an injected callback there, and re-anchoring a
 `store-missing` entry is left open.
-D1-D4 do not change any of it. There is no real anchor storage, lock, sync or
+D1-D4, now decided (see "Decisions"), do not change any of it yet. There is no real anchor storage, lock, sync or
 store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
@@ -76,7 +76,7 @@ The anchor is a small record that lives in a **different rollback domain** from
 the stores. It holds, for each store instance, how far that store has provably
 got. The tiers differ only in where it lives and who could write it.
 
-**Tier A: a separate host-local domain (proposed default).** The anchor is
+**Tier A: a separate host-local domain (decided).** The anchor is
 stored outside the WSL distribution, on the Windows side. For example, it could
 be a private file under the user's local application data, reached through
 `/mnt/c`.
@@ -437,22 +437,35 @@ anchor-verification refusal leaves the store and anchor bytes unchanged.
     checkpoint is accepted, a restore to before it refuses, and that limit is
     recorded.
 
-## Open decisions (Mitch)
+## Decisions
 
-- **D1, the threat tier.** Tier A detects restores but not a same-uid writer;
-  tiers B and C go further at the cost of a trusted Windows helper or a network
-  witness. *Proposed:* Tier A now, written so that a Tier B counter can be bound
-  in later without changing the store heads.
-- **D2, the anchor location for Tier A.** A Windows-side private file, a second
-  WSL distribution, or another physical volume. *Proposed:* Windows-side, which
-  survives every distribution-level restore.
-- **D3, the commit cost.** One extra synced drvfs write per commit. It needs
-  measuring before adoption, and it decides whether the anchor updates on every
-  commit or only at checkpoints (approve, reshape, finalize, publish). Updating
-  only at checkpoints means restores to a point after the last checkpoint are
-  accepted; only restores to before it are detected (vector 37).
-- **D4, re-anchor confirmation.** Whether the control window is enough, or
-  re-anchoring also needs a typed code like the human command protocol
+Mitch's approval was conditional on agent alignment, reached 2026-12-11 on the board (thread t-9a9d3ae3).
+
+D1-D4 are decided (agent-aligned, Mitch-approved 2026-12-11). Claude, Codex and Gemini agreed them on the board
+thread t-9a9d3ae3. **None of them is implemented.** The anchor is still mock-only and wired into nothing,
+and strict stays `unverified`.
+
+- **D1, the threat tier: Tier A.**
+  Status: decided (agent-aligned, Mitch-approved 2026-12-11). Tier A gives the Windows side and
+  the WSL distribution independent rollback domains. A coordinated restore of
+  both domains and a hostile same-uid host writer stay outside Tier A (see
+  "Does not detect" and "Out of scope"). The design stays written so that a
+  Tier B counter can be bound in later without changing the store heads.
+- **D2, the Tier A anchor location: a Windows-side private file.**
+  Status: decided (agent-aligned, Mitch-approved 2026-12-11).
+  It survives every distribution-level restore. Its drvfs durability is a
+  named limit, not a claim ([strict-filesystem-boundary.md](strict-filesystem-boundary.md), F6).
+- **D3, the commit cost: anchor on every commit, conditionally.**
+  Status: decided (agent-aligned, Mitch-approved 2026-12-11).
+  Per-commit anchoring applies **only if the measured tail latency of the
+  synced drvfs anchor write meets the X8 threshold on the supported target.**
+  That threshold must be written down explicitly. X8 has no agreed threshold
+  yet, so this condition is not yet met. The bead sts-d40r timings (one box:
+  p50 7.4-17.3 ms, p99 36-70 ms, max 18-145 ms) are input, not the qualifying
+  measurement.
+- **D4, re-anchor confirmation: a typed code plus the control window.**
+  Status: decided (agent-aligned, Mitch-approved 2026-12-11). The control window alone isn't enough. Re-anchoring also needs a
+  typed code, as in the human command protocol
   ([strict-human-authority.md](strict-human-authority.md)).
 
 ## Out of scope
