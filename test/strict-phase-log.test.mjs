@@ -135,6 +135,154 @@ test.describe('offline paired phase evidence', () => {
   const manifest = trials => ({ schemaVersion: 1, trials });
   const paired = n => manifest(Array.from({ length: n }, (_, i) => [trial(`t${i}`, 'idle', i + 1), trial(`t${i}`, 'cpu-load', i + 3)]).flat());
 
+  function selectedFixture(t) {
+    const directory=fs.mkdtempSync(path.join(os.tmpdir(),'skel-phase-inputs-'));
+    t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+    const {sha,scope,dataset,environment}=trial();
+    const selection={schemaVersion:1,sha,scope,dataset,environment,trials:[]};
+    function add(trialId,condition,changes={}) {
+      const {lines,result}=trialFixture();
+      const entry={trialId,condition,markers:`${trialId}-${condition}.jsonl`,result:`${trialId}-${condition}.json`};
+      fs.writeFileSync(path.join(directory,entry.markers),changes.log??lines.join(''));
+      fs.writeFileSync(path.join(directory,entry.result),changes.rawResult??JSON.stringify({...result,...changes.result}));
+      selection.trials.push(entry);
+      return entry;
+    }
+    return {directory,selection,add};
+  }
+
+  test('selected Windows share spellings, canonical shares and junctions refuse before any target lookup',async t=>{
+    const {reportPhaseInputs}=await import('./live/strict-phase-inputs.mjs');
+    const descriptor=Object.getOwnPropertyDescriptor(process,'platform');
+    Object.defineProperty(process,'platform',{configurable:true,value:'win32'});
+    t.after(()=>Object.defineProperty(process,'platform',descriptor));
+    const {sha,scope,dataset,environment}=trial();
+    const entry={trialId:'local',condition:'idle',markers:'markers.jsonl',result:'result.json'};
+    const selection={schemaVersion:1,sha,scope,dataset,environment,trials:[entry]};
+    const resolve=t.mock.method(fs,'realpathSync',()=>{throw Error('unexpected share lookup');});
+    const stat=t.mock.method(fs,'statSync',()=>{throw Error('unexpected target lookup');});
+    const lstat=t.mock.method(fs,'lstatSync',p=>({isSymbolicLink:()=>p==='C:\\private\\junction'}));
+    for(const spelling of ['//private-secret-host/share/markers','/\\private-secret-host/share/markers',
+      '\\/private-secret-host/share/markers','\\\\private-secret-host/share/markers','//?/C:/markers','\\\\.\\pipe\\markers']) {
+      entry.markers=spelling;
+      assert.throws(()=>reportPhaseInputs(selection,{directory:'C:\\private'}),/^Error: invalid-input$/);
+    }
+    assert.equal(lstat.mock.callCount(),0);
+    entry.markers='markers.jsonl';
+    assert.throws(()=>reportPhaseInputs(selection,{directory:'//private-secret-host/share'}),/^Error: invalid-input$/);
+    assert.equal(resolve.mock.callCount(),0);
+    entry.markers='C:\\private\\junction\\markers.jsonl';
+    assert.throws(()=>reportPhaseInputs(selection,{directory:'C:\\private'}),/^Error: invalid-input$/);
+    assert.ok(lstat.mock.calls.some(call=>call.arguments[0]==='C:\\private\\junction'));
+    assert.equal(resolve.mock.callCount(),0,'junctions are refused by lstat, not resolved');
+    entry.markers='C:\\private\\markers.jsonl';
+    resolve.mock.mockImplementation(()=>'\\\\private-secret-host\\share\\markers.jsonl');
+    assert.throws(()=>reportPhaseInputs(selection,{directory:'C:\\private'}),/^Error: invalid-input$/);
+    assert.equal(resolve.mock.callCount(),1);
+    assert.equal(stat.mock.callCount(),0,'a canonical share is rejected before stat');
+  });
+  test('selected private files use the existing phase reader and paired statistics without changing data',async t=>{
+    const {reportPhaseInputs}=await import('./live/strict-phase-inputs.mjs');
+    const {directory,selection,add}=selectedFixture(t);
+    add('private-trial','idle');add('private-trial','cpu-load');
+    fs.copyFileSync(path.join(directory,selection.trials[0].markers),path.join(directory,selection.trials[1].markers));
+    const originals=selection.trials.map(entry=>fs.readFileSync(path.join(directory,entry.markers),'utf8'));
+    const {lines,result}=trialFixture();
+    const expected=reportPairedTrials(manifest(selection.trials.map(entry=>trial(entry.trialId,entry.condition,1,
+      {report:reportTrial(lines.join(''),result)}))));
+    assert.deepEqual(reportPhaseInputs(selection,{directory}),expected);
+    // Identical independently selected content is allowed; only file identity
+    // is deduplicated, not the bytes of these deterministic fixture copies.
+    for(const [i,entry] of selection.trials.entries())assert.equal(fs.readFileSync(path.join(directory,entry.markers),'utf8'),originals[i]);
+  });
+
+  test('selected missing-marker failures remain visible while malformed, absent and oversized evidence has no timings',async t=>{
+    const {reportPhaseInputs}=await import('./live/strict-phase-inputs.mjs');
+    const {directory,selection,add}=selectedFixture(t);
+    const timeout=add('timeout','idle',{result:{ok:false,code:'real-seat-timeout'}});
+    fs.unlinkSync(path.join(directory,timeout.markers));add('timeout','cpu-load');
+    const refused=add('refused','cpu-load',{result:{ok:false,code:'protected-operator-approval-refused'}});
+    fs.unlinkSync(path.join(directory,refused.markers));
+    add('json','idle',{rawResult:'private malformed result'});
+    add('markers','idle',{log:'private malformed markers\n'});
+    const absent=add('absent','idle');fs.unlinkSync(path.join(directory,absent.result));
+    const oversized=add('large','cpu-load',{log:'x'.repeat(65537)});
+    const open=t.mock.method(fs,'openSync');
+    const result=reportPhaseInputs(selection,{directory});
+    assert.equal(result.counts.byCondition.idle.statuses.timeout,1);
+    assert.equal(result.counts.byCondition['cpu-load'].statuses.refused,1);
+    assert.equal(result.counts.byCondition.idle.statuses['invalid-input'],2);
+    assert.equal(result.counts.byCondition.idle.statuses['invalid-markers'],1);
+    assert.equal(result.counts.byCondition['cpu-load'].statuses['invalid-input'],1);
+    assert.equal(result.counts.healthyPairs,0);
+    assert.equal(result.groups.length,1);
+    assert.equal(result.groups[0].counts.excludedPairs,1);
+    assert.equal(Object.hasOwn(result.groups[0],'hostMs'),false);
+    assert.ok(!open.mock.calls.some(call=>call.arguments[0]===path.join(directory,oversized.markers)));
+  });
+
+  test('selected evidence cannot be reused across paths or file roles',async t=>{
+    const {reportPhaseInputs}=await import('./live/strict-phase-inputs.mjs');
+    const {directory,selection,add}=selectedFixture(t);
+    const idle=add('same','idle'),load=add('same','cpu-load'),original=load.markers;
+    load.markers=`unused/../${idle.markers}`;
+    assert.throws(()=>reportPhaseInputs(selection,{directory}),/^Error: invalid-input$/);
+
+    load.markers=idle.result;
+    assert.throws(()=>reportPhaseInputs(selection,{directory}),/^Error: invalid-input$/);
+    load.markers=original;
+    assert.equal(reportPhaseInputs(selection,{directory}).counts.healthyPairs,1);
+    selection.trials.push({...load});
+    assert.throws(()=>reportPhaseInputs(selection,{directory}),/^Error: invalid-input$/);
+  });
+
+  test('selected CLI prints only the sanitized summary or fixed errors, without paths, IDs or raw contents',t=>{
+    const {directory,selection,add}=selectedFixture(t);
+    add('private-secret-id','idle',{result:{private:'private-secret-content'}});
+    add('private-secret-id','cpu-load');
+    const input=path.join(directory,'private-secret-selection.json');
+    const cli=fileURLToPath(new URL('./live/strict-phase-inputs.mjs',import.meta.url));
+    const run=args=>spawnSync(process.execPath,[cli,...args],{encoding:'utf8',timeout:3000});
+    fs.writeFileSync(input,JSON.stringify(selection));
+    let child=run([input]);
+    assert.equal(child.status,0);assert.equal(child.stderr,'');
+    assert.equal(JSON.parse(child.stdout).counts.healthyPairs,1);
+    assert.ok(!child.stdout.includes('private-secret'));
+    const bad=[{...selection,trials:[]},{...selection,trials:Array(2001).fill(selection.trials[0])},
+      {...selection,description:'private-secret-description'},
+      {...selection,sha:'bad'}, {...selection,trials:[...selection.trials,{...selection.trials[0]}]},
+      {...selection,trials:selection.trials.map(entry=>({...entry,markers:selection.trials[0].markers}))}];
+    if(process.platform==='win32')bad.push({...selection,trials:selection.trials.map(entry=>({...entry,markers:'//private-secret-host/share/markers'}))});
+    for(const value of bad) {
+      fs.writeFileSync(input,JSON.stringify(value));child=run([input]);
+      assert.equal(child.status,2);assert.equal(child.stderr,'');assert.deepEqual(JSON.parse(child.stdout),{strictState:'unverified',status:'invalid-input'});
+    }
+    for(const args of [[],[input,'private-secret-extra'],[path.join(directory,'private-secret-missing')]]) {
+      child=run(args);assert.equal(child.status,2);assert.equal(child.stderr,'');
+      assert.deepEqual(JSON.parse(child.stdout),{strictState:'unverified',status:'invalid-input'});
+    }
+  });
+
+  test('selected FIFO, hardlink and symlink aliases refuse without blocking or producing healthy samples',{skip:process.platform!=='linux'},async t=>{
+    const {reportPhaseInputs}=await import('./live/strict-phase-inputs.mjs');
+    const {directory,selection,add}=selectedFixture(t);
+    const idle=add('same','idle'),load=add('same','cpu-load');
+    const link=path.join(directory,'hard-link.jsonl');fs.linkSync(path.join(directory,idle.markers),link);
+    load.markers=path.basename(link);
+    assert.throws(()=>reportPhaseInputs(selection,{directory}),/^Error: invalid-input$/);
+    const alias=path.join(directory,'alias.jsonl');fs.symlinkSync(path.join(directory,idle.markers),alias);
+    load.markers=path.basename(alias);
+    assert.throws(()=>reportPhaseInputs(selection,{directory}),/^Error: invalid-input$/);
+    const fifo=path.join(directory,'pipe.jsonl');
+    assert.equal(spawnSync('/usr/bin/mkfifo',[fifo],{timeout:1000}).status,0);
+    load.markers=path.basename(fifo);
+    const input=path.join(directory,'selected.json');fs.writeFileSync(input,JSON.stringify(selection));
+    const cli=fileURLToPath(new URL('./live/strict-phase-inputs.mjs',import.meta.url));
+    const child=spawnSync(process.execPath,[cli,input],{encoding:'utf8',timeout:3000});
+    assert.ifError(child.error);assert.equal(child.status,0);
+    assert.equal(JSON.parse(child.stdout).counts.healthyPairs,0);
+    assert.equal(JSON.parse(child.stdout).counts.byCondition['cpu-load'].statuses['invalid-input'],1);
+  });
   test('generated healthy marker reports survive JSON round-trip into paired aggregation', () => {
     for (const interactive of [false, true]) {
       const fixtureScope = interactive ? 'interactive-cli-local-fixture' : scope;

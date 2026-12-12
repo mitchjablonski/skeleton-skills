@@ -7,6 +7,66 @@ network service, and needs no credentials. This is evidence aggregation, with
 no latency thresholds, pass/fail budget, or support claim. `strictState` stays
 `unverified`.
 
+To select existing private files directly, run
+`node test/live/strict-phase-inputs.mjs selected.json`. This opt-in alternative
+calls the same `reportTrial` reader and `reportPairedTrials` aggregator. It reads
+only the explicitly selected files, prints only their diagnostic summary, and
+writes no data or intermediate reports. It does not discover runs, capture a
+session, open a seat, use credentials or set a latency budget.
+
+The selection JSON has common provenance once and 1–2000 trial records:
+
+```json
+{
+  "schemaVersion": 1,
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "scope": "synthetic-contained-restart",
+  "dataset": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "environment": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "trials": [
+    { "trialId": "trial-001", "condition": "idle", "markers": "idle.jsonl", "result": "idle-result.json" },
+    { "trialId": "trial-001", "condition": "cpu-load", "markers": "loaded.jsonl", "result": "loaded-result.json" }
+  ]
+}
+```
+
+Paths may be absolute or relative to the selection file's directory. The library
+entry point is `reportPhaseInputs(selection, { directory })` in
+`test/live/strict-phase-inputs.mjs`; its directory defaults to the working
+directory. The scope and digests have exactly the meanings and restrictions
+below. Raw descriptions and extra fields are refused. The selection file is
+limited to 1 MiB and each evidence file to 64 KiB, with size checks before reads
+and a bounded read buffer. Nonregular files, including FIFOs, are refused before
+reading; nonblocking opens also prevent a swapped FIFO from hanging the reader.
+There is no Windows ownership API dependency. Inputs must be trusted local
+private files. Windows share/device spellings (including forward or mixed
+slashes) are refused before lookup and after normalization or canonicalization.
+Windows paths must normalize to a drive-rooted path. Local components are checked
+with lstat before realpath; symbolic links and junctions are refused before their
+targets are followed. Linux symlink aliases are canonicalized for reuse checks.
+
+Within one batch, each selected evidence path and file identity (device/inode)
+may occur only once, across both marker and result roles. Canonical paths catch
+symlink and spelling aliases; file identity catches hard links. Reuse, duplicate
+trial/condition records, invalid common metadata or a malformed selection reject
+the whole batch with exit 2 and only the fixed `invalid-input` object below.
+An unreadable, missing, malformed or oversized per-trial input supplies no
+healthy timing sample. A valid unsuccessful final result keeps its fixed outcome
+when markers are missing or unreadable, without inventing abort counts. Other
+file failures remain visible as `invalid-input`; malformed marker syntax uses
+the existing reader's `invalid-markers` status. A result with a different scope
+is `invalid-result`. A valid selection exits 0 with counts even if all trials
+are excluded; that exit code does not mean that a run succeeded.
+
+The summary contains neither selected paths nor trial IDs, raw descriptions,
+marker bytes, result objects or unknown fields. Independent files with identical
+contents are permitted. These checks cannot detect copied evidence under new
+file identities, authenticate marker/result pairing or establish provenance.
+They cannot identify network-mapped drive letters or protect against hostile
+concurrent filesystem changes; selecting a mapped drive is outside this offline
+local-input contract. Keep the
+selected originals private and retain the unsuccessful runs too.
+
 Prepare each `report` with the existing offline reader:
 `node test/live/strict-phase-report.mjs markers.jsonl result.json`.
 Keep unsuccessful reports too, including exit-2 reports. Never replace a failed
