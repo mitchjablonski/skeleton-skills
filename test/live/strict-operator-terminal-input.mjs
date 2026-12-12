@@ -15,6 +15,14 @@ export function parseRecordedLine(lines) {
     revision: Number(m[4]), at: m[5] }) : null;
 }
 
+// True when an approval that didn't pass the launcher's check may still have
+// been recorded: the console kept the request, or it showed a Recorded line.
+export function outcomeUnknown(console, lines) {
+  let kept = null;
+  try { kept = console?.kept?.() ?? null; } catch { kept = null; }
+  return kept !== null || parseRecordedLine(lines) !== null;
+}
+
 // After a commit the operator sees the console's Recorded line (#78, sts-1j7b),
 // and onRecorded receives it parsed. Echoing never changes the result.
 export async function readOperatorApproval({ input, output, interactive, console, committed, signal, timeout = 120_000, onRecorded = null }) {
@@ -93,7 +101,13 @@ export async function readOperatorApproval({ input, output, interactive, console
         // ack ends only on a commit. Visible confirmation (confirm) runs from
         // the commit's return to the echoed Recorded line; without an echo the
         // launcher's "Approval recorded" line ends it.
-        if (committed() !== true) return finish(false, 'refused');
+        // Without the launcher's commit, ack aborts as refused only when the
+        // console has settled the request without a commit. If the console
+        // kept it (outcome unknown) or the authority answered with a Recorded
+        // line that the launcher's check then rejected, the record may have
+        // changed: that aborts as failed, matching the run's
+        // protected-operator-approval-outcome-unknown (#78, sts-h8ot).
+        if (committed() !== true) return finish(false, outcomeUnknown(console, lines) ? 'failed' : 'refused');
         phaseEnd('ack');
         phaseStart('confirm');
         const recorded = parseRecordedLine(lines);

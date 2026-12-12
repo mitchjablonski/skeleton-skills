@@ -152,14 +152,9 @@ def run(argv):
                     packet = os.read(report.fileno(), 192)
                 except BlockingIOError:
                     pass
-    if not cleanup or packet == (UNPROVEN + "\n").encode("ascii"):
-        return UNPROVEN
-    try:
-        if workspace is not None:
-            shutil.rmtree(workspace)
-        shutil.rmtree(scratch)
-    except OSError:
-        return UNPROVEN
+    removed = remove_run_dirs(cleanup, packet, workspace, scratch)
+    if removed is not None:
+        return removed
     if terminal_restore_unproven:
         return UNPROVEN
     if timed_out:
@@ -177,6 +172,22 @@ def run(argv):
     if recorded is not None:
         RECORDED.update(recorded)
     return result
+
+
+def remove_run_dirs(cleanup, packet, workspace, scratch):
+    """Remove the run directories only after proven cleanup. Returns None when
+    removed, or UNPROVEN, keeping them, when cleanup is unproven, the child
+    reported UNPROVEN, or removal fails. The state directory goes with its
+    authority store, including any lock or staged record (#78, sts-h8ot)."""
+    if not cleanup or packet == (UNPROVEN + "\n").encode("ascii"):
+        return UNPROVEN
+    try:
+        if workspace is not None:
+            shutil.rmtree(workspace)
+        shutil.rmtree(scratch)
+    except OSError:
+        return UNPROVEN
+    return None
 
 
 # The Node child's result: one code line, and on success the approval's

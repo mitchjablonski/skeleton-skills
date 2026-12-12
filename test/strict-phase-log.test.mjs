@@ -67,6 +67,7 @@ test('refusals, timeouts, leftovers and inconsistent logs never produce healthy 
     ['real-seat-timeout', 'timeout'], ['real-seat-interrupted', 'interrupted'],
     ['wslg-owned-window-lost', 'window-lost'], ['protected-control-terminal-lost', 'terminal-lost'],
     ['protected-operator-approval-refused', 'refused'], ['unknown-private-value', 'unsuccessful'],
+    ['protected-operator-approval-outcome-unknown', 'outcome-unknown'],
   ]) {
     assert.deepEqual(reportTrial(log, { ...result, ok: false, code }),
       { strictState: 'unverified', status, aborts: {}, unpaired: {} });
@@ -477,7 +478,16 @@ test('the approval prompt and ack end with an abort class instead of an unpaired
     ['Ctrl-C', (f) => f.feed('\x03'), {}, ['prompt:start', 'prompt:abort:cancelled']],
     ['signal', (f, c) => c.abort(), {}, ['prompt:start', 'prompt:abort:cancelled']],
     ['refused line', (f) => f.feed('approve nope\r'), {}, ['prompt:start', 'prompt:abort:refused']],
-    ['not committed', (f) => f.feed('approve M3P8-4TWZ\r'), { committed: () => false },
+    // The authority answered with a Recorded line but the launcher's check failed: the record changed.
+    ['committed by the authority, launcher check failed', (f) => f.feed('approve M3P8-4TWZ\r'), { committed: () => false },
+      ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:failed']],
+    // The console kept the request: outcome unknown.
+    ['not committed, request kept', (f) => f.feed('approve M3P8-4TWZ\r'), { committed: () => false,
+      console: { banner: 'CONTROL', kept: () => ({ requestId: 'r' }), async handle() { return ['unknown outcome']; } } },
+      ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:failed']],
+    // The console settled it without a commit (a mismatch): a refusal.
+    ['not committed, settled', (f) => f.feed('approve M3P8-4TWZ\r'), { committed: () => false,
+      console: { banner: 'CONTROL', kept: () => null, async handle() { return ['Nothing was recorded.']; } } },
       ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:refused']],
     ['commit throws', (f) => f.feed('approve M3P8-4TWZ\r'),
       { console: { banner: 'CONTROL', async handle() { throw new Error('store failed'); } } },
@@ -526,6 +536,7 @@ test('a failed run aborts every open span with its class; abort reasons carry no
   assert.deepEqual(marked.marks(), ['launch:start', 'stop:start', 'launch:abort:lost', 'stop:abort:lost']);
   for (const [code, reason] of [['real-seat-interrupted', 'cancelled'], ['real-seat-timeout', 'timeout'],
     ['protected-control-terminal-lost', 'lost'], ['protected-operator-approval-refused', 'refused'],
+    ['protected-operator-approval-outcome-unknown', 'failed'],
     ['discriminating-phrase-mismatch', 'refused'], ['contained-runtime-selection-invalid', 'failed'], [undefined, 'failed']])
     assert.equal(abortReason(code), reason, code);
   phaseStart('ack');
