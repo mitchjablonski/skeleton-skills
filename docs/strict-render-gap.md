@@ -61,3 +61,68 @@ induced load. All 12 trials completed.
 
 These small samples check the instrument. They establish no tail percentile,
 latency budget or runtime qualification.
+
+## Paired single-CPU observations
+
+At `8cbec26`, the 32-file page took a median **33.01 ms longer per pair**
+under CPU contention. All 60 runs completed, giving 30 matched pairs with
+no exclusions. Keep these separate from the unrestricted smoke samples.
+
+| Host-observed interval | Median (ms) | p95 (ms) | Maximum (ms) |
+| --- | ---: | ---: | ---: |
+| No induced load | 47.21 | 64.09 | 70.93 |
+| One competing busy loop | 81.74 | 96.72 | 114.38 |
+| Loaded minus idle within each pair | 33.01 | 53.51 | 59.99 |
+
+To repeat the experiment, use the same Node and Chrome pins above. On WSL2
+kernel `6.6.87.2-microsoft-standard-WSL2`, the harness set its own affinity
+to CPU 0 before spawning Node, so Node and Chrome inherited it. Run the
+32-file command once per condition with a fresh private home and temporary
+directory each time. For loaded trials only, start one continuously runnable
+Python thread on that CPU before launching Node and join it after Node
+exits. Run idle first in odd pairs and loaded first in even pairs.
+
+Calculate each difference before sorting. Use the mean of the two middle
+observations for the median and the 29th smallest of 30 for nearest-rank
+p95. With 30 pairs the tail estimate is sensitive to individual runs.
+This diagnostic sets no latency target. The clock still includes observer
+and notification overhead, which can also grow under CPU contention.
+
+<details>
+<summary>Raw paired observations in milliseconds, in pair order</summary>
+
+```csv
+pair,idle_ms,loaded_ms
+1,43.668103,69.809231
+2,42.353835,72.400166
+3,70.926678,74.054993
+4,41.592562,82.508403
+5,37.427116,84.436800
+6,54.388546,114.382007
+7,58.636225,89.618635
+8,37.776100,66.782026
+9,57.911966,81.852137
+10,39.431999,73.261254
+11,36.541984,90.050483
+12,47.983247,84.795801
+13,51.773503,64.147269
+14,52.484362,70.683446
+15,37.360555,82.677127
+16,42.130077,81.624698
+17,49.782785,79.182400
+18,50.465291,71.709009
+19,41.896710,87.030351
+20,35.917373,84.168506
+21,48.580776,69.587777
+22,47.488405,86.877873
+23,51.397122,73.414143
+24,64.085121,96.723778
+25,46.911846,65.248515
+26,50.911214,79.546932
+27,46.928665,80.315755
+28,38.366970,88.856502
+29,39.620406,87.455885
+30,49.560881,89.345846
+```
+
+</details>
