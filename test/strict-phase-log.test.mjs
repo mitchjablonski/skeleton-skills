@@ -14,6 +14,67 @@ import {
 } from './live/strict-phase-log.mjs';
 import { readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
 import { runNamespace } from './live/strict-real-seat-contained.mjs';
+import { reportTrial } from './live/strict-phase-report.mjs';
+
+function trialFixture(interactive = false) {
+  let now = 2n ** 55n;
+  const lines = [];
+  const sink = createPhaseSink({ write: line => lines.push(line), clock: () => now });
+  function pair(phase, ns) {
+    sink.mark(phase, 'start');
+    now += ns;
+    sink.mark(phase, 'end');
+  }
+  const prompt = () => pair('prompt', 1000000000n);
+  for (let i = 0; i < 7; i++) prompt();
+  pair('launch', 4000000n);
+  prompt();
+  prompt();
+  pair('ack', 1000001n);
+  if (interactive) prompt();
+  sink.mark('restart', 'start');
+  now += 2000000n;
+  prompt();
+  now += 3000000n;
+  sink.mark('restart', 'end');
+  prompt();
+  if (interactive) prompt();
+  pair('cleanup', 9000000n);
+  const result = { strictState: 'unverified', ok: true,
+    scope: interactive ? 'interactive-cli-local-fixture' : 'synthetic-contained-restart',
+    code: interactive ? 'real-seat-interactive-restart-passed' : 'real-seat-contained-restart-passed' };
+  return { lines, result };
+}
+
+test('report uses monotonic deltas and excludes only the prompt inside restart', () => {
+  for (const interactive of [false, true]) {
+    const { lines, result } = trialFixture(interactive);
+    assert.deepEqual(reportTrial(lines.join(''), result), {
+      strictState: 'unverified', status: 'diagnostic', scope: result.scope,
+      hostMs: { launch: 4, ack: 1.000001, restart: 5, cleanup: 9 },
+      promptMs: interactive ? 13000 : 11000, restartPromptMs: 1000,
+    });
+  }
+});
+
+test('refusals, timeouts, leftovers and inconsistent logs never produce healthy timings', () => {
+  const { lines, result } = trialFixture();
+  const log = lines.join('');
+  for (const [code, status] of [['real-seat-timeout', 'timeout'], ['wslg-owned-window-lost', 'refused']]) {
+    assert.deepEqual(reportTrial(log, { ...result, ok: false, code }),
+      { strictState: 'unverified', status });
+  }
+  for (const extra of [{ leftover: ['private'] }, { code: 'other' }, { scope: 'unknown' }]) {
+    assert.deepEqual(reportTrial(log, { ...result, ...extra }),
+      { strictState: 'unverified', status: 'invalid-result' });
+  }
+  const missingWait = lines.slice();
+  missingWait.splice(lines.findIndex(line => line.includes('"restart"')) + 1, 2);
+  for (const bad of [log + log, log.slice(0, -1), missingWait.join(''), lines.slice(1).join(''),
+    log.replace(/"t":\d+/, '"t":999999999999999999'), log.replace('"wall"', '"private"')]) {
+    assert.deepEqual(reportTrial(bad, result), { strictState: 'unverified', status: 'invalid-markers' });
+  }
+});
 
 const RECORDED_LINE = 'Recorded: approve · shape 0123456789ab… · capture fedcba987654… · revision 1 · 2026-12-12T01:02:03.456Z.';
 const LINE = /^\{"phase":"(launch|ack|restart|cleanup|prompt)","mark":"(start|end)","t":\d+,"wall":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"\}$/;
