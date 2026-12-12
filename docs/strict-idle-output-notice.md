@@ -172,6 +172,6 @@ Questions for Mitch:
 
 - **Option:** D, B, C, or stay with A for now.
 - **Exact count or bucket:** whether the notice shows the exact withheld count
-  (as the end report does) or a coarse bucket such as "over 1 KiB". A bucket
-  narrows what the agent can signal to the operator through the number. At
-  one notice per generation that channel is already a few bits.
+  (as the end report does) or a coarse bucket such as "over 1 KiB". One
+  notice per generation limits frequency. A coarse bucket also limits the
+  information in the count.
