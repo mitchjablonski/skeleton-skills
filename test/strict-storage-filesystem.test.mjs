@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { mountFilesystemType, requireStoreFilesystem } from '../lib/strict-storage-filesystem.mjs';
+import { observeStoreFilesystem, parseMountType, requireStoreFilesystem } from '../lib/strict-storage-filesystem.mjs';
 import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from '../lib/strict-directories.mjs';
 
 const linux = { skip: process.platform !== 'linux' };
@@ -26,10 +26,13 @@ function mountIdOf(dir) {
   finally { fs.closeSync(fd); }
 }
 
+// The check runs statfs on /proc/self/fd/<fd>; this names the directory that descriptor holds.
+const target = (p) => String(p).startsWith('/proc/self/fd/') ? fs.readlinkSync(p) : p;
+
 // statfs reports `magic` for `dir`; mountinfo names `mounted` for its mount (unless undefined).
 function as(t, dir, magic, mounted) {
   const statfs = fs.statfsSync, read = fs.readFileSync, id = mountIdOf(dir);
-  t.mock.method(fs, 'statfsSync', (p, ...rest) => p === dir ? { ...statfs(p, ...rest), type: magic } : statfs(p, ...rest));
+  t.mock.method(fs, 'statfsSync', (p, ...rest) => target(p) === dir ? { ...statfs(p, ...rest), type: magic } : statfs(p, ...rest));
   if (mounted === undefined) return;
   t.mock.method(fs, 'readFileSync', (p, ...rest) => {
     const text = read(p, ...rest);
@@ -44,7 +47,85 @@ test('the test host keeps its stores on ext4', linux, (t) => {
   // Everything below assumes os.tmpdir() is ext4, as on the CI runner and WSL's root filesystem.
   const dir = scratch(t);
   assert.equal(fs.statfsSync(dir).type, EXT);
-  assert.equal(mountFilesystemType(dir), 'ext4');
+  assert.deepEqual(observeStoreFilesystem(dir), { type: EXT, mountType: 'ext4' });
+});
+
+test('F1: statfs and the mountinfo lookup observe one O_NOFOLLOW descriptor', linux, (t) => {
+  const dir = scratch(t);
+  const seen = [];
+  const statfs = fs.statfsSync, read = fs.readFileSync;
+  t.mock.method(fs, 'statfsSync', (p, ...rest) => { seen.push(['statfs', String(p)]); return statfs(p, ...rest); });
+  t.mock.method(fs, 'readFileSync', (p, ...rest) => { seen.push(['read', String(p)]); return read(p, ...rest); });
+  assert.doesNotThrow(() => requireStoreFilesystem(dir));
+  const fd = /^\/proc\/self\/fd\/([0-9]+)$/.exec(seen.find(([kind]) => kind === 'statfs')[1])?.[1];
+  assert.ok(fd, 'statfs runs on the descriptor, not the path');
+  assert.deepEqual(seen, [['statfs', `/proc/self/fd/${fd}`], ['read', `/proc/self/fdinfo/${fd}`], ['read', '/proc/self/mountinfo']]);
+  // A final symlink is never followed, even to an ext4 directory.
+  const alias = path.join(dir, 'alias');
+  fs.mkdirSync(path.join(dir, 'real'));
+  fs.symlinkSync(path.join(dir, 'real'), alias);
+  assert.throws(() => requireStoreFilesystem(alias), { message: 'strict store filesystem is unavailable' });
+});
+
+test('F1: the descriptor is closed on every path', linux, (t) => {
+  const dir = scratch(t);
+  const open = () => fs.readdirSync('/proc/self/fd').length;
+  const statfs = fs.statfsSync, read = fs.readFileSync;
+  let mode = 'ok';
+  t.mock.method(fs, 'statfsSync', (p, ...rest) => {
+    if (mode === 'statfs-throws') throw new Error('statfs failed');
+    if (mode === 'refused') return { type: 0x01021997 };
+    if (mode === 'bigint') return { type: 0x01021997n };
+    return statfs(p, ...rest);
+  });
+  t.mock.method(fs, 'readFileSync', (p, ...rest) => {
+    if (mode === 'mountinfo-throws' && String(p).startsWith('/proc/self/')) throw new Error('EACCES');
+    return read(p, ...rest);
+  });
+  const before = open();
+  for (const next of ['ok', 'statfs-throws', 'refused', 'bigint', 'mountinfo-throws']) {
+    mode = next;
+    for (let i = 0; i < 20; i += 1) {
+      try { requireStoreFilesystem(dir); } catch { /* refused or unavailable */ }
+      try { prepareDurableHistory(path.join(dir, 'history'), { firstEnrollment: true }); } catch { /* refused */ }
+      fs.rmSync(path.join(dir, 'history'), { recursive: true, force: true });
+    }
+    assert.equal(open(), before, `${next}: no descriptor left open`);
+  }
+  mode = 'ok';
+  for (let i = 0; i < 20; i += 1) assert.throws(() => requireStoreFilesystem(path.join(dir, 'missing')));
+  assert.equal(open(), before, 'open failure: no descriptor left open');
+});
+
+test('F1: the mountinfo parser matches the mount id exactly and refuses duplicates', () => {
+  const rows = [
+    '701 7 8:1 / /a rw - ext4 /dev/fixture rw',
+    '70 7 8:1 / /b rw - ext3 /dev/fixture rw',
+    '7 1 0:57 / /c rw - 9p private-source rw',
+  ];
+  // Prefix matching (7 against 70 and 701, or the parent-id field) would find the wrong row.
+  assert.equal(parseMountType('mnt_id:\t7\n', rows.join('\n')), '9p');
+  assert.equal(parseMountType('mnt_id:\t7\n', rows.slice(0, 2).join('\n')), null);
+  assert.equal(parseMountType('mnt_id:\t70\n', rows.join('\n')), 'ext3');
+  // Duplicate rows or duplicate mnt_id lines refuse, rather than taking the first.
+  assert.equal(parseMountType('mnt_id:\t7\n', [rows[2], rows[2].replace('9p', 'ext4')].join('\n')), null);
+  assert.equal(parseMountType('mnt_id:\t7\n', [rows[2].replace('9p', 'ext4'), rows[2]].join('\n')), null);
+  assert.equal(parseMountType('mnt_id:\t701\nmnt_id:\t7\n', rows.join('\n')), null);
+  assert.equal(parseMountType('mnt_id:\t7\nmnt_id:\t7\n', rows.join('\n')), null);
+  assert.equal(parseMountType('mnt_id:\t7x\n', rows.join('\n')), null);
+});
+
+test('F1: the directory manager refuses a mountType seam that throws, returns nothing or is not a function', linux, (t) => {
+  const dir = scratch(t);
+  const statfs = () => ({ type: EXT });
+  const durable = (name, mountType) => prepareDurableHistory(path.join(dir, name), { firstEnrollment: true, statfs, mountType });
+  assert.throws(() => durable('throws', () => { throw new Error('mountinfo failed'); }), { code: 'filesystem-unknown' });
+  assert.throws(() => durable('undefined', () => undefined), { code: 'filesystem-unknown' });
+  for (const bad of ['ext4', 1, {}, null]) {
+    assert.throws(() => durable('invalid', bad), { code: 'invalid-options' }, String(bad));
+    assert.throws(() => prepareDurableHistory(path.join(dir, 'invalid'), { firstEnrollment: true, statfs: bad }), { code: 'invalid-options' });
+  }
+  for (const name of ['throws', 'undefined', 'invalid']) assert.equal(fs.existsSync(path.join(dir, name)), false, name);
 });
 
 test('F1: ext4 (magic and mountinfo) is the only type a store adapter admits', linux, (t) => {

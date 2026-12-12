@@ -72,7 +72,9 @@ after that returns `released`. Durable history is never touched.
 - **Filesystem allowlist:**
   - durable history: ext4 only, by `statfs` magic (`0xef53`) and the
     mountinfo filesystem name of the mount holding it, because that magic
-    also covers ext2 and ext3. This is F1
+    also covers ext2 and ext3. Both come from one `O_NOFOLLOW` descriptor:
+    statfs on `/proc/self/fd/<fd>` and the mountinfo row for that fd's
+    `mnt_id`. This is F1
     ([strict-filesystem-boundary.md](strict-filesystem-boundary.md)),
     implemented by sts-nvi6;
   - scratch: ext2/3/4, XFS, Btrfs or tmpfs, unchanged.

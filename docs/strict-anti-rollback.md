@@ -96,7 +96,8 @@ be a private file under the user's local application data, reached through
   did for timings.
 - **Separate file adapter:** the durable strict store adapters
   ([`lib/strict-storage-filesystem.mjs`](../lib/strict-storage-filesystem.mjs))
-  refuse `9p`/DrvFS, NFS, SMB/CIFS, and FUSE by filesystem type. A Tier A
+  admit ext4 only (F1 in [the filesystem boundary](strict-filesystem-boundary.md)),
+  so `9p`/DrvFS, NFS, SMB/CIFS, FUSE and every other type are refused. A Tier A
   Windows-side anchor on DrvFS must use its own dedicated file adapter and must
   never reuse or weaken those store adapters.
 

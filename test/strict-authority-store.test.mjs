@@ -8,6 +8,8 @@ import { createAuthorityStore, openAuthorityStore, inspectAuthorityStore } from 
 import { authorityFile, humanAuthorityFile, managedOutputDirectory, openPublicationPointerFile,
   publicationJournalFile, stopReceiptFile } from "../lib/strict-authority-file.mjs";
 import { authorityInstanceId } from "../lib/strict-anchor-head.mjs";
+// The store check runs statfs on /proc/self/fd/<fd>; mocks compare the directory it names.
+const statfsTarget = candidate => String(candidate).startsWith('/proc/self/fd/') ? fs.readlinkSync(candidate) : candidate;
 
 const storeTest = (name, options, fn) => typeof options === "function"
   ? test(name, { skip: process.platform !== "linux" }, options)
@@ -35,7 +37,7 @@ storeTest("durable store adapters refuse 9p before creating or opening private d
   const stop = stopReceiptFile(dir, parse);
   const statfs = fs.statfsSync;
   let mounted = root;
-  t.mock.method(fs, "statfsSync", candidate => candidate === mounted ? { type: 0x01021997 } : statfs(candidate));
+  t.mock.method(fs, "statfsSync", candidate => statfsTarget(candidate) === mounted ? { type: 0x01021997 } : statfs(candidate));
   const refusal = /refuse 9p\/DrvFS/;
   for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
     () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
@@ -80,7 +82,7 @@ storeTest("durable store adapters refuse NFS, SMB/CIFS, and FUSE by filesystem t
     fs.mkdirSync(emptyDir, { mode: 0o700 });
 
     let mounted = root;
-    const mock = t.mock.method(fs, "statfsSync", candidate => candidate === mounted ? { type: magic } : statfs(candidate));
+    const mock = t.mock.method(fs, "statfsSync", candidate => statfsTarget(candidate) === mounted ? { type: magic } : statfs(candidate));
     try {
       for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
         () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
@@ -118,7 +120,7 @@ storeTest("authority storage refuses unavailable filesystem evidence on create a
   const unavailable = /strict store filesystem is unavailable/;
   for (const observe of [() => { throw Error("statfs failed"); }, () => ({ type: 0x01021997n })]) {
     const mock = t.mock.method(fs, "statfsSync", candidate =>
-      candidate === root || candidate === dir ? observe() : statfs(candidate));
+      statfsTarget(candidate) === root || statfsTarget(candidate) === dir ? observe() : statfs(candidate));
     try {
       assert.throws(() => createAuthorityStore(missing, initial()), unavailable);
       assert.equal(fs.existsSync(missing), false);
@@ -325,6 +327,7 @@ storeTest("process crash after temporary fsync preserves inspectable lock and ow
   const worker = path.join(root, "crash.mjs");
   fs.writeFileSync(worker, `import fs from 'node:fs';
 import {openAuthorityStore} from ${JSON.stringify(new URL("../lib/strict-authority-store.mjs", import.meta.url).href)};
+
 const store=openAuthorityStore(process.argv[2], {fsyncSync(fd) { fs.fsyncSync(fd); const name=fs.readlinkSync('/proc/self/fd/'+fd); if(name.endsWith('.tmp')) process.exit(71); }});
 store.submit(${JSON.stringify(request())}, ${JSON.stringify(facts())});`);
   const child = fork(worker, [dir], { stdio: "ignore" });

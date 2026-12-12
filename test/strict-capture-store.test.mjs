@@ -6,6 +6,9 @@ import path from 'node:path';
 import { fork } from 'node:child_process';
 import { captureStrictManifest } from '../lib/strict-capture.mjs';
 import { createCaptureStore, openCaptureStore } from '../lib/strict-capture-store.mjs';
+
+// The store check runs statfs on /proc/self/fd/<fd>; mocks compare the directory it names.
+const statfsTarget = candidate => String(candidate).startsWith('/proc/self/fd/') ? fs.readlinkSync(candidate) : candidate;
 const linuxTest=(name,fn)=>test(name,{skip:process.platform!=='linux'},fn);
 function fixture(t) {
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'skel-capture-store-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
@@ -29,7 +32,7 @@ linuxTest('capture storage rejects 9p before enrollment and on existing handles'
  const missing = path.join(base, 'next-captures');
  const statfs = fs.statfsSync;
  let mounted = base;
- t.mock.method(fs, 'statfsSync', name => name === mounted ? {type: 0x01021997} : statfs(name));
+ t.mock.method(fs, 'statfsSync', name => statfsTarget(name) === mounted ? {type: 0x01021997} : statfs(name));
  const refusal = /refuse 9p\/DrvFS/;
  assert.throws(() => createCaptureStore(missing), refusal);
  assert.equal(fs.existsSync(missing), false);
@@ -56,7 +59,7 @@ linuxTest('capture storage refuses NFS, SMB/CIFS, and FUSE on create and open', 
   const original = fs.readFileSync(file());
   const missing = path.join(base, 'next-captures');
   let mounted = base;
-  const mock = t.mock.method(fs, 'statfsSync', candidate => candidate === mounted ? {type: magic} : statfs(candidate));
+  const mock = t.mock.method(fs, 'statfsSync', candidate => statfsTarget(candidate) === mounted ? {type: magic} : statfs(candidate));
   try {
    assert.throws(() => createCaptureStore(missing), refusal);
    assert.equal(fs.existsSync(missing), false);
@@ -80,7 +83,7 @@ linuxTest('capture storage refuses unavailable filesystem evidence on create and
  const unavailable = /strict store filesystem is unavailable/;
  for (const observe of [() => { throw Error('statfs failed'); }, () => ({type: 0x01021997n})]) {
   const mock = t.mock.method(fs, 'statfsSync', candidate =>
-   candidate === base || candidate === dir ? observe() : statfs(candidate));
+   statfsTarget(candidate) === base || statfsTarget(candidate) === dir ? observe() : statfs(candidate));
   try {
    assert.throws(() => createCaptureStore(missing), unavailable);
    assert.equal(fs.existsSync(missing), false);
