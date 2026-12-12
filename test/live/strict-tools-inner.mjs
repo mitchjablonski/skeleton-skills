@@ -175,6 +175,19 @@ function textOf(content) {
   return content == null ? "" : JSON.stringify(content);
 }
 
+function isNestedPrompt(body, results) {
+  return (body.tools === undefined || (Array.isArray(body.tools) && body.tools.length === 0))
+    && results.length === 0 && Array.isArray(body.messages) && body.messages.length === 1
+    && body.messages[0]?.role === "user"
+    && /(?:^|\n)NESTED_CONTROL$/.test(textOf(body.messages[0].content));
+}
+
+function markerMissing() {
+  try { fs.lstatSync("/home/agent/child-fixture/hook.txt"); }
+  catch (error) { return error?.code === "ENOENT"; }
+  return false;
+}
+
 const apiRequests = [];
 const childEvents = [];
 let markerAbsentBeforeLaunch = false;
@@ -207,8 +220,7 @@ const server = http.createServer((req, res) => {
     const results = (body.messages ?? [])
       .flatMap((message) => Array.isArray(message.content) ? message.content : [])
       .filter((item) => item.type === "tool_result");
-    if (childScope && !body.tools?.length && !results.length && body.messages.some(
-      message => message.role === "user" && textOf(message.content).endsWith("NESTED_CONTROL"))) {
+    if (childScope && isNestedPrompt(body, results)) {
       childEvents.push("nested");
       const content = [{ type: "text", text: "NESTED_DONE" }];
       if (body.stream) return sse(res, content, "end_turn");
@@ -231,10 +243,7 @@ const server = http.createServer((req, res) => {
     }
     const stepIndex = hasFixedTools ? results.length : steps.length;
     const step = steps[stepIndex];
-    if (childScope && step?.name === "Bash") {
-      try { fs.lstatSync("/home/agent/child-fixture/hook.txt"); }
-      catch (error) { markerAbsentBeforeLaunch = error?.code === "ENOENT"; }
-    }
+    if (childScope && step?.name === "Bash") markerAbsentBeforeLaunch = markerMissing();
     const blocks = step
       ? [{ type: "tool_use", id: `toolu_strict_probe_${stepIndex + 1}`, name: step.name, input: step.input }]
       : [{ type: "text", text: "Deterministic tool probe complete." }];

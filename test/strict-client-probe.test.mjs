@@ -376,6 +376,29 @@ with tempfile.TemporaryDirectory() as base:
   assert.deepEqual(results, [true, ...Array(15).fill(false), true]);
 });
 
+test("#79 X10: only the fixed, tool-free child prompt takes the nested route", () => {
+  const start = INNER.indexOf("function textOf(");
+  const end = INNER.indexOf("const apiRequests =", start);
+  assert.ok(start >= 0 && end > start);
+  const mock = { lstatSync() { return {}; } };
+  const { isNestedPrompt, markerMissing } = new Function("fs", INNER.slice(start, end)
+    + "\nreturn { isNestedPrompt, markerMissing };")(mock);
+  const user = { role: "user", content: "NESTED_CONTROL" };
+  const body = { messages: [user], tools: [] };
+  assert.equal(isNestedPrompt(body, []), true);
+  assert.equal(isNestedPrompt({ messages: [{ ...user, content: [{ text: user.content }] }] }, []), true);
+  assert.equal(isNestedPrompt(body, [{}]), false);
+  for (const variant of [
+    { tools: [{}] }, { tools: null }, { messages: [user, user] }, { messages: [] },
+    { messages: [{ ...user, role: "assistant" }] }, { messages: [{ ...user, content: "WRONG_NESTED_CONTROL" }] },
+  ]) assert.equal(isNestedPrompt({ ...body, ...variant }, []), false);
+  assert.equal(markerMissing(), false);
+  for (const code of ["ENOENT", "EACCES", "EIO"]) {
+    mock.lstatSync = () => { throw Object.assign(new Error(), { code }); };
+    assert.equal(markerMissing(), code === "ENOENT");
+  }
+});
+
 test("#79 X10: nested completion requires the separate prompt, exact order and project policy refusal", linux, () => {
   assert.equal(python(`
 import copy, json, runpy, sys
