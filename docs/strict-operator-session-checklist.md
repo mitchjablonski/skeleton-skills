@@ -452,7 +452,8 @@ doesn't change D3.
   cap (`HUMAN_CHANNEL_CAPS.timeoutMs` in `lib/strict-human-channel.mjs`). On
   the channel path (the composed C12/C14 fixtures), a commit slower than that
   reaches the operator as "The service didn't give a usable answer, so whether
-  the request was recorded is unknown. Type retry to resend the same request."
+  the request was recorded is unknown. Don't type the code again. Type retry
+  to resend the same request."
   #416 found that its replay server's ten synchronous fsyncs per request miss
   the 1 s cap once each fsync takes more than about 95 ms. It reproduced that with a 250 ms
   slow-fsync preload. The real-seat witness commits through an in-process
@@ -556,12 +557,31 @@ may be alive. Never type a decision code again in a later prompt or run.**
     `test/live/strict-real-seat-launcher.py`). A process from that run may
     still be writing to it.
   - *Safe action:* keep the directory private and retained, as for any
-    `leftover`. **Stop and report.** Today no tool shows the operator whether
-    the lock there is held or abandoned, or which temp files are staged.
-    `inspectAuthorityStore` can classify this without changing anything
-    (`test/strict-authority-store.test.mjs`), but it is a library function,
-    not an operator command. Bead sts-wlpe tracks that missing read-only
-    tool.
+    `leftover`. Run the read-only inspector on that exact directory and
+    report its output line:
+
+    ```bash
+    node test/live/strict-state-inspect.mjs /tmp/skel-wslg-state-XXXXXXXX
+    ```
+
+    It prints one JSON line (sts-wlpe, offline-tested in
+    `test/strict-state-inspect.test.mjs`):
+    - `lock`: `absent`, `held` (the holder process is alive), `abandoned`
+      (that process is gone) or `unknown`. `holderPid` and `holderLive` go
+      with it.
+    - `stagedRecords`: how many `.authority-<uuid>.tmp` files are staged.
+    - `record`: when `status` is `readable`, the committed `phase`, `revision`
+      and `admissions` (`live` or `revoked`). Otherwise the status is
+      `absent` or `unreadable`.
+
+    It never writes, removes or locks anything. It never prints a code, key,
+    capture or file name. It refuses any other path shape, a symlink at any
+    level and a directory that isn't private to you (exit 2). Its checks are
+    path-based, so a process running as the same user, or root, could swap a
+    path between a check and the read. Its result is
+    a report, not permission. `abandoned` means only that the lock's holder
+    process is gone, not that the run's other processes stopped. Removal stays
+    manual and isn't an operator step.
   - *Never:* remove the lock or a temp file, and never attach the directory
     to an issue.
 
@@ -577,10 +597,20 @@ may be alive. Never type a decision code again in a later prompt or run.**
   leaves the lock, the holder, any staged bytes and the canonical record
   unchanged (same composed test). Recovery from there is manual, and it is
   not an operator step.
-- **The console after a held lock.** It shows the unknown-outcome copy, "Type
-  retry to resend the same request", and a retry can't succeed while the
-  lock is held. This isn't reachable on the real seat today. Bead sts-qe9v
-  tracks a distinct reply.
+- **The console after a held lock.** The first send shows the unknown-outcome
+  copy, which now says "Don't type the code again." If a `retry` again gets
+  no usable answer, as it does while the lock is held, the console says so:
+  "The service still gave no usable answer, so whether the request was
+  recorded is still unknown. Retrying may not help while its storage is
+  locked. Type retry once more, or stop the session from the launcher and
+  report this. Never type the code again." A resend can also miss
+  transiently, for example a slow fsync past the channel's 1 s cap, so one
+  more retry stays on offer (sts-qe9v,
+  `stillUnavailable` in `lib/strict-control-console.mjs`, tested in
+  `test/strict-control-console.test.mjs`,
+  `test/strict-operator-recovery.test.mjs` and
+  `test/strict-control-composed-recovery.test.mjs`). This isn't reachable
+  on the real seat today (gap 3).
 
 ## 5. Gaps
 
@@ -625,10 +655,11 @@ Each gap has a suggested bead title. Beads are named where one exists.
    what the operator can see: see [section 4](#4-recovery-a-held-authority-lock-or-a-staged-record).
    An unknown approval outcome now has its own code,
    `protected-operator-approval-outcome-unknown` (offline-tested only).
-   Lock and temp recovery stays manual and isn't an operator step. Two
-   beads are open: sts-wlpe for a read-only inspection command for a
-   retained state directory, and sts-qe9v for the console's copy after a
-   held lock.
+   Lock and temp recovery stays manual and isn't an operator step. A
+   retained state directory can be inspected read-only with
+   `test/live/strict-state-inspect.mjs` (sts-wlpe), and the console's copy
+   after a held lock no longer suggests a retry will help (sts-qe9v). Both
+   are offline-tested only.
 8. **The commit wasn't echoed (addressed by sts-1j7b).** The real seat used
    to discard the console's `Recorded:` line, so the operator never saw which
    capture was committed. It now echoes that line to the control tab. On

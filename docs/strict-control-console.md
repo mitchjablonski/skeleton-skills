@@ -82,6 +82,13 @@ request.
     - `mismatch`, `locked` and `journal-full`.
 
     These keep the request, with the copy "outcome is still unknown".
+  - A resend that again gets no usable answer (a throw or `unavailable`)
+    keeps the request too. Its copy says retrying may not help while the
+    storage is locked, as when a held authority lock refuses every request.
+    It offers one more `retry`, because a resend can also miss transiently,
+    or stopping the session and reporting it. It says never to type the code
+    again (sts-qe9v). The first-send copy also says not to type the code
+    again.
   - `stale-review`, `revision-conflict` and `invalid-transition` are checked
     after the journal lookup. So even on a resend they mean the request was
     never recorded, and they clear it.
