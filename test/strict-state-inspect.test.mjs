@@ -9,7 +9,6 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { captureStrictManifest } from '../lib/strict-capture.mjs';
 import { createCaptureStore } from '../lib/strict-capture-store.mjs';
-import { prepareDurableHistory } from '../lib/strict-directories.mjs';
 import { createHumanAuthorityStore } from '../lib/strict-human-authority-store.mjs';
 import { HUMAN_AUTHORITY_POLICY } from '../lib/strict-human-authority.mjs';
 import { deriveHumanCode } from '../lib/strict-human-command.mjs';
@@ -21,20 +20,25 @@ const KEY = Buffer.alloc(32, 7);
 
 // A state directory shaped as the launcher's mkdtemp makes it, /tmp/skel-wslg-state-<8 of [a-z0-9_]>,
 // because the shape check needs the real prefix. The suffix starts with the
-// marker "t_" so a leftover from a test is recognizable, and cleanup is
-// registered before the directory exists, so it runs even when a test fails.
+// marker "t_" as a hint only. Only a successful mkdir establishes ownership.
 function stateDirectory(t) {
   const suffix = 't_' + [...randomBytes(6)].map((b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
-  const dir = `/tmp/skel-wslg-state-${suffix}`;
-  t.after(() => {
-    for (const p of [dir, path.join(dir, 'history'), path.join(dir, 'history', 'authority')]) {
-      try { if (!fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o700); } catch {}
-    }
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  return createFixture(t, `/tmp/skel-wslg-state-${suffix}`);
+}
+
+function createFixture(t, dir) {
   fs.mkdirSync(dir, { mode: 0o700 });
+  // Even the loose-mode cases retain owner rwx. Never chmod through a link.
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('a name collision never schedules cleanup of an existing state directory', linux, (t) => {
+  const existing = stateDirectory(t);
+  const callbacks = [];
+  assert.throws(() => createFixture({ after: fn => callbacks.push(fn) }, existing), { code: 'EEXIST' });
+  assert.equal(callbacks.length, 0);
+});
 
 // The contained run's layout: a candidate workspace, history/captures and history/authority.
 function enrolled(t) {
@@ -43,16 +47,21 @@ function enrolled(t) {
   fs.writeFileSync(path.join(work, 'file'), '// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n');
   const fd = fs.openSync(work, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY); t.after(() => fs.closeSync(fd));
   const capture = () => captureStrictManifest(fd, [{ path: 'file', mode: 'fenced' }]), observed = capture();
-  const durable = prepareDurableHistory(path.join(state, 'history'), { firstEnrollment: true });
-  const captures = createCaptureStore(durable.captures); captures.put(observed);
+  // Exercise inspection of real records at the required /tmp path even when
+  // /tmp is tmpfs. This disposable layout is never admitted as durable history.
+  // strict-directories.test.mjs separately verifies the production refusal.
+  const history = path.join(state, 'history');
+  const layout = { captures: path.join(history, 'captures'), authority: path.join(history, 'authority') };
+  fs.mkdirSync(history, { mode: 0o700 }); // Each store creates its own subdirectory.
+  const captures = createCaptureStore(layout.captures); captures.put(observed);
   const initial = { protocolVersion: 2, projectId: 'p', sessionId: 's', reviewRoundId: 'round', phase: 'skeleton', revision: 0,
     reviewVersion: observed.shapeVersion, captureVersion: observed.captureVersion, approvedVersion: null, approvedCaptureVersion: null };
-  const authority = createHumanAuthorityStore(durable.authority, { state: initial, policy: { policyVersion: HUMAN_AUTHORITY_POLICY,
+  const authority = createHumanAuthorityStore(layout.authority, { state: initial, policy: { policyVersion: HUMAN_AUTHORITY_POLICY,
     roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10 } }, { captureStore: captures, observeUnderLock: capture,
     clock: () => '2026-12-12T12:00:00.000Z', keyBytes: () => KEY, epochId: () => 'epoch', roundId: () => 'next' });
-  const record = JSON.parse(fs.readFileSync(path.join(durable.authority, 'human-authority.json'), 'utf8'));
+  const record = JSON.parse(fs.readFileSync(path.join(layout.authority, 'human-authority.json'), 'utf8'));
   const code = deriveHumanCode(record.authority.state, 'approve', Buffer.from(record.epochs.at(-1).keyHex, 'hex'));
-  return { state, dir: durable.authority, authority, code, keyHex: record.epochs.at(-1).keyHex, observed };
+  return { state, dir: layout.authority, authority, code, keyHex: record.epochs.at(-1).keyHex, observed };
 }
 
 // Every entry's path, type, mode, size, mtime and content hash: "read-only" means this never changes.
@@ -210,6 +219,48 @@ process.stdout.write(JSON.stringify(inspectStateDirectory(process.argv[3]).recor
   assert.equal(child.signal, null, 'the read did not hang');
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), { status: 'unreadable' });
+});
+
+test('a FIFO swapped in for the record is refused even when its writer sends the canonical record bytes', linux, (t) => {
+  const { state, dir } = enrolled(t);
+  const record = path.join(dir, 'human-authority.json');
+  const canonical = fs.readFileSync(record);
+  fs.unlinkSync(record);
+  assert.equal(spawnSync('/usr/bin/mkfifo', ['-m', '600', record]).status, 0);
+  // In a child, with a timeout. The lstat reports a regular file of the
+  // record's size (the swap happened after it). A read-write descriptor keeps
+  // the FIFO open; as soon as the reader opens it, the record bytes are written
+  // and that descriptor closes, so the reader sees the full record, then EOF.
+  // Only the fstat check after the open can refuse it.
+  const script = `
+import fs from 'node:fs';
+const [record, inspector, state, size] = process.argv.slice(1);
+const realLstat = fs.lstatSync, realOpen = fs.openSync;
+fs.lstatSync = (p, ...rest) => {
+  const s = realLstat(p, ...rest);
+  return p === record ? Object.assign(Object.create(Object.getPrototypeOf(s)), s, { isFile: () => true, isFIFO: () => false, size: Number(size) }) : s;
+};
+const writer = realOpen(record, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+const bytes = fs.readFileSync(0);
+let written = null;
+fs.openSync = (p, ...rest) => {
+  const fd = realOpen(p, ...rest);
+  if (p === record) { written = fs.writeSync(writer, bytes); fs.closeSync(writer); }
+  return fd;
+};
+const { inspectStateDirectory } = await import(inspector);
+const result = inspectStateDirectory(state).record;
+process.stdout.write(JSON.stringify({ result, written }));
+`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, record,
+    new URL('./live/strict-state-inspect.mjs', import.meta.url).href, state, String(canonical.length)],
+  { input: canonical, encoding: 'utf8', timeout: 5000 });
+  assert.equal(child.signal, null, 'the read did not hang');
+  assert.equal(child.status, 0, child.stderr);
+  const { result, written } = JSON.parse(child.stdout);
+  // Check outside the inspector: it translates I/O failures to "unreadable".
+  assert.equal(written, canonical.length, 'the reader opened the FIFO and the writer supplied the entire record');
+  assert.deepEqual(result, { status: 'unreadable' }, 'a FIFO is never read as the record');
 });
 
 test('the command prints one JSON line and exits 0, or 2 when it refuses', linux, (t) => {

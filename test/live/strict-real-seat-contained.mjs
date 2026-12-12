@@ -275,7 +275,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
               // end closes new decision admission in the real store, so a
               // kept approval can be given up cleanly (sts-y2ix).
               endSession(request) {
-                if (control.signal.aborted) return REFUSED;
+                if (control.signal.aborted || !control.windowCurrent()) return REFUSED;
                 return authority.endSession(request);
               },
             },

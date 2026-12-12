@@ -219,24 +219,23 @@ prompts, and keeps its own copy of the codes.
   console kept the request because the answer left the outcome unknown, the
   prompt stays open. It shows the console's own unknown-outcome copy, then
   "The approval's outcome is unknown. Type retry to resend the same request,
-  or end to close new decisions and finish. …". The prompt accepts only
-  these words: `retry`, `end`, `status`, `help`, and `yes` or `no` to answer
-  the console's question. Matching ignores case and surrounding whitespace.
-  `help` lists the commands locally; the console parses and handles each of
-  the others (`lib/strict-control-console.mjs`).
+  or end to close new decisions and finish. …". The prompt ignores case
+  and surrounding whitespace. It handles `help` locally and passes `retry`,
+  `end`, `status`, and the answers `yes` and `no` to the console
+  (`lib/strict-control-console.mjs`).
   - `retry`, then `yes`, resends the same kept request, with the same
     request id and code. The service then returns its original answer
     instead of deciding twice. A commit continues the run as above.
-  - `end`, then `yes`, closes new decisions in the store and finishes. The
-    outcome stays unknown, so the run ends with
-    `protected-operator-approval-outcome-unknown`. A `yes` that answers no
-    pending `end` question (for example `end`, `status`, `yes`) gives
-    nothing up: the request stays kept.
-  - `end` under a held lock: if the store can't be reached, the console
-    answers "Whether new decisions were closed is unknown. Type end again,
-    …" (its `endUnknown` copy) and the prompt stays open. `retry` is then
-    blocked; `end`, then `yes`, resends the same end request. If the cap or
-    the prompt's timeout closes the prompt first, the run ends with
+  - `end`, then `yes`, asks the store to close new decisions. If the store
+    confirms, the run finishes with `protected-operator-approval-outcome-unknown`.
+    A `yes` that answers no pending `end` question (for example `end`,
+    `status`, `yes`) gives nothing up: the request stays kept.
+  - `end` under a held lock: if the store is locked and cannot answer, the
+    console answers "Whether new decisions were closed is unknown. Type end
+    again, …" (its `endUnknown` copy) and the prompt stays open. Approval
+    retries are blocked. Repeat `end`, then `yes`, to resend the same close
+    request, or stop the run. If the cap or the prompt's timeout closes the
+    prompt first, the run ends with
     `protected-operator-approval-outcome-unknown`.
   - A resend answered with a Recorded line that the launcher's own check
     rejects is never echoed. The prompt shows "The service's answer couldn't
@@ -246,7 +245,9 @@ prompts, and keeps its own copy of the codes.
     `stale-review`) finishes as `protected-operator-approval-refused`.
   - `recapture` is refused with "Recapture isn't available in this real-seat
     run …", because the run reviews one fixed capture. Nothing is sent.
-  - Any other line, including a code, is refused and never echoed or sent.
+  - `help` lists recovery commands. Any other line, including a code, is
+    refused and never echoed or sent. Help and refused lines cancel any
+    pending confirmation. Type `retry` or `end` again for a fresh question.
   - The prompt takes at most eight recovery lines. A ninth closes it, and
     the outcome stays unknown.
   - Each recovery prompt is its own `prompt` pair in the phase log. The
@@ -640,8 +641,8 @@ may be alive. Never type a decision code again in a later prompt or run.**
   answers the console's exact retry from the record and doesn't decide
   twice. See "a server killed after the durable commit loses only the reply"
   in `test/strict-control-composed-recovery.test.mjs`, and
-  `test/strict-control-store.test.mjs`. This runs only through the H3
-  console's `retry`, which the real-seat prompt doesn't offer (gap 3).
+  `test/strict-control-store.test.mjs`. The real-seat prompt offers the H3
+  console's `retry` when the console has kept the approval request.
 - **A crash under the lock or before the rename.** A fresh server refuses and
   leaves the lock, the holder, any staged bytes and the canonical record
   unchanged (same composed test). Recovery from there is manual, and it is

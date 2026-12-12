@@ -20,35 +20,34 @@ const UNAVAILABLE = Object.freeze({ kind: 'rejected', code: 'unavailable' });
  * verifyAndCommit calls; endSession revokes. `committed` mirrors the launcher's
  * own check: true only after a committed reply for this pair.
  */
-function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke' } = {}) {
-  const calls = { decide: [], recapture: 0, end: 0, handled: [] };
+function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke', loseOnEnd = false, abortOnEnd = false } = {}) {
+  const controller = new AbortController();
+  const calls = { decide: [], recapture: 0, end: 0, endIds: [], handled: [] };
   let launcherCommitted = false;
   const authority = {
     state: () => ({ phase: 'skeleton', revision: 0, reviewVersion: SHAPE, captureVersion: CAPTURE, admissions: 'live' }),
     verifyAndCommit(request) {
       calls.decide.push({ ...request });
       const next = replies.shift() ?? UNAVAILABLE;
-      if (next === 'commit') {
-        launcherCommitted = true;
+      if (next === 'commit' || next === 'wrong-pair') {
+        launcherCommitted = next === 'commit';
         return { kind: 'committed', requestId: request.requestId, action: 'approve', revision: 1,
-          reviewVersion: SHAPE, captureVersion: CAPTURE, at: AT };
+          reviewVersion: SHAPE, captureVersion: launcherCommitted ? CAPTURE : 'c'.repeat(64), at: AT };
       }
-      // A Recorded answer that the launcher's own check then rejects.
-      if (next === 'unchecked') return { kind: 'committed', requestId: request.requestId, action: 'approve', revision: 1,
-        reviewVersion: SHAPE, captureVersion: CAPTURE, at: AT };
       if (next === 'stale') return { kind: 'rejected', requestId: request.requestId, code: 'stale-review' };
       return next;
     },
     recapture() { calls.recapture += 1; return UNAVAILABLE; },
     endSession(request) {
       calls.end += 1;
-      calls.endIds = [...(calls.endIds ?? []), request.requestId];
+      calls.endIds.push(request.requestId);
+      if (abortOnEnd) controller.abort();
       return end === 'revoke' ? { kind: 'admissions-revoked', requestId: request.requestId, at: AT } : UNAVAILABLE;
     },
   };
   let n = 0;
   const base = createControlConsole({ authority, newRequestId: () => `req-${++n}` });
-  const console = { banner: base.banner, kept: base.kept, ended: base.ended,
+  const console = { banner: base.banner, kept: base.kept, ended: base.ended, cancelConfirmation: base.cancelConfirmation,
     handle(text) { calls.handled.push(text); return base.handle(text); } };
   const input = new EventEmitter(), output = new EventEmitter();
   Object.assign(input, { isTTY: true, isRaw: false, paused: true,
@@ -57,7 +56,8 @@ function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke' } = {}) 
   let text = '';
   Object.assign(output, { isTTY: true, write(value) { text += value; } });
   let unknown = 'not-called';
-  const promise = readOperatorApproval({ input, output, interactive: () => true, console,
+  const promise = readOperatorApproval({ input, output, interactive: () => !loseOnEnd || calls.end === 0, console,
+    signal: controller.signal,
     committed: () => launcherCommitted, timeout: 5000, recover,
     onOutcomeUnknown: (value) => { unknown = value; } });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -95,6 +95,42 @@ test('end closes new decisions and finishes; the outcome stays unknown', async (
   assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
 });
 
+test('an unavailable end blocks approval retries and resends only the same close request', async () => {
+  const s = seat({ end: 'unavailable' });
+  await s.type(`approve ${CODE}`);
+  for (const word of [' End ', 'YES', 'retry', 'end', 'yes']) await s.type(word);
+  assert.equal(s.calls.decide.length, 1);
+  assert.deepEqual(s.calls.endIds, ['req-2', 'req-2']);
+  assert.equal(s.base.ended(), false);
+  assert.equal(s.base.kept(), null);
+  for (let i = 5; i <= RECOVERY_LIMIT; i++) await s.type('status');
+  assert.equal(await s.promise, false);
+  assert.equal(s.unknown(), true);
+});
+
+test('a cancelled end cannot turn a settled retry refusal into an unknown outcome', async () => {
+  const s = seat({ replies: [UNAVAILABLE, 'stale'] });
+  await s.type(`approve ${CODE}`);
+  for (const word of ['end', 'status', 'yes', 'retry', 'yes']) await s.type(word);
+  assert.equal(await s.promise, false);
+  assert.equal(s.calls.end, 0);
+  assert.equal(s.unknown(), false);
+});
+
+for (const interruption of ['loseOnEnd', 'abortOnEnd']) {
+  test(`an interrupted end preserves the unknown approval outcome (${interruption})`, async () => {
+    const s = seat({ [interruption]: true });
+    await s.type(`approve ${CODE}`);
+    await s.type('end');
+    await s.type('yes');
+    assert.equal(await s.promise, false);
+    assert.equal(s.calls.end, 1);
+    assert.equal(s.base.kept(), null);
+    assert.equal(s.unknown(), true);
+    assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
+  });
+}
+
 test('recapture is refused before the console, and a code is never accepted again', async () => {
   const s = seat({ replies: [UNAVAILABLE, 'commit'] });
   await s.type(`approve ${CODE}`);
@@ -112,6 +148,33 @@ test('recapture is refused before the console, and a code is never accepted agai
   await s.type('retry');
   await s.type('yes');
   assert.equal(await s.promise, true);
+});
+
+test('a locally handled line cancels the outstanding question without sending a decision', async () => {
+  for (const [command, line] of [['end', 'recapture'], ['retry', CODE], ['end', 'help']]) {
+    const s = seat({ replies: [UNAVAILABLE, 'commit'] });
+    await s.type(`approve ${CODE}`);
+    for (const word of [command, line, 'yes']) await s.type(word);
+    assert.equal(s.calls.end, 0);
+    assert.equal(s.calls.decide.length, 1);
+    assert.equal(s.base.kept().requestId, 'req-1');
+    await s.type('retry');
+    await s.type('yes');
+    assert.equal(await s.promise, true);
+    assert.deepEqual(s.calls.decide[1], s.calls.decide[0]);
+  }
+});
+
+test('a retry recorded for a different capture never confirms the selected capture', async () => {
+  const s = seat({ replies: [UNAVAILABLE, 'wrong-pair'] });
+  await s.type(`approve ${CODE}`);
+  await s.type('retry');
+  await s.type('yes');
+  assert.equal(await s.promise, false);
+  assert.equal(s.unknown(), true);
+  assert.doesNotMatch(s.text(), /Recorded:/);
+  assert.ok(s.text().includes(RECOVERY_COPY.unconfirmed), 'the unknown-outcome copy is shown instead');
+  assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
 });
 
 test('a resend settled as not recorded finishes as a refusal, not an unknown outcome', async () => {
@@ -168,7 +231,7 @@ test('the contained run turns recovery on and wires end to the store', () => {
   assert.match(source, /const noteUnknown = \(unknown\) => \{ stillUnknown = unknown === true; \};/);
   assert.match(source, /readOperatorApproval\(\{[^}]*recover: true, onOutcomeUnknown: noteUnknown,[^}]*\}\)/s);
   assert.match(source, /approvalRefusal\(reachedAuthority, console, authorityCommitted \|\| stillUnknown\)/);
-  assert.match(source, /endSession\(request\) \{\s*if \(control\.signal\.aborted\) return REFUSED;\s*return authority\.endSession\(request\);/);
+  assert.match(source, /endSession\(request\) \{\s*if \(control\.signal\.aborted \|\| !control\.windowCurrent\(\)\) return REFUSED;\s*return authority\.endSession\(request\);/);
   assert.match(source, /recapture: \(\) => REFUSED,/);
 });
 
@@ -197,18 +260,6 @@ test('a stray yes after end and status gives nothing up', async () => {
   assert.equal(await pending(s.promise), false);
   assert.equal(s.unknown(), false);
   assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_REFUSED);
-});
-
-test('a Recorded line that fails the launcher check is not echoed; the outcome is unknown', async () => {
-  const s = seat({ replies: [UNAVAILABLE, 'unchecked'] });
-  await s.type(`approve ${CODE}`);
-  await s.type('retry');
-  await s.type('yes');
-  assert.equal(await pending(s.promise), false);
-  assert.doesNotMatch(s.text(), /Recorded:/);
-  assert.ok(s.text().includes(RECOVERY_COPY.unconfirmed));
-  assert.equal(s.unknown(), true);
-  assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
 });
 
 test('end under a held lock: the prompt stays open, retry is blocked, end resends the same request, and the cap leaves the outcome unknown', async () => {

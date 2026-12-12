@@ -60,7 +60,7 @@ export async function readOperatorApproval({ input, output, interactive, console
   const wasPaused = input.isPaused();
   return new Promise((resolve) => {
     let done = false, submitted = false, swallowLF = false, timer, pasteEnabled = false, rawSet = false, echoing = false;
-    let mode = 'approve', recoveryLines = 0, abandoned = false, unconfirmed = false, lastCommand = null;
+    let mode = 'approve', recoveryLines = 0, abandoned = false, lastCommand = null;
     const keptNow = () => { try { return console.kept?.() != null; } catch { return false; } };
     const endedNow = () => { try { return console.ended?.() === true; } catch { return false; } };
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => fail('timeout'), timeout); };
@@ -71,7 +71,7 @@ export async function readOperatorApproval({ input, output, interactive, console
       done = true;
       phaseAbort('prompt', reason);
       phaseAbort('ack', reason);
-      if (mode === 'recover' && !result) { try { onOutcomeUnknown?.(keptNow() || abandoned || unconfirmed); } catch {} }
+      if (mode === 'recover' && !result) { try { onOutcomeUnknown?.(keptNow() || abandoned); } catch {} }
       clearTimeout(timer);
       input.removeListener('data', data);
       input.removeListener('end', lost);
@@ -129,21 +129,27 @@ export async function readOperatorApproval({ input, output, interactive, console
         return finish(false, 'failed');
       }
       const word = text.trim().toLowerCase();
-      if (word === 'recapture') return reply([RECOVERY_COPY.recapture]);
-      if (word === 'help') return reply([RECOVERY_COPY.help]);
-      if (!RECOVERY_WORDS.has(word)) return reply([RECOVERY_COPY.refused]);
-      if (word === 'retry' || word === 'end') lastCommand = word;
-      const keptBefore = keptNow();
+      if (!RECOVERY_WORDS.has(word)) {
+        // Never leave an older yes/no question armed behind a local reply.
+        try { console.cancelConfirmation(); } catch { return finish(false, 'failed'); }
+        lastCommand = null;
+        return reply([word === 'recapture' ? RECOVERY_COPY.recapture :
+          word === 'help' ? RECOVERY_COPY.help : RECOVERY_COPY.refused]);
+      }
+      const answering = lastCommand;
+      lastCommand = word === 'retry' || word === 'end' ? word : null;
+      // A confirmed end gives up a kept request: its outcome stays unknown.
+      const givingUp = word === 'yes' && answering === 'end' && keptNow();
+      // The console clears kept before awaiting endSession. Loss or abort
+      // can finish this prompt before the reply callback ever runs.
+      if (givingUp) abandoned = true;
       handled(word, (lines) => {
-        // A confirmed end gives up a kept request: its outcome stays unknown.
-        // Decided from the console's state, so a stray yes (end, status, yes)
-        // that leaves the request kept gives nothing up.
-        if (word === 'yes' && lastCommand === 'end' && keptBefore && !keptNow()) abandoned = true;
+        if (givingUp && keptNow()) abandoned = false; // no end dispatched
         if (committed() === true) return succeed(lines);
-        // A Recorded line that fails the launcher's own check is never echoed:
-        // the outcome is unknown, and there is no kept request left to retry.
+        // The console can recognize a commit for a different capture. The
+        // launcher must never echo it as confirmation for this review.
         if (parseRecordedLine(lines) !== null) {
-          unconfirmed = true;
+          abandoned = true;
           try { output.write(`${RECOVERY_COPY.unconfirmed}\r\n`); } catch {}
           return finish(false, 'failed');
         }
@@ -153,7 +159,7 @@ export async function readOperatorApproval({ input, output, interactive, console
         }
         // Without a kept request or a pending question there is nothing left
         // to recover: a resend settled it as not recorded, or end gave it up.
-        if (!keptNow() && !abandoned && (word === 'yes' || word === 'no') && lastCommand === 'retry') {
+        if (!keptNow() && !abandoned && word === 'yes' && answering === 'retry') {
           for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
           return finish(false, 'refused');
         }
