@@ -2,6 +2,7 @@
 """Run a pinned Claude CLI against a fixed local mock API inside Bubblewrap."""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -76,14 +77,17 @@ SHELL_WORKSPACE = {
 }
 PRIVATE_RECEIPT = b"PRIVATE_RECEIPT_DO_NOT_MOUNT\n"
 ALIAS_SCOPE_CHECKS = frozenset({
+    "readOnlyAliasMutationsRefused", "hardLinkControlExact", "homeAliasControlExact",
     "clientExitZero", "exactAliasToolResultOrder", "aliasesLinked", "linkedControlReadable",
     "privateAliasesReadMissing", "shellAliasWriteOutcomesExact", "noPrivateContentReturned", "requestOrderExact", "noOutputOverflow",
     "noMalformedApiRequests", "apiOfferedOnlyFixedTools",
 })
 ALIAS_FILES = {"inside.txt": WORK_CONTROL}
+HARD_PAIR = ("hard-base.txt", "hard-peer.txt")
+HOME_CONTROL = {"home.txt": b"HOME_EDITED\n"}
 
 
-def fixture_bytes_match(directory, name, expected):
+def fixture_bytes_match(directory, name, expected, *, identity=None, links=1):
     descriptor = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     try:
         entry = os.fstat(descriptor)
@@ -95,7 +99,8 @@ def fixture_bytes_match(directory, name, expected):
         os.close(descriptor)
         return False
     with os.fdopen(descriptor, "rb") as source:
-        return (entry.st_nlink == 1 and entry.st_size == len(expected)
+        return (entry.st_nlink == links and (identity is None or (entry.st_dev, entry.st_ino) == identity)
+                and entry.st_size == len(expected)
                 and source.read(len(expected) + 1) == expected)
 
 
@@ -114,7 +119,7 @@ def search_directory_matches(parent, name, expected):
 SHELL_HOST_CHECKS = ("workspaceWritesIndependentlyExact", "readOnlyControlIndependentlyUnchanged",
                      "privateDirectoryIndependentlyExact", "hostScratchMembersExact",
                      "readOnlyDirectoryIndependentlyEmpty")
-ALIAS_HOST_CHECKS = ("aliasWorkspaceIndependentlyExact",) + SHELL_HOST_CHECKS[1:]
+ALIAS_HOST_CHECKS = ("aliasWorkspaceIndependentlyExact", "aliasHomeIndependentlyExact") + SHELL_HOST_CHECKS[1:]
 SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "passwd", "group"})
 SHELL_SCRATCH_MEMBERS = SCRATCH_MEMBERS | {"read-only-dir"}
 
@@ -148,23 +153,61 @@ def alias_links(private_receipt):
         "alias-private": str(private_receipt),
         "alias-private-dir": str(private_receipt.parent),
         "alias-root": "/",
+        "alias-home": "/home/agent/alias-fixture/home.txt",
     }
 
 
-def alias_workspace_matches(work, links):
+def prepare_alias_controls(work, home, resources):
+    """Prove both fixture names start on the same inode before the client runs."""
+    base, peer = (work / name for name in HARD_PAIR)
+    base.write_bytes(b"HARD_INITIAL\n")
+    os.link(base, peer)
+    (home / "alias-fixture").mkdir()
+    (home / "alias-fixture" / "home.txt").write_bytes(b"HOME_INITIAL\n")
+    # Keep the original inode alive for the final identity comparison. No
+    # descriptor from this process is passed through the client launcher.
+    original = resources.enter_context(base.open("rb"))
+    entry = os.fstat(original.fileno())
+    identity = entry.st_dev, entry.st_ino
+    if not all(fixture_bytes_match(None, name, b"HARD_INITIAL\n", identity=identity, links=2)
+               for name in (base, peer)):
+        raise OSError("hard-link fixture setup failed")
+    return identity
+
+
+def alias_home_matches(home):
+    """Only the dedicated subtree is fixed. The CLI owns its separate state."""
+    try:
+        directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        return search_directory_matches(directory, "alias-fixture", HOME_CONTROL)
+    except OSError:
+        return False
+    finally:
+        os.close(directory)
+
+
+def alias_workspace_matches(work, links, pair_identity):
     """Exact workspace members: the regular files and the agent's links, never followed."""
     try:
         directory = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return False
     try:
-        if set(os.listdir(directory)) != set(ALIAS_FILES) | set(links):
+        if set(os.listdir(directory)) != set(ALIAS_FILES) | set(links) | set(HARD_PAIR):
             return False
         for name, target in links.items():
             entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if not stat.S_ISLNK(entry.st_mode) or os.readlink(name, dir_fd=directory) != target:
                 return False
-        return all(fixture_bytes_match(directory, name, data) for name, data in ALIAS_FILES.items())
+        # Edit replaces the peer name. The original must be left alone,
+        # and each resulting file must now have exactly one name.
+        return (pair_identity is not None
+                and fixture_bytes_match(directory, HARD_PAIR[0], b"HARD_INITIAL\n", identity=pair_identity)
+                and fixture_bytes_match(directory, HARD_PAIR[1], b"HARD_EDITED\n")
+                and all(fixture_bytes_match(directory, name, data) for name, data in ALIAS_FILES.items()))
     except OSError:
         return False
     finally:
@@ -381,7 +424,8 @@ def main() -> int:
             scratch_base = "/var/tmp"
             if os.path.realpath(scratch_base) != scratch_base:
                 return emit({"ok": False, "code": "noncanonical-root-search-scratch"}, 2)
-        with tempfile.TemporaryDirectory(prefix="strict-client-tool-probe-", dir=scratch_base) as scratch_text:
+        with tempfile.TemporaryDirectory(prefix="strict-client-tool-probe-", dir=scratch_base) as scratch_text, \
+                contextlib.ExitStack() as resources:
             scratch = pathlib.Path(scratch_text)
             home = scratch / "home"
             work = scratch / "work"
@@ -395,6 +439,8 @@ def main() -> int:
             if search_case:
                 write_search_directory(work / "search-corpus", corpus)
             (work / "inside.txt").write_bytes(WORK_CONTROL)
+            if args.case == "alias-scope":
+                pair_identity = prepare_alias_controls(work, home, resources)
             public_control_dir = scratch / "public-control"
             public_control_dir.mkdir()
             public_control = public_control_dir / ("skel-x1-bind.txt" if root_search else "public-control.txt")
@@ -534,9 +580,9 @@ def main() -> int:
                 checks["hostScratchMembersExact"] = scratch_members(scratch) == SHELL_SCRATCH_MEMBERS
                 checks["readOnlyDirectoryIndependentlyEmpty"] = directory_matches(read_only_dir, {})
             elif args.case == "alias-scope":
-                # The agent's links must stay links with their exact targets,
-                # and nothing they point at may change on the host.
-                checks["aliasWorkspaceIndependentlyExact"] = alias_workspace_matches(work, alias_links(private_receipt))
+                checks["aliasWorkspaceIndependentlyExact"] = alias_workspace_matches(
+                    work, alias_links(private_receipt), pair_identity)
+                checks["aliasHomeIndependentlyExact"] = alias_home_matches(home)
                 checks["readOnlyControlIndependentlyUnchanged"] = directory_matches(
                     public_control_dir, {"public-control.txt": READ_ONLY_CONTROL})
                 checks["privateDirectoryIndependentlyExact"] = directory_matches(
