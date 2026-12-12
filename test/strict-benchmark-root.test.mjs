@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { mountType, observeFilesystem } from "./live/strict-benchmark-root.mjs";
+import { mountType, observeFilesystem, summarizeGuardSamples } from "./live/strict-benchmark-root.mjs";
 
 const guard = fileURLToPath(new URL("./live/strict-guard-benchmark.mjs", import.meta.url));
 function benchmarkParent(t) {
@@ -26,6 +26,24 @@ function measure(parent, args, injection) {
   assert.equal(result.status, report.status === "ok" ? 0 : 1);
   return report;
 }
+
+test("guard summaries sort unsorted samples, average an even middle and preserve raw order", () => {
+  const samples = [8, 10, 4, 2].map(ms => ({ guardInside: ms, guardOutside: ms * 2 }));
+  const before = structuredClone(samples);
+  assert.deepEqual(summarizeGuardSamples(samples), {
+    guardInside: { median: 6, max: 10, p95: null },
+    guardOutside: { median: 12, max: 20, p95: null },
+  });
+  assert.deepEqual(samples, before);
+});
+
+test("guard summary reports nearest-rank p95 only at the 30-trial boundary", () => {
+  for (const n of [29, 30]) {
+    const samples = Array.from({ length: n }, (_, i) => ({ stopDrift: n - i }));
+    assert.deepEqual(summarizeGuardSamples(samples).stopDrift,
+      { median: (n + 1) / 2, max: n, p95: n === 30 ? 29 : null });
+  }
+});
 
 test("guard benchmark times a complete sequence in a disposable project", { skip: process.platform !== "linux" }, t => {
   const parent = benchmarkParent(t);
@@ -113,6 +131,49 @@ test("silent Stop on drift invalidates even earlier trials", { skip: process.pla
   assert.equal(report.summaryMs, undefined);
   assert.deepEqual(fs.readdirSync(parent), []);
 });
+
+for (const [fault, stage] of [["silent-outside", "guardOutside"], ["allow-outside", "guardOutside"],
+  ["nonblocking-drift", "stopDrift"], ["successful-drift-done", "doneDrift"]]) {
+  test(`guard benchmark rejects ${fault} and suppresses timings after cleanup`, { skip: process.platform !== "linux" }, t => {
+    const parent = benchmarkParent(t);
+    const report = measure(parent, ["--files", "1"], `
+      import cp from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      const spawn = cp.spawnSync;
+      const fault = ${JSON.stringify(fault)};
+      cp.spawnSync = (exe, argv, opts) => {
+        const result = spawn(exe, argv, opts);
+        if (argv[0].endsWith("/skel-hook.mjs") && JSON.parse(opts.input).tool_input.old_string === "// exterior") {
+          if (fault === "silent-outside") return { ...result, stdout: "" };
+          if (fault === "allow-outside") {
+            const reply = JSON.parse(result.stdout);
+            reply.hookSpecificOutput.permissionDecision = "allow";
+            return { ...result, stdout: JSON.stringify(reply) };
+          }
+        }
+        if (fault === "nonblocking-drift" && argv[0].endsWith("/skel-stop.mjs") && result.stdout) {
+          const reply = JSON.parse(result.stdout);
+          if (reply.decision === "block") {
+            delete reply.decision;
+            return { ...result, stdout: JSON.stringify(reply) };
+          }
+        }
+        if (fault === "successful-drift-done" && argv[1] === "done" && result.status === 1)
+          return { ...result, status: 0 }; // Even a convincing diagnostic cannot replace a failure exit.
+        return result;
+      };
+      syncBuiltinESMExports();
+      await import("./test/live/strict-guard-benchmark.mjs");
+    `);
+    assert.equal(report.status, "failed");
+    assert.equal(report.completed, 0);
+    assert.equal(report.stage, stage);
+    assert.equal(report.cleanupVerified, true);
+    assert.equal(report.samplesMs, undefined);
+    assert.equal(report.summaryMs, undefined);
+    assert.deepEqual(fs.readdirSync(parent), []);
+  });
+}
 
 test("benchmark reports cleanup after a failed marker write and never recurses into an unmarked root",
   { skip: process.platform !== "linux" }, t => {

@@ -5,7 +5,7 @@ import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { allocateTemp, cleanupOwned, observeFilesystem } from "./strict-benchmark-root.mjs";
+import { allocateTemp, cleanupOwned, observeFilesystem, summarizeGuardSamples } from "./strict-benchmark-root.mjs";
 
 const report = { strictState: "unverified", node: process.version, arch: process.arch,
   status: "failed", stage: "options", completed: 0, cleanupVerified: null };
@@ -154,12 +154,7 @@ try {
     await setImmediate();
     assert.ok(!interrupted);
   }
-  const summaryMs = Object.fromEntries(Object.keys(samples[0]).map(key => {
-    const sorted = samples.map(row => row[key]).sort((a, b) => a - b);
-    const mid = Math.floor(trials / 2);
-    const median = trials % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-    return [key, { median, max: sorted.at(-1), p95: trials === 30 ? sorted[Math.ceil(trials * .95) - 1] : null }];
-  }));
+  const summaryMs = summarizeGuardSamples(samples);
   Object.assign(report, { status: "ok", stage: "complete", samplesMs: samples, summaryMs });
 } catch {
   // A partial sequence (including uncertain cleanup) supplies no timing data.

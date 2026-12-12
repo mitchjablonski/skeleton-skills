@@ -1,4 +1,4 @@
-// Fixture metadata only. Neither an admission check nor proof of durability.
+// Fixture helpers only. Neither an admission check nor proof of durability.
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -7,6 +7,17 @@ import { randomUUID } from "node:crypto";
 // mountinfo tests in test/strict-benchmark-root.test.mjs cover the store check.
 export { parseMountType as mountType } from "../../lib/strict-storage-filesystem.mjs";
 import { parseMountType } from "../../lib/strict-storage-filesystem.mjs";
+
+// Summarize complete guard trials without changing their raw sample order.
+export function summarizeGuardSamples(samples) {
+  const n = samples.length;
+  return Object.fromEntries(Object.keys(samples[0]).map(key => {
+    const sorted = samples.map(row => row[key]).sort((a, b) => a - b);
+    const mid = Math.floor(n / 2);
+    const median = n % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    return [key, { median, max: sorted.at(-1), p95: n === 30 ? sorted[Math.ceil(n * .95) - 1] : null }];
+  }));
+}
 
 // Names such as "linux-tmp" and "mounted-workspace" describe the caller's
 // choice. Collect both observations against the same open fixture directory.

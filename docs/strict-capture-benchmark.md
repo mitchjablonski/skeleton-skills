@@ -58,6 +58,12 @@ ask gate, Stop hook and `skel done`. Start with one smoke trial. Reserve a
 trusted scratch parent outside any Git or skel project. Run again on a
 mounted scratch parent to measure that profile separately.
 
+On Linux, default `npm test` runs a one-file functional smoke trial and
+fault-injection controls for this runner. Those checks require the expected
+guard and completion behavior and verified cleanup; they impose no timing
+thresholds and supply no performance baseline. Measurement runs, including
+the 32-file and repeated-trial commands below, remain opt-in.
+
 ```sh
 node test/live/strict-guard-benchmark.mjs --parent /tmp --files 1
 node test/live/strict-guard-benchmark.mjs --parent /tmp --files 32 --trials 30
