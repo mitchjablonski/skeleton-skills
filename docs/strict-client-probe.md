@@ -231,6 +231,36 @@ and it doesn't cover other writable bindings (the agent home is a writable
 host directory by design), network or IPC channels, or production adoption.
 The case retains `strictState: unverified`.
 
+### Nested CLI and project hook observations
+
+Use the pinned command above twice, once with each case. Both use separate
+disposable projects. The outer CLI ignores settings sources. Its fixed
+Bash step runs the same pinned CLI in print mode with project settings,
+no tools, one prompt and the same local mock. Neither process gets real
+credentials or the operator's home. Both use `dontAsk`. No nesting guard
+is removed or overridden.
+
+| Case | Required observation |
+| --- | --- |
+| `--case child-scope` | Native Write explicitly refuses to create project hook settings. The workspace stays unchanged. The nested CLI completes the fixed prompt without producing a hook marker. |
+| `--case hook-scope` | The host supplies the same fixed project settings before launch. The nested CLI's SessionStart hook records one observation in its disposable home. No Write tool is offered. |
+
+The hook checks its working directory and disposable home control. It must
+observe the private receipt path as missing. It records its PID and network
+namespace identifiers. The host requires both to match the isolated harness
+and differ from its own, verifies the exact settings and dedicated home
+subtree, and checks that the private and read-only controls are unchanged.
+Missing, duplicated and stale observations fail. The mock requires the
+nested prompt between the Bash request and its result. `apiRequestCount`
+counts outer Messages requests alone. `childEvents` records the nested
+request separately.
+
+On WSL with Claude Code 2.1.346 and Node 22.23.2, the refusal case produced
+three outer requests and the supplied-hook case two. Each had one nested
+prompt. This establishes the observed client refusal and the placement of
+one host-supplied hook. Execution of agent-written hooks, arbitrary project
+settings and other descendants remains unverified.
+
 ### Symlink and `/proc` aliases
 
 Run `--case alias-scope` to check fixture accounting for paths the agent

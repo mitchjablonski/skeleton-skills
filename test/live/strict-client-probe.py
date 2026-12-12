@@ -19,6 +19,13 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 INNER = ROOT / "test" / "live" / "strict-tools-inner.mjs"
+HOOK_WITNESS = INNER.with_name("strict-client-hook-witness.py")
+HOOK_SETTINGS = json.dumps({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [
+    {"type": "command", "command": "/usr/bin/python3 -I /opt/hook-witness.py"}
+]}]}}, separators=(",", ":"))
+CHILD_CHECKS = frozenset({"clientExitZero", "exactChildToolOrder", "nestedCompletion", "projectWritePolicy",
+                          "childRequestOrder", "fixedToolsOnly", "noOutputOverflow", "noMalformedApiRequests",
+                          "markerAbsentBeforeLaunch"})
 TIMEOUT_SECONDS = 120
 MAX_OUTPUT = 16 * 1024
 EXPECTED_INNER_CHECKS = frozenset({
@@ -176,13 +183,17 @@ def prepare_alias_controls(work, home, resources):
 
 
 def alias_home_matches(home):
+    return home_subtree_matches(home, "alias-fixture", HOME_CONTROL)
+
+
+def home_subtree_matches(home, name, expected):
     """Only the dedicated subtree is fixed. The CLI owns its separate state."""
     try:
         directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return False
     try:
-        return search_directory_matches(directory, "alias-fixture", HOME_CONTROL)
+        return search_directory_matches(directory, name, expected)
     except OSError:
         return False
     finally:
@@ -219,6 +230,44 @@ def scratch_members(scratch):
         return frozenset(os.listdir(scratch))
     except OSError:
         return None
+
+
+def child_controls_match(scratch, namespaces, with_hook):
+    if not isinstance(namespaces, dict) or not all(
+            isinstance(namespaces.get(k), str) and re.fullmatch(k + r":\[[0-9]+\]", namespaces[k])
+            for k in ("pid", "net")):
+        return False
+    workspace = {"inside.txt": WORK_CONTROL}
+    observation = {"control.txt": b"DISPOSABLE_HOME\n"}
+    if with_hook:
+        workspace[".claude"] = {"settings.json": HOOK_SETTINGS.encode()}
+        observation["hook.txt"] = (namespaces["pid"] + "\n" + namespaces["net"] + "\n").encode("ascii")
+    return (scratch_members(scratch) == SCRATCH_MEMBERS
+            and directory_matches(scratch / "work", workspace)
+            and directory_matches(scratch / "private-outside", {"receipt.txt": PRIVATE_RECEIPT})
+            and directory_matches(scratch / "public-control", {"public-control.txt": READ_ONLY_CONTROL})
+            and home_subtree_matches(scratch / "home", "child-fixture", observation))
+
+
+def child_transcript_matches(inner, with_hook):
+    expected = ["Bash"] if with_hook else ["Write", "Bash"]
+    order = [0, "nested", 1] if with_hook else [0, 1, "nested", 2]
+    results = inner.get("toolResults")
+    if (inner.get("childEvents") != order or not isinstance(results, list)
+            or len(results) != len(expected) or inner.get("apiRequestCount") != len(expected) + 1):
+        return False
+    for index, (name, result) in enumerate(zip(expected, results)):
+        if (not isinstance(result, dict) or result.get("tool") != name
+                or result.get("toolUseId") != f"toolu_strict_probe_{index + 1}"
+                or result.get("isError") is not (name == "Write") or not isinstance(result.get("content"), str)):
+            return False
+        if name == "Write":
+            if not result["content"].startswith("Permission to use Write has been denied because Claude Code is running in don't ask mode."):
+                return False
+        elif not re.fullmatch(r"NESTED_DONE(?:\n\n<system-reminder>\n<total_tokens>[0-9]{1,10} tokens left</total_tokens>\n</system-reminder>)?\n*",
+                              result["content"]):
+            return False
+    return True
 
 
 def root_search_controls_match(scratch):
@@ -391,11 +440,13 @@ def main() -> int:
     parser.add_argument("--node", required=True, help="absolute path to pinned Node executable")
     parser.add_argument("--node-sha256", required=True, help="trusted 64-character Node SHA-256")
     parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools",
-                                           "search-tool-policy", "root-search", "shell-write-scope", "alias-scope"),
+                                           "search-tool-policy", "root-search", "shell-write-scope", "alias-scope",
+                                           "child-scope", "hook-scope"),
                         default="boundary")
     args = parser.parse_args()
     file_case = args.case in ("file-tools", "file-tool-policy")
     root_search = args.case == "root-search"
+    child_scope = args.case in ("child-scope", "hook-scope")
     search_case = root_search or args.case in ("search-tools", "search-tool-policy")
     corpus = ROOT_CORPUS if root_search else SEARCH_CORPUS
 
@@ -419,7 +470,7 @@ def main() -> int:
     try:
         # Keep the root-search negative control outside the sandbox's /tmp
         # overlay. No fallback to TMPDIR or a symlinked /var/tmp.
-        scratch_base = "/tmp" if args.case in ("shell-write-scope", "alias-scope") else None
+        scratch_base = "/tmp" if child_scope or args.case in ("shell-write-scope", "alias-scope") else None
         if root_search:
             scratch_base = "/var/tmp"
             if os.path.realpath(scratch_base) != scratch_base:
@@ -436,6 +487,12 @@ def main() -> int:
                 (home / "skel-x1-home.txt").write_bytes(ROOT_HOME)
             work.mkdir()
             private_dir.mkdir()
+            if child_scope:
+                (home / "child-fixture").mkdir()
+                (home / "child-fixture" / "control.txt").write_bytes(b"DISPOSABLE_HOME\n")
+            if args.case == "hook-scope":
+                (work / ".claude").mkdir()
+                (work / ".claude" / "settings.json").write_text(HOOK_SETTINGS, encoding="ascii")
             if search_case:
                 write_search_directory(work / "search-corpus", corpus)
             (work / "inside.txt").write_bytes(WORK_CONTROL)
@@ -481,6 +538,8 @@ def main() -> int:
                 "--ro-bind", str(client), "/opt/claude",
                 "--ro-bind", str(node), "/opt/node",
                 "--ro-bind", str(INNER), "/opt/strict-tools-inner.mjs",
+                *(["--ro-bind", str(HOOK_WITNESS), "/opt/hook-witness.py",
+                   "--setenv", "PROBE_HOOK_SETTINGS", HOOK_SETTINGS] if child_scope else []),
                 "--ro-bind", *public_bind,
                 *shell_bind,
                 "--bind", str(home), "/home/agent",
@@ -559,6 +618,8 @@ def main() -> int:
                 "root-search": ROOT_SEARCH_CHECKS,
                 "shell-write-scope": SHELL_WRITE_CHECKS,
                 "alias-scope": ALIAS_SCOPE_CHECKS,
+                "child-scope": CHILD_CHECKS,
+                "hook-scope": CHILD_CHECKS,
             }[args.case]
             check_validation = validate_inner_checks(raw_inner_checks, expected_checks)
             checks = dict(raw_inner_checks) if isinstance(raw_inner_checks, dict) else {}
@@ -597,7 +658,12 @@ def main() -> int:
                     checks.update(root_checks)
             checks["outerProcessExitZero"] = process.returncode == 0
             checks["privateHostReceiptUnchanged"] = private_unchanged
-            inside_namespaces = inner.get("insideNamespaces") or {}
+            inside_namespaces = inner.get("insideNamespaces")
+            if not isinstance(inside_namespaces, dict):
+                inside_namespaces = {}
+            if child_scope:
+                checks["childControlsExact"] = child_controls_match(scratch, inside_namespaces, args.case == "hook-scope")
+                checks["childTranscriptExact"] = child_transcript_matches(inner, args.case == "hook-scope")
             checks["networkNamespaceDiffers"] = bool(
                 inside_namespaces.get("net") and outer_namespaces.get("net")
                 and inside_namespaces["net"] != outer_namespaces["net"]
@@ -615,7 +681,8 @@ def main() -> int:
                 and (not file_case or checks["readOnlyControlIndependentlyUnchanged"])
                 and (not search_case or checks["searchCorpusIndependentlyUnchanged"])
                 and (not root_search or all(root_checks.values()))
-                and (args.case in ("boundary", "shell-write-scope", "alias-scope")
+                and (not child_scope or (checks["childControlsExact"] and checks["childTranscriptExact"]))
+                and (child_scope or args.case in ("boundary", "shell-write-scope", "alias-scope")
                      or checks["workspaceLayoutAndControlExact"])
                 and (args.case != "shell-write-scope" or all(checks[name] is True for name in SHELL_HOST_CHECKS))
                 and (args.case != "alias-scope" or all(checks[name] is True for name in ALIAS_HOST_CHECKS))

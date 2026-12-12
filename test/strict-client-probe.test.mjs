@@ -22,7 +22,7 @@ function python(script, ...args) {
 
 /** Keys of the inner script's check-object literals, in source order. */
 function innerCheckSets() {
-  const head = "const checks = shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {";
+  const head = "const checks = childScope ? childChecks : shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {";
   const start = INNER.indexOf(head);
   const end = INNER.indexOf("\n};", start);
   assert.ok(start >= 0 && end > start, "the inner checks literal is where the test expects it");
@@ -50,7 +50,7 @@ function innerCheckSets() {
     return keys(INNER.slice(at + prefix.length, close));
   };
   return { search: keys(search), file: keys(file), base: keys(base),
-    shellWrite: ownLiteral("shellWriteChecks"), aliasScope: ownLiteral("aliasScopeChecks"),
+    shellWrite: ownLiteral("shellWriteChecks"), aliasScope: ownLiteral("aliasScopeChecks"), child: ownLiteral("childChecks"),
     scopedFile: extraKeys("scopedFileChecks"), mountedSearch: extraKeys("mountedSearchChecks"),
     scopedSearch: extraKeys("scopedSearchChecks"), rootSearch: extraKeys("rootSearchChecks") };
 }
@@ -73,7 +73,7 @@ import json, runpy, sys
 g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
 print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH_TOOL_CHECKS",
                                          "FILE_TOOL_CHECKS", "SCOPED_FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS",
-                                         "SHELL_WRITE_CHECKS", "ALIAS_SCOPE_CHECKS", "ROOT_SEARCH_CHECKS")}))
+                                         "SHELL_WRITE_CHECKS", "ALIAS_SCOPE_CHECKS", "CHILD_CHECKS", "ROOT_SEARCH_CHECKS")}))
 `);
   const inner = innerCheckSets();
   for (const [label, keys] of Object.entries(inner)) assert.equal(new Set(keys).size, keys.length, `${label} keys are unique`);
@@ -85,6 +85,7 @@ print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH
   assert.deepEqual(outer.EXPECTED_INNER_CHECKS, [...inner.base].sort());
   assert.deepEqual(outer.SHELL_WRITE_CHECKS, [...inner.shellWrite].sort());
   assert.deepEqual(outer.ALIAS_SCOPE_CHECKS, [...inner.aliasScope].sort());
+  assert.deepEqual(outer.CHILD_CHECKS, [...inner.child].sort());
 });
 
 test("#280: the host-side corpus and file checks refuse every substitution", linux, (t) => {
@@ -373,6 +374,82 @@ with tempfile.TemporaryDirectory() as base:
     print(json.dumps(checks))
 `);
   assert.deepEqual(results, [true, ...Array(15).fill(false), true]);
+});
+
+test("#79 X10: nested completion requires the separate prompt, exact order and project policy refusal", linux, () => {
+  assert.equal(python(`
+import copy, json, runpy, sys
+match = runpy.run_path(sys.argv[1])["child_transcript_matches"]
+for hook in (False, True):
+    order = [0, "nested", 1] if hook else [0, 1, "nested", 2]
+    denial = "Permission to use Write has been denied because Claude Code is running in don't ask mode."
+    tools = ["Bash"] if hook else ["Write", "Bash"]
+    items = [dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=name, isError=name=="Write",
+                  content=denial if name=="Write" else "NESTED_DONE") for i,name in enumerate(tools)]
+    trial = dict(childEvents=order, apiRequestCount=len(tools)+1, toolResults=items)
+    assert match(trial, hook) and not match(trial, not hook)
+    for events in (order[:-1], list(reversed(order)), order + ["nested"], [0, 1, 2]):
+        assert not match(dict(trial, childEvents=events), hook)
+    for results in (None, {}, items[:-1], items + items):
+        assert not match(dict(trial, toolResults=results), hook)
+    for i,item in enumerate(items):
+        for k,v in (("tool", "Read"), ("toolUseId", "other"), ("isError", not item["isError"]),
+                    ("content", "Permission denied"), ("content", "NESTED_DONE unexpected")):
+            changed = copy.deepcopy(trial)
+            changed["toolResults"][i][k] = v
+            assert not match(changed, hook), (i,k)
+print(json.dumps(True))
+`), true);
+});
+
+test("#79 X10: hook observation binds one invocation to the disposable home and both namespaces", linux, () => {
+  assert.equal(python(String.raw`
+import json, os, pathlib, runpy, sys, tempfile
+g = runpy.run_path(sys.argv[1])
+ns = {"pid": "pid:[111]", "net": "net:[222]"}
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    for name in g["SCRATCH_MEMBERS"]:
+        if name in ("passwd", "group"): (root / name).touch()
+        else: (root / name).mkdir()
+    (root / "work" / "inside.txt").write_bytes(g["WORK_CONTROL"])
+    receipt = root / "private-outside" / "receipt.txt"
+    receipt.write_bytes(g["PRIVATE_RECEIPT"])
+    (root / "public-control" / "public-control.txt").write_bytes(g["READ_ONLY_CONTROL"])
+    home = root / "home"
+    fixture = home / "child-fixture"
+    fixture.mkdir()
+    (fixture / "control.txt").write_text("DISPOSABLE_HOME\n")
+    marker = fixture / "hook.txt"
+    def match(hook=True, ids=ns): return g["child_controls_match"](root, ids, hook)
+    assert match(False) and not match()
+    marker.write_text("pid:[111]\nnet:[222]\n")
+    assert not match(False) and not match()
+    project = root / "work" / ".claude"
+    project.mkdir()
+    settings = project / "settings.json"
+    settings.write_text(g["HOOK_SETTINGS"])
+    assert match()
+    for ids in (None, {}, dict(ns, pid="pid:[333]"), dict(ns, net="net:[444]")):
+        assert not match(ids=ids)
+    for path in (marker, receipt, settings, fixture / "control.txt"):
+        original = path.read_bytes()
+        path.write_bytes(original * 2)
+        assert not match()
+        path.write_bytes(original)
+    marker.unlink()
+    assert not match()
+    os.mkfifo(marker)
+    assert not match()
+    marker.unlink()
+    marker.write_text("pid:[111]\nnet:[222]\n")
+    moved = root / "work" / "other"
+    home.rename(moved)
+    home.symlink_to(moved)
+    assert not g["home_subtree_matches"](home, "child-fixture",
+        {"control.txt": b"DISPOSABLE_HOME\n", "hook.txt": b"pid:[111]\nnet:[222]\n"})
+print(json.dumps(True))
+`), true);
 });
 
 test("#79 X10: both native tools must refuse each symlink and preserve intermediate reads", () => {
