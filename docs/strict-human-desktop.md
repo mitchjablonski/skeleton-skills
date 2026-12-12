@@ -400,7 +400,10 @@ wc -l /mnt/wslg/stderr.log
    terminal echoes the console's `Recorded: approve · shape … · capture … ·
    revision 1 · <time>.` line. Check its capture prefix against the window,
    then wait for the approval and first-worker messages. On success the final
-   JSON reports the same fields under `recorded`.
+   JSON reports the same fields under `recorded`. The echo is offline-tested
+   only. If no `Recorded:` line appears but "Approval recorded for the
+   selected capture." does, the approval went through. Don't type the code
+   again; check `recorded` in the final JSON.
 3. When the launcher reports that the first worker stopped, compare the
    retained window and attest again. After the **new worker** message,
    confirm the same window, phrase and capture once more.
@@ -438,23 +441,28 @@ directly. Check that the path resolves to a regular executable file and that
 its digest matches **before** running `--version`. Stop on any mismatch: a
 new version needs its own review and pin.
 
+Choose exactly one way to select the executable before running the block.
+Edit the block so that only one `claude=` line is active:
+
 ```bash
 claude_pin=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
-# Either a separately kept pinned executable (absolute path) ...
-# claude=/absolute/path/to/pinned/claude
-# ... or the default on PATH:
-claude=$(readlink -f "$(command -v claude)")
+claude=/absolute/path/to/pinned/claude              # A: a separately kept pinned executable
+# claude=$(readlink -f "$(command -v claude)")      # B: the default on PATH (use instead of A)
 if [ -n "$claude" ] && [ -f "$claude" ] && [ -x "$claude" ] \
    && [ "$(sha256sum -- "$claude" | cut -d ' ' -f 1)" = "$claude_pin" ]; then
   "$claude" --version   # runs only after both checks pass
+  wc -l /mnt/wslg/stderr.log
+  /usr/bin/python3 -I test/live/strict-real-seat-launcher.py --real-seat-interactive \
+    "$receipt" "$terminal_pin" "$claude" "$claude_pin"
+  wc -l /mnt/wslg/stderr.log
 else
-  echo "STOP: no pinned executable at that path; don't launch"
+  echo "STOP: no pinned executable at that path; nothing was launched"
 fi
-wc -l /mnt/wslg/stderr.log
-/usr/bin/python3 -I test/live/strict-real-seat-launcher.py --real-seat-interactive \
-  "$receipt" "$terminal_pin" "$claude" "$claude_pin"
-wc -l /mnt/wslg/stderr.log
 ```
+
+The launcher runs only inside the `then` branch. Pasting the whole block
+after a mismatch prints STOP and launches nothing. The placeholder path in
+line A fails the checks until you replace it.
 
 The launcher starts the pinned interactive CLI on its own private PTY in
 each admitted namespace. The host relay removes terminal controls before

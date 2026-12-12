@@ -27,7 +27,7 @@ export async function readOperatorApproval({ input, output, interactive, console
   const wasRaw = input.isRaw === true;
   const wasPaused = input.isPaused();
   return new Promise((resolve) => {
-    let done = false, submitted = false, swallowLF = false, timer, pasteEnabled = false, rawSet = false;
+    let done = false, submitted = false, swallowLF = false, timer, pasteEnabled = false, rawSet = false, echoing = false;
     function finish(result = false) {
       if (done) return;
       done = true;
@@ -44,7 +44,8 @@ export async function readOperatorApproval({ input, output, interactive, console
       try { if (wasPaused) input.pause(); } catch { result = false; }
       resolve(result);
     }
-    function fail() { finish(false); }
+    // An output error raised by the commit echo itself is not fatal (#78, sts-1j7b).
+    function fail() { if (!echoing) finish(false); }
     function data(chunk) {
       if (done) return;
       if (submitted && swallowLF && chunk instanceof Uint8Array && chunk.length === 1 && chunk[0] === 10) {
@@ -73,7 +74,8 @@ export async function readOperatorApproval({ input, output, interactive, console
         const accepted = isInteractive() && committed() === true;
         const recorded = accepted ? parseRecordedLine(lines) : null;
         if (recorded) {
-          try { output.write(`${recorded.line}\r\n`); } catch {}
+          echoing = true;
+          try { output.write(`${recorded.line}\r\n`); } catch {} finally { echoing = false; }
           try { onRecorded?.(recorded); } catch {}
         }
         finish(accepted);

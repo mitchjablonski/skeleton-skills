@@ -187,7 +187,8 @@ prompts, and keeps its own copy of the codes.
   code exactly as the page shows it, in capitals with its hyphen.
   Backspace and Ctrl-U edit the line. A mistyped line, an arrow key, a marked
   paste or the 120 s timeout ends the prompt as a refusal.
-- **Success:** the control tab shows the console's commit line, "Recorded:
+- **Success** (the echo is offline-tested only; no live seat run has shown
+  it yet): the control tab shows the console's commit line, "Recorded:
   approve · shape `<12 hex>`… · capture `<12 hex>`… · revision 1 · `<time>`."
   (`lib/strict-control-console.mjs`, echoed by
   `test/live/strict-operator-terminal-input.mjs`). The launcher then prints
@@ -197,6 +198,14 @@ prompts, and keeps its own copy of the codes.
   revision 1, for the selected shape and capture. The operator compares the
   capture prefix with the one from step 2. On success the final JSON carries
   the same fields under `recorded`.
+- **No `Recorded:` line after Enter:** a commit can succeed without an echo,
+  for example when the terminal write fails. If "Approval recorded for the
+  selected capture." follows, the approval went through. Don't type the code
+  again: the prompt has closed, and a second approval isn't part of this run.
+  After the run, check the final JSON's `recorded` field. Record "echo
+  absent" and whether `recorded` was present. If neither line appears and
+  the run refuses, record the code and start a fresh run. Never re-approve
+  inside the same run.
 - **Failure:** `protected-operator-approval-refused`. The page stays read-only
   throughout.
 - **Records:** the "n of m" count, whether the code was typed in the control
@@ -300,7 +309,7 @@ browser rows can measure the render gap separately.
 | Phase | Start | End | Human think time inside today |
 | --- | --- | --- | --- |
 | **Launch to usable review** | The control tab's answer to the last attestation | The listener's completed, authenticated read of `/api/view` for the selected navigation. This is the readiness condition the [protected browser window fixture](strict-namespace-admission.md#protected-browser-window) already uses, via the listener's `observe` callback. Page equivalent: `#status` reads "Showing stored capture …", `#decide` is populated and `#window-phrase` is visible | The seven attestations, if the timer starts at process launch. Each can take up to 120 s |
-| **Submit to durable acknowledgment** | The Enter keystroke that hands the line to `console.handle` | The return of `console.handle`, which comes after `verifyAndCommit` has synced the record. The operator sees its result as the echoed `Recorded: approve · …` line. The launcher's later "Approval recorded for the selected capture." adds bookkeeping after the commit, so time to it is an upper bound, not the phase | None, if the timer starts at Enter. Choosing notes, revealing the code and typing are think time and stay outside. The page sends nothing under H3, so browser time isn't part of this phase |
+| **Submit to durable acknowledgment** | The Enter keystroke that hands the line to `console.handle` | The return of `console.handle`, which comes after `verifyAndCommit` has synced the record. The operator sees its result as the echoed `Recorded: approve · …` line (offline-tested only; no live seat run has shown it yet). The launcher's later "Approval recorded for the selected capture." adds bookkeeping after the commit, so time to it is an upper bound, not the phase | None, if the timer starts at Enter. Choosing notes, revealing the code and typing are think time and stay outside. The page sends nothing under H3, so browser time isn't part of this phase |
 | **Restart to usable window** | "The first worker stopped. …", meaning the stop is proven | "A new contained worker is running from the same approved capture." | The restart prompt (seat recheck and comparison) sits between these two lines, and the agent-pane prompts sit nearby. Subtract the prompt intervals, or have the rehearsal answer them at once |
 | **Cleanup** | The end of the driver, or the launcher detecting loss in the loss run (not the operator's click) | The final JSON with teardown proofs | None in a healthy run. The fixed deadlines in the [runbook](strict-human-desktop.md#operator-run-for-the-real-wslg-window) apply: browser exit 4 s after SIGTERM, a 2 s window check, and an 800 ms inventory query |
 

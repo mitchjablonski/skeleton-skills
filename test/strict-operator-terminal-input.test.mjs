@@ -6,7 +6,8 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parseRecordedLine, readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
 import { resultPacket } from './live/strict-real-seat-launcher.mjs';
-import { runNamespace } from './live/strict-real-seat-contained.mjs';
+import fs from 'node:fs';
+import { approvalRecorder, runNamespace } from './live/strict-real-seat-contained.mjs';
 
 const command = 'approve M3P8-4TWZ';
 function fixture(options = {}) {
@@ -303,4 +304,60 @@ print(json.dumps([module["parse_packet"](case.encode("utf-8"), "ok-code") for ca
     null,
     null,
   ]);
+});
+
+test('parseRecordedLine refuses terminal controls anywhere, including the time field', () => {
+  for (const line of [
+    RECORDED_LINE.replace('2026-12-12T01:02:03.456Z', '2026-12-12T01:02:03.456Z\x1b]0;spoof\x07'),
+    RECORDED_LINE.replace('2026-12-12T01:02:03.456Z', '\x1b[2J2026-12-12T01:02:03.456Z'),
+    RECORDED_LINE.replace('Recorded: ', 'Recorded:\x1b[1m '),
+    RECORDED_LINE.replace('revision 1', 'revision 1\r'),
+    `${RECORDED_LINE}\rRecorded: approve`,
+    `\r${RECORDED_LINE}`,
+  ]) assert.equal(parseRecordedLine([line]), null, JSON.stringify(line));
+});
+
+test('a failing echo write is not fatal: approval still returns true', async () => {
+  for (const mode of ['throw', 'error-event']) {
+    const seen = [];
+    const f = fixture({
+      console: { banner: 'CONTROL', async handle() { return [RECORDED_LINE]; } },
+      onRecorded: (value) => seen.push(value),
+    });
+    const write = f.output.write;
+    f.output.write = function (value) {
+      if (String(value).startsWith('Recorded:')) {
+        if (mode === 'throw') throw new Error('terminal write failed');
+        this.emit('error', new Error('terminal write failed'));
+        return false;
+      }
+      return write.call(this, value);
+    };
+    f.feed(command + '\r');
+    await f.result(true);
+    assert.equal(seen.length, 1, `${mode}: the parsed line still reaches the caller`);
+  }
+});
+
+test('approvalRecorder keeps the parsed Recorded line for the result packet', () => {
+  const recorder = approvalRecorder();
+  assert.equal(recorder.recorded(), null);
+  for (const bad of [null, 'Recorded: approve', { ...parseRecordedLine([RECORDED_LINE]), action: 'reshape' },
+    { ...parseRecordedLine([RECORDED_LINE]), revision: 0 }, { ...parseRecordedLine([RECORDED_LINE]), shapePrefix: 'XYZ' }]) {
+    recorder.onRecorded(bad);
+    assert.equal(recorder.recorded(), null, JSON.stringify(bad));
+  }
+  const recorded = parseRecordedLine([RECORDED_LINE]);
+  recorder.onRecorded(recorded);
+  assert.equal(recorder.recorded(), recorded);
+  assert.equal(resultPacket('ok', 'ok', recorder.recorded()),
+    'ok\nrecorded approve 0123456789ab fedcba987654 1 2026-12-12T01:02:03.456Z\n');
+});
+
+test('configureContainedRun wires its recorder into readOperatorApproval and the result', () => {
+  const source = fs.readFileSync(new URL('./live/strict-real-seat-contained.mjs', import.meta.url), 'utf8');
+  const body = source.slice(source.indexOf('export function configureContainedRun('));
+  assert.match(body, /const recorder = approvalRecorder\(\);/);
+  assert.match(body, /recorded: recorder\.recorded,/);
+  assert.match(body, /readOperatorApproval\(\{[^}]*onRecorded: recorder\.onRecorded,[^}]*\}\)/s);
 });
