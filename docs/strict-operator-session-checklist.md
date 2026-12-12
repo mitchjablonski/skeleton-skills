@@ -59,7 +59,8 @@ repeated on that exact commit.
 - the window phrase;
 - navigation URLs or nonces;
 - the API key;
-- the contents of `/dev/shm/skel-wslg-*` or `/tmp/skel-wslg-state-*`;
+- the contents of `/dev/shm/skel-wslg-*`, `/tmp/skel-wslg-state-*` or
+  `/var/tmp/skel-wslg-state-*`;
 - home paths.
 
 ### Which window receives input
@@ -114,6 +115,14 @@ prompts, and keeps its own copy of the codes.
 - **Does:** checks out the selected commit and confirms `git status --porcelain`
   is empty. Notes the Windows Terminal and Node versions and the WSLg log line
   count. Prepares the runtime receipt as the runbook shows.
+- **State root (B1/B2 only):** `/tmp` remains the default. To select
+  `/var/tmp`, first run
+  `node test/live/strict-desktop-inventory.mjs --real-seat-preflight --state-root /var/tmp`
+  and continue only when its `stateStorage` is `state-filesystem-allowed`;
+  ext4 is required and the launchers do not fall back. Append
+  `--state-root /var/tmp` after the positional arguments to
+  `--real-seat-contained` or `--real-seat-interactive`. The option is not
+  available for the window-only launcher or rehearsal.
 - **B2 only:** puts a harmless marker on the clipboard from an empty scratch
   editor and notes both tab titles.
 - **Checks for CLI drift before opening the desktop (B2):**
@@ -138,7 +147,7 @@ prompts, and keeps its own copy of the codes.
 - **Success:** the runtime receipt command exits 0, and the passive preflight
   reports `real-seat-preflight-passed` on the same checkout.
 - **Records:** commit, clean status, versions, pins, WSLg line count, preflight
-  code.
+  code, and selected state root (`/tmp` by default).
 
 ### Step 1: launch
 
@@ -388,6 +397,12 @@ line carries no code, phrase, tab token, path or prompt text. The format is in
 `Type yes to continue.` prompt and the approval prompt, so think time can be
 subtracted.
 
+The log must be outside the fixed run roots `/dev/shm/skel-wslg-*`,
+`/tmp/skel-wslg-state-*` and `/var/tmp/skel-wslg-state-*`. This applies when
+`/var/tmp` is selected for B1/B2. That root may persist across reboots, so
+keep any retained state directory private until cleanup is independently
+proven.
+
 For a contained restart or interactive local fixture, use a fresh private
 marker file for each run. Save only that run's final JSON object in a
 separate private file. Do not record the terminal transcript. After the run,
@@ -518,10 +533,12 @@ code today and claims nothing beyond that. Strict remains `unverified`.
 ### Where the lock and the staged record live
 
 - **Location.** On the real seat, the human authority store lives in the run's
-  own state directory, `/tmp/skel-wslg-state-*/history/authority/`.
-  - The Python launcher creates a fresh state directory for each run
-    (`tempfile.mkdtemp(prefix="skel-wslg-state-")` in
-    `test/live/strict-real-seat-launcher.py`).
+  own state directory, `<state-root>/skel-wslg-state-*/history/authority/`.
+  The default root is `/tmp`; contained and interactive runs may select
+  `/var/tmp` with trailing `--state-root /var/tmp` after its preflight passes.
+  The Python launcher creates a fresh state directory for each run
+  (`tempfile.mkdtemp(prefix="skel-wslg-state-")` in
+  `test/live/strict-real-seat-launcher.py`).
   - The contained run enrolls a new store there
     (`prepareReview(workspace)` and `createHumanAuthorityStore` in
     `test/live/strict-real-seat-contained.mjs`).
@@ -590,8 +607,9 @@ may be alive. Never type a decision code again in a later prompt or run.**
   - *What the launcher does:* with cleanup proven, it removes the whole state
     directory, so nothing is left to recover. That store is never reopened.
   - *Safe action:* record the code and start a fresh run.
-- **`real-seat-cleanup-unproven` with a `leftover` list naming
-  `/tmp/skel-wslg-state-*`**
+- **`real-seat-cleanup-unproven` with a `leftover` list naming a contained-run
+  state directory** (`/tmp/skel-wslg-state-*` or
+  `/var/tmp/skel-wslg-state-*`)
   - *Means:* the launcher couldn't show that its processes stopped, so it
     deliberately kept the state directory (the `LEFT` comment in
     `test/live/strict-real-seat-launcher.py`). A process from that run may
@@ -603,6 +621,15 @@ may be alive. Never type a decision code again in a later prompt or run.**
     ```bash
     node test/live/strict-state-inspect.mjs /tmp/skel-wslg-state-XXXXXXXX
     ```
+
+    For a selected `/var/tmp` root, pass the exact retained path instead:
+
+    ```bash
+    node test/live/strict-state-inspect.mjs /var/tmp/skel-wslg-state-XXXXXXXX
+    ```
+
+    The inspector accepts the exact full path under either fixed parent; it
+    has no state-root option. `/var/tmp` may retain data across reboots.
 
     It prints one JSON line (sts-wlpe, offline-tested in
     `test/strict-state-inspect.test.mjs`):

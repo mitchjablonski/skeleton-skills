@@ -164,7 +164,7 @@ test('it refuses other path shapes, symlinks at any level and non-private direct
   const suffix = state.slice(-8);
   for (const bad of [undefined, '', 'skel-wslg-state-abcdefgh', `${state}/`, `/tmp/./skel-wslg-state-${suffix}`,
     `/tmp/../tmp/skel-wslg-state-${suffix}`, '/tmp/skel-wslg-state-short', '/tmp/skel-wslg-state-ABCDEFGH', `${state}x`,
-    '/dev/shm/skel-wslg-abcdefgh', `/var/tmp/skel-wslg-state-${suffix}`, `${state}/history`]) {
+    '/dev/shm/skel-wslg-abcdefgh', `/var//tmp/skel-wslg-state-${suffix}`, `${state}/history`]) {
     assert.equal(inspectStateDirectory(bad).refused, 'path-shape', String(bad));
   }
   // The state directory itself is a symlink with the right name.

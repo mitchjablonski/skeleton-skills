@@ -1,10 +1,11 @@
 // Run from a separate foreground WSL tab. Only filtered text reaches it.
 import net from "node:net";
+import { isAgentSocket } from "./strict-real-seat-paths.mjs";
 import { bindControlTerminal } from "./strict-real-seat-rehearsal.mjs";
 import { createStrictPtyOutput, PTY_OUTPUT_MAX_CHUNK } from "../../lib/strict-pty-output.mjs";
 
 const [path] = process.argv.slice(2);
-if (process.argv.length !== 3 || !/^\/tmp\/skel-wslg-state-[a-z0-9_]{8}\/agent\.sock$/.test(path)
+if (process.argv.length !== 3 || !isAgentSocket(path)
     || !bindControlTerminal(process.stdin, process.stdout)()) process.exit(2);
 const filter = createStrictPtyOutput();
 const socket = net.createConnection(path);

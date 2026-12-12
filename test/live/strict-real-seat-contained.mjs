@@ -14,6 +14,7 @@ import { deriveHumanCode } from "../../lib/strict-human-command.mjs";
 import { Fail } from "./strict-browser-fixture.mjs";
 import { FIXTURE_CONTEXT, FIXTURE_PLAN } from "./strict-candidate-inner.mjs";
 import { readOperatorApproval } from "./strict-operator-terminal-input.mjs";
+import { STATE_DIRECTORY } from "./strict-real-seat-paths.mjs";
 import { phaseEnd, phaseStart } from "./strict-phase-log.mjs";
 
 const DRIVER = fileURLToPath(new URL("./strict-real-seat-restart.py", import.meta.url));
@@ -230,7 +231,7 @@ export function approvalRefusal(reachedAuthority, console, authorityCommitted = 
 }
 
 export function configureContainedRun(workspace, receipt, terminalPin, client = null) {
-  if (!/^\/tmp\/skel-wslg-state-[a-z0-9_]{8}$/.test(workspace ?? "")
+  if (typeof workspace !== "string" || !STATE_DIRECTORY.test(workspace)
       || !path.isAbsolute(receipt ?? "") || !/^[0-9a-f]{64}$/.test(terminalPin ?? "")
       || (client && (!path.isAbsolute(client.path ?? "") || !/^[0-9a-f]{64}$/.test(client.pin ?? ""))))
     throw new Fail("contained-runtime-selection-invalid");
