@@ -9,6 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { observeStoreFilesystem, parseMountType, requireStoreFilesystem } from '../lib/strict-storage-filesystem.mjs';
 import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from '../lib/strict-directories.mjs';
+import { createCaptureStore, openCaptureStore } from '../lib/strict-capture-store.mjs';
+import { createAuthorityStore, openAuthorityStore } from '../lib/strict-authority-store.mjs';
 
 const linux = { skip: process.platform !== 'linux' };
 const EXT = 0xef53;
@@ -47,7 +49,8 @@ test('the test host keeps its stores on ext4', linux, (t) => {
   // Everything below assumes os.tmpdir() is ext4, as on the CI runner and WSL's root filesystem.
   const dir = scratch(t);
   assert.equal(fs.statfsSync(dir).type, EXT);
-  assert.deepEqual(observeStoreFilesystem(dir), { type: EXT, mountType: 'ext4' });
+  const { dev, ino } = fs.lstatSync(dir);
+  assert.deepEqual(observeStoreFilesystem(dir), { type: EXT, mountType: 'ext4', dev, ino });
 });
 
 test('F1: statfs and the mountinfo lookup observe one O_NOFOLLOW descriptor', linux, (t) => {
@@ -198,4 +201,38 @@ test('F1: durable history admits ext4 only; scratch still admits tmpfs, XFS and 
     const s = createScratch(path.join(dir, `scratch-${type}`), { statfs: statfs(type) });
     s.remove({ writersStopped: true });
   }
+});
+
+test('F1: scratch ignores the mountinfo name, so tmpfs or an unreadable entry still admits scratch', linux, (t) => {
+  const dir = scratch(t);
+  for (const [name, type, mountType] of [['null', FILESYSTEM_TYPES.tmpfs, () => null], ['tmpfs', FILESYSTEM_TYPES.tmpfs, () => 'tmpfs'],
+    ['xfs', FILESYSTEM_TYPES.xfs, () => 'xfs'], ['ext-null', EXT, () => null]]) {
+    const s = createScratch(path.join(dir, `scratch-${name}`), { statfs: () => ({ type }), mountType });
+    s.remove({ writersStopped: true });
+  }
+});
+
+test('the store check refuses when the observed directory is not the one the caller lstat-ed', linux, (t) => {
+  const dir = scratch(t);
+  const other = scratch(t);
+  const stat = fs.lstatSync(dir);
+  assert.doesNotThrow(() => requireStoreFilesystem(dir, { identity: stat }));
+  const changed = { message: 'strict store directory changed while it was checked' };
+  assert.throws(() => requireStoreFilesystem(dir, { identity: fs.lstatSync(other) }), changed);
+  assert.throws(() => requireStoreFilesystem(dir, { identity: { dev: stat.dev, ino: stat.ino + 1 } }), changed);
+  assert.throws(() => requireStoreFilesystem(dir, { identity: { dev: stat.dev + 1, ino: stat.ino } }), changed);
+  assert.throws(() => requireStoreFilesystem(dir, { identity: null }), changed);
+  // Through the adapters: a directory swapped after the ownership lstat is refused.
+  const store = path.join(dir, 'captures');
+  createCaptureStore(store);
+  const authority = path.join(dir, 'authority');
+  createAuthorityStore(authority, { projectId: 'p', sessionId: 's', reviewRoundId: 'round1', phase: 'skeleton',
+    reviewVersion: 'v1', approvedVersion: null, revision: 0 });
+  const lstat = fs.lstatSync;
+  let swapped = null;
+  t.mock.method(fs, 'lstatSync', (p, ...rest) => p === swapped ? lstat(other, ...rest) : lstat(p, ...rest));
+  swapped = store;
+  assert.throws(() => openCaptureStore(store), changed);
+  swapped = authority;
+  assert.throws(() => openAuthorityStore(authority), changed);
 });
