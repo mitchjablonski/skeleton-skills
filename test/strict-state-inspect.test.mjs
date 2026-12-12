@@ -233,20 +233,25 @@ fs.lstatSync = (p, ...rest) => {
 };
 const writer = realOpen(record, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
 const bytes = fs.readFileSync(0);
+let written = null;
 fs.openSync = (p, ...rest) => {
   const fd = realOpen(p, ...rest);
-  if (p === record) { fs.writeSync(writer, bytes); fs.closeSync(writer); }
+  if (p === record) { written = fs.writeSync(writer, bytes); fs.closeSync(writer); }
   return fd;
 };
 const { inspectStateDirectory } = await import(inspector);
-process.stdout.write(JSON.stringify(inspectStateDirectory(state).record));
+const result = inspectStateDirectory(state).record;
+process.stdout.write(JSON.stringify({ result, written }));
 `;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, record,
     new URL('./live/strict-state-inspect.mjs', import.meta.url).href, state, String(canonical.length)],
   { input: canonical, encoding: 'utf8', timeout: 5000 });
   assert.equal(child.signal, null, 'the read did not hang');
   assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(JSON.parse(child.stdout), { status: 'unreadable' }, 'a FIFO is never read as the record');
+  const { result, written } = JSON.parse(child.stdout);
+  // Check outside the inspector: it translates I/O failures to "unreadable".
+  assert.equal(written, canonical.length, 'the reader opened the FIFO and the writer supplied the entire record');
+  assert.deepEqual(result, { status: 'unreadable' }, 'a FIFO is never read as the record');
 });
 
 test('the command prints one JSON line and exits 0, or 2 when it refuses', linux, (t) => {
