@@ -39,7 +39,16 @@ const PREFS = {
   "network.connectivity-service.enabled": false,
   "extensions.update.enabled": false,
   "browser.newtabpage.enabled": false,
+  // Pinned, not left to the default: B22r's Firefox allowance (9 resends of a
+  // dropped request) is this value less the original attempt, so a lower
+  // future default must not silently widen what B22r accepts.
+  "network.http.request.max-attempts": 10,
 };
+
+/** The user.js text for a fresh profile: the fixed prefs plus `prefs`. */
+export function firefoxUserJs(prefs = {}) {
+  return Object.entries({ ...PREFS, ...prefs }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join("");
+}
 
 function removeDir(dir) {
   for (let i = 0; i < 20; i++) {
@@ -72,8 +81,7 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
   const tmp = path.join(root, "tmp"); fs.mkdirSync(tmp, { mode: 0o700 });
   const profile = keepProfile ?? path.join(root, "profile");
   if (!keepProfile) fs.mkdirSync(profile, { mode: 0o700 });
-  if (!keepProfile) fs.writeFileSync(path.join(profile, "user.js"),
-    Object.entries({ ...PREFS, ...prefs }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(""));
+  if (!keepProfile) fs.writeFileSync(path.join(profile, "user.js"), firefoxUserJs(prefs));
   const env = { ...process.env, MOZ_CRASHREPORTER_DISABLE: "1", TMPDIR: tmp };
   delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
   // Firefox runs in its own process group (detached), so cleanup can signal

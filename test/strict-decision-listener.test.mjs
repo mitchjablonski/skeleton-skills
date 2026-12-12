@@ -8,11 +8,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHmac } from "node:crypto";
-import { createDecisionListener, DECISION_LISTENER_CSP, MAC_HEADER, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
+import { createDecisionListener, DECISION_LISTENER_CSP, MAC_HEADER, REQUEST_HEADER, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { parseStrictCaptureViewModel } from "../lib/strict-capture-view-dom.mjs";
 
 const linux = process.platform === "linux";
+const REQ = "Q".repeat(43);
 const lt = (name, fn) => test(name, { skip: !linux && "capture needs Linux" }, fn);
 
 function realCapture() {
@@ -46,7 +47,8 @@ async function setup(t, opts = {}) {
     r.end();
   });
   const doc = { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
-  const api = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" };
+  // The page sends a fresh request nonce per load; tests use a fixed one unless they vary it.
+  const api = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", [REQUEST_HEADER]: REQ };
   const post = { ...api, origin, "content-type": "application/json" };
   const nonceOf = (u) => new URL(u).hash.slice(3);
   const bind = async (nonce) => req("POST", "/api/bind", post, JSON.stringify({ nonce }));
@@ -373,11 +375,11 @@ lt("codes are served in the same response as the capture they bind; mismatched c
 
 // --- #77/C14: response authentication and close() ---------------------------------
 
-// Computed independently of the listener: HMAC-SHA256(key, "<status>\n<tab>\n" + body).
-const expectedMac = (key, status, tab, text) => createHmac("sha256", Buffer.from(key, "base64url"))
-  .update(`${status}\n${tab}\n`).update(Buffer.from(text, "utf8")).digest("base64url");
+// Computed independently of the listener: HMAC-SHA256(key, "<status>\n<path>\n<tab>\n<request>\n" + body).
+const expectedMac = (key, status, tab, text, request = REQ, path = "/api/view") => createHmac("sha256", Buffer.from(key, "base64url"))
+  .update(`${status}\n${path}\n${tab}\n${request}\n`).update(Buffer.from(text, "utf8")).digest("base64url");
 
-lt("C14: bind returns a view key; every view-route response carries a MAC over status, tab and the exact body", async (t) => {
+lt("C14: bind returns a view key; every view-route response carries a MAC over status, path, tab and the exact body", async (t) => {
   let fail = false;
   const cap = realCapture();
   const s = await setup(t, { provider: { read: () => {
@@ -391,7 +393,10 @@ lt("C14: bind returns a view key; every view-route response carries a MAC over s
   for (const route of ["/api/view", "/api/state"]) {
     const r = await s.req("GET", route, { ...s.api, [TAB_HEADER]: first.tab });
     assert.equal(r.status, 200, route);
-    assert.equal(r.headers[MAC_HEADER], expectedMac(first.key, 200, first.tab, r.text), route);
+    assert.equal(r.headers[MAC_HEADER], expectedMac(first.key, 200, first.tab, r.text, REQ, route), route);
+    // The MAC names the route, so a /api/state answer can't pass as a /api/view answer (or back).
+    const other = route === "/api/view" ? "/api/state" : "/api/view";
+    assert.notEqual(r.headers[MAC_HEADER], expectedMac(first.key, 200, first.tab, r.text, REQ, other), `${route} MAC names its path`);
     assert.notEqual(r.headers[MAC_HEADER], createHmac("sha256", Buffer.from(first.key, "base64url")).update(r.text).digest("base64url"),
       "the MAC covers more than the body");
   }
@@ -448,4 +453,32 @@ lt("C14: start() after close() rejects the old tab and the old nonce, and the ol
     JSON.stringify({ nonce: pending }));
   assert.equal(rebind.status, 403, "no nonce minted before close() binds after it");
   assert.equal(JSON.parse(rebind.text).error, "nonce");
+});
+
+lt("C14: the MAC covers the per-load request nonce; a bad or missing nonce gets no MAC, and the nonce is never echoed", async (t) => {
+  const s = await setup(t);
+  const bound = JSON.parse((await s.bind(s.nonceOf(s.l.mintNavigation()))).text);
+  const at = (request) => s.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: bound.tab, [REQUEST_HEADER]: request });
+  const first = await at("a".repeat(43)), second = await at("b".repeat(43));
+  assert.equal(first.status, 200);
+  assert.equal(first.text, second.text, "same state, same body");
+  assert.equal(first.headers[MAC_HEADER], expectedMac(bound.key, 200, bound.tab, first.text, "a".repeat(43)));
+  assert.equal(second.headers[MAC_HEADER], expectedMac(bound.key, 200, bound.tab, second.text, "b".repeat(43)));
+  assert.notEqual(first.headers[MAC_HEADER], second.headers[MAC_HEADER], "a response from one load doesn't verify for another");
+  for (const r of [first, second]) {
+    assert.doesNotMatch(JSON.stringify(r.headers) + r.text, /aaaaaaaaaa|bbbbbbbbbb/, "the nonce is not echoed");
+  }
+  for (const bad of [undefined, "short", "!".repeat(43), "a".repeat(44)]) {
+    const headers = { ...s.api, [TAB_HEADER]: bound.tab };
+    if (bad === undefined) delete headers[REQUEST_HEADER]; else headers[REQUEST_HEADER] = bad;
+    const r = await s.req("GET", "/api/view", headers);
+    assert.equal(r.status, 400, String(bad));
+    assert.equal(JSON.parse(r.text).error, "request-nonce");
+    assert.equal(r.headers[MAC_HEADER], undefined, String(bad));
+  }
+  // A replaced tab's refusal is MACed only together with a well-formed nonce.
+  s.l.mintNavigation();
+  const revoked = await s.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: bound.tab, [REQUEST_HEADER]: "short" });
+  assert.equal(revoked.status, 403);
+  assert.equal(revoked.headers[MAC_HEADER], undefined);
 });
