@@ -191,8 +191,11 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
         requests: requests.map((r) => `${PHASES[r.phase]} +${r.at - stopAtMs}ms :${r.port} ${r.method} ${r.url} (${tabOf(r)})`), connectionLog,
         browserResend: early, pageFetchesBeforeClick, pageFetchesTotal, afterQuiet, afterClick,
         listener: log.map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`) } };
-  } catch (error) {
-    return { ok: false, evidence: { watcherMode, error: String(error?.message ?? error).slice(0, 200), connections, requests } };
+  } catch {
+    // Raw requests carry the tab header. Browser errors can include the
+    // navigation URL, so keep the exception path to fixed labels and counts.
+    return { ok: false, evidence: { watcherMode, error: "listener-stop-row-failed",
+      watcherBind, connections, requestCount: requests.length } };
   } finally {
     diagnostics.unsubscribe("http.server.request.start", onRequest);
     const errors = [];

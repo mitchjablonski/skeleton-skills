@@ -4,6 +4,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { firefoxUserJs } from "./live/bidi-firefox.mjs";
+import { runListenerStopRow } from "./live/strict-listener-stop-row.mjs";
+
+test("B22 exception evidence omits raw requests and private navigation details", async () => {
+  const result = await runListenerStopRow({
+    newPage: async () => ({ goto(url) { throw new Error("navigation failed: " + url); } }),
+    read() { throw new Error("unexpected read"); },
+  });
+  assert.deepEqual(result, { ok: false, evidence: { watcherMode: "503", error: "listener-stop-row-failed",
+    watcherBind: "not-started", connections: [], requestCount: 0 } });
+});
 
 test("fresh Firefox profiles pin network.http.request.max-attempts to 10", () => {
   const lines = firefoxUserJs().split("\n");
