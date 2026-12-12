@@ -40,6 +40,37 @@ linuxTest('capture storage rejects 9p before enrollment and on existing handles'
  assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
  assert.deepEqual(fs.readFileSync(file()), original);
 });
+linuxTest('capture storage refuses NFS, SMB/CIFS, and FUSE on create and open', t => {
+ const cases = [
+  [0x6969, /strict stores refuse NFS/],
+  [0x517b, /strict stores refuse SMB/],
+  [0xff534d42, /strict stores refuse CIFS\/SMB/],
+  [0xfe534d42, /strict stores refuse SMB2/],
+  [0x65735546, /strict stores refuse FUSE/],
+ ];
+ const statfs = fs.statfsSync;
+ for (const [magic, refusal] of cases) {
+  const {base, dir, capture, file} = fixture(t);
+  const store = createCaptureStore(dir);
+  store.put(capture);
+  const original = fs.readFileSync(file());
+  const missing = path.join(base, 'next-captures');
+  let mounted = base;
+  const mock = t.mock.method(fs, 'statfsSync', candidate => candidate === mounted ? {type: magic} : statfs(candidate));
+  try {
+   assert.throws(() => createCaptureStore(missing), refusal);
+   assert.equal(fs.existsSync(missing), false);
+   mounted = dir;
+   assert.throws(() => openCaptureStore(dir), refusal);
+   assert.throws(() => store.get(capture.captureVersion), refusal);
+   assert.throws(() => store.put(capture), refusal);
+   assert.deepEqual(fs.readdirSync(dir), [path.basename(file())]);
+   assert.deepEqual(fs.readFileSync(file()), original);
+  } finally {
+   mock.mock.restore();
+  }
+ }
+});
 linuxTest('capture storage refuses unavailable filesystem evidence on create and open', t => {
  const {base, dir, capture, file} = fixture(t);
  createCaptureStore(dir).put(capture);
