@@ -372,8 +372,13 @@ out of offline benchmark percentiles.
 
 An aborted span is a failed sample, not a slow one. Leave it out of the
 percentiles and count it by phase and class. `ack` ends only when the
-approval committed. A refused commit aborts it with `refused`, and a store
-failure aborts it with `failed`. Extra input while a commit is pending
+approval committed. A refused commit aborts it with `refused`, but only
+when the console settled the request without a commit. If the console kept
+the request, or the authority answered with a `Recorded:` line that the
+launcher's own check then rejected, `ack` aborts with `failed`. That matches
+the run's `protected-operator-approval-outcome-unknown`, which
+`abortReason` also maps to `failed` (#78, sts-h8ot). A store failure
+aborts it with `failed`. Extra input while a commit is pending
 also gives `failed`. Losing the terminal gives `lost`. Either can leave the
 commit outcome unknown. Do not enter the code again.
 A prompt that times out, is refused,
@@ -509,14 +514,17 @@ may be alive. Never type a decision code again in a later prompt or run.**
     authority, and its answer didn't settle whether the approval was
     recorded. The store returns its fixed `unavailable` answer for every
     failure (`lib/strict-human-authority-store.mjs`), so this covers a held
-    lock, an unreadable record and a failed write alike.
+    lock, an unreadable record and a failed write alike. It also covers a
+    store that answered `committed` while the run still didn't accept the
+    approval (the launcher's own check failed, or the terminal was lost
+    after the answer): the record has changed.
   - *Introduced by sts-h8ot,* and offline-tested only
     (`test/strict-operator-recovery.test.mjs`).
   - *Safe action:* record the code and "outcome unknown". Check that the final
     JSON has no `recorded` field. If cleanup is proven, the launcher removes
     the state directory with its store, lock and any staged record
-    (`shutil.rmtree(workspace)` in `test/live/strict-real-seat-launcher.py`;
-    the code is cited here, and no offline test covers it). The next run
+    (`remove_run_dirs` in `test/live/strict-real-seat-launcher.py`, tested
+    on temp directories in `test/strict-operator-recovery.test.mjs`). The next run
     starts a fresh store. If the code comes back on a fresh run, **stop and
     report**: a fresh store has no earlier writer.
   - *Never:* type the code again, or remove anything under the state

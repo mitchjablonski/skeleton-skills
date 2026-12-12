@@ -214,15 +214,19 @@ export function approvalRecorder() {
 // The approval refusal code. After Enter, an authority answer that leaves the
 // console holding the request (unavailable, record-unreadable, a throw or a
 // malformed reply) means the outcome is unknown: the store may be locked,
-// staged or unreadable. That gets its own code, so the operator doesn't take
-// it for a mistyped or cancelled line. Anything else, including a refusal by
-// the wrapper before the authority is reached, stays a plain refusal.
+// staged or unreadable. So does an authority commit that still ends without
+// acceptance (the launcher's own check failed, or the terminal was lost after
+// the handler returned): the record has changed. Both get their own code, so
+// the operator doesn't take them for a mistyped or cancelled line. Anything
+// else, including a refusal by the wrapper before the authority is reached,
+// stays a plain refusal.
 export const APPROVAL_REFUSED = "protected-operator-approval-refused";
 export const APPROVAL_OUTCOME_UNKNOWN = "protected-operator-approval-outcome-unknown";
-export function approvalRefusal(reachedAuthority, console) {
+export function approvalRefusal(reachedAuthority, console, authorityCommitted = false) {
   let kept = null;
   try { kept = console?.kept?.() ?? null; } catch { kept = null; }
-  return reachedAuthority === true && kept !== null ? APPROVAL_OUTCOME_UNKNOWN : APPROVAL_REFUSED;
+  return reachedAuthority === true && (kept !== null || authorityCommitted === true)
+    ? APPROVAL_OUTCOME_UNKNOWN : APPROVAL_REFUSED;
 }
 
 export function configureContainedRun(workspace, receipt, terminalPin, client = null) {
@@ -246,7 +250,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
         const fd = fs.fstatSync(input.fd, { bigint: true });
         terminal = `${fd.dev}:${fd.ino}:${fd.rdev}`;
       }
-      let committed = false, reachedAuthority = false;
+      let committed = false, reachedAuthority = false, authorityCommitted = false;
       return {
         review: { binding, read: () => ({ binding, capture, codes: committed ? {} : { approve } }) },
         async exercise(control) {
@@ -259,6 +263,8 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
                   return REFUSED;
                 reachedAuthority = true;
                 const result = authority.verifyAndCommit(request);
+                // The store answered committed, whatever the launcher's own check says next.
+                authorityCommitted = result?.kind === "committed";
                 committed = result.kind === "committed" && result.action === "approve" && result.revision === 1
                   && result.reviewVersion === binding.reviewVersion && result.captureVersion === binding.captureVersion;
                 return result;
@@ -272,7 +278,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
             input, output, interactive, console, signal: control.signal, committed: () => committed,
             onRecorded: recorder.onRecorded,
           });
-          if (!accepted) throw new Fail(approvalRefusal(reachedAuthority, console));
+          if (!accepted) throw new Fail(approvalRefusal(reachedAuthority, console, authorityCommitted));
           output.write("Approval recorded for the selected capture.\n");
           phaseEnd("confirm");
           await runNamespace({ scratch: workspace, receipt, terminalPin, review, output, control,
