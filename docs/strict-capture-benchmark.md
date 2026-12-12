@@ -15,8 +15,9 @@ node test/live/strict-capture-benchmark.mjs --repo /absolute/path/to/skeleton-sk
 Add `--mount-parent /absolute/existing/mounted/directory` for a separate mounted
 storage observation. All supplied paths must be absolute and parents must exist.
 The root name describes the selected argument. Each fixture reports the
-filesystem type from its open directory's Linux mount ID and the statfs magic
-number independently. Missing observations are `null`. A mount type such as
+filesystem type (`filesystem.mountType`) from its open directory's Linux mount ID
+and the statfs magic number (`filesystem.statfsMagic`) independently. Missing
+observations are `null`, as is `filesystem` if allocation fails. A mount type such as
 `9p` alone cannot identify DrvFS. Neither field proves storage semantics.
 Use reserved fixture parents and keep production stores separate.
 The harness creates uniquely named directories, verifies resolved containment and
@@ -39,7 +40,8 @@ operations retain explicit rows without success timings. Keep these separate
 from healthy samples. Each root's `cleanupMs` measures the owned-directory
 cleanup attempt, including verification, or is `null` if there was no attempt.
 If writing the ownership marker fails, cleanup only tries to remove an empty
-directory. A partial marker is retained and cleanup is reported as unverified.
+directory. Any marker left behind, even a complete one, is retained under
+`.strict-perf-<label>-*` in the selected parent and cleanup is reported as unverified.
 Check `cleanupVerified` separately. Native Windows reports unsupported. Linux errors
 or mounted-storage refusals provide no durability evidence. No thresholds are
 adopted. The harness does not test crash recovery, power loss or production

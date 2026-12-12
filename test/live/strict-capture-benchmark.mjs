@@ -284,9 +284,9 @@ async function main() {
     let temp;
     try {
       temp = allocateTemp(entry.parent, entry.name);
+      rootResult.filesystem = observeFilesystem(temp.root);
       fs.writeFileSync(path.join(temp.root, ".strict-perf-owner"), temp.marker, { flag: "wx", mode: 0o600 });
       temp.marked = true;
-      rootResult.filesystem = observeFilesystem(temp.root);
       rootResult.status = "running";
       for (const count of DATASETS) {
         rootResult.operations.push(...runCaptureDataset(temp.root, count, modules.captureStrictManifest, modules.validateStoredCapture, modules.createCaptureStore));

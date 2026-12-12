@@ -9,34 +9,37 @@ import { mountType, observeFilesystem } from "./live/strict-benchmark-root.mjs";
 
 test("benchmark reports cleanup after a failed marker write and never recurses into an unmarked root",
   { skip: process.platform !== "linux" }, t => {
-    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "skel-marker-"));
-    t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
     // Keep the write fault confined to the benchmark subprocess.
     const script = `
       import fs from "node:fs";
       const write = fs.writeFileSync;
-      const partial = process.argv[1] === "partial";
+      // With --eval the mode takes the script-name slot, ahead of benchmark arguments.
+      const mode = process.argv[1];
       fs.writeFileSync = (file, data, options) => {
         if (!String(file).endsWith("/.strict-perf-owner")) return write(file, data, options);
-        if (partial) write(file, "partial", options);
+        if (mode !== "empty") write(file, mode === "partial" ? "partial" : data, options);
         throw Object.assign(Error("fixture write failed"), { code: "ENOSPC" });
       };
       await import("./test/live/strict-capture-benchmark.mjs");
     `;
-    for (const mode of ["empty", "partial"]) {
+    for (const mode of ["empty", "partial", "full-then-error"]) {
+      const parent = fs.mkdtempSync(path.join(os.tmpdir(), "skel-marker-"));
+      t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
       const result = JSON.parse(execFileSync(process.execPath,
         ["--input-type=module", "--eval", script, mode, "--local-parent", parent],
         { cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8", timeout: 30_000 }));
       const [root] = result.roots;
       assert.equal(root.status, "unsupported");
       assert.equal(root.reason, "ENOSPC");
+      assert.equal(root.filesystem.statfsMagic, "0x" + fs.statfsSync(parent).type.toString(16));
       assert.ok(Number.isFinite(root.cleanupMs) && root.cleanupMs >= 0);
       assert.equal(root.cleanupVerified, mode === "empty");
       const entries = fs.readdirSync(parent);
       assert.equal(entries.length, mode === "empty" ? 0 : 1);
-      if (mode === "partial") {
+      if (mode !== "empty") {
         assert.match(root.cleanupReason, /ENOTEMPTY|EEXIST/);
-        assert.equal(fs.readFileSync(path.join(parent, entries[0], ".strict-perf-owner"), "utf8"), "partial");
+        const retained = fs.readFileSync(path.join(parent, entries[0], ".strict-perf-owner"), "utf8");
+        assert.match(retained, mode === "partial" ? /^partial$/ : /^[a-f0-9-]{36}$/);
       }
     }
   });
