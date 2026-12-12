@@ -463,9 +463,9 @@ def main(argv):
     summary.update(checks=path_checks, controls=control_checks,
                    withheld=results["relay_pane"]["withheld"], record=results["advisory"]["record"],
                    control_title=results["unfiltered_control"]["props"]["title"])
-    (args.evidence / "results.json").write_text(json.dumps({"summary": summary, "results": results}, indent=1, sort_keys=True))
     passed = all(path_checks.values()) and all(control_checks.values()) and all(cleanup.values())
     summary["result"] = "pass" if passed else ("inconclusive" if not all(control_checks.values()) else "fail")
+    (args.evidence / "results.json").write_text(json.dumps({"summary": summary, "results": results}, indent=1, sort_keys=True))
     print(json.dumps(summary, sort_keys=True))
     return 0 if passed else 1
 
