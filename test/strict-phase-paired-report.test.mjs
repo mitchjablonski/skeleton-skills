@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { reportPairedTrials } from './live/strict-phase-paired-report.mjs';
 import { reportTrial } from './live/strict-phase-report.mjs';
+import { createPhaseSink } from './live/strict-phase-log.mjs';
 
 const HOST = ['launch', 'ack', 'confirm', 'stop', 'restart', 'cleanup'];
 const scope = 'synthetic-contained-restart';
@@ -18,6 +19,81 @@ function trial(trialId = 'trial-1', condition = 'idle', value = 1, changes = {})
 const manifest = trials => ({ schemaVersion: 1, trials });
 const paired = n => manifest(Array.from({ length: n }, (_, i) => [trial(`t${i}`, 'idle', i + 1), trial(`t${i}`, 'cpu-load', i + 3)]).flat());
 
+test('generated healthy marker reports survive JSON round-trip into paired aggregation', () => {
+  for (const interactive of [false, true]) {
+    const fixtureScope = interactive ? 'interactive-cli-local-fixture' : scope;
+    function generatedReport(multiplier) {
+      let now = 2n ** 55n;
+      const lines = [];
+      const sink = createPhaseSink({ write: line => lines.push(line), clock: () => now });
+      function span(phase, milliseconds) {
+        sink.mark(phase, 'start');
+        now += BigInt(milliseconds * multiplier) * 1000000n;
+        sink.mark(phase, 'end');
+      }
+      const prompt = () => span('prompt', 100);
+      for (let i = 0; i < 7; i++) prompt();
+      span('launch', 1); prompt(); prompt();
+      span('ack', 2); span('confirm', 3);
+      if (interactive) prompt();
+      span('stop', 4);
+      sink.mark('restart', 'start');
+      now += BigInt(5 * multiplier) * 1000000n;
+      prompt();
+      sink.mark('restart', 'end');
+      prompt();
+      if (interactive) prompt();
+      span('cleanup', 6);
+      return reportTrial(lines.join(''), { strictState: 'unverified', scope: fixtureScope, ok: true,
+        code: interactive ? 'real-seat-interactive-restart-passed' : 'real-seat-contained-restart-passed' });
+    }
+    const input = manifest(['idle', 'cpu-load'].map((condition, i) => trial('generated', condition, 1,
+      { scope: fixtureScope, report: generatedReport(i + 1) })));
+    const result = reportPairedTrials(JSON.parse(JSON.stringify(input)));
+    assert.equal(result.counts.healthyPairs, 1);
+    for (const [index, phase] of HOST.entries()) {
+      assert.equal(result.groups[0].hostMs[phase].idle.median, index + 1);
+      assert.equal(result.groups[0].hostMs[phase].deltaCpuLoadMinusIdle.median, index + 1);
+    }
+    assert.equal(result.groups[0].operatorWaitMs.total.idle.median, interactive ? 1300 : 1100);
+    assert.equal(result.groups[0].operatorWaitMs.insideRestart.idle.median, 100);
+  }
+});
+
+test('sub-threshold contexts never pool their samples to publish p95', () => {
+  const input = paired(20);
+  input.trials.push(...paired(20).trials.map(record => ({ ...record,
+    trialId: `other-${record.trialId}`, environment: 'e'.repeat(64) })));
+  const result = reportPairedTrials(input);
+  assert.equal(result.counts.healthyPairs, 40);
+  assert.equal(result.groups.length, 2);
+  for (const group of result.groups) {
+    assert.equal(group.matchedHealthyTrials, 20);
+    for (const metric of [...Object.values(group.hostMs), ...Object.values(group.operatorWaitMs)]) {
+      for (const distribution of Object.values(metric)) {
+        assert.equal(distribution.n, 20);
+        assert.equal(Object.hasOwn(distribution, 'p95'), false);
+        assert.equal(Object.hasOwn(distribution, 'p99'), false);
+      }
+    }
+  }
+});
+
+test('every unsuccessful outcome from the phase reader stays outside healthy samples', () => {
+  const outcomes = [
+    ['real-seat-timeout', 'timeout'], ['real-seat-interrupted', 'interrupted'],
+    ['wslg-owned-window-lost', 'window-lost'], ['protected-control-terminal-lost', 'terminal-lost'],
+    ['protected-operator-approval-refused', 'refused'], ['protected-operator-approval-outcome-unknown', 'outcome-unknown'],
+    ['unrecognized-private-code', 'unsuccessful'],
+  ];
+  const records = outcomes.flatMap(([code], index) => [trial(`failed-${index}`, 'idle', 1,
+    { report: reportTrial('', { strictState: 'unverified', scope, ok: false, code }) }), trial(`failed-${index}`, 'cpu-load')]);
+  const result = reportPairedTrials(manifest(records));
+  assert.equal(result.counts.excludedPairs, outcomes.length);
+  assert.equal(result.counts.healthyPairs, 0);
+  assert.deepEqual(result.groups, []);
+  for (const [, status] of outcomes) assert.equal(result.counts.byCondition.idle.statuses[status], 1);
+});
 test('pairs by trial ID despite ordering and separates host time, operator wait and paired deltas', () => {
   const input = manifest([trial('b', 'cpu-load', 7), trial('a', 'idle', 2), trial('b', 'idle', 3), trial('a', 'cpu-load', 1)]);
   const result = reportPairedTrials(input);
