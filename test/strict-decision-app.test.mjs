@@ -530,6 +530,8 @@ test("sts-sj8i and sts-tij9: the page names the control tab by its banner and sh
     const warning = all(page.ids.decide).find((n) => (n.attrs?.class ?? "").split(" ").includes("code-warning"));
     assert.ok(warning.textContent.startsWith(`Type a code only in ${CONTROL_TAB}, the one that started the launcher.`));
     assert.match(warning.textContent, /doesn't prove which tab it is/);
+    assert.match(warning.textContent, /If confirmation is missing, check the launcher result before trying again\./);
+    assert.doesNotMatch(warning.textContent, /nothing is decided unless/i);
     const notesNone = all(page.ids.decide).find((n) => n.attrs?.id === "notes-none");
     for (const fn of notesNone.listeners.change) fn();
     assert.ok(page.ids.decide.textContent.includes(`To approve this snapshot, type in ${CONTROL_TAB}:`));
