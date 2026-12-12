@@ -8,6 +8,7 @@ import { createAuthorityStore, openAuthorityStore, inspectAuthorityStore } from 
 import { authorityFile, humanAuthorityFile, managedOutputDirectory, openPublicationPointerFile,
   publicationJournalFile, stopReceiptFile } from "../lib/strict-authority-file.mjs";
 import { authorityInstanceId } from "../lib/strict-anchor-head.mjs";
+import { requireStoreFilesystem } from "../lib/strict-storage-filesystem.mjs";
 // The store check runs statfs on /proc/self/fd/<fd>; mocks compare the directory it names.
 const statfsTarget = candidate => String(candidate).startsWith('/proc/self/fd/') ? fs.readlinkSync(candidate) : candidate;
 
@@ -27,6 +28,35 @@ function fixture(t) {
   return { root, dir, record: () => JSON.parse(fs.readFileSync(path.join(dir, "authority.json"), "utf8")) };
 }
 
+function assertDisallowedGuidance(error, label, operation) {
+  const expected = operation === "create"
+    ? new RegExp(`^strict stores refuse ${label} \\(only ext4 is allowed\\)\\. No store directory was created\\. For a new strict setup, choose a directory on ext4 .*separate from any future Windows-side anti-rollback anchor\\)\\.$`)
+    : new RegExp(`^strict stores refuse ${label} \\(only ext4 is allowed\\)\\. Could not verify the store\\. A write may already have completed\\. Do not manually move or copy the store\\. Verify its state through outside-host recovery before retrying\\.$`);
+  assert.match(error.message, expected);
+  assert.doesNotMatch(error.message, /decision page|weaker settings/i);
+  return true;
+}
+
+storeTest("managed output can create a directory before the filesystem recheck fails", t => {
+  const { dir } = fixture(t);
+  const statfs = fs.statfsSync;
+  t.mock.method(fs, "statfsSync", candidate => {
+    if (statfsTarget(candidate) === dir) throw Error("filesystem unavailable");
+    return statfs(candidate);
+  });
+  assert.throws(() => managedOutputDirectory(dir).initialize(), error => assertUnavailableGuidance(error, "open"));
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+function assertUnavailableGuidance(error, operation) {
+  const expected = operation === "create"
+    ? /^strict store filesystem is unavailable\. No store directory was created\. Verify the target path is on a readable ext4 filesystem before creating a new strict store\.$/
+    : /^strict store filesystem is unavailable\. Could not verify the store\. A write may already have completed\. Do not manually move or copy the store\. Verify its state through outside-host recovery before retrying\.$/;
+  assert.match(error.message, expected);
+  assert.doesNotMatch(error.message, /decision page|weaker settings/i);
+  return true;
+}
+
 storeTest("durable store adapters refuse 9p before creating or opening private data", t => {
   const { root, dir } = fixture(t);
   const parse = value => value;
@@ -38,35 +68,34 @@ storeTest("durable store adapters refuse 9p before creating or opening private d
   const statfs = fs.statfsSync;
   let mounted = root;
   t.mock.method(fs, "statfsSync", candidate => statfsTarget(candidate) === mounted ? { type: 0x01021997 } : statfs(candidate));
-  const refusal = /refuse 9p\/DrvFS/;
   for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
     () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
-    assert.throws(create, refusal);
+    assert.throws(create, err => assertDisallowedGuidance(err, "9p\\/DrvFS", "create"));
     assert.equal(fs.existsSync(dir), false);
   }
   fs.mkdirSync(dir, { mode: 0o700 });
   mounted = dir;
   for (const open of [authority.read, human.read, output.check, journal.read, stop.read,
     () => openPublicationPointerFile(dir, "p")]) {
-    assert.throws(open, refusal);
+    assert.throws(open, err => assertDisallowedGuidance(err, "9p\\/DrvFS", "open"));
   }
   for (const file of [authority, human]) {
-    assert.throws(() => file.replace({}), refusal);
-    assert.throws(() => file.sync(), refusal);
+    assert.throws(() => file.replace({}), err => assertDisallowedGuidance(err, "9p\\/DrvFS", "open"));
+    assert.throws(() => file.sync(), err => assertDisallowedGuidance(err, "9p\\/DrvFS", "open"));
   }
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
 storeTest("durable store adapters refuse NFS, SMB/CIFS, and FUSE by filesystem type on create and open", t => {
   const cases = [
-    [0x6969, /strict stores refuse NFS/],
-    [0x517b, /strict stores refuse SMB/],
-    [0xff534d42, /strict stores refuse CIFS\/SMB/],
-    [0xfe534d42, /strict stores refuse SMB2/],
-    [0x65735546, /strict stores refuse FUSE/],
+    [0x6969, "NFS"],
+    [0x517b, "SMB"],
+    [0xff534d42, "CIFS\\/SMB"],
+    [0xfe534d42, "SMB2"],
+    [0x65735546, "FUSE"],
   ];
   const statfs = fs.statfsSync;
-  for (const [magic, refusal] of cases) {
+  for (const [magic, fsLabel] of cases) {
     const { root, dir } = fixture(t);
     const parse = value => value;
     const authority = authorityFile(dir, parse);
@@ -86,22 +115,22 @@ storeTest("durable store adapters refuse NFS, SMB/CIFS, and FUSE by filesystem t
     try {
       for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
         () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
-        assert.throws(create, refusal);
+        assert.throws(create, err => assertDisallowedGuidance(err, fsLabel, "create"));
         assert.equal(fs.existsSync(dir), false);
       }
       mounted = existing;
-      assert.throws(() => openAuthorityStore(existing), refusal);
+      assert.throws(() => openAuthorityStore(existing), err => assertDisallowedGuidance(err, fsLabel, "open"));
       const existingAuth = authorityFile(existing, parse);
-      assert.throws(existingAuth.read, refusal);
-      assert.throws(() => existingAuth.replace({}), refusal);
-      assert.throws(() => existingAuth.sync(), refusal);
+      assert.throws(existingAuth.read, err => assertDisallowedGuidance(err, fsLabel, "open"));
+      assert.throws(() => existingAuth.replace({}), err => assertDisallowedGuidance(err, fsLabel, "open"));
+      assert.throws(() => existingAuth.sync(), err => assertDisallowedGuidance(err, fsLabel, "open"));
       assert.deepEqual(fs.readFileSync(record), original);
 
       mounted = emptyDir;
       for (const open of [humanAuthorityFile(emptyDir).read, managedOutputDirectory(emptyDir).check,
         publicationJournalFile(emptyDir).read, stopReceiptFile(emptyDir, parse).read,
         () => openPublicationPointerFile(emptyDir, "p")]) {
-        assert.throws(open, refusal);
+        assert.throws(open, err => assertDisallowedGuidance(err, fsLabel, "open"));
       }
       assert.deepEqual(fs.readdirSync(emptyDir), []);
     } finally {
@@ -117,18 +146,20 @@ storeTest("authority storage refuses unavailable filesystem evidence on create a
   const original = fs.readFileSync(record);
   const missing = path.join(root, "next-authority");
   const statfs = fs.statfsSync;
-  const unavailable = /strict store filesystem is unavailable/;
   for (const observe of [() => { throw Error("statfs failed"); }, () => ({ type: 0x01021997n })]) {
     const mock = t.mock.method(fs, "statfsSync", candidate =>
       statfsTarget(candidate) === root || statfsTarget(candidate) === dir ? observe() : statfs(candidate));
     try {
-      assert.throws(() => createAuthorityStore(missing, initial()), unavailable);
+      assert.throws(() => createAuthorityStore(missing, initial()), err => assertUnavailableGuidance(err, "create"));
       assert.equal(fs.existsSync(missing), false);
-      assert.throws(() => openAuthorityStore(dir), unavailable);
+      assert.throws(() => openAuthorityStore(dir), err => assertUnavailableGuidance(err, "open"));
       assert.deepEqual(fs.readFileSync(record), original);
     } finally {
       mock.mock.restore();
     }
+  }
+  for (const bad of [undefined, null, {}, { operation: "creat" }]) {
+    assert.throws(() => requireStoreFilesystem(dir, bad), /create or open operation/);
   }
 });
 
