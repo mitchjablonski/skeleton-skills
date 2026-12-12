@@ -284,7 +284,8 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
   result decide it. A missing notice leaves completeness unverified.
 - **Decision page connection lost.** The page shows the R7 copy ("The
   connection to the decision page failed, so nothing is shown and Re-read is
-  held. …"). Reopen only from the launcher's control window.
+  held. …"). Reopen only from the terminal tab showing the SKELETON STRICT
+  CONTROL banner.
 - **Records:** the code, what the operator saw, and the cleanup observations.
   A refusal or a rise in WSLg log lines is investigated before any retry.
 

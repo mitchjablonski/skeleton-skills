@@ -263,6 +263,9 @@ test("in-boundary transitions: a strict-requested project ALWAYS refuses approve
   assert.equal(active.privilegedActions, "allowed");
   assert.equal(refusePrivileged(active, "approve"), null);
   assert.ok(refuseInBoundaryTransition(active, "approve"));
+  // sts-sj8i: the in-boundary refusal names the control tab by its banner.
+  assert.ok(refuseInBoundaryTransition(active, "approve").endsWith(
+    `go only through the protected human decision page, opened from ${CONTROL_TAB_COPY}, not from this terminal.`));
   assert.ok(refuseInBoundaryTransition(active, "Approve"), "any action name is refused in a strict project");
 });
 
