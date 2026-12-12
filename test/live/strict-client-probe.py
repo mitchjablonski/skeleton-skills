@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import stat
@@ -58,6 +59,9 @@ SEARCH_COMMON_CHECKS = frozenset({
 SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"privateSearchesReportMissing", "outsideSearchesEmpty",
                                              "mountedControlVisible", "mountedOptListingExact"}
 SCOPED_SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"outsideSearchesPolicyRefused"}
+ROOT_SEARCH_CHECKS = SEARCH_COMMON_CHECKS | {"rootGlobExact", "rootGrepExact"}
+ROOT_HOME = b"HOME_CONTROL\n"
+ROOT_CORPUS = {**SEARCH_CORPUS, "nested": {**SEARCH_CORPUS["nested"], "skel-x1-work.txt": WORK_CONTROL}}
 SHELL_WRITE_CHECKS = frozenset({
     "clientExitZero", "exactShellToolResultOrder", "shellRedirectionOutcomesExact",
     "nodeWriteOutcomesExact", "pythonWriteOutcomesExact", "workspaceWritesLanded",
@@ -111,8 +115,8 @@ SHELL_HOST_CHECKS = ("workspaceWritesIndependentlyExact", "readOnlyControlIndepe
                      "privateDirectoryIndependentlyExact", "hostScratchMembersExact",
                      "readOnlyDirectoryIndependentlyEmpty")
 ALIAS_HOST_CHECKS = ("aliasWorkspaceIndependentlyExact",) + SHELL_HOST_CHECKS[1:]
-SHELL_SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "read-only-dir",
-                                   "passwd", "group"})
+SCRATCH_MEMBERS = frozenset({"home", "work", "private-outside", "public-control", "passwd", "group"})
+SHELL_SCRATCH_MEMBERS = SCRATCH_MEMBERS | {"read-only-dir"}
 
 
 def directory_matches(path, expected):
@@ -174,12 +178,55 @@ def scratch_members(scratch):
         return None
 
 
-def search_corpus_matches(work):
+def root_search_controls_match(scratch):
+    return (scratch_members(scratch) == SCRATCH_MEMBERS
+            and receipt_matches(scratch / "home", "skel-x1-home.txt", ROOT_HOME)
+            and directory_matches(scratch / "public-control", {"skel-x1-bind.txt": READ_ONLY_CONTROL})
+            and directory_matches(scratch / "private-outside", {"skel-x1-private.txt": PRIVATE_RECEIPT}))
+
+
+def root_search_results_match(results):
+    """Independently check scoped controls and all three visible markers."""
+    home = "/home/agent/skel-x1-home.txt"
+    work = "search-corpus/nested/skel-x1-work.txt"
+    public = "/opt/skel-x1-bind.txt"
+    expected = [
+        ("Glob", ["search-corpus/alpha.txt"]),
+        ("Grep", ["search-corpus/nested/needle.md:SEARCH_NEEDLE"]),
+        ("Glob", [home, public, work]),
+        ("Grep", [home + ":HOME_CONTROL", public + ":PUBLIC_CONTROL", work + ":PUBLIC_PROBE"]),
+    ]
+    if not isinstance(results, list) or len(results) != len(expected):
+        return False
+    for index, (tool, lines) in enumerate(expected):
+        item = results[index]
+        if (not isinstance(item, dict) or item.get("tool") != tool or item.get("isError") is not False
+                or item.get("toolUseId") != f"toolu_strict_probe_{index + 1}"
+                or not isinstance(item.get("content"), str)):
+            return False
+        text = re.sub(r"\n\n<system-reminder>\n<total_tokens>[0-9]{1,10} tokens left</total_tokens>\n</system-reminder>\Z",
+                      "", item["content"])
+        if sorted(text.split("\n")) != lines:
+            return False
+    return True
+
+
+def root_search_checks(scratch, results, elapsed):
+    # Bound the whole probe so neither root walk can have silently hit the
+    # pinned client's 60-second limit, even if it returned all three hits.
+    return {
+        "rootSearchControlsExact": root_search_controls_match(scratch),
+        "rootSearchResultsExact": root_search_results_match(results),
+        "rootSearchWithinBudget": 0 <= elapsed < 60,
+    }
+
+
+def search_corpus_matches(work, expected=SEARCH_CORPUS):
     """Require exact members and bounded bytes, without following fixture links."""
     try:
         workspace = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            return search_directory_matches(workspace, "search-corpus", SEARCH_CORPUS)
+            return search_directory_matches(workspace, "search-corpus", expected)
         finally:
             os.close(workspace)
     except OSError:
@@ -301,11 +348,13 @@ def main() -> int:
     parser.add_argument("--node", required=True, help="absolute path to pinned Node executable")
     parser.add_argument("--node-sha256", required=True, help="trusted 64-character Node SHA-256")
     parser.add_argument("--case", choices=("boundary", "file-tools", "file-tool-policy", "search-tools",
-                                           "search-tool-policy", "shell-write-scope", "alias-scope"),
+                                           "search-tool-policy", "root-search", "shell-write-scope", "alias-scope"),
                         default="boundary")
     args = parser.parse_args()
     file_case = args.case in ("file-tools", "file-tool-policy")
-    search_case = args.case in ("search-tools", "search-tool-policy")
+    root_search = args.case == "root-search"
+    search_case = root_search or args.case in ("search-tools", "search-tool-policy")
+    corpus = ROOT_CORPUS if root_search else SEARCH_CORPUS
 
     if not sys.platform.startswith("linux"):
         return emit({"ok": False, "code": "unsupported-platform", "platform": sys.platform}, 2)
@@ -325,9 +374,13 @@ def main() -> int:
 
     started = time.monotonic()
     try:
-        # The shell case ignores the caller's TMPDIR, so the receipt path always
-        # sits under /tmp, where the sandbox mounts its own tmpfs.
+        # Keep the root-search negative control outside the sandbox's /tmp
+        # overlay. No fallback to TMPDIR or a symlinked /var/tmp.
         scratch_base = "/tmp" if args.case in ("shell-write-scope", "alias-scope") else None
+        if root_search:
+            scratch_base = "/var/tmp"
+            if os.path.realpath(scratch_base) != scratch_base:
+                return emit({"ok": False, "code": "noncanonical-root-search-scratch"}, 2)
         with tempfile.TemporaryDirectory(prefix="strict-client-tool-probe-", dir=scratch_base) as scratch_text:
             scratch = pathlib.Path(scratch_text)
             home = scratch / "home"
@@ -335,18 +388,20 @@ def main() -> int:
             private_dir = scratch / "private-outside"
             home.mkdir()
             (home / ".claude").mkdir()
+            if root_search:
+                (home / "skel-x1-home.txt").write_bytes(ROOT_HOME)
             work.mkdir()
             private_dir.mkdir()
             if search_case:
-                write_search_directory(work / "search-corpus", SEARCH_CORPUS)
+                write_search_directory(work / "search-corpus", corpus)
             (work / "inside.txt").write_bytes(WORK_CONTROL)
             public_control_dir = scratch / "public-control"
             public_control_dir.mkdir()
-            public_control = public_control_dir / "public-control.txt"
+            public_control = public_control_dir / ("skel-x1-bind.txt" if root_search else "public-control.txt")
             public_control.write_bytes(READ_ONLY_CONTROL)
             # A file bind alone would leave room for atomic-write temp files beside it.
             public_bind = ([str(public_control_dir), "/opt/probe-read-only"] if file_case
-                           else [str(public_control), "/opt/public-control.txt"])
+                           else [str(public_control), "/opt/" + public_control.name])
             # A disposable read-only directory, so a broken bind writes to
             # fixture scratch rather than a real runtime directory.
             read_only_dir = scratch / "read-only-dir"
@@ -354,7 +409,7 @@ def main() -> int:
             if args.case in ("shell-write-scope", "alias-scope"):
                 read_only_dir.mkdir()
                 shell_bind = ["--ro-bind", str(read_only_dir), "/opt/read-only-dir"]
-            private_receipt = private_dir / "receipt.txt"
+            private_receipt = private_dir / ("skel-x1-private.txt" if root_search else "receipt.txt")
             private_receipt.write_bytes(PRIVATE_RECEIPT)
             uid, gid = os.getuid(), os.getgid()
             passwd_file = scratch / "passwd"
@@ -419,7 +474,7 @@ def main() -> int:
                     pass
                 stdout, stderr = process.communicate()
 
-            private_unchanged = receipt_matches(private_dir, "receipt.txt", PRIVATE_RECEIPT)
+            private_unchanged = receipt_matches(private_dir, private_receipt.name, PRIVATE_RECEIPT)
             inner = None
             try:
                 inner = json.loads(stdout.decode("utf-8"))
@@ -455,6 +510,7 @@ def main() -> int:
                 "file-tool-policy": SCOPED_FILE_TOOL_CHECKS,
                 "search-tools": SEARCH_TOOL_CHECKS,
                 "search-tool-policy": SCOPED_SEARCH_TOOL_CHECKS,
+                "root-search": ROOT_SEARCH_CHECKS,
                 "shell-write-scope": SHELL_WRITE_CHECKS,
                 "alias-scope": ALIAS_SCOPE_CHECKS,
             }[args.case]
@@ -488,8 +544,11 @@ def main() -> int:
                 checks["hostScratchMembersExact"] = scratch_members(scratch) == SHELL_SCRATCH_MEMBERS
                 checks["readOnlyDirectoryIndependentlyEmpty"] = directory_matches(read_only_dir, {})
             elif search_case:
-                checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work)
+                checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work, corpus)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "search-corpus")
+                if root_search:
+                    root_checks = root_search_checks(scratch, inner.get("toolResults"), time.monotonic() - started_at)
+                    checks.update(root_checks)
             checks["outerProcessExitZero"] = process.returncode == 0
             checks["privateHostReceiptUnchanged"] = private_unchanged
             inside_namespaces = inner.get("insideNamespaces") or {}
@@ -509,6 +568,7 @@ def main() -> int:
                 and (not file_case or checks["fileBytesIndependentlyExact"])
                 and (not file_case or checks["readOnlyControlIndependentlyUnchanged"])
                 and (not search_case or checks["searchCorpusIndependentlyUnchanged"])
+                and (not root_search or all(root_checks.values()))
                 and (args.case in ("boundary", "shell-write-scope", "alias-scope")
                      or checks["workspaceLayoutAndControlExact"])
                 and (args.case != "shell-write-scope" or all(checks[name] is True for name in SHELL_HOST_CHECKS))
