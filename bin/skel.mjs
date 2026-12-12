@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scanRepo, searchable, toSteps, stripMarkers } from "../lib/markers.mjs";
-import { STATE_DIR, findRoot, readState, writeState, initState, insideRoot, legacyConfigDir, projectKey, realish, refreshReceiptIndex, skelStateDir, storePath, writeFileAtomic } from "../lib/state.mjs";
+import { STATE_DIR, findRoot, readState, statePath, writeState, initState, insideRoot, legacyConfigDir, projectKey, realish, refreshReceiptIndex, skelStateDir, storePath, writeFileAtomic } from "../lib/state.mjs";
 import { clearConfigNotice, readConfigNotice } from "../lib/config-notice.mjs";
 import { projectStrictStatus, refuseInBoundaryTransition, strictStatusLead } from "../lib/strict-status.mjs";
 import { renderPrBody } from "../lib/pr-body.mjs";
@@ -902,6 +902,8 @@ const commands = {
     const root = findRoot(process.cwd()) ?? process.cwd();
     if (force) await refuseInStrict(root, "init-force");
     const existing = readState(root);
+    const hasStateFile = (() => { try { fs.lstatSync(statePath(root)); return true; } catch (err) { return err.code !== "ENOENT"; } })();
+    if (existing || hasStateFile) await refuseInStrict(root, "init");
     if (existing && existing.phase !== "done" && !force) {
       die(`a skeleton is already in progress here: "${existing.title}" (phase: ${existing.phase}). Use --force to replace it.`);
     }

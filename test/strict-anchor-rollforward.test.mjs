@@ -14,7 +14,6 @@ const JOURNAL_CTX = "proj/journal";
 const VALID_POLICY = { policyVersion: 1, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 16, authorityCap: 8 };
 
 const valid = record => ({ state: "valid", record });
-const clone = value => structuredClone(value);
 const headCount = entry => Object.values(entry.head.prefixes)[0]?.count;
 
 const authority = n => ({
@@ -69,17 +68,6 @@ function enrollAndAdvance(coordinator, { kind, contextKey, instanceId, initialRe
       { action: "accept" },
     );
   }
-}
-
-/**
- * Models one mutating operation: prove and roll forward durable store state on the
- * locked read, then run domain validation. An unrelated domain refusal neither modifies
- * the durable store nor undoes any anchor roll-forward committed during verifyRead.
- */
-function runGuardedOperation({ coordinator, readRequest, applyDomainCheck }) {
-  const gate = coordinator.verifyRead(readRequest);
-  if (gate.action !== "accept") return gate;
-  return applyDomainCheck();
 }
 
 test("human finalOutput crash rolls forward with unchanged command count (vector 4)", () => {
@@ -259,121 +247,157 @@ test("publication journal begin and complete crashes roll forward across the coo
   );
 });
 
-test("roll-forward survives an unrelated later refusal and keeps anchor matching durable state (vector 32)", () => {
+test("multi-store operation keeps first store's roll-forward when second store read refuses (vector 32)", () => {
   const F = { requestId: "fin", digest: "d1" };
   const P = intent(2);
-  const scenarios = [
+  const humanId = humanRecordInstanceId(human(0));
+  const journalId = journalInstanceId(Buffer.alloc(32, 7), "proj");
+
+  const cases = [
     {
       name: "authority ahead count",
-      kind: "authority",
-      contextKey: AUTHORITY_CTX,
-      instanceId: AUTHORITY_ID,
-      initialRecord: authority(0),
-      anchoredRecord: authority(2),
-      durableRecord: authority(4),
-      expectedCount: 4,
-      domainRefusal: { action: "refuse", code: "stale-version", reason: "review-changed" },
+      first: {
+        kind: "authority",
+        contextKey: AUTHORITY_CTX,
+        instanceId: AUTHORITY_ID,
+        initial: authority(0),
+        anchored: authority(2),
+        durable: authority(4),
+        expectedCount: 4,
+      },
+      second: {
+        kind: "journal",
+        contextKey: JOURNAL_CTX,
+        instanceId: journalId,
+        initial: journal(0),
+        anchored: journal(2),
+        failures: [
+          { label: "rollback", snap: valid(journal(1)), prove: () => {}, expectedCode: "rollback-detected" },
+          { label: "unsynced", snap: valid(journal(3)), prove: () => { throw Error("EIO"); }, expectedCode: "store-unsynced" },
+        ],
+      },
     },
     {
       name: "human finalOutput at equal command count",
-      kind: "human",
-      contextKey: HUMAN_CTX,
-      instanceId: humanRecordInstanceId(human(0)),
-      initialRecord: human(0),
-      anchoredRecord: human(2),
-      durableRecord: human(2, F),
-      expectedCount: 2,
-      domainRefusal: { action: "refuse", code: "command-cap-reached", reason: "policy-cap" },
+      first: {
+        kind: "human",
+        contextKey: HUMAN_CTX,
+        instanceId: humanId,
+        initial: human(0),
+        anchored: human(2),
+        durable: human(2, F),
+        expectedCount: 2,
+      },
+      second: {
+        kind: "journal",
+        contextKey: JOURNAL_CTX,
+        instanceId: journalId,
+        initial: journal(0),
+        anchored: journal(2),
+        failures: [
+          { label: "rollback", snap: valid(journal(1)), prove: () => {}, expectedCode: "rollback-detected" },
+          { label: "unsynced", snap: valid(journal(3)), prove: () => { throw Error("EIO"); }, expectedCode: "store-unsynced" },
+        ],
+      },
     },
     {
       name: "journal begin at equal entry count",
-      kind: "journal",
-      contextKey: JOURNAL_CTX,
-      instanceId: journalInstanceId(Buffer.alloc(32, 7), "proj"),
-      initialRecord: journal(0),
-      anchoredRecord: journal(2),
-      durableRecord: journal(2, P),
-      expectedCount: 2,
-      domainRefusal: { action: "refuse", code: "publication-already-complete", reason: "idempotent" },
+      first: {
+        kind: "journal",
+        contextKey: JOURNAL_CTX,
+        instanceId: journalId,
+        initial: journal(0),
+        anchored: journal(2),
+        durable: journal(2, P),
+        expectedCount: 2,
+      },
+      second: {
+        kind: "authority",
+        contextKey: AUTHORITY_CTX,
+        instanceId: AUTHORITY_ID,
+        initial: authority(0),
+        anchored: authority(2),
+        failures: [
+          { label: "rollback", snap: valid(authority(1)), prove: () => {}, expectedCode: "rollback-detected" },
+          { label: "unsynced", snap: valid(authority(3)), prove: () => { throw Error("EIO"); }, expectedCode: "store-unsynced" },
+        ],
+      },
     },
   ];
 
-  for (const s of scenarios) {
-    const anchor = fakeAnchor();
-    const coordinator = createAnchorCoordinator(anchor);
-    assert.deepEqual(Object.keys(coordinator), ["verifyRead", "enroll"]);
-    enrollAndAdvance(coordinator, {
-      kind: s.kind,
-      contextKey: s.contextKey,
-      instanceId: s.instanceId,
-      initialRecord: s.initialRecord,
-      advanceTo: s.anchoredRecord,
-    });
-    const durableStore = clone(s.durableRecord);
-    anchor.log.length = 0;
+  for (const c of cases) {
+    for (const failure of c.second.failures) {
+      const label = `${c.name} + second store ${failure.label}`;
+      const anchor = fakeAnchor();
+      const coordinator = createAnchorCoordinator(anchor);
+      enrollAndAdvance(coordinator, {
+        kind: c.first.kind,
+        contextKey: c.first.contextKey,
+        instanceId: c.first.instanceId,
+        initialRecord: c.first.initial,
+        advanceTo: c.first.anchored,
+      });
+      enrollAndAdvance(coordinator, {
+        kind: c.second.kind,
+        contextKey: c.second.contextKey,
+        instanceId: c.second.instanceId,
+        initialRecord: c.second.initial,
+        advanceTo: c.second.anchored,
+      });
+      anchor.log.length = 0;
 
-    const outcome = runGuardedOperation({
-      coordinator,
-      readRequest: { kind: s.kind, instanceId: s.instanceId, contextKey: s.contextKey, snapshot: valid(clone(durableStore)), locked: true, prove: () => {} },
-      applyDomainCheck: () => s.domainRefusal,
-    });
-    assert.deepEqual(outcome, s.domainRefusal, s.name);
-    assert.deepEqual(durableStore, s.durableRecord, `${s.name}: durable store unchanged by domain refusal`);
-    assert.deepEqual(anchor.log, [["writeEntry", s.instanceId, s.expectedCount]], `${s.name}: single forward write, never reverted`);
-    assert.deepEqual(anchor.entries.get(s.instanceId).head, anchorHeadOf(s.kind, durableStore), `${s.name}: anchor matches durable store`);
+      const first = coordinator.verifyRead({
+        kind: c.first.kind,
+        instanceId: c.first.instanceId,
+        contextKey: c.first.contextKey,
+        snapshot: valid(c.first.durable),
+        locked: true,
+        prove: () => {},
+      });
+      assert.deepEqual(first, { action: "accept" }, label);
+      const second = coordinator.verifyRead({
+        kind: c.second.kind,
+        instanceId: c.second.instanceId,
+        contextKey: c.second.contextKey,
+        snapshot: failure.snap,
+        locked: true,
+        prove: failure.prove,
+      });
+      assert.equal(second.action, "refuse", label);
+      assert.equal(second.code, failure.expectedCode, label);
 
-    // Next read accepts the durable state without another anchor write; the old pre-crash point refuses.
-    anchor.log.length = 0;
-    assert.deepEqual(
-      coordinator.verifyRead({ kind: s.kind, instanceId: s.instanceId, contextKey: s.contextKey, snapshot: valid(clone(durableStore)), locked: true, prove: () => {} }),
-      { action: "accept" },
-    );
-    assert.deepEqual(anchor.log, []);
-    assert.equal(
-      coordinator.verifyRead({ kind: s.kind, instanceId: s.instanceId, contextKey: s.contextKey, snapshot: valid(s.anchoredRecord), locked: true, prove: () => {} }).code,
-      "rollback-detected",
-      `${s.name}: pre-roll-forward copy must still refuse`,
-    );
-  }
-});
+      // First store keeps its single forward write (never reverted); second store stays at its anchored head.
+      assert.deepEqual(anchor.log, [["writeEntry", c.first.instanceId, c.first.expectedCount]], label);
+      assert.deepEqual(anchor.entries.get(c.first.instanceId).head, anchorHeadOf(c.first.kind, c.first.durable), label);
+      assert.deepEqual(anchor.entries.get(c.second.instanceId).head, anchorHeadOf(c.second.kind, c.second.anchored), label);
 
-test("multi-store operation keeps first store's roll-forward when second store read refuses (vector 32)", () => {
-  const jId = journalInstanceId(Buffer.alloc(32, 7), "proj");
-  for (const failure of [
-    { label: "second store rollback", jSnap: valid(journal(1)), jProve: () => {}, expectedCode: "rollback-detected" },
-    { label: "second store unsynced", jSnap: valid(journal(3)), jProve: () => { throw Error("EIO"); }, expectedCode: "store-unsynced" },
-  ]) {
-    const anchor = fakeAnchor();
-    const coordinator = createAnchorCoordinator(anchor);
-    enrollAndAdvance(coordinator, {
-      kind: "authority",
-      contextKey: AUTHORITY_CTX,
-      instanceId: AUTHORITY_ID,
-      initialRecord: authority(0),
-      advanceTo: authority(2),
-    });
-    enrollAndAdvance(coordinator, {
-      kind: "journal",
-      contextKey: JOURNAL_CTX,
-      instanceId: jId,
-      initialRecord: journal(0),
-      advanceTo: journal(2),
-    });
-    anchor.log.length = 0;
-
-    const first = coordinator.verifyRead({ kind: "authority", instanceId: AUTHORITY_ID, contextKey: AUTHORITY_CTX, snapshot: valid(authority(4)), locked: true, prove: () => {} });
-    assert.deepEqual(first, { action: "accept" });
-    const second = coordinator.verifyRead({ kind: "journal", instanceId: jId, contextKey: JOURNAL_CTX, snapshot: failure.jSnap, locked: true, prove: failure.jProve });
-    assert.equal(second.action, "refuse", failure.label);
-    assert.equal(second.code, failure.expectedCode, failure.label);
-
-    // First store keeps its roll-forward to 4 and still rejects restored 2; second store stays at 2.
-    assert.deepEqual(anchor.log, [["writeEntry", AUTHORITY_ID, 4]]);
-    assert.deepEqual(anchor.entries.get(AUTHORITY_ID).head, anchorHeadOf("authority", authority(4)));
-    assert.deepEqual(anchor.entries.get(jId).head, anchorHeadOf("journal", journal(2)));
-    assert.equal(
-      coordinator.verifyRead({ kind: "authority", instanceId: AUTHORITY_ID, contextKey: AUTHORITY_CTX, snapshot: valid(authority(2)), locked: true, prove: () => {} }).code,
-      "rollback-detected",
-    );
+      // Subsequent read accepts the rolled-forward durable state with zero writes; pre-roll-forward copy refuses.
+      anchor.log.length = 0;
+      assert.deepEqual(
+        coordinator.verifyRead({
+          kind: c.first.kind,
+          instanceId: c.first.instanceId,
+          contextKey: c.first.contextKey,
+          snapshot: valid(c.first.durable),
+          locked: true,
+          prove: () => {},
+        }),
+        { action: "accept" },
+        label,
+      );
+      assert.deepEqual(anchor.log, [], label);
+      assert.equal(
+        coordinator.verifyRead({
+          kind: c.first.kind,
+          instanceId: c.first.instanceId,
+          contextKey: c.first.contextKey,
+          snapshot: valid(c.first.anchored),
+          locked: true,
+          prove: () => {},
+        }).code,
+        "rollback-detected",
+        `${label}: pre-roll-forward copy must still refuse`,
+      );
+    }
   }
 });
