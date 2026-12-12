@@ -246,7 +246,9 @@ on the Windows desktop, not from an agent pane, and report the results under
    restart flow is wired into the real seat. Note the command and time.
 3. [ ] **Look at the screen:** confirm a new browser window appears titled
    `Skeleton decision (prototype)`. Note the capture hash shown in the page
-   status, and compare it with the hash printed in the control window.
+   status, and compare it with the same 12-character prefix printed in the
+   control tab (the terminal tab showing the `SKELETON STRICT CONTROL`
+   banner).
    Report whether they match.
 4. [ ] **Check it is the owned browser:** confirm the window has no
    extensions, bookmarks or signed-in profile, and that your normal Chrome

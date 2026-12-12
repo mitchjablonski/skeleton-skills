@@ -14,6 +14,7 @@ import { bindSeatMetadata } from "./live/strict-seat-metadata.mjs";
 import { bindPinnedChromeInstallation, checkPinnedChromeInstallation } from "./live/strict-real-seat-preflight.mjs";
 import { bindControlTerminal, bindOperatorSeat, confirmAtTerminal, rehearseRealSeat } from "./live/strict-real-seat-rehearsal.mjs";
 import { matchesWindowClaim, parseDecisionWindows } from "./live/strict-wslg-window.mjs";
+import { capturePrefix } from "../lib/strict-decision-codes.mjs";
 
 test("real WSLg observations keep all decision-window candidates and check the exact claim", () => {
   const tree = `
@@ -216,7 +217,7 @@ test("an operator compares one selected window and keeps its phrase through rest
     },
     bind: () => ({ code: "real-seat-preflight-passed", recheck: () => "seat-metadata-matched" }),
   });
-  const binding = { captureVersion: "a".repeat(64) };
+  const binding = { captureVersion: "0123456789abcdef".repeat(4) };
   let minted = 0;
   let used = false;
   let pagePhrase;
@@ -240,11 +241,15 @@ test("an operator compares one selected window and keeps its phrase through rest
   assert.equal(presentation.navigation.takeView(), false);
   assert.equal(await presentation.confirmMatch(), "seat-metadata-matched");
   assert.ok(prompts.at(-1).includes(pagePhrase));
-  assert.ok(prompts.at(-1).includes(binding.captureVersion));
+  // sts-tij9: the prompt shows the page's 12-character prefix, not the full value.
+  assert.ok(prompts.at(-1).includes(`capture ${capturePrefix(binding.captureVersion)} on the page's status line.`));
+  assert.equal(capturePrefix(binding.captureVersion), "0123456789ab…");
+  assert.ok(!prompts.at(-1).includes(binding.captureVersion.slice(0, 13)));
   const before = presentation.comparison();
   assert.equal(await presentation.confirmRestart(), "seat-metadata-matched");
   assert.ok(prompts.at(-1).includes(pagePhrase));
   assert.ok(prompts.at(-1).includes("attestations still hold"));
+  assert.ok(prompts.at(-1).includes(`capture ${capturePrefix(binding.captureVersion)} on the page's status line.`));
   assert.equal(presentation.comparison(), before);
   assert.equal(minted, 1);
   replaceOnAnswer = true;

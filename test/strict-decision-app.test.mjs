@@ -11,6 +11,7 @@ import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
 import { createDecisionListener } from "../lib/strict-decision-listener.mjs";
+import { capturePrefix, CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import http from "node:http";
 
 const APP = new URL("../lib/strict-decision-app.mjs", import.meta.url);
@@ -500,3 +501,26 @@ test("C14: after the listener stops, a fake server on the old port answering the
     await settle();
     assert.equal(seen.length, 1, "a held Re-read sends nothing");
   });
+
+test("sts-sj8i and sts-tij9: the page names the control tab by its banner and shows the shared capture prefix",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const body = servedBody();
+    const page = await openPage(t, [() => json(200, body)]);
+    assert.equal(page.ids.status.textContent,
+      `Showing stored capture ${capturePrefix(body.binding.captureVersion)} for review round example-round.`);
+    assert.equal(CONTROL_TAB, "the terminal tab showing the SKELETON STRICT CONTROL banner");
+    const warning = all(page.ids.decide).find((n) => (n.attrs?.class ?? "").split(" ").includes("code-warning"));
+    assert.ok(warning.textContent.startsWith(`Type a code only in ${CONTROL_TAB}, the one that started the launcher.`));
+    assert.match(warning.textContent, /doesn't prove which tab it is/);
+    const notesNone = all(page.ids.decide).find((n) => n.attrs?.id === "notes-none");
+    for (const fn of notesNone.listeners.change) fn();
+    assert.ok(page.ids.decide.textContent.includes(`To approve this snapshot, type in ${CONTROL_TAB}:`));
+    assert.doesNotMatch(pageText(page.ids), /window titled|STRICT CONTROL window/);
+  });
+
+test("sts-sj8i: every code prompt on the page names the control tab, including reshape", () => {
+  const source = fs.readFileSync(new URL("../lib/strict-decision-app.mjs", import.meta.url), "utf8");
+  assert.ok(source.includes("`To reshape, type in ${CONTROL_TAB}:`"));
+  assert.ok(source.includes("`To approve this snapshot, type in ${CONTROL_TAB}:`"));
+  assert.doesNotMatch(source, /window titled|CONTROL_BANNER\} window|\.slice\(0, 12\)/);
+});
