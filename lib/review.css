@@ -97,7 +97,7 @@ textarea { font: inherit; color: inherit; }
 .side h2, .feedback h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0; padding: 12px 14px 6px; font-weight: 600; }
 
 .steps { list-style: none; margin: 0; padding: 4px 6px 8px; }
-.steps li button {
+.steps li > button {
   width: 100%; text-align: left; background: none; border: 0; color: inherit;
   padding: 7px 8px; border-radius: 6px; display: grid; grid-template-columns: 14px auto 1fr; gap: 8px; align-items: start;
 }
@@ -260,8 +260,13 @@ tbody.chunk { content-visibility: auto; contain-intrinsic-size: auto 3200px; }
 body.wrap .src { white-space: pre-wrap; overflow-wrap: anywhere; }
 .generated { white-space: nowrap; }
 /* #68 P4, P11: a step's other fences, and a fill that may leave its block. */
-.splaces { display: block; margin-top: 2px; }
-.splace { display: block; font-size: 11px; color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
+.splaces { padding: 0 0 4px 22px; }
+.splace {
+  display: block; width: 100%; min-height: 32px; padding: 4px 8px; text-align: left;
+  border: 0; border-radius: 6px; background: none; color: var(--accent);
+  font: 12px/1.5 var(--mono); overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px;
+}
+@media (pointer: coarse) { .splace { min-height: 44px; } }
 .step-warn { margin: 2px 8px 6px 30px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--todo); background: var(--todo-soft); color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
 .step-warn strong { color: var(--todo-ink); }
 /* #68 P6: what the last Send carried. */
