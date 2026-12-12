@@ -43,9 +43,13 @@ def operation(argv):
     return None
 
 
-def create_workspace(root):
+def check_state_root(root):
     if root not in ("/tmp", "/var/tmp") or os.path.realpath(root, strict=True) != root:
-        raise ValueError("invalid state root")
+        raise OSError("invalid state root")
+
+
+def create_workspace(root):
+    check_state_root(root)
     return tempfile.mkdtemp(prefix="skel-wslg-state-", dir=root)
 
 
@@ -63,6 +67,10 @@ def run(argv):
     if selected is None or not (sys.stdin.isatty() and sys.stdout.isatty()):
         return REFUSED
     flag, success, args, state_root = selected
+    # Refuse before allocating scratch. Check again at workspace creation,
+    # where an OSError follows the normal supervised cleanup path.
+    if state_root is not None:
+        check_state_root(state_root)
     terminal = None
     terminal_settings = None
     if flag != "--supervised-wslg-window":

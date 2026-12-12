@@ -411,7 +411,8 @@ The log must be outside the fixed run roots `/dev/shm/skel-wslg-*`,
 `/tmp/skel-wslg-state-*` and `/var/tmp/skel-wslg-state-*`. This applies when
 `/var/tmp` is selected for B1/B2. That root may persist across reboots, so
 keep any retained state directory private until cleanup is independently
-proven.
+proven. Check the host's temporary-file policy before the run. Some systems
+age out files under `/var/tmp` after 30 days, even when recovery is pending.
 
 For a contained restart or interactive local fixture, use a fresh private
 marker file for each run. Save only that run's final JSON object in a
