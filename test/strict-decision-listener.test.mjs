@@ -145,6 +145,9 @@ lt("a refused document gets a static script-free reopen page, not JSON", async (
   assert.equal(r.status, 403);
   assert.match(r.headers["content-type"], /^text\/html/);
   assert.match(r.text, /Reopen the decision page/);
+  // #446 nit: the refused page names the control tab by its banner, not as a window.
+  assert.ok(r.text.includes("This page can only be opened from the terminal tab showing the SKELETON STRICT CONTROL banner."));
+  assert.doesNotMatch(r.text, /control window|window titled/);
   assert.doesNotMatch(r.text, /<script|<link|src=|href=/i);
   assert.equal(r.headers["content-security-policy"], DECISION_LISTENER_CSP);
 });
@@ -284,6 +287,28 @@ lt("sts-tij9 review: the window check binds the full capture version, not the 12
   const view = await s.req("GET", "/api/view", headers);
   assert.equal(view.status, 200, "the served capture itself renders");
   assert.equal(JSON.parse(view.text).windowPhrase, undefined, "no phrase for a prefix-only match");
+  assert.ok(!view.text.includes(phrase));
+  assert.equal(navigation.takeView(), false);
+  assert.equal(navigation.isCurrent(), false);
+});
+
+lt("#446 nit: a capture version differing only in its last character is not the selected capture", async (t) => {
+  const cap = realCapture();
+  const binding = bindingFor(cap);
+  const s = await setup(t, { provider: { read: () => ({ binding, capture: cap }) } });
+  const last = binding.captureVersion.at(-1);
+  // Every character but the last matches, so any prefix-length shortcut passes it.
+  const lookalike = { ...binding, captureVersion: binding.captureVersion.slice(0, -1) + (last === "0" ? "1" : "0") };
+  assert.notEqual(lookalike.captureVersion, binding.captureVersion);
+  assert.equal(lookalike.captureVersion.length, binding.captureVersion.length);
+  const phrase = "amber harbor cedar";
+  const navigation = s.l.mintWindowNavigation(lookalike, { windowPhrase: phrase });
+  const bound = await s.bind(s.nonceOf(navigation.url));
+  assert.equal(bound.status, 200);
+  const headers = { ...s.api, [TAB_HEADER]: JSON.parse(bound.text).tab };
+  const view = await s.req("GET", "/api/view", headers);
+  assert.equal(view.status, 200, "the served capture itself renders");
+  assert.equal(JSON.parse(view.text).windowPhrase, undefined, "no phrase for an all-but-last match");
   assert.ok(!view.text.includes(phrase));
   assert.equal(navigation.takeView(), false);
   assert.equal(navigation.isCurrent(), false);

@@ -89,7 +89,7 @@ setTimeout(() => { location.href = "${url}"; }, 1500);
   const ran = await until(() => attackerHits.some((h) => h.url === "/ran" && /^evil\.test:/.test(h.host)));
   const evilOrigin = await tabE.eval("location.origin").catch(() => "");
   const navSeen = await tabE.waitUntil(`location.origin === ${JSON.stringify(origin)}
-    && /can only be opened from the launcher's control window/.test(document.body.innerText)`, 15000);
+    && /can only be opened from the terminal tab showing the SKELETON STRICT CONTROL banner/.test(document.body.innerText)`, 15000);
   const tabText = await tabE.eval("document.body.innerText").catch(() => "");
   const evs = since(n);
   const okAny = evs.some((e) => e.status < 400 && !e.url.startsWith("/assets/"));
