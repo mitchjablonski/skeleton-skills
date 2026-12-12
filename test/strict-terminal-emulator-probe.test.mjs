@@ -1,6 +1,9 @@
 // Static self-check for the opt-in N6 emulator probe. A slip here could aim an X client
 // at a real desktop, so every X client must go through the wrappers that check display
 // ownership right before it starts, and nothing else may see the display environment.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -15,7 +18,7 @@ X_TOOLS = ("xprop", "xdotool", "xwininfo", "xdpyinfo", "import", "xterm", "xauth
            "xkill", "xmodmap", "setxkbmap", "xrdb", "xlsatoms", "xvinfo", "glxinfo")
 TOOL = re.compile(r"^(?:.*/)?(?:%s)$" % "|".join(X_TOOLS))
 WRAPPERS = ("x_client", "x_spawn")
-DISPLAY_KEYS = {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"}
+DISPLAY_KEYS = {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "XDG_RUNTIME_DIR"}
 parent = {}
 for node in ast.walk(tree):
     for child in ast.iter_child_nodes(node):
@@ -38,12 +41,31 @@ def wrapper_argument(node):
 def tools_table(node):
     return any(isinstance(a, ast.Assign) and [ast.unparse(t) for t in a.targets] == ["TOOLS"]
                for a in ancestors(node))
+def allowed_host_env_load(node):
+    up = parent.get(node)
+    if isinstance(up, ast.keyword) and up.arg == "env":
+        call = parent.get(up)
+        return isinstance(call, ast.Call) and ast.unparse(call.func).startswith("subprocess.")
+    if isinstance(up, ast.IfExp) and up.orelse is node and function(node) == "spawn":
+        kw = parent.get(up)
+        call = parent.get(kw) if kw is not None else None
+        return (isinstance(kw, ast.keyword) and kw.arg == "env"
+                and isinstance(call, ast.Call) and ast.unparse(call.func).startswith("subprocess."))
+    if isinstance(up, ast.Dict) and any(k is None and v is node for k, v in zip(up.keys, up.values)):
+        assign = parent.get(up)
+        return (isinstance(assign, ast.Assign) and len(assign.targets) == 1
+                and ast.unparse(assign.targets[0]) == "self.env")
+    return False
 problems = []
 def flag(node, why):
     problems.append(f"{function(node)}:{node.lineno}: {why}: {ast.unparse(node)[:90]}")
 first, env_uses, host_env_defs = {}, set(), []
+results_writes, result_assigns = [], []
+main_fn = None
 for node in ast.walk(tree):
     if isinstance(node, ast.FunctionDef):
+        if node.name == "main":
+            main_fn = node
         body = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
         first[node.name] = ast.unparse(body[0]) if body else ""
         if node.name == "spawn":
@@ -61,6 +83,8 @@ for node in ast.walk(tree):
         env_uses.add(function(node))
     if isinstance(node, ast.Call):
         name = ast.unparse(node.func)
+        if name.endswith(".write_text") and isinstance(node.func, ast.Attribute) and "results.json" in ast.unparse(node.func.value):
+            results_writes.append(node)
         if re.match(r"^(os\.(system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)|pty\.spawn)$", name):
             flag(node, "process creation outside subprocess")
         if name.startswith("subprocess."):
@@ -87,8 +111,10 @@ for node in ast.walk(tree):
                 flag(node, "self.spawn takes at most label, command and cwd positionally")
             if any(k.arg in ("display", None) for k in node.keywords) and function(node) != "x_spawn":
                 flag(node, "only x_spawn may spawn with the display")
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and ast.unparse(node.targets[0]) == "summary['result']":
+        result_assigns.append(node)
     # host_env is the only non-literal env allowed outside the wrappers, so it must be a
-    # literal without display keys, assigned once in __init__ and never changed.
+    # literal without display keys, assigned once in __init__, and read only as subprocess env= or self.env unpack.
     if isinstance(node, ast.Attribute) and ast.unparse(node) == "self.host_env":
         up = parent.get(node)
         if isinstance(node.ctx, ast.Store):
@@ -101,10 +127,8 @@ for node in ast.walk(tree):
                 flag(node, "host_env must be a literal dict without display keys")
         elif isinstance(node.ctx, ast.Del):
             flag(node, "host_env must not be deleted")
-        elif isinstance(up, ast.Attribute):
-            flag(up, "host_env must not be mutated through a method")
-        elif isinstance(up, ast.Subscript) and not isinstance(up.ctx, ast.Load):
-            flag(up, "host_env must not be changed by item")
+        elif isinstance(node.ctx, ast.Load) and not allowed_host_env_load(node):
+            flag(node, "host_env may only be passed as env= or unpacked into self.env")
     tool = None
     if isinstance(node, ast.Constant) and isinstance(node.value, str) and TOOL.match(node.value):
         tool = node
@@ -118,6 +142,13 @@ for node in ast.walk(tree):
             flag(tool, "X client tool named outside the arguments of x_client or x_spawn")
 if len(host_env_defs) != 1:
     problems.append(f"host_env must be defined exactly once, found {len(host_env_defs)}")
+if main_fn is None or len(results_writes) != 1 or len(result_assigns) != 1:
+    problems.append(f"results.json must be written once in main after summary['result'] (writes={len(results_writes)}, assigns={len(result_assigns)})")
+else:
+    write_stmt = next((i for i, stmt in enumerate(main_fn.body) if isinstance(stmt, ast.Expr) and stmt.value is results_writes[0]), None)
+    assign_stmt = next((i for i, stmt in enumerate(main_fn.body) if stmt is result_assigns[0]), None)
+    if write_stmt is None or assign_stmt is None or write_stmt <= assign_stmt:
+        problems.append(f"results.json must be written unconditionally in main after summary['result'] is set (assign_idx={assign_stmt}, write_idx={write_stmt})")
 print(json.dumps({"problems": problems, "first": first, "env": sorted(env_uses, key=str)}))
 `;
 
@@ -139,4 +170,48 @@ test('both wrappers check ownership first', () => {
   const { first } = auditProbe();
   assert.equal(first.x_client, 'self.require_display()');
   assert.equal(first.x_spawn, 'self.require_display()');
+});
+
+test('self-check refuses dict.update(self.host_env, ...), Wayland keys, and pre-verdict results.json writes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-n6-audit-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const orig = fs.readFileSync(PROBE, 'utf8');
+  const checkMutant = (name, target, repl, pattern) => {
+    assert.equal(orig.includes(target), true, `${name}: target missing`);
+    const file = path.join(dir, `${name}.py`);
+    fs.writeFileSync(file, orig.replace(target, repl));
+    const { problems } = auditProbe(file);
+    assert.ok(problems.some((p) => pattern.test(p)), `${name}: expected match ${pattern}, got ${JSON.stringify(problems)}`);
+  };
+
+  checkMutant(
+    'dict-update-host-env',
+    '        self.env = {**self.host_env, "DISPLAY": f":{display}", "XAUTHORITY": self.xauthority}',
+    '        dict.update(self.host_env, DISPLAY=":0")\n        self.env = {**self.host_env, "DISPLAY": f":{display}", "XAUTHORITY": self.xauthority}',
+    /host_env may only be passed as env= or unpacked into self\.env/,
+  );
+  checkMutant(
+    'xdg-runtime-dir-literal',
+    '        self.host_env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work)}',
+    '        self.host_env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work), "XDG_RUNTIME_DIR": "/tmp"}',
+    /host_env must be a literal dict without display keys/,
+  );
+  checkMutant(
+    'wayland-socket-literal',
+    '        self.host_env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work)}',
+    '        self.host_env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work), "WAYLAND_SOCKET": "3"}',
+    /host_env must be a literal dict without display keys/,
+  );
+  checkMutant(
+    'results-before-verdict',
+    '    passed = all(path_checks.values()) and all(control_checks.values()) and all(cleanup.values())\n    summary["result"] = "pass" if passed else ("inconclusive" if not all(control_checks.values()) else "fail")\n    (args.evidence / "results.json").write_text(json.dumps({"summary": summary, "results": results}, indent=1, sort_keys=True))',
+    '    (args.evidence / "results.json").write_text(json.dumps({"summary": summary, "results": results}, indent=1, sort_keys=True))\n    passed = all(path_checks.values()) and all(control_checks.values()) and all(cleanup.values())\n    summary["result"] = "pass" if passed else ("inconclusive" if not all(control_checks.values()) else "fail")',
+    /results\.json must be written unconditionally in main after summary\['result'\] is set/,
+  );
+  checkMutant(
+    'nested-verdict-before-results',
+    '    summary["result"] = "pass" if passed else ("inconclusive" if not all(control_checks.values()) else "fail")',
+    '    if passed:\n        summary["result"] = "pass"',
+    /results\.json must be written unconditionally in main after summary\['result'\] is set/,
+  );
 });
