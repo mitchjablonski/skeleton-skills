@@ -1,4 +1,6 @@
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -173,7 +175,7 @@ test("a symlink at the version path is refused even when its target is a verifie
   assert.deepEqual(otherStore.get(expected.outputVersion), expected);
 });
 
-test("without an intent, only a pointer agreeing with durable completion settles", () => {
+plainTest("without an intent, only a pointer agreeing with durable completion settles", () => {
   assert.deepEqual(plan(null, null, null), { kind: "settled", current: null });
   assert.deepEqual(plan({ ...old }, old, null), { kind: "settled", current: old });
   assert.equal(plan(next, old, null).kind, "refused");
@@ -184,7 +186,7 @@ test("without an intent, only a pointer agreeing with durable completion settles
   assert.equal(plan(zero, zero, null).kind, "refused");
 });
 
-test("a pending intent plans exact replacement or completion without settling", () => {
+plainTest("a pending intent plans exact replacement or completion without settling", () => {
   const replacement = plan({ ...old }, old, pending);
   assert.deepEqual(replacement, { kind: "replace-current", next });
   assert.deepEqual(plan({ ...next }, old, pending), { kind: "complete-current", next });
@@ -192,14 +194,14 @@ test("a pending intent plans exact replacement or completion without settling", 
   assert.notEqual(replacement.next, next);
 });
 
-test("a first publication can recover before or after the first pointer write", () => {
+plainTest("a first publication can recover before or after the first pointer write", () => {
   const first = { previous: null, next: old };
   assert.deepEqual(plan(null, null, first), { kind: "replace-current", next: old });
   assert.deepEqual(plan(old, null, first), { kind: "complete-current", next: old });
   assert.equal(plan(null, null, { ...first, next }).kind, "refused");
 });
 
-test("absent, forged or divergent pointer state refuses a pending transition", () => {
+plainTest("absent, forged or divergent pointer state refuses a pending transition", () => {
   for (const current of [
     null, undefined, { ...old, sequence: 3 }, { ...old, outputVersion: next.outputVersion },
     { ...next, publicationId: "other" }, { ...next, projectId: "wrong-project" },
@@ -209,7 +211,7 @@ test("absent, forged or divergent pointer state refuses a pending transition", (
   assert.equal(plan(old, next, pending).kind, "refused");
 });
 
-test("malformed or inconsistent journal projections fail closed", () => {
+plainTest("malformed or inconsistent journal projections fail closed", () => {
   for (const intent of [
     { next },
     { ...pending, extra: true },
@@ -287,7 +289,7 @@ function publicationFixture({ empty = false, noReplace = false, completedAs, ref
   };
 }
 
-test("the offline coordinator withholds selection until pointer sync and durable completion", () => {
+plainTest("the offline coordinator withholds selection until pointer sync and durable completion", () => {
   const fixture = publicationFixture();
   const api = fixture.reopen();
   assert.deepEqual(api.resolve(), { kind: "unavailable" });
@@ -299,7 +301,7 @@ test("the offline coordinator withholds selection until pointer sync and durable
   assert.deepEqual(api.resolve(), { kind: "selection", current: next });
 });
 
-test("recovery after interrupted sync or completion does not replace the pointer again", () => {
+plainTest("recovery after interrupted sync or completion does not replace the pointer again", () => {
   for (const step of ["sync", "before-complete"]) {
     const fixture = publicationFixture();
     fixture.failAt(step);
@@ -312,7 +314,7 @@ test("recovery after interrupted sync or completion does not replace the pointer
   }
 });
 
-test("a lost completion acknowledgement reconciles without repeating a write", () => {
+plainTest("a lost completion acknowledgement reconciles without repeating a write", () => {
   const fixture = publicationFixture();
   fixture.failAt("after-complete");
   assert.deepEqual(fixture.reopen().recover(), { kind: "unavailable" });
@@ -321,7 +323,7 @@ test("a lost completion acknowledgement reconciles without repeating a write", (
   assert.deepEqual(fixture.writes, ["replace", "sync", "complete"]);
 });
 
-test("unreadable storage or unverifiable objects refuse without writes", () => {
+plainTest("unreadable storage or unverifiable objects refuse without writes", () => {
   const fixture = publicationFixture();
   fixture.failAt("read");
   const api = fixture.reopen();
@@ -337,7 +339,7 @@ test("unreadable storage or unverifiable objects refuse without writes", () => {
   assert.equal(api.resolve().kind, "unavailable");
 });
 
-test("each write step must acknowledge success before recovery can continue", () => {
+plainTest("each write step must acknowledge success before recovery can continue", () => {
   for (const [refuseAt, writes] of [
     ["replace", []], ["sync", ["replace"]], ["complete", ["replace", "sync"]],
   ]) {
@@ -348,7 +350,7 @@ test("each write step must acknowledge success before recovery can continue", ()
   }
 });
 
-test("recovery checks the exact installed and completed successor", () => {
+plainTest("recovery checks the exact installed and completed successor", () => {
   const noReplace = publicationFixture({ noReplace: true });
   assert.equal(noReplace.reopen().recover().kind, "unavailable");
   assert.deepEqual(noReplace.writes, ["replace"]);
@@ -358,7 +360,7 @@ test("recovery checks the exact installed and completed successor", () => {
   assert.deepEqual(wrongCompletion.writes, ["replace", "sync", "complete"]);
 });
 
-test("an empty state requires the transaction to confirm no publication", () => {
+plainTest("an empty state requires the transaction to confirm no publication", () => {
   const fixture = publicationFixture({ empty: true });
   fixture.setVerified(false);
   assert.equal(fixture.reopen().resolve().kind, "unavailable");
@@ -366,7 +368,7 @@ test("an empty state requires the transaction to confirm no publication", () => 
   assert.deepEqual(fixture.reopen().resolve(), { kind: "selection", current: null });
 });
 
-test("a transaction cannot supply its own result or execute a deferred callback", async () => {
+plainTest("a transaction cannot supply its own result or execute a deferred callback", async () => {
   const forged = { kind: "selection", current: next };
   const wrongResult = createStrictPublicationCoordinator(project, { withTransaction: () => forged });
   assert.deepEqual(wrongResult.resolve(), { kind: "unavailable" });
