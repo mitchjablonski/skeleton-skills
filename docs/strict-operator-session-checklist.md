@@ -570,8 +570,9 @@ may be alive. Never type a decision code again in a later prompt or run.**
       (that process is gone) or `unknown`. `holderPid` and `holderLive` go
       with it.
     - `stagedRecords`: how many `.authority-<uuid>.tmp` files are staged.
-    - `record`: the committed `phase` and `revision`, or `absent` or
-      `unreadable`.
+    - `record`: when `status` is `readable`, the committed `phase`, `revision`
+      and `admissions` (`live` or `revoked`). Otherwise the status is
+      `absent` or `unreadable`.
 
     It never writes, removes or locks anything. It never prints a code, key,
     capture or file name. It refuses any other path shape, a symlink at any
