@@ -337,4 +337,27 @@ test("enrollment, configDecision, repair hooks, outside target edits, and skel i
     assert.match(defaultInstall.stdout, /state\.json/, `default install ${label}`);
     assert.match(defaultInstall.stdout, /skel init --force/, `default install ${label}`);
   }
+
+  // Default-mode skel migrate over an invalid project preserves its skel init --force hint (sts-7tj9).
+  const migDir = path.join(root, "mig-default");
+  const migCfg = path.join(root, "mig-cfg");
+  const migState = path.join(root, "mig-state");
+  const migEnv = { ...env, XDG_CONFIG_HOME: migCfg, XDG_STATE_HOME: migState, CLAUDE_PROJECT_DIR: migDir };
+  fs.mkdirSync(migDir, { recursive: true });
+  fs.writeFileSync(path.join(migDir, "code.js"), '// SKEL[1] v\nthrow new Error("SKEL_TODO");\n// /SKEL[1]\n');
+  const migInstall = spawnSync(process.execPath, [path.join(packageRoot, "bin", "skel.mjs"), "install", migDir], { cwd: migDir, env: migEnv, encoding: "utf8" });
+  assert.equal(migInstall.status, 0, migInstall.stderr);
+  const oldSkelDir = path.join(migCfg, "skel");
+  const newSkelDir = path.join(migState, "skel");
+  fs.mkdirSync(oldSkelDir, { recursive: true });
+  for (const name of fs.readdirSync(newSkelDir)) {
+    fs.renameSync(path.join(newSkelDir, name), path.join(oldSkelDir, name));
+  }
+  fs.mkdirSync(path.join(migDir, ".skeleton"), { recursive: true });
+  fs.writeFileSync(path.join(migDir, ".skeleton", "state.json"), "{");
+  const defaultMigrate = spawnSync(process.execPath, [path.join(packageRoot, "bin", "skel.mjs"), "migrate"], { cwd: migDir, env: migEnv, encoding: "utf8" });
+  assert.equal(defaultMigrate.status, 1);
+  assert.match(defaultMigrate.stderr, /not migrating:/);
+  assert.match(defaultMigrate.stderr, /state\.json/);
+  assert.match(defaultMigrate.stderr, /skel init --force/);
 });
