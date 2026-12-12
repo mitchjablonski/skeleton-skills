@@ -1,8 +1,8 @@
 # Isolated real TLS lab
 
 The [combined relay fixture](strict-relay-tls.md) adds an actual pinned CLI in a
-separate sibling namespace. This original eight-case lab remains its independent
-TLS regression control.
+separate sibling namespace. The eight TLS cases remain independent regression
+controls; this lab also has a files-resolver transition case (sts-4icm).
 
 This disabled opt-in fixture exercises actual Node TLS and HTTP against a local
 HTTPS server inside a fresh disposable user/network namespace. It uses only a
@@ -38,8 +38,9 @@ UID/GID 0 map to the caller; the two added networking capabilities apply inside
 the disposable namespace. No host network configuration is modified.
 
 `lib/strict-model-tls-lab.mjs` is a lab-only trusted transport for the disabled
-mock broker. It supplies fixed host-owned resolver answers; this is **TLS-only
-evidence, not a real DNS/rebinding implementation**. Connection settings are
+mock broker. The original eight cases supply fixed host-owned resolver answers.
+The additional case uses actual OS files lookup as described below; it is
+**not wire-DNS rebinding evidence or a production resolver**. Connection settings are
 guarded at construction and again before connecting: a required host namespace
 identifier must differ from current procfs, `/proc/net/dev` must show only lo,
 and procfs IPv4/IPv6 route tables must have no outside/usable default route.
@@ -79,7 +80,36 @@ asserted. Successful HTTP cases assert the server saw the fixed SNI and dummy ke
 failure-before-send cases assert zero application requests. Both timeout cases
 also require an observed transport abort.
 
+The files-resolver case uses one broker and one fixture-controlled hostname,
+`api.anthropic.com`, across three sequential requests. A private namespace tmpfs
+at `/etc` contains read-only `nsswitch.conf` with exactly `hosts: files` and an
+empty read-only `resolv.conf`. No host resolver files are bound or modified.
+The fixture selects exact provider, loopback and provider `/etc/hosts` snapshots
+from its read-only fixture bind. Each broker request calls actual
+`node:dns/promises.lookup` (`getaddrinfo`, IPv4, all answers); neither that API nor
+the transport's guarded connect method is replaced. There is no DNS server,
+external query, query utility or hostname-to-address answer stub in this case.
+
+The required lookup sequence is `8.8.8.8`, `127.0.0.1`, `8.8.8.8`. Both provider
+requests must complete verified TLS and return the exact JSON body. The middle
+request must return `MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED` before any connect call.
+All six counters must remain unchanged across that refusal: connect calls,
+transport connections, accepted server sockets, secure server sockets, transport
+requests and server requests. The final report requires exactly three OS lookups
+and exactly two of each connection/request count, plus the fixed provider peer,
+SNI and dummy credential on the successful controls. This detects reuse of the
+previous answer and an attempted connection hidden by the transport's own guard.
+The recovery request also prevents a permanently broken positive path from
+satisfying the refusal case.
+
+This is per-request re-resolution and address-policy evidence for a files-backed
+OS resolver in an isolated namespace. It does not exercise DNS packets, TTLs,
+DNS caches, upstream resolvers, multiple-answer races, or a production DNS adapter.
+The broker being the only egress path (X14) remains unproven. The new case is
+opt-in and unverified until an operator records its actual namespace run.
+
 Broker handshake and total request deadlines are lowered to 200/250 ms. The
+files-resolver case uses 500/1000 ms connect/request deadlines. The
 supervisor bounds Node runtime to 30 seconds, CPU to 30 seconds and output files
 to 16 KiB. The outside wrapper bounds namespace runtime to 45 seconds and kills
 its process group on timeout. Node destroys accepted server sockets during each
@@ -89,6 +119,10 @@ worker, browser or hostile runtime is exercised by this lab.
 An actual WSL run on 2026-11-12 with the pinned Node 20.20.0 passed all eight
 rows. Earlier missing namespace-local capabilities refused before serving TLS;
 the fixture did not relax its isolation. These observations are not production
-qualification. Real DNS resolution/pinning, launcher crossings, credential storage,
+qualification and do not witness the new files-resolver case. Wire-DNS
+resolution/pinning, launcher crossings, credential storage,
 streaming/backpressure, durable monetary reservations, human authentication,
 completion, publication and rollback protection remain separate gates.
+
+Offline controls (no lookup or network activity):
+`node --test test/strict-model-broker.test.mjs test/strict-model-policy.test.mjs`.

@@ -15,6 +15,8 @@ NODE_LIMIT=16384
 INNER=r'''
 import json,os,pathlib,resource,subprocess,sys
 outer=sys.argv[1]
+outer_mount=sys.argv[2]
+if os.readlink('/proc/self/ns/mnt')==outer_mount:raise RuntimeError('mount namespace not distinct')
 if os.readlink('/proc/self/ns/net')==outer:raise RuntimeError('network namespace not distinct')
 ip='/usr/sbin/ip'
 def run(*args):return subprocess.check_output([ip,*args],text=True,timeout=3)
@@ -28,7 +30,7 @@ routes=json.loads(run('-j','route','show','table','all'))+json.loads(run('-j','-
 if any(route.get('dev')!='lo' or route.get('dst')=='default' for route in routes):raise RuntimeError('unexpected configured route')
 resource.setrlimit(resource.RLIMIT_FSIZE,(16384,16384))
 resource.setrlimit(resource.RLIMIT_CPU,(30,30))
-subprocess.run(['/opt/node','/repo/test/live/strict-tls-lab-inner.mjs','/fixtures',outer],env={},stdin=subprocess.DEVNULL,check=True,timeout=30)
+subprocess.run(['/opt/node','/repo/test/live/strict-tls-lab-inner.mjs','/fixtures',outer,outer_mount],env={},stdin=subprocess.DEVNULL,check=True,timeout=30)
 '''
 
 def openssl(root,*args):
@@ -71,10 +73,14 @@ def main():
         with tempfile.TemporaryDirectory(prefix='strict-tls-lab-') as directory:
             root=pathlib.Path(directory);os.chmod(root,0o700)
             code=1;fixtures=certificates(root)
+            (fixtures/'resolver-provider.hosts').write_text('8.8.8.8 api.anthropic.com\n')
+            (fixtures/'resolver-local.hosts').write_text('127.0.0.1 api.anthropic.com\n')
+            (fixtures/'nsswitch.conf').write_text('hosts: files\n')
+            (fixtures/'resolv.conf').write_text('')
             out=root/'out';err=root/'err'
             command=['/usr/bin/bwrap','--unshare-all','--uid','0','--gid','0','--die-with-parent','--new-session','--cap-add','CAP_NET_ADMIN','--cap-add','CAP_NET_BIND_SERVICE','--clearenv','--ro-bind','/usr','/usr','--ro-bind','/lib','/lib']
             if pathlib.Path('/lib64').exists():command+=['--ro-bind','/lib64','/lib64']
-            command+=['--symlink','usr/bin','/bin','--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/opt','--ro-bind',str(node.resolve()),'/opt/node','--ro-bind',str(repo),'/repo','--ro-bind',str(fixtures),'/fixtures','--',sys.executable,'-I','-c',INNER,os.readlink('/proc/self/ns/net')]
+            command+=['--symlink','usr/bin','/bin','--proc','/proc','--dev','/dev','--tmpfs','/tmp','--tmpfs','/etc','--ro-bind',str(fixtures/'nsswitch.conf'),'/etc/nsswitch.conf','--ro-bind',str(fixtures/'resolv.conf'),'/etc/resolv.conf','--dir','/opt','--ro-bind',str(node.resolve()),'/opt/node','--ro-bind',str(repo),'/repo','--ro-bind',str(fixtures),'/fixtures','--',sys.executable,'-I','-c',INNER,os.readlink('/proc/self/ns/net'),os.readlink('/proc/self/ns/mnt')]
             with out.open('wb') as output,err.open('wb') as errors:
                 process=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=output,stderr=errors,env={},start_new_session=True)
                 try:process.wait(timeout=45)
@@ -86,7 +92,11 @@ def main():
             expected=['valid','wrong-name','untrusted','expired','peer-mismatch','redirect','handshake-timeout','timeout']
             codes=[None,'BROKER_TLS','BROKER_TLS','BROKER_TLS','BROKER_PEER','MODEL_REDIRECT_REFUSED','BROKER_TIMEOUT','BROKER_TIMEOUT']
             expected_rows=[{'case':name,'code':reason,'connections':1,'requests':int(name in ('valid','redirect','timeout')),'strictState':'unverified'} for name,reason in zip(expected,codes)]
-            if inner!={'ok':True,'strictState':'unverified','scope':'isolated TLS lab; fixed host-owned DNS answers','rows':expected_rows}:raise RuntimeError('lab result mismatch')
+            resolver_counts={key:2 for key in ('connectCalls','transportConnections','serverConnections','secureConnections','transportRequests','serverRequests')}
+            expected_resolver={'case':'files-reresolution','codes':[None,'MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED',None],
+                'lookups':3,'answers':[['8.8.8.8'],['127.0.0.1'],['8.8.8.8']],**resolver_counts,'strictState':'unverified'}
+            if inner!={'ok':True,'strictState':'unverified','scope':'isolated TLS lab; fixed answers and namespace-only files lookup',
+                       'rows':expected_rows,'filesResolver':expected_resolver}:raise RuntimeError('lab result mismatch')
             result.update(ok=True,code='tls-lab-passed',evidence=inner);code=0
     except (OSError,RuntimeError,ValueError,subprocess.SubprocessError) as error:
         result.update(code='unsupported' if code==2 else 'tls-lab-failed',error=str(error)[:3072])

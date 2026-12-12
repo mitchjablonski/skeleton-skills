@@ -419,3 +419,40 @@ test('immediate empty and one-byte infinite streams refuse before starving deadl
   assert.equal(yielded,5);assert.equal(closed,1);assert.equal(chunks.snapshot().inFlight,0);await chunks.close();
  `],{timeout:15_000,stdio:'pipe'}); // Allow Node/ESM cold-start headroom on loaded CI while still guarding infinite-stream hangs
 });
+
+// sts-4icm: deterministic controls for the opt-in files-resolver/TLS lab.
+test('files-resolver lab accepts only a private writable /etc tmpfs and files-only NSS configuration', async()=>{
+  const {filesResolverLayoutMatches,createNamespaceFilesResolver}=await import('./live/strict-tls-lab-resolver.mjs');
+  assert.throws(()=>createNamespaceFilesResolver({hostNetworkNamespace:'bad',hostMountNamespace:'bad'}),/LAB_RESOLVER_NAMESPACE/);
+  const valid={mountInfo:'7 1 0:9 / /etc rw,nosuid - tmpfs tmpfs rw\n',nsswitch:'hosts: files\n',resolv:''};
+  assert.equal(filesResolverLayoutMatches(valid),true);
+  for(const changes of [
+    {nsswitch:'hosts: files dns\n'},{nsswitch:'hosts: resolve files\n'},{resolv:'nameserver 127.0.0.1\n'},
+    {mountInfo:''},{mountInfo:valid.mountInfo+valid.mountInfo},{mountInfo:valid.mountInfo.replace('/etc','/etc-other')},
+    {mountInfo:valid.mountInfo.replace(' - tmpfs ',' - ext4 ')},{mountInfo:valid.mountInfo.replace('rw,nosuid','ro,nosuid')},
+  ])assert.equal(filesResolverLayoutMatches({...valid,...changes}),false);
+});
+
+test('files-resolver lab requires fresh lookups and refuses before every connect or server count changes', async()=>{
+  const {runFilesResolverTrial}=await import('./live/strict-tls-lab-resolver.mjs');
+  const keys=['connectCalls','transportConnections','serverConnections','secureConnections','transportRequests','serverRequests'];
+  function fixture({extraConnect=false,cached=false,wrongCode=false}={}) {
+    const counters=Object.fromEntries(keys.map(key=>[key,0]));
+    let selected;
+    const resolver={evidence:{lookups:0,names:[],answers:[]},select(value){selected=value;}};
+    const broker={async submit(){
+      resolver.evidence.lookups++;resolver.evidence.names.push('api.anthropic.com');
+      const local=selected==='local' && !cached;
+      resolver.evidence.answers.push([local?'127.0.0.1':'8.8.8.8']);
+      if(local){if(extraConnect)counters.connectCalls++;throw Object.assign(Error('refused'),{code:wrongCode?'BROKER_TRANSPORT':'MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED'});}
+      for(const key of keys)counters[key]++;
+      return {body:Buffer.from('{"lab":true}')};
+    }};
+    return {broker,resolver,counts:()=>({...counters})};
+  }
+  const report=await runFilesResolverTrial(fixture());
+  assert.deepEqual(report.codes,[null,'MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED',null]);
+  assert.equal(report.lookups,3);
+  for(const key of keys)assert.equal(report[key],2);
+  for(const fault of [{extraConnect:true},{cached:true},{wrongCode:true}])await assert.rejects(runFilesResolverTrial(fixture(fault)));
+});
