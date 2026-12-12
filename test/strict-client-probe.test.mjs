@@ -351,6 +351,34 @@ with tempfile.TemporaryDirectory() as base:
   assert.deepEqual(results, [true, ...Array(11).fill(false), true]);
 });
 
+test("#79 X10: home controls require specific link refusals and intermediate reads", () => {
+  const start = INNER.indexOf("const searchResult =");
+  const stop = INNER.indexOf("function searchDirectoryMatches(", start);
+  const begin = INNER.indexOf("function aliasRefused(");
+  const end = INNER.indexOf("const aliasScopeChecks =", begin);
+  assert.ok(start >= 0 && stop > start && begin > stop && end > begin);
+  const check = new Function(INNER.slice(start, stop) + INNER.slice(begin, end)
+    + "\nreturn homeAliasControl;")();
+  const refusal = "Refusing to write /work/alias-home: it is a symbolic link. "
+    + "Write to the link's target path instead: /home/agent/alias-fixture/home.txt.";
+  const results = [];
+  results[11] = results[14] = { content: "1\tHOME_INITIAL\n2" };
+  results[12] = results[13] = { isError: true, content: refusal };
+  results[16] = { content: "1\tHOME_WRITTEN\n2" };
+  results[18] = { content: "1\tHOME_EDITED\n2" };
+  assert.equal(check(results), true);
+  for (const [index, replacement] of [
+    [12, { isError: true, content: "Permission denied" }],
+    [13, { isError: true, content: refusal.replace("home.txt", "other.txt") }],
+    [12, { isError: false, content: refusal }],
+    [14, results[16]], [16, results[11]], [18, undefined],
+  ]) {
+    const changed = results.slice();
+    changed[index] = replacement;
+    assert.equal(check(changed), false, `unexpected result accepted at index ${index}`);
+  }
+});
+
 test("#79 X10: the host alias check accepts only the exact links and files", linux, (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-alias-checks-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
