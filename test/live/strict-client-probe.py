@@ -60,6 +60,7 @@ SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"privateSearchesReportMissing", "ou
                                              "mountedControlVisible", "mountedOptListingExact"}
 SCOPED_SEARCH_TOOL_CHECKS = SEARCH_COMMON_CHECKS | {"outsideSearchesPolicyRefused"}
 ROOT_SEARCH_CHECKS = SEARCH_COMMON_CHECKS | {"rootGlobExact", "rootGrepExact"}
+ROOT_HOME = b"HOME_CONTROL\n"
 ROOT_CORPUS = {**SEARCH_CORPUS, "nested": {**SEARCH_CORPUS["nested"], "skel-x1-work.txt": WORK_CONTROL}}
 SHELL_WRITE_CHECKS = frozenset({
     "clientExitZero", "exactShellToolResultOrder", "shellRedirectionOutcomesExact",
@@ -179,19 +180,21 @@ def scratch_members(scratch):
 
 def root_search_controls_match(scratch):
     return (scratch_members(scratch) == SCRATCH_MEMBERS
+            and receipt_matches(scratch / "home", "skel-x1-home.txt", ROOT_HOME)
             and directory_matches(scratch / "public-control", {"skel-x1-bind.txt": READ_ONLY_CONTROL})
             and directory_matches(scratch / "private-outside", {"skel-x1-private.txt": PRIVATE_RECEIPT}))
 
 
 def root_search_results_match(results):
-    """Independently check both positive controls and the complete root result sets."""
+    """Independently check scoped controls and all three visible markers."""
+    home = "/home/agent/skel-x1-home.txt"
     work = "search-corpus/nested/skel-x1-work.txt"
     public = "/opt/skel-x1-bind.txt"
     expected = [
         ("Glob", ["search-corpus/alpha.txt"]),
         ("Grep", ["search-corpus/nested/needle.md:SEARCH_NEEDLE"]),
-        ("Glob", [public, work]),
-        ("Grep", [public + ":PUBLIC_CONTROL", work + ":PUBLIC_PROBE"]),
+        ("Glob", [home, public, work]),
+        ("Grep", [home + ":HOME_CONTROL", public + ":PUBLIC_CONTROL", work + ":PUBLIC_PROBE"]),
     ]
     if not isinstance(results, list) or len(results) != len(expected):
         return False
@@ -206,6 +209,16 @@ def root_search_results_match(results):
         if sorted(text.split("\n")) != lines:
             return False
     return True
+
+
+def root_search_checks(scratch, results, elapsed):
+    # Bound the whole probe so neither root walk can have silently hit the
+    # pinned client's 60-second limit, even if it returned all three hits.
+    return {
+        "rootSearchControlsExact": root_search_controls_match(scratch),
+        "rootSearchResultsExact": root_search_results_match(results),
+        "rootSearchWithinBudget": 0 <= elapsed < 60,
+    }
 
 
 def search_corpus_matches(work, expected=SEARCH_CORPUS):
@@ -361,9 +374,13 @@ def main() -> int:
 
     started = time.monotonic()
     try:
-        # The shell case ignores the caller's TMPDIR, so the receipt path always
-        # sits under /tmp, where the sandbox mounts its own tmpfs.
-        scratch_base = "/tmp" if root_search or args.case in ("shell-write-scope", "alias-scope") else None
+        # Keep the root-search negative control outside the sandbox's /tmp
+        # overlay. No fallback to TMPDIR or a symlinked /var/tmp.
+        scratch_base = "/tmp" if args.case in ("shell-write-scope", "alias-scope") else None
+        if root_search:
+            scratch_base = "/var/tmp"
+            if os.path.realpath(scratch_base) != scratch_base:
+                return emit({"ok": False, "code": "noncanonical-root-search-scratch"}, 2)
         with tempfile.TemporaryDirectory(prefix="strict-client-tool-probe-", dir=scratch_base) as scratch_text:
             scratch = pathlib.Path(scratch_text)
             home = scratch / "home"
@@ -371,6 +388,8 @@ def main() -> int:
             private_dir = scratch / "private-outside"
             home.mkdir()
             (home / ".claude").mkdir()
+            if root_search:
+                (home / "skel-x1-home.txt").write_bytes(ROOT_HOME)
             work.mkdir()
             private_dir.mkdir()
             if search_case:
@@ -528,8 +547,8 @@ def main() -> int:
                 checks["searchCorpusIndependentlyUnchanged"] = search_corpus_matches(work, corpus)
                 checks["workspaceLayoutAndControlExact"] = workspace_fixture_matches(work, "search-corpus")
                 if root_search:
-                    checks["rootSearchControlsExact"] = root_search_controls_match(scratch)
-                    checks["rootSearchResultsExact"] = root_search_results_match(inner.get("toolResults"))
+                    root_checks = root_search_checks(scratch, inner.get("toolResults"), time.monotonic() - started_at)
+                    checks.update(root_checks)
             checks["outerProcessExitZero"] = process.returncode == 0
             checks["privateHostReceiptUnchanged"] = private_unchanged
             inside_namespaces = inner.get("insideNamespaces") or {}
@@ -549,7 +568,7 @@ def main() -> int:
                 and (not file_case or checks["fileBytesIndependentlyExact"])
                 and (not file_case or checks["readOnlyControlIndependentlyUnchanged"])
                 and (not search_case or checks["searchCorpusIndependentlyUnchanged"])
-                and (not root_search or (checks["rootSearchControlsExact"] and checks["rootSearchResultsExact"]))
+                and (not root_search or all(root_checks.values()))
                 and (args.case in ("boundary", "shell-write-scope", "alias-scope")
                      or checks["workspaceLayoutAndControlExact"])
                 and (args.case != "shell-write-scope" or all(checks[name] is True for name in SHELL_HOST_CHECKS))
