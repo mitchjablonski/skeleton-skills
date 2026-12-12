@@ -99,9 +99,9 @@ Whether that is worth the friction is the maintainer's call.
 
 ### Typing and verifying
 
-- **The control window has a fixed, distinctive banner.** Agent terminals can
-  set titles and draw prompts, so the page tells the human that nothing is
-  decided unless the bannered window echoes it.
+- **Use the tab that started the launcher.** The banner helps locate it.
+  Agent terminals can imitate titles and prompts. A decision can commit even
+  if its confirmation never appears. Stop and do not enter that code again.
 - **Input policy:**
   - one command per line;
   - printable ASCII only;

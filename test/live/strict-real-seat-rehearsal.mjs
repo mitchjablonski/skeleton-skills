@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { bindRealSeat } from "./strict-real-seat-preflight.mjs";
 import { prepareSeatWindow } from "./strict-real-seat-window.mjs";
+import { capturePrefix } from "../../lib/strict-decision-codes.mjs";
 
 const INVOCATION_REFUSED = "real-desktop-invocation-invalid";
 const EVIDENCE_UNAVAILABLE = "seat-rehearsal-evidence-unavailable";
@@ -160,7 +161,10 @@ export async function bindOperatorSeat({ interactive, confirm, bind = bindRealSe
             refusal ??= WINDOW_REFUSED;
             return refusal;
           }
-          const comparison = `Match the review window phrase “${expected.phrase}” and capture ${expected.captureVersion}.`;
+          // The page's status line shows only this prefix, so the prompt shows the same text (sts-tij9).
+          // The launcher still binds the full capture version; only the human comparison is a prefix.
+          const comparison = `Match the review window phrase “${expected.phrase}” and capture `
+            + `${capturePrefix(expected.captureVersion)} on the page's status line.`;
           const prompt = restart
             ? `${comparison} Do both still match, and do all your attestations still hold for this restart?`
             : `${comparison} Do both match?`;

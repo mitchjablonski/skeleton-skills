@@ -59,7 +59,7 @@ import { createDecisionListener } from "../../lib/strict-decision-listener.mjs";
 export const B22_NAME = "listener stops mid-request (during Re-read): the old tab shows the R7 reopen copy, clears the capture and holds Re-read; a watcher bound on the old port at the moment of the stop, answering 503, gets no connection after the copy or after a click on the held Re-read, and before the copy at most the browser's allowance (Chrome 0, Firefox 1), each carrying exactly the dropped GET /api/view with its tab; the listener saw one bind; a new listener serves a fresh tab";
 export const B22R_NAME = "B22 with the watcher resetting each connection (RST, no response) instead of answering 503, so a resend makes the page's fetch reject; same checks and per-browser allowance";
 
-const R7 = "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the launcher's control window.";
+const R7 = "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner.";
 const BIND_ERRORS = ["error", "EADDRINUSE", "EACCES"];
 // The watcher: binds 127.0.0.1:<old port> when asked, answers 503, and reports
 // every TCP connection and request, tagged with the phase in shared[1].
@@ -92,6 +92,17 @@ parentPort.on("message", (m) => {
 const COUNT_FETCHES = "(() => { if (window.__skelViewFetches !== undefined) return true; window.__skelViewFetches = 0; const f = window.fetch; window.fetch = function (u) { if (String(u).includes('/api/view')) window.__skelViewFetches++; return f.apply(this, arguments); }; return true; })()";
 const KEEP_ALIVE_WAIT_MS = 6000; // > Node's default server keepAliveTimeout (5000 ms)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Exception evidence keeps only an error's name and code, and only when each
+// has the shape of a JavaScript error name or a Node/system error code. Both
+// are capped below the 43-character token length, so a tab token or nonce
+// can't pass as either. Messages and stacks are never recorded.
+const ERROR_NAME_RE = /^[A-Z][A-Za-z]{0,39}$/;
+const ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{0,39}$/;
+const shaped = (value, re) => value === undefined || value === null ? null
+  : typeof value === "string" && re.test(value) ? value : "unrecognized";
+export function errorShape(error) {
+  return { name: shaped(error?.name, ERROR_NAME_RE), code: shaped(error?.code, ERROR_CODE_RE) };
+}
 
 // Every permitted connection needs its own matching request. A connection
 // that closed before sending headers cannot be classified as a resend.
@@ -115,11 +126,17 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
   const connections = [], requests = [];
   let watcherBind = "not-started", watcherExit = null, fresh = null;
   const watcher = new Worker(WATCHER_SOURCE, { eval: true, workerData: { shared, mode: watcherMode } });
-  const connectionLog = [], earlyIds = [];
+  const connectionLog = [], earlyIds = [], connectionRecords = [];
   let stopAtMs = 0;
+  // A fixed label for the step in progress, reported if the row throws.
+  let step = "open-tab";
   watcher.on("message", (m) => {
     if (m.connection === 0) earlyIds.push(m.id);
-    if (m.connection !== undefined) { connections.push(PHASES[m.connection]); connectionLog.push(`${PHASES[m.connection]} +${m.at - stopAtMs}ms :${m.port}`); }
+    if (m.connection !== undefined) {
+      connections.push(PHASES[m.connection]);
+      connectionLog.push(`${PHASES[m.connection]} +${m.at - stopAtMs}ms :${m.port}`);
+      connectionRecords.push({ id: m.id, phase: PHASES[m.connection], at: m.at });
+    }
     if (m.request) requests.push(m.request);
   });
   // The dropped request's tab, read from the listener's own request stream.
@@ -157,15 +174,23 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
   listenerHost = new URL(origin).host;
   try {
     const tab = await newPage();
+    step = "navigate";
     await tab.goto(lst.mintNavigation());
+    step = "wait-render";
     const rendered = await tab.waitUntil("!!document.querySelector('[data-strict-capture]') && !document.getElementById('reread').disabled");
 
+    step = "count-fetches";
     await tab.eval(COUNT_FETCHES);
+    step = "keep-alive-wait";
     await sleep(KEEP_ALIVE_WAIT_MS); // idle keep-alive sockets close: the Re-read opens a fresh connection
     stopNext = true;
+    step = "click-reread";
     await tab.eval("document.getElementById('reread').click()");
+    step = "wait-r7";
     const r7Shown = await tab.waitUntil(`document.getElementById('status')?.textContent === ${JSON.stringify(R7)}`, 15000);
+    step = "await-stop";
     if (stopped) await stopped;
+    step = "quiet";
     Atomics.store(shared, 1, 1); // after-r7
     await sleep(quietMs);
     const state = () => tab.eval(`(() => ({ status: document.getElementById('status')?.textContent ?? null,
@@ -173,6 +198,7 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
       view: document.getElementById('view').childElementCount, panel: document.getElementById('decide').childElementCount }))()`);
     const afterQuiet = await state();
     const pageFetchesBeforeClick = await tab.eval("window.__skelViewFetches");
+    step = "held-click";
     Atomics.store(shared, 1, 2); // after-held-click
     await tab.eval("document.getElementById('reread').click()"); // held: must send nothing
     await sleep(1500);
@@ -180,12 +206,15 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
     const pageFetchesTotal = await tab.eval("window.__skelViewFetches");
 
     // The new tab, through a new listener on a new port, shows current state.
+    step = "fresh-listener";
     fresh = createDecisionListener({ provider: { read } });
     await fresh.start();
+    step = "fresh-render";
     const tab2 = await newPage();
     await tab2.goto(fresh.mintNavigation());
     const freshRenders = await tab2.waitUntil("!!document.querySelector('[data-strict-capture]')");
 
+    step = "verdict";
     const binds = log.filter((e) => e.method === "POST" && e.url === "/api/bind");
     const held = (s) => s.status === R7 && s.rereadDisabled === true && s.view === 0 && s.panel === 0;
     // The verdict is the watcher's: nothing after the R7 copy, and before it
@@ -206,11 +235,17 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
         requests: requests.map((r) => `${PHASES[r.phase]} +${r.at - stopAtMs}ms :${r.port} ${r.method} ${r.url} (${tabOf(r)})`), connectionLog,
         browserResend: early, pageFetchesBeforeClick, pageFetchesTotal, afterQuiet, afterClick,
         listener: log.map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`) } };
-  } catch {
-    // Raw requests carry the tab header. Browser errors can include the
-    // navigation URL, so keep the exception path to fixed labels and counts.
-    return { ok: false, evidence: { watcherMode, error: "listener-stop-row-failed",
-      watcherBind, connections, requestCount: requests.length } };
+  } catch (error) {
+    // Raw requests carry the tab header, and browser errors can include the
+    // navigation URL with its #n= nonce. So the exception path records only
+    // fixed labels, a shape-checked error name and code, and per-connection
+    // phase, timing and request counts: never a message, URL, header value or token.
+    const counts = Object.fromEntries(PHASES.map((p) => [p, connections.filter((c) => c === p).length]));
+    return { ok: false, evidence: { watcherMode, error: "listener-stop-row-failed", step, errorName: errorShape(error).name,
+      errorCode: errorShape(error).code, watcherBind, connections, connectionCounts: counts,
+      connectionDetail: connectionRecords.map((c) => ({ phase: c.phase, atMs: stopAtMs ? c.at - stopAtMs : null,
+        requests: requests.filter((r) => r.id === c.id).length })),
+      requestCount: requests.length } };
   } finally {
     diagnostics.unsubscribe("http.server.request.start", onRequest);
     const errors = [];

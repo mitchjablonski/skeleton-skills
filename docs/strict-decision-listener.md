@@ -153,7 +153,7 @@ before any request, then binds. History and the browser's history store no
 longer hold the nonce. The page's own navigation timing entry
 (`performance.getEntriesByType("navigation")`) still names the original URL.
 Only same-origin script can read it, and by then the nonce is spent. A reused, expired or missing link shows
-"Reopen the decision page from the launcher's control window." and nothing
+"Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner." and nothing
 else. A revoked tab says it is no longer the live decision page. A malformed
 model leaves the view empty. Re-read is a GET that leaves stored state unchanged.
 While it is pending, the page clears the previous capture and its decision
