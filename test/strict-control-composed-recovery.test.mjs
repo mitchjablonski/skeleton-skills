@@ -84,7 +84,8 @@ async function retryUntilRecorded(ui, server, setCurrent, attempts = 5) {
     assert.match(ask[0], /same request id/);
     const reply = await ui.handle("yes");
     if (/^Recorded: approve/.test(reply[0])) return i;
-    // Every call here is a resend, so a miss shows the still-unavailable copy.
+    // Every call here is a resend, so a transient miss (a slow fsync past the
+    // 1 s cap) shows the still-unavailable copy, which offers one more retry.
     assert.deepEqual(reply, [CONSOLE_COPY.stillUnavailable], "the only acceptable miss is an unknown outcome");
     if (i >= attempts) {
       const alive = server.child.exitCode === null && server.child.signalCode === null;

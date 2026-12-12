@@ -14,7 +14,11 @@
 // creates it, a symlink at any level it walks, and a directory that isn't
 // private to this user. "Abandoned" means the holder process is gone; it
 // doesn't prove the run's other processes stopped, so it is never permission
-// to delete anything.
+// to delete anything. The checks are path-based: a process running as the
+// same user, or root, could swap a directory or file between a check and the
+// read. Like the stores themselves, this detects misconfiguration, not a
+// hostile path-swap race. The record is opened non-blocking, so a swapped-in
+// FIFO can't hang it.
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";

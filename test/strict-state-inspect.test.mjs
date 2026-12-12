@@ -19,12 +19,20 @@ const SCRIPT = fileURLToPath(new URL('./live/strict-state-inspect.mjs', import.m
 const linux = { skip: process.platform !== 'linux' };
 const KEY = Buffer.alloc(32, 7);
 
-// A state directory shaped as the launcher's mkdtemp makes it: /tmp/skel-wslg-state-<8 of [a-z0-9_]>.
+// A state directory shaped as the launcher's mkdtemp makes it, /tmp/skel-wslg-state-<8 of [a-z0-9_]>,
+// because the shape check needs the real prefix. The suffix starts with the
+// marker "t_" so a leftover from a test is recognizable, and cleanup is
+// registered before the directory exists, so it runs even when a test fails.
 function stateDirectory(t) {
-  const suffix = [...randomBytes(8)].map((b) => 'abcdefghijklmnopqrstuvwxyz0123456789_'[b % 37]).join('');
+  const suffix = 't_' + [...randomBytes(6)].map((b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
   const dir = `/tmp/skel-wslg-state-${suffix}`;
+  t.after(() => {
+    for (const p of [dir, path.join(dir, 'history'), path.join(dir, 'history', 'authority')]) {
+      try { if (!fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o700); } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   fs.mkdirSync(dir, { mode: 0o700 });
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
@@ -68,7 +76,7 @@ function holdLock(dir, holder) {
   fs.mkdirSync(lock, { mode: 0o700 });
   fs.writeFileSync(path.join(lock, 'holder.json'), holder, { mode: 0o600 });
 }
-const stage = (dir) => fs.writeFileSync(path.join(dir, '.authority-00000000-0000-4000-8000-000000000000.tmp'), '{"staged":true}\n', { mode: 0o600 });
+const stage = (dir, n = 0) => fs.writeFileSync(path.join(dir, `.authority-00000000-0000-4000-8000-00000000000${n}.tmp`), '{"staged":true}\n', { mode: 0o600 });
 
 function inspectUnchanged(state) {
   const before = snapshot(state);
@@ -106,6 +114,8 @@ test('a lock held by a live process, with a staged record beside it', linux, (t)
   assert.equal(report.holderLive, true);
   assert.equal(report.stagedRecords, 1);
   assert.deepEqual(report.record, { status: 'readable', phase: 'skeleton', revision: 0, admissions: 'live' });
+  stage(dir, 1);
+  assert.equal(inspectUnchanged(state).stagedRecords, 2, 'each staged record counts');
 });
 
 test('an abandoned lock (holder gone) and an unreadable holder are reported, not removed', linux, (t) => {
@@ -144,7 +154,7 @@ test('it refuses other path shapes, symlinks at any level and non-private direct
   const { state } = enrolled(t);
   const suffix = state.slice(-8);
   for (const bad of [undefined, '', 'skel-wslg-state-abcdefgh', `${state}/`, `/tmp/./skel-wslg-state-${suffix}`,
-    `/tmp/../tmp/skel-wslg-state-${suffix}`, '/tmp/skel-wslg-state-short', '/tmp/skel-wslg-state-ABCDEFGH',
+    `/tmp/../tmp/skel-wslg-state-${suffix}`, '/tmp/skel-wslg-state-short', '/tmp/skel-wslg-state-ABCDEFGH', `${state}x`,
     '/dev/shm/skel-wslg-abcdefgh', `/var/tmp/skel-wslg-state-${suffix}`, `${state}/history`]) {
     assert.equal(inspectStateDirectory(bad).refused, 'path-shape', String(bad));
   }
@@ -162,6 +172,13 @@ test('it refuses other path shapes, symlinks at any level and non-private direct
   fs.renameSync(third.dir, realAuthority);
   fs.symlinkSync(realAuthority, third.dir);
   assert.equal(inspectStateDirectory(third.state).refused, 'authority-symlink');
+  // history or authority at 0750 each refuse.
+  const loose = enrolled(t);
+  fs.chmodSync(path.join(loose.state, 'history'), 0o750);
+  assert.equal(inspectStateDirectory(loose.state).refused, 'history-not-private');
+  fs.chmodSync(path.join(loose.state, 'history'), 0o700);
+  fs.chmodSync(loose.dir, 0o750);
+  assert.equal(inspectStateDirectory(loose.state).refused, 'authority-not-private');
   // Group-writable or group-readable state directory.
   const open = stateDirectory(t); fs.chmodSync(open, 0o750);
   assert.equal(inspectStateDirectory(open).refused, 'state-directory-not-private');
@@ -169,6 +186,30 @@ test('it refuses other path shapes, symlinks at any level and non-private direct
   const file = stateDirectory(t); fs.rmdirSync(file); fs.writeFileSync(file, '');
   assert.equal(inspectStateDirectory(file).refused, 'state-directory-not-directory');
   assert.equal(inspectStateDirectory('/tmp/skel-wslg-state-zzzzzzz_').refused, 'state-directory-missing');
+});
+
+test('a FIFO swapped in for the record after the lstat can\'t hang the read', linux, (t) => {
+  const { state, dir } = enrolled(t);
+  const record = path.join(dir, 'human-authority.json');
+  fs.unlinkSync(record);
+  assert.equal(spawnSync('/usr/bin/mkfifo', ['-m', '600', record]).status, 0);
+  // In a child, with a timeout: the lstat reports a regular file (the swap
+  // happened after it), so only O_NONBLOCK keeps the open from blocking.
+  const script = `
+import fs from 'node:fs';
+const real = fs.lstatSync;
+fs.lstatSync = (p, ...rest) => {
+  const s = real(p, ...rest);
+  return p === process.argv[1] ? Object.assign(Object.create(Object.getPrototypeOf(s)), s, { isFile: () => true, isFIFO: () => false, size: 10 }) : s;
+};
+const { inspectStateDirectory } = await import(process.argv[2]);
+process.stdout.write(JSON.stringify(inspectStateDirectory(process.argv[3]).record));
+`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, record,
+    new URL('./live/strict-state-inspect.mjs', import.meta.url).href, state], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(child.signal, null, 'the read did not hang');
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { status: 'unreadable' });
 });
 
 test('the command prints one JSON line and exits 0, or 2 when it refuses', linux, (t) => {

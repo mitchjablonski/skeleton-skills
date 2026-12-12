@@ -575,7 +575,9 @@ may be alive. Never type a decision code again in a later prompt or run.**
 
     It never writes, removes or locks anything. It never prints a code, key,
     capture or file name. It refuses any other path shape, a symlink at any
-    level and a directory that isn't private to you (exit 2). Its result is
+    level and a directory that isn't private to you (exit 2). Its checks are
+    path-based, so a process running as the same user, or root, could swap a
+    path between a check and the read. Its result is
     a report, not permission. `abandoned` means only that the lock's holder
     process is gone, not that the run's other processes stopped. Removal stays
     manual and isn't an operator step.
@@ -598,9 +600,11 @@ may be alive. Never type a decision code again in a later prompt or run.**
   copy, which now says "Don't type the code again." If a `retry` again gets
   no usable answer, as it does while the lock is held, the console says so:
   "The service still gave no usable answer, so whether the request was
-  recorded is still unknown. Its storage may be locked, and retrying won't
-  help until it is recovered outside this session. Don't type the code
-  again. Stop the session from the launcher and report this." (sts-qe9v,
+  recorded is still unknown. Retrying may not help while its storage is
+  locked. Type retry once more, or stop the session from the launcher and
+  report this. Never type the code again." A resend can also miss
+  transiently, for example a slow fsync past the channel's 1 s cap, so one
+  more retry stays on offer (sts-qe9v,
   `stillUnavailable` in `lib/strict-control-console.mjs`, tested in
   `test/strict-control-console.test.mjs`,
   `test/strict-operator-recovery.test.mjs` and

@@ -67,9 +67,10 @@ test("a resend that again gets no usable answer says retrying won't help and not
     await c.handle("retry");
     assert.deepEqual(await c.handle("yes"), [C.stillUnavailable]);
     assert.match(C.stillUnavailable, /still unknown/);
-    assert.match(C.stillUnavailable, /retrying won't help/);
-    assert.match(C.stillUnavailable, /Don't type the code again/);
-    assert.doesNotMatch(C.stillUnavailable, /Type retry/);
+    assert.match(C.stillUnavailable, /Retrying may not help while its storage is locked\./);
+    assert.match(C.stillUnavailable, /Type retry once more, or stop the session from the launcher and report this\./);
+    assert.match(C.stillUnavailable, /Never type the code again\.$/);
+    assert.doesNotMatch(C.stillUnavailable, /won't help|can't help/, "a resend can miss transiently, so the copy mustn't promise retry is futile");
     // The request stays kept with its id: a new code is still refused, and an explicit retry still resends it.
     assert.ok(c.kept());
     assert.deepEqual(await c.handle("approve M3P8-4TWZ"), [C.keptBlocksNew]);
