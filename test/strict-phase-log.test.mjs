@@ -808,6 +808,23 @@ storeTest('open flags: O_NOCTTY, O_NOFOLLOW and O_NONBLOCK always; O_CREAT|O_EXC
   assert.equal(flags.has(hidden), false);
 });
 
+// No store root: phase_log_path only resolves the parent and matches the
+// path, so this runs on any Linux host, tmpfs-only ones included.
+test('the Python phase_log_path matches system trees by whole path component', { skip: process.platform !== 'linux', timeout: 20000 }, () => {
+  const accepted = ['/device-notes.jsonl', '/proc-notes.jsonl', '/sys-notes.jsonl', '/devices.jsonl'];
+  const refused = ['/dev', '/dev/null', '/proc', '/proc/self/mem', '/sys', '/sys/fs/cgroup/cgroup.procs'];
+  const script = `
+import json, runpy, sys
+phase_log_path = runpy.run_path(sys.argv[1])["phase_log_path"]
+print(json.dumps([phase_log_path(p) for p in json.loads(sys.argv[2])]))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, JSON.stringify([...accepted, ...refused])],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), [...accepted, ...refused.map(() => null)]);
+});
+
 storeTest('the Python wrapper applies the same open rules: system paths, lstat first, O_NOCTTY/O_EXCL, dev/ino, readlink and ext4', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
   const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-pyrules-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -836,7 +853,6 @@ def attempt(path):
 out["system"] = {p: attempt(p) for p in ["/dev/tty", "/dev/null", "/proc/self/mem", "/proc/self/clear_refs",
     "/sys/fs/cgroup/cgroup.procs", "/dev/shm/phases.jsonl", "/proc"]}
 out["system_opened"] = len(opened)
-out["component_boundary"] = [g["phase_log_path"](p) for p in ["/device-notes.jsonl", "/proc-notes.jsonl", "/sys-notes.jsonl", "/devices.jsonl"]]
 out["fifo"] = attempt(directory + "/fifo.jsonl")
 out["fifo_opened"] = any(p.endswith("fifo.jsonl") for p, _ in opened)
 del opened[:]
@@ -912,8 +928,6 @@ print(json.dumps(out))
   const out = JSON.parse(child.stdout);
   for (const [file, ok] of Object.entries(out.system)) assert.equal(ok, false, file);
   assert.equal(out.system_opened, 0, 'system paths are refused before any open');
-  // Whole path components only, as in Node.
-  assert.deepEqual(out.component_boundary, ['/device-notes.jsonl', '/proc-notes.jsonl', '/sys-notes.jsonl', '/devices.jsonl']);
   assert.equal(out.fifo, false);
   assert.equal(out.fifo_opened, false, 'a FIFO is refused by lstat, never opened');
   const { O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_CREAT, O_EXCL, O_APPEND } = fs.constants;
