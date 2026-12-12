@@ -4,7 +4,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { firefoxUserJs } from "./live/bidi-firefox.mjs";
-import { runListenerStopRow } from "./live/strict-listener-stop-row.mjs";
+import { runListenerStopRow, withinResendAllowance } from "./live/strict-listener-stop-row.mjs";
+
+test("B22 requires one matching request per allowed watcher connection", () => {
+  const get = { id: 1, method: "GET", url: "/api/view", tab: "same" };
+  assert.equal(withinResendAllowance([], [], null, 0), true);
+  assert.equal(withinResendAllowance([1], [get], "same", 1), true);
+  assert.equal(withinResendAllowance([1], [], "same", 1), false);
+  assert.equal(withinResendAllowance([1], [get], "same", 0), false);
+  assert.equal(withinResendAllowance([1], [get], "other", 1), false);
+  assert.equal(withinResendAllowance([1, 2], [get, get], "same", 9), false);
+  assert.equal(withinResendAllowance([1, 2], [{ ...get, id: 2 }, get], "same", 9), true);
+});
 
 test("B22 exception evidence omits raw requests and private navigation details", async () => {
   const result = await runListenerStopRow({

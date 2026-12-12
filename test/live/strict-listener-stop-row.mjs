@@ -66,13 +66,18 @@ const BIND_ERRORS = ["error", "EADDRINUSE", "EACCES"];
 const WATCHER_SOURCE = `
 const http = require("node:http");
 const { parentPort, workerData: { shared, mode } } = require("node:worker_threads");
+const socketIds = new WeakMap();
+let nextId = 0;
 const server = http.createServer((req, res) => {
-  parentPort.postMessage({ request: { phase: Atomics.load(shared, 1), at: Date.now(), port: req.socket.remotePort, method: req.method, url: req.url, tab: req.headers["x-skel-tab"] ?? null } });
+  parentPort.postMessage({ request: { id: socketIds.get(req.socket), phase: Atomics.load(shared, 1), at: Date.now(), port: req.socket.remotePort, method: req.method, url: req.url, tab: req.headers["x-skel-tab"] ?? null } });
   if (mode === "reset") return req.socket.resetAndDestroy(); // RST, no response byte
   // Connection: close, so a later request can't ride this connection unseen.
   res.writeHead(503, { connection: "close" }); res.end();
 });
-server.on("connection", (socket) => parentPort.postMessage({ connection: Atomics.load(shared, 1), at: Date.now(), port: socket.remotePort }));
+server.on("connection", (socket) => {
+  socketIds.set(socket, ++nextId);
+  parentPort.postMessage({ id: nextId, connection: Atomics.load(shared, 1), at: Date.now(), port: socket.remotePort });
+});
 const settle = (state, code) => { Atomics.store(shared, 2, code); Atomics.store(shared, 0, state); Atomics.notify(shared, 0); };
 server.once("error", (e) => settle(3, ["EADDRINUSE", "EACCES"].indexOf(e.code) + 1));
 parentPort.on("message", (m) => {
@@ -88,6 +93,16 @@ const COUNT_FETCHES = "(() => { if (window.__skelViewFetches !== undefined) retu
 const KEEP_ALIVE_WAIT_MS = 6000; // > Node's default server keepAliveTimeout (5000 ms)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Every permitted connection needs its own matching request. A connection
+// that closed before sending headers cannot be classified as a resend.
+export function withinResendAllowance(ids, requests, droppedTab, allowance) {
+  if (ids.length > allowance || ids.length !== requests.length) return false;
+  const unmatched = new Set(ids);
+  return unmatched.size === ids.length && requests.every((r) =>
+    unmatched.delete(r.id) && r.method === "GET" && r.url === "/api/view"
+    && typeof droppedTab === "string" && r.tab === droppedTab);
+}
+
 /** `newPage()` returns a harness page ({ goto, eval, waitUntil, close }). Returns { ok, evidence }. */
 export async function runListenerStopRow({ newPage, read, quietMs = 4000, watcherMode = "503", allowResend = 0 }) {
   if (!["503", "reset"].includes(watcherMode) || !Number.isInteger(allowResend) || allowResend < 0) throw new TypeError("B22 options");
@@ -100,9 +115,10 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
   const connections = [], requests = [];
   let watcherBind = "not-started", watcherExit = null, fresh = null;
   const watcher = new Worker(WATCHER_SOURCE, { eval: true, workerData: { shared, mode: watcherMode } });
-  const connectionLog = [];
+  const connectionLog = [], earlyIds = [];
   let stopAtMs = 0;
   watcher.on("message", (m) => {
+    if (m.connection === 0) earlyIds.push(m.id);
     if (m.connection !== undefined) { connections.push(PHASES[m.connection]); connectionLog.push(`${PHASES[m.connection]} +${m.at - stopAtMs}ms :${m.port}`); }
     if (m.request) requests.push(m.request);
   });
@@ -177,12 +193,11 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
     // carrying exactly the dropped GET /api/view with the same tab.
     // Connections and requests are both counted: either alone can hide a retry.
     const earlyRequests = requests.filter((r) => r.phase === 0);
-    const early = Math.max(connections.filter((p) => p === "before-r7").length, earlyRequests.length);
+    const early = Math.max(earlyIds.length, earlyRequests.length);
     const checks = { rendered, stoppedMidRequest: stopAt !== null, oldPortRebound: watcherBind === "bound", r7Shown,
       heldAfterQuiet: held(afterQuiet), heldAfterClick: held(afterClick),
       noConnectionAfterR7: connections.every((p) => p === "before-r7") && requests.every((r) => r.phase === 0),
-      resendWithinAllowance: early <= allowResend
-        && earlyRequests.every((r) => r.method === "GET" && r.url === "/api/view" && droppedTab !== null && r.tab === droppedTab),
+      resendWithinAllowance: withinResendAllowance(earlyIds, earlyRequests, droppedTab, allowResend),
       oneBind: binds.length === 1 && binds[0].status === 200, noViewAnsweredAfterStop: stopAt !== null && log.slice(stopAt).length === 0,
       freshRenders };
     const tabOf = (r) => r.tab === null ? "no tab" : r.tab === droppedTab ? "dropped request's tab" : "another tab";
