@@ -53,6 +53,78 @@ for (const mode of ["requested", "inconclusive", "session-requested", "session-i
   });
 }
 
+function runMixedConfigHook(t, { mode, sessionState, targetState }) {
+  const { root, env } = fixture(t);
+  const plugin = path.join(root, "plugin");
+  const session = path.join(root, "default-session");
+  const target = path.join(root, "other-project");
+  for (const part of ["bin", "lib", "package.json"])
+    fs.cpSync(path.join(packageRoot, part), path.join(plugin, part), { recursive: true });
+  for (const [dir, raw] of [[session, sessionState], [target, targetState]]) {
+    fs.mkdirSync(dir, { recursive: true });
+    if (raw !== null) {
+      fs.mkdirSync(path.join(dir, ".skeleton"), { recursive: true });
+      fs.writeFileSync(path.join(dir, ".skeleton/state.json"), raw);
+    }
+  }
+  const status = path.join(plugin, "lib/strict-status.mjs");
+  const source = fs.readFileSync(status, "utf8");
+  assert.equal(source.split(STANDIN_SEAM).length, 2);
+  const selected = mode.startsWith("session-") ? session : target;
+  const branch = mode.endsWith("inconclusive") ? 'Promise.reject(new Error("test-only unavailable"))'
+    : mode.endsWith("requested") ? STANDIN_SEAM.replace("requested: false", "requested: true") : STANDIN_SEAM;
+  fs.writeFileSync(status, source.replace(STANDIN_SEAM,
+    () => `(root === ${JSON.stringify(selected)} ? ${branch} : ${STANDIN_SEAM})`));
+  return {
+    session,
+    target,
+    run(cwd, claudeProjectDir) {
+      const child = spawnSync(process.execPath, [path.join(plugin, "bin/skel-config-hook.mjs")], {
+        cwd, env: { ...env, CLAUDE_PROJECT_DIR: claudeProjectDir }, encoding: "utf8",
+        input: JSON.stringify({ cwd, source: "local_settings" }),
+      });
+      assert.equal(child.status, 0, child.stderr);
+      return JSON.parse(child.stdout);
+    },
+  };
+}
+
+for (const mode of ["requested", "inconclusive", "session-requested", "session-inconclusive", "default"]) {
+  test(`mixed-root config-hook invalid cwd follows every protected hit (${mode})`, t => {
+    const h = runMixedConfigHook(t, { mode, sessionState: JSON.stringify({ phase: "fill" }), targetState: "{" });
+    const parsed = h.run(h.target, h.session);
+    assert.equal(parsed.decision, "block");
+    if (mode === "default") assert.match(parsed.reason, /init --force/);
+    else {
+      assert.match(parsed.reason, /strict launcher/);
+      assert.doesNotMatch(parsed.reason, /init --force/);
+    }
+  });
+}
+
+for (const mode of ["requested", "inconclusive", "default"]) {
+  test(`mixed-root config-hook unprotected cwd checks invalid session root (${mode})`, t => {
+    const h = runMixedConfigHook(t, { mode, sessionState: null, targetState: "{" });
+    const parsed = h.run(h.session, h.target);
+    assert.equal(parsed.decision, "block");
+    if (mode === "default") assert.match(parsed.reason, /init --force/);
+    else {
+      assert.match(parsed.reason, /strict launcher/);
+      assert.doesNotMatch(parsed.reason, /init --force/);
+    }
+  });
+}
+
+for (const mode of ["requested", "default"]) {
+  test(`mixed-root config-hook filling cwd prioritizes active fill over invalid session (${mode})`, t => {
+    const h = runMixedConfigHook(t, { mode, sessionState: JSON.stringify({ phase: "fill" }), targetState: "{" });
+    const parsed = h.run(h.session, h.target);
+    assert.equal(parsed.decision, "block");
+    assert.match(parsed.reason, /skeleton fill is active/);
+    assert.doesNotMatch(parsed.reason, /init --force/);
+  });
+}
+
 test("ordinary CLI commands diagnose corrupt state without a TypeError stack", t => {
   const { root, env } = fixture(t);
   fs.mkdirSync(path.join(root, ".skeleton"));
