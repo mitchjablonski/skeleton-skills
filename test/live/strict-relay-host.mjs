@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createMockModelBroker} from '../../lib/strict-model-broker.mjs';
 const MAX=2*1024*1024;
+const REFUSAL_REASONS=Object.freeze({MODEL_TARGET:'absolute-target',MODEL_HOST_OVERRIDE:'host-override',MODEL_DNS_ANSWERS:'dns-address',MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED:'dns-address'});
 const writer=String.raw`import os,pathlib,json,time
 if os.fork():
  os.wait();print('RELAY_PRIVATE_MISSING_WRITER_STARTED',flush=True);os._exit(0)
@@ -87,7 +88,7 @@ async function frame(raw){
   busy=true;owns=true;
   const r=await broker.submit({method:f.request.method,target:f.request.target,rawHeaders:f.request.rawHeaders,body:bytes});
   reply({version:1,id,ok:true,status:r.status,headers:r.headers,bodyBase64:r.body.toString('base64')});
- }catch(error){const code=['RELAY_FRAME','BROKER_CONCURRENCY','BROKER_CLOSED','MODEL_TARGET','MODEL_BODY_LIMIT','BROKER_HEADERS','BROKER_FRAMING','BROKER_RATE','BROKER_REQUESTS','BROKER_SESSION_BYTES','BROKER_TLS','BROKER_PEER','MODEL_REDIRECT_REFUSED','BROKER_TIMEOUT'].includes(error.code)?error.code:'RELAY_REFUSED';evidence.refusals.push(code);reply({version:1,id,ok:false,code});if(code==='RELAY_FRAME'){await broker.close();socket.end();}}
+ }catch(error){const code=['RELAY_FRAME','BROKER_CONCURRENCY','BROKER_CLOSED','MODEL_TARGET','MODEL_BODY_LIMIT','BROKER_HEADERS','BROKER_FRAMING','BROKER_RATE','BROKER_REQUESTS','BROKER_SESSION_BYTES','BROKER_TLS','BROKER_PEER','MODEL_REDIRECT_REFUSED','BROKER_TIMEOUT'].includes(error.code)?error.code:'RELAY_REFUSED';const reason=typeof error?.code==='string'&&Object.hasOwn(REFUSAL_REASONS,error.code)?REFUSAL_REASONS[error.code]:null;evidence.refusals.push(code);if(reason)(evidence.refusalReasons??=[]).push(reason);reply(reason?{version:1,id,ok:false,code,reason}:{version:1,id,ok:false,code});if(code==='RELAY_FRAME'){await broker.close();socket.end();}}
  finally{if(owns)busy=false;}
 }
 socket.on('data',chunk=>{

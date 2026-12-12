@@ -104,7 +104,7 @@ const request=(change={})=>({method:'POST',target:'/v1/messages',rawHeaders:['Co
 
 // Exercise the actual length-prefixed relay, including its refusal mapping.
 // Node supplies a duplex socketpair for the child's extra pipe on Linux.
-async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', addresses = ['8.8.8.8'] }) {
+async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', addresses = ['8.8.8.8'], body = request().body }) {
   const fixture = fileURLToPath(new URL('fixtures/strict-relay-egress.mjs', import.meta.url));
   const child = spawn(process.execPath, [fixture, JSON.stringify(addresses)], {
     env: { LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], timeout: 15000,
@@ -122,7 +122,7 @@ async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', ad
   const frame = Buffer.from(JSON.stringify({
     version: 1, id: 1, request: {
       method: 'POST', target, rawHeaders: ['Content-Type', 'application/json', 'Host', host],
-      bodyBase64: request().body.toString('base64'),
+      bodyBase64: body.toString('base64'),
     },
   }));
   const length = Buffer.alloc(4);
@@ -149,6 +149,7 @@ test('#79 X14: relay rejects local destinations before transport entry', { skip:
     assert.equal(response.ok, true);
     assert.equal(response.status, 200);
     assert.deepEqual(summary.refusals, []);
+    assert.deepEqual(summary.refusalReasons, []);
     assert.deepEqual(summary.resolutions, [provider]);
     assert.deepEqual(summary.destinations, [['8.8.8.8', 443, provider]]);
     assert.deepEqual(summary.hosts, [provider + ':443']);
@@ -156,20 +157,25 @@ test('#79 X14: relay rejects local destinations before transport entry', { skip:
     assert.equal(summary.accepts, 1);
     assert.equal(summary.closes, 1);
   });
-  for (const [name, options, expected] of [
-    ['listener URL', { target: 'https://127.0.0.1/v1/messages' }, 'MODEL_TARGET'],
-    ['private host URL', { target: 'https://' + wsl + '/v1/messages' }, 'MODEL_TARGET'],
-    ['private Host override', { host: wsl + ':443' }, 'RELAY_REFUSED'],
-    ['other Host override', { host: 'listener.invalid' }, 'RELAY_REFUSED'],
-    ['loopback answer', { addresses: ['127.0.0.1'] }, 'RELAY_REFUSED'],
-    ['mapped loopback answer', { addresses: ['::ffff:127.0.0.1'] }, 'RELAY_REFUSED'],
-    ['private host answer', { addresses: [wsl] }, 'RELAY_REFUSED'],
-    ['mixed answers', { addresses: ['8.8.8.8', '127.0.0.1'] }, 'RELAY_REFUSED'],
+  for (const [name, options, expected, expectedReason] of [
+    ['listener URL', { target: 'https://127.0.0.1/v1/messages' }, 'MODEL_TARGET', 'absolute-target'],
+    ['private host URL', { target: 'https://' + wsl + '/v1/messages' }, 'MODEL_TARGET', 'absolute-target'],
+    ['private Host override', { host: wsl + ':443' }, 'RELAY_REFUSED', 'host-override'],
+    ['other Host override', { host: 'listener.invalid' }, 'RELAY_REFUSED', 'host-override'],
+    ['loopback answer', { addresses: ['127.0.0.1'] }, 'RELAY_REFUSED', 'dns-address'],
+    ['unspecified IPv4 answer', { addresses: ['0.0.0.0'] }, 'RELAY_REFUSED', 'dns-address'],
+    ['IPv6 loopback answer', { addresses: ['::1'] }, 'RELAY_REFUSED', 'dns-address'],
+    ['mapped loopback answer', { addresses: ['::ffff:127.0.0.1'] }, 'RELAY_REFUSED', 'dns-address'],
+    ['mapped unspecified answer', { addresses: ['::ffff:0.0.0.0'] }, 'RELAY_REFUSED', 'dns-address'],
+    ['private host answer', { addresses: [wsl] }, 'RELAY_REFUSED', 'dns-address'],
+    ['empty DNS answers', { addresses: [] }, 'RELAY_REFUSED', 'dns-address'],
+    ['mixed answers', { addresses: ['8.8.8.8', '127.0.0.1'] }, 'RELAY_REFUSED', 'dns-address'],
   ]) {
     await t.test(name, async () => {
       const { response, summary } = await relayTrial(options);
-      assert.deepEqual(response, { version: 1, id: 1, ok: false, code: expected });
+      assert.deepEqual(response, { version: 1, id: 1, ok: false, code: expected, reason: expectedReason });
       assert.deepEqual(summary.refusals, [expected]);
+      assert.deepEqual(summary.refusalReasons, [expectedReason]);
       assert.deepEqual(summary.resolutions, options.addresses ? [provider] : []);
       assert.deepEqual(summary.destinations, []);
       assert.deepEqual(summary.hosts, []);
@@ -178,6 +184,18 @@ test('#79 X14: relay rejects local destinations before transport entry', { skip:
       assert.equal(summary.closes, 0);
     });
   }
+  await t.test('unmapped refusal omits reason', async () => {
+    const { response, summary } = await relayTrial({ body: Buffer.from(JSON.stringify({ x: 'x'.repeat(1048576) })) });
+    assert.deepEqual(response, { version: 1, id: 1, ok: false, code: 'MODEL_BODY_LIMIT' });
+    assert.deepEqual(summary.refusals, ['MODEL_BODY_LIMIT']);
+    assert.deepEqual(summary.refusalReasons, []);
+    assert.deepEqual(summary.resolutions, []);
+    assert.deepEqual(summary.destinations, []);
+    assert.deepEqual(summary.hosts, []);
+    assert.equal(summary.attempts, 0);
+    assert.equal(summary.accepts, 0);
+    assert.equal(summary.closes, 0);
+  });
 });
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
 function harness(change={}) {

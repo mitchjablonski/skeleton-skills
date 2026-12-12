@@ -27,7 +27,7 @@ const transport = {
 };
 
 await serveRelay({
-  fd: 3, transport, evidence: { refusals: [] },
+  fd: 3, transport, evidence: { refusals: [], refusalReasons: [] },
   async onFinish() {
     await new Promise(resolve => listener.close(resolve));
     const { resolutions, connections, requests, closes } = mock.evidence;
