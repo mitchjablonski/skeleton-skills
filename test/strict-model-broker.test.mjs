@@ -424,7 +424,7 @@ test('immediate empty and one-byte infinite streams refuse before starving deadl
 test('files-resolver lab accepts only a private writable /etc tmpfs and files-only NSS configuration', async()=>{
   const {filesResolverLayoutMatches,createNamespaceFilesResolver}=await import('./live/strict-tls-lab-resolver.mjs');
   assert.throws(()=>createNamespaceFilesResolver({hostNetworkNamespace:'bad',hostMountNamespace:'bad'}),/LAB_RESOLVER_NAMESPACE/);
-  const valid={mountInfo:'7 1 0:9 / /etc rw,nosuid - tmpfs tmpfs rw\n',nsswitch:'hosts: files\n',resolv:''};
+  const valid={mountInfo:'7 1 0:9 / /etc rw,nosuid - tmpfs tmpfs rw\n8 1 0:10 / /tmp rw - tmpfs tmpfs rw\n9 7 8:1 /nss /etc/nsswitch.conf ro - ext4 /dev/f ro\n10 7 8:1 /resolv /etc/resolv.conf ro - ext4 /dev/f ro\n',nsswitch:'hosts: files\n',resolv:''};
   assert.equal(filesResolverLayoutMatches(valid),true);
   for(const changes of [
     {nsswitch:'hosts: files dns\n'},{nsswitch:'hosts: resolve files\n'},{resolv:'nameserver 127.0.0.1\n'},
@@ -455,4 +455,65 @@ test('files-resolver lab requires fresh lookups and refuses before every connect
   assert.equal(report.lookups,3);
   for(const key of keys)assert.equal(report[key],2);
   for(const fault of [{extraConnect:true},{cached:true},{wrongCode:true}])await assert.rejects(runFilesResolverTrial(fixture(fault)));
+});
+
+test('files-resolver snapshots never write /etc/hosts or follow an existing target, and refuse changed or populated roots',async t=>{
+  const fs=(await import('node:fs')).default;
+  const {createNamespaceFilesResolver}=await import('./live/strict-tls-lab-resolver.mjs');
+  for(const [name,value] of [['platform','linux'],['getuid',()=>1234]]) {
+    const descriptor=Object.getOwnPropertyDescriptor(process,name);
+    Object.defineProperty(process,name,{configurable:true,value});
+    t.after(()=>{if(descriptor)Object.defineProperty(process,name,descriptor);else delete process[name];});
+  }
+  const root='/tmp/strict-tls-resolver-abcdef',base='/proc/self/fd/17';
+  const entry={dev:10,ino:20,uid:1234,mode:0o40700,isDirectory:()=>true};
+  const mounts='7 1 0:9 / /etc rw - tmpfs tmpfs rw\n8 1 0:10 / /tmp rw - tmpfs tmpfs rw\n9 7 8:1 /nss /etc/nsswitch.conf ro - ext4 /dev/f ro\n10 7 8:1 /resolv /etc/resolv.conf ro - ext4 /dev/f ro\n';
+  let populated=false,escaped=false,collision=false,fd=18;
+  const closed=[],writes=[],renamed=[],removed=[],opened=[];
+  t.mock.method(fs,'readlinkSync',p=>{
+    if(p==='/proc/self/ns/net')return 'net:[2]';
+    if(p==='/proc/self/ns/mnt')return 'mnt:[2]';
+    if(p===base)return root;
+    if(p==='/etc/hosts')return escaped?'/outside/hosts':`${root}/hosts`;
+    throw Error(`unexpected readlink ${p}`);
+  });
+  t.mock.method(fs,'lstatSync',p=>p===root?entry:{isSymbolicLink:()=>p==='/etc/hosts'});
+  t.mock.method(fs,'fstatSync',n=>{assert.equal(n,17);return entry;});
+  t.mock.method(fs,'readdirSync',p=>{assert.equal(p,base);return populated?['existing']:[];});
+  t.mock.method(fs,'readFileSync',p=>{
+    if(p==='/proc/self/mountinfo')return mounts;
+    if(p==='/etc/nsswitch.conf')return 'hosts: files\n';
+    if(p==='/etc/resolv.conf')return '';
+    if(p==='/fixtures/resolver-provider.hosts')return '8.8.8.8 api.anthropic.com\n';
+    if(p==='/fixtures/resolver-local.hosts')return '127.0.0.1 api.anthropic.com\n';
+    throw Error(`unexpected read ${p}`);
+  });
+  t.mock.method(fs,'openSync',(p,flags)=>{
+    opened.push([p,flags]);
+    if(p===root)return 17;
+    assert.ok(p.startsWith(`${base}/snapshot-`));
+    assert.ok(flags&fs.constants.O_EXCL);
+    if(collision)throw Object.assign(Error('existing staging entry'),{code:'EEXIST'});
+    return fd++;
+  });
+  t.mock.method(fs,'writeFileSync',(n,text)=>{assert.equal(typeof n,'number');writes.push([n,text]);});
+  t.mock.method(fs,'renameSync',(from,to)=>{assert.ok(from.startsWith(`${base}/snapshot-`));assert.equal(to,`${base}/hosts`);renamed.push([from,to]);});
+  t.mock.method(fs,'unlinkSync',p=>{removed.push(p);throw Object.assign(Error('renamed'),{code:'ENOENT'});});
+  t.mock.method(fs,'closeSync',n=>closed.push(n));
+  const options={hostNetworkNamespace:'net:[1]',hostMountNamespace:'mnt:[1]',resolverRoot:root};
+  populated=true;assert.throws(()=>createNamespaceFilesResolver(options),/LAB_RESOLVER_ROOT/);
+  assert.deepEqual(closed,[17]);populated=false;
+  escaped=true;assert.throws(()=>createNamespaceFilesResolver(options),/LAB_RESOLVER_ROOT/);escaped=false;
+  const resolver=createNamespaceFilesResolver(options);
+  resolver.select('provider');resolver.select('local');
+  assert.deepEqual(writes,[[18,'8.8.8.8 api.anthropic.com\n'],[19,'127.0.0.1 api.anthropic.com\n']]);
+  assert.equal(renamed.length,2);
+  const attempts=opened.length;
+  escaped=true;assert.throws(()=>resolver.select('provider'),/LAB_RESOLVER_ROOT/);
+  assert.equal(opened.length,attempts);escaped=false;
+  collision=true;const cleanups=removed.length;
+  assert.throws(()=>resolver.select('provider'),{code:'EEXIST'});
+  assert.equal(removed.length,cleanups,'an entry we failed to create must never be removed');
+  resolver.close();resolver.close();assert.equal(closed.filter(n=>n===17).length,3);
+  assert.throws(()=>resolver.select('provider'),/LAB_FILES_RESOLVER/);
 });

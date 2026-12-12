@@ -84,8 +84,18 @@ The files-resolver case uses one broker and one fixture-controlled hostname,
 `api.anthropic.com`, across three sequential requests. A private namespace tmpfs
 at `/etc` contains read-only `nsswitch.conf` with exactly `hosts: files` and an
 empty read-only `resolv.conf`. No host resolver files are bound or modified.
-The fixture selects exact provider, loopback and provider `/etc/hosts` snapshots
-from its read-only fixture bind. Each broker request calls actual
+After checking both namespace identities and the isolated routes, the supervisor
+creates a fresh owner-private resolver directory under namespace-local `/tmp`.
+It exclusively creates `/etc/hosts` as a symlink to an initially absent entry in
+that directory; an existing `/etc/hosts` is never replaced. Node requires private
+writable `/etc` and `/tmp` tmpfs mounts, only the two read-only resolver-config
+child mounts, the expected symlink and an empty owner-private resolver directory.
+It holds that directory open with no-follow. Each snapshot is written through a
+new exclusive staging descriptor and atomically renamed inside the pinned
+directory. Node never writes `/etc/hosts` or follows an existing target for
+writing. Failed exclusive creation never removes an entry it did not create.
+The layout and symlink are rechecked before selection and lookup, and cleanup
+closes the directory descriptor. Each broker request calls actual
 `node:dns/promises.lookup` (`getaddrinfo`, IPv4, all answers); neither that API nor
 the transport's guarded connect method is replaced. There is no DNS server,
 external query, query utility or hostname-to-address answer stub in this case.
@@ -105,8 +115,8 @@ satisfying the refusal case.
 This is per-request re-resolution and address-policy evidence for a files-backed
 OS resolver in an isolated namespace. It does not exercise DNS packets, TTLs,
 DNS caches, upstream resolvers, multiple-answer races, or a production DNS adapter.
-The broker being the only egress path (X14) remains unproven. The new case is
-opt-in and unverified until an operator records its actual namespace run.
+The broker being the only egress path (X14) remains unproven. This opt-in fixture
+retains `strictState: unverified`, including the observed run below.
 
 Broker handshake and total request deadlines are lowered to 200/250 ms. The
 files-resolver case uses 500/1000 ms connect/request deadlines. The
@@ -123,6 +133,17 @@ qualification and do not witness the new files-resolver case. Wire-DNS
 resolution/pinning, launcher crossings, credential storage,
 streaming/backpressure, durable monetary reservations, human authentication,
 completion, publication and rollback protection remain separate gates.
+
+On 2026-12-12, an operator-run WSL trial of commit `1d5bddc` with pinned Node
+22.23.2 (SHA-256
+`3517c2df0b2f8cd7f422b4b8450ef81c6889f08eb03e281d6de9079b15e6a327`)
+passed all eight original rows and the files-resolver case. The latter recorded
+exactly three provider/loopback/provider lookups, codes `null`,
+`MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED`, `null`, and exactly two for all six
+connection/request counters. The 41 offline matrix, broker and policy checks
+also passed. This witnesses files-backed OS lookup only, not wire DNS or X14.
+The subsequent exclusive symlink and descriptor-pinned snapshot hardening needs
+its own integrated namespace rerun; the recorded result applies to `1d5bddc`.
 
 Offline controls (no lookup or network activity):
 `node --test test/strict-model-broker.test.mjs test/strict-model-policy.test.mjs`.

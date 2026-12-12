@@ -8,6 +8,7 @@ import {createNamespaceFilesResolver,runFilesResolverTrial} from './strict-tls-l
 const certRoot=process.argv[2];
 const hostNetworkNamespace=process.argv[3];
 const hostMountNamespace=process.argv[4];
+const resolverRoot=process.argv[5];
 if(certRoot!=='/fixtures')throw Error('LAB_FIXTURES');
 const read=name=>fs.readFileSync(`${certRoot}/${name}`,'utf8');
 const rows=[];
@@ -48,7 +49,7 @@ for(const name of ['valid','wrong-name','untrusted','expired','peer-mismatch','r
 }
 // One broker instance, three real OS lookups of one name. Never replace or
 // bypass the guarded TLS connect method; count calls before entering it too.
-const resolver=createNamespaceFilesResolver({hostNetworkNamespace,hostMountNamespace});
+const resolver=createNamespaceFilesResolver({hostNetworkNamespace,hostMountNamespace,resolverRoot});
 let connectCalls=0,serverConnections=0,secureConnections=0,serverRequests=0;
 const resolverSockets=new Set(),resolverSni=[];
 const resolverServer=https.createServer({key:read('server.key'),cert:read('server.crt'),ALPNProtocols:['http/1.1']},(req,res)=>{
@@ -71,6 +72,7 @@ try {
   assert.deepEqual(resolverSni,['api.anthropic.com','api.anthropic.com']);
 } finally {
   await resolverBroker.close();
+  resolver.close();
   for(const socket of resolverSockets)socket.destroy();
   resolverServer.closeAllConnections();
   await new Promise(resolve=>resolverServer.close(resolve));

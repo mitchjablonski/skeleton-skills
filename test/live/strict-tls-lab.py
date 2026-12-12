@@ -13,7 +13,7 @@ import tempfile
 
 NODE_LIMIT=16384
 INNER=r'''
-import json,os,pathlib,resource,subprocess,sys
+import json,os,pathlib,resource,subprocess,sys,tempfile
 outer=sys.argv[1]
 outer_mount=sys.argv[2]
 if os.readlink('/proc/self/ns/mnt')==outer_mount:raise RuntimeError('mount namespace not distinct')
@@ -28,9 +28,12 @@ run('link','set','lo','up')
 run('addr','add','8.8.8.8/32','dev','lo')
 routes=json.loads(run('-j','route','show','table','all'))+json.loads(run('-j','-6','route','show','table','all'))
 if any(route.get('dev')!='lo' or route.get('dst')=='default' for route in routes):raise RuntimeError('unexpected configured route')
+# Namespace identities and isolated routes have been checked before configuration.
+resolver=pathlib.Path(tempfile.mkdtemp(prefix='strict-tls-resolver-',dir='/tmp'))
+os.symlink(str(resolver/'hosts'),'/etc/hosts')  # exclusive creation: never replace an existing entry
 resource.setrlimit(resource.RLIMIT_FSIZE,(16384,16384))
 resource.setrlimit(resource.RLIMIT_CPU,(30,30))
-subprocess.run(['/opt/node','/repo/test/live/strict-tls-lab-inner.mjs','/fixtures',outer,outer_mount],env={},stdin=subprocess.DEVNULL,check=True,timeout=30)
+subprocess.run(['/opt/node','/repo/test/live/strict-tls-lab-inner.mjs','/fixtures',outer,outer_mount,str(resolver)],env={},stdin=subprocess.DEVNULL,check=True,timeout=30)
 '''
 
 def openssl(root,*args):
