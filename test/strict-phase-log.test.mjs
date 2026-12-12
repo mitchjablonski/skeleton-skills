@@ -940,3 +940,79 @@ test('isExt4Observation needs the ext4 magic and the mountinfo name ext4', () =>
   }
   assert.equal(isExt4Observation({ type: 0xef53 | 0xffff0000, mountType: 'ext4' }), false);
 });
+
+storeTest('the Python wrapper refuses when ctypes, fstatfs or the host gate fail, and reads mountinfo past non-UTF-8 paths', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-pyfail-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'existing.jsonl'), '', { mode: 0o600 });
+  const script = String.raw`
+import ctypes, io, json, os, runpy, sys
+module = runpy.run_path(sys.argv[1])
+open_log = module["open_phase_log"]
+g = open_log.__globals__
+target = sys.argv[2] + "/existing.jsonl"
+out = {}
+def attempt():
+    g["PHASE_LOG"].update(path=None, fd=None)
+    ok = open_log({"SKEL_STRICT_PHASE_LOG": target})
+    if g["PHASE_LOG"]["fd"] is not None:
+        os.close(g["PHASE_LOG"]["fd"])
+    return ok
+out["baseline"] = attempt()
+real_cdll = ctypes.CDLL
+def raising(*args, **kwargs):
+    raise OSError("no libc")
+ctypes.CDLL = raising
+out["cdll_raises"] = attempt()
+fd = os.open(target, os.O_RDONLY)
+out["cdll_raises_observed"] = list(g["descriptor_filesystem"](fd))
+class FailingLibc:
+    def fstatfs(self, *args):
+        return -1
+ctypes.CDLL = lambda *args, **kwargs: FailingLibc()
+out["fstatfs_fails"] = attempt()
+out["fstatfs_fails_observed"] = list(g["descriptor_filesystem"](fd))
+ctypes.CDLL = real_cdll
+real_host, opened = g["phase_log_host"], []
+real_open = os.open
+os.open = lambda *args: opened.append(args[0]) or real_open(*args)
+g["phase_log_host"] = lambda: None
+out["host_refused"] = attempt()
+out["host_refused_opened"] = len(opened)
+g["phase_log_host"] = real_host
+os.open = real_open
+import builtins
+real_builtin_open = builtins.open
+def non_utf8_mountinfo(file, *args, **kwargs):
+    if file != "/proc/self/mountinfo":
+        return real_builtin_open(file, *args, **kwargs)
+    with real_builtin_open(file, "rb") as raw:
+        data = raw.read()
+    data = b"99999 1 0:1 /\xff /mnt/\xfe\xff rw - ext4 /dev/x rw\n" + data
+    return io.TextIOWrapper(io.BytesIO(data), encoding=kwargs.get("encoding"), errors=kwargs.get("errors", "strict"))
+g["open"] = non_utf8_mountinfo
+out["non_utf8_observed"] = list(g["descriptor_filesystem"](fd))
+out["non_utf8"] = attempt()
+del g["open"]
+os.close(fd)
+parse = g["parse_mount_type"]
+out["short"] = [parse("mnt_id: 7", "7 1 0:57 / /c rw - 9p"), parse("mnt_id: 7", "7 1 0:57 / /c rw - 9p src"),
+    parse("mnt_id: 7", "7 1 0:57 / /c rw - 9p src rw")]
+print(json.dumps(out))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, dir], { encoding: 'utf8', timeout: 15000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const out = JSON.parse(child.stdout);
+  assert.equal(out.baseline, true);
+  assert.equal(out.cdll_raises, false, 'no libc means no magic, which refuses');
+  assert.deepEqual(out.cdll_raises_observed, [null, 'ext4']);
+  assert.equal(out.fstatfs_fails, false, 'a failed fstatfs refuses');
+  assert.deepEqual(out.fstatfs_fails_observed, [null, 'ext4']);
+  assert.equal(out.host_refused, false);
+  assert.equal(out.host_refused_opened, 0, 'a refused host opens nothing');
+  assert.deepEqual(out.non_utf8_observed, [0xef53, 'ext4']);
+  assert.equal(out.non_utf8, true);
+  // A row needs the type, the source and the super options after " - ".
+  assert.deepEqual(out.short, [null, null, '9p']);
+});

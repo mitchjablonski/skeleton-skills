@@ -301,7 +301,9 @@ def parse_mount_type(fd_info, mount_info):
 def descriptor_filesystem(fd):
     """(statfs f_type, mountinfo type) for an open descriptor; either is None
     when it can't be observed. f_type comes from libc fstatfs: f_type is the
-    first, word-sized field of struct statfs on Linux."""
+    first, word-sized field of struct statfs on Linux. Mountinfo is decoded
+    with surrogateescape, so a non-UTF-8 mount path elsewhere in the table
+    can't hide this descriptor's row (Node decodes it with replacement)."""
     magic = None
     try:
         import ctypes
@@ -312,7 +314,7 @@ def descriptor_filesystem(fd):
     except (OSError, AttributeError, ImportError, ValueError):
         magic = None
     try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info, open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info, open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
             mount_type = parse_mount_type(info.read(), mounts.read())
     except (OSError, ValueError):
         mount_type = None
