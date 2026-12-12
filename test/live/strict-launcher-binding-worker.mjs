@@ -367,7 +367,7 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
   assert.equal(bind.status, 200);
   const {tab} = await bind.json();
   const view = await fetch(`${origin}/api/view`, {signal: AbortSignal.timeout(1000),
-    headers: {'sec-fetch-site': 'same-origin', 'x-skel-tab': tab}});
+    headers: {'sec-fetch-site': 'same-origin', 'x-skel-tab': tab, 'x-skel-req': 'R'.repeat(43)}});
   assert.equal(view.status, 200);
   assert.deepEqual(await view.json(), {view: model, codes: {}, codesDropped: false});
   if (!startupView.takeView()) {

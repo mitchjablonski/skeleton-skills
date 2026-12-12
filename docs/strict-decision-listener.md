@@ -99,7 +99,11 @@ closed, and it is never a decision credential.
 
 **Response authentication (#77/C14).** Every `/api/view` and `/api/state`
 response for a well-formed tab carries `x-skel-mac`: HMAC-SHA256 under that
-tab's view key over `"<status>\n<tab>\n"` followed by the exact body bytes.
+tab's view key over `"<status>\n<tab>\n<request>\n"` followed by the exact
+body bytes. `<request>` is a fresh 32-byte random nonce that the page generates
+for each load and sends as `x-skel-req`. The listener checks only its shape
+(43 base64url characters) and echoes nothing; a missing or malformed nonce
+gets an unauthenticated `400 request-nonce`.
 This covers 200 views, `503` provider failures and the `403` for a replaced
 tab. A malformed tab gets an unauthenticated `403`. The page verifies the MAC
 before it reads the status or the body. A missing, malformed or wrong MAC is
@@ -118,21 +122,11 @@ Scope and limits:
   already holds the port when the browser navigates serves its own page and
   script, so the MAC can't help. That case is out of scope here, and it
   depends on the launcher opening the page right after the listener binds.
-- **No per-request freshness.** The MAC binds the status, the tab and the
-  body, but nothing unique to the request. An earlier authenticated response
-  for the same tab therefore verifies again for as long as that bind lasts.
-  For example, an old view replayed after a recapture would render. We rate
-  this low:
-  - Replaying needs a copy of an earlier response. Responses are `no-store`.
-    Getting one means sniffing loopback (root or `CAP_NET_RAW`) or reading the
-    browser's memory, and either of those already defeats this design.
-  - A squatter can't hold the port while the real listener does, so it never
-    sees the listener's responses.
-  - The page still shows codes only when they bind the capture it rendered,
-    and the host binds each code to its revision.
-
-  A per-load request nonce covered by the MAC would remove replay, and it is
-  tracked separately.
+- **Per-request freshness.** The MAC covers the load's own request nonce, so
+  a response verifies only for the load that asked for it. An authenticated
+  response recorded from an earlier load, for example an old view replayed
+  after a recapture, gets the R7 copy. The nonce is chosen by the page, so
+  freshness depends on the page's random source (`crypto.getRandomValues`).
 
 **`close()`** stops the server and forgets the window navigation, the live
 tab, every pending nonce and the key secret. A `start()` after `close()`
