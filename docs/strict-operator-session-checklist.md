@@ -338,7 +338,11 @@ subreaper probe) inherit `process.env`. They are clean only because the
 launcher deletes the variable first, so keep that delete ahead of any spawn.
 
 Each marker is one JSON line,
-`{"phase":"launch|ack|restart|cleanup|prompt","mark":"start|end","t":<ns>,"wall":"<ISO UTC>"}`.
+`{"phase":"<phase>","mark":"start|end","t":<ns>,"wall":"<ISO UTC>"}`.
+The phases are `launch`, `ack`, `confirm`, `stop`, `restart`, `cleanup` and
+`prompt`. A span that won't reach its end gets an abort line instead:
+`{"phase":"<phase>","mark":"abort","reason":"timeout|refused|cancelled|lost|failed","t":<ns>,"wall":"<ISO UTC>"}`.
+The reason is one of those five classes, never the refusal code.
 `t` is CLOCK_MONOTONIC in nanoseconds, the same clock in both processes. The
 line carries no code, phrase, tab token, path or prompt text. The format is in
 `test/live/strict-phase-log.mjs`, and the offline tests are in
@@ -354,35 +358,66 @@ read the pair locally with
 The files have no shared run ID, so keep them together with the commit, mode,
 load and filesystem notes. The reader cannot authenticate their pairing.
 
-`hostMs` reports the four intervals below. Restart excludes the comparison
+`hostMs` reports the six intervals below. Restart excludes the comparison
 prompt. `promptMs` includes every prompt, including `restartPromptMs`.
 Never subtract that wait twice. Approval refusals, timeouts, interruptions,
 window or terminal loss and incomplete or combined logs produce no host
-timings and exit 2. Count these outcomes separately. Other unsuccessful
+timings and exit 2. Count these outcomes separately. When an unsuccessful
+run's log parses, the report adds `aborts` (counts per phase and class) and
+`unpaired` (per-phase starts with neither an end nor an abort). These are
+counts only, never timings. Other unsuccessful
 runs share the label `unsuccessful`. Keep the original result for diagnosis.
 A successful report is a single diagnostic observation. Keep human sessions
 out of offline benchmark percentiles.
 
-An `ack` start with no matching end is a failed sample, not a slow one.
-Enter was read, but `console.handle` never returned to the prompt, because
-of a refusal, a lost terminal, an interrupt or a timeout. Leave it out of the
-percentiles and count it with the refusals. The same applies to any start
-without an end, in any phase. A refused approval can still close its `ack`
-pair, so a complete pair counts only when the run's final JSON reports
-success.
+An aborted span is a failed sample, not a slow one. Leave it out of the
+percentiles and count it by phase and class. `ack` ends only when the
+approval committed. A refused commit aborts it with `refused`, and a store
+failure aborts it with `failed`. Extra input while a commit is pending
+also gives `failed`. Losing the terminal gives `lost`. Either can leave the
+commit outcome unknown. Do not enter the code again.
+A prompt that times out, is refused,
+cancelled (Ctrl-C or an interrupt) or loses its terminal aborts with that
+class. When the launcher fails, it aborts every span still open with the
+failure's class before cleanup starts, and again after `run` returns.
+
+A start with neither an end nor an abort can mean a process died or a marker
+write failed. This includes cleanup if the wrapper's final marker is missing.
+Keep any final JSON code as the outcome. Count these starts as
+`unpaired`. A complete set of pairs still counts only when the run's final
+JSON reports success.
+
+The format change is not backward-compatible for readers. A successful log
+must now contain the `confirm` and `stop` pairs, and the sts-964a reader
+(`test/live/strict-phase-report.mjs`) is updated to match. Logs written
+before this change are reported as `invalid-markers`. No witnessed run has
+written any.
 
 | Phase | Start | End | Human think time inside today |
 | --- | --- | --- | --- |
 | **Launch to usable review** | The control tab's answer to the last attestation | The listener's completed, authenticated read of `/api/view` for the selected navigation. This is the readiness condition the [protected browser window fixture](strict-namespace-admission.md#protected-browser-window) already uses, via the listener's `observe` callback. Page equivalent: `#status` reads "Showing stored capture …", `#decide` is populated and `#window-phrase` is visible | The seven attestations, if the timer starts at process launch. Each can take up to 120 s |
 | **Submit to durable acknowledgment** | The Enter keystroke that hands the line to `console.handle` | The return of `console.handle`, which comes after `verifyAndCommit` has synced the record. The operator sees its result as the echoed `Recorded: approve · …` line (offline-tested only; no live seat run has shown it yet). The launcher's later "Approval recorded for the selected capture." adds bookkeeping after the commit, so time to it is an upper bound, not the phase | None, if the timer starts at Enter. Choosing notes, revealing the code and typing are think time and stay outside. The page sends nothing under H3, so browser time isn't part of this phase |
+| **Visible confirmation** (`confirm`) | `console.handle` returns with the approval committed (the same instant `ack` ends) | The echoed `Recorded: approve · …` line has been written to the control terminal. Without an echo, the launcher's "Approval recorded for the selected capture." line ends it instead. The first one written wins | None. Nothing waits on the operator |
+| **Graceful stop** (`stop`) | The host's answer to "First contained worker is running …" (after the agent-pane prompt in B2). That answer releases the driver's graceful stop of the first worker | The driver's stop-proof step, which the launcher prints as "The first worker stopped. …" | None. The answer is written after any prompt closes |
 | **Restart to usable window** | "The first worker stopped. …", meaning the stop is proven | "A new contained worker is running from the same approved capture." | The restart prompt (seat recheck and comparison) sits between these two lines, and the agent-pane prompts sit nearby. Subtract the prompt intervals, or have the rehearsal answer them at once |
 | **Cleanup** | The checkpoint body ends, before the listener closes | The wrapper finishes checking for leftover paths, just before it prints the final JSON | None in a healthy run. The fixed deadlines in the [runbook](strict-human-desktop.md#operator-run-for-the-real-wslg-window) apply: browser exit 4 s after SIGTERM, a 2 s window check, and an 800 ms inventory query |
 
 **The restart label.** The browser window is kept across a restart and isn't
 reloaded, so it stays usable throughout. The measured interval is really
-"stop proven to new worker ready". The graceful-stop interval (stop request to
-stop proven) is a separate sub-phase worth timing on its own. Calling the
-phase "restart to new worker" would avoid suggesting a window reload.
+"stop proven to new worker ready". Calling the phase "restart to new worker"
+would avoid suggesting a window reload.
+
+The graceful-stop sub-phase is the separate `stop` span. The driver
+(`test/live/strict-real-seat-restart.py`) runs on the host, outside the
+sandbox, but it is started with an empty environment and gets no phase log.
+So `stop` is bracketed by the two host-visible events around it:
+- **Start:** the launcher's answer that releases the stop.
+- **End:** the driver's stop-proof step.
+
+The span therefore also includes two pipe hops and the driver's small
+bookkeeping after the proof: ending the relay generation and writing the
+staged file. The instant the driver sends SIGTERM inside that span isn't
+marked.
 
 **Where think time leaks.** Every `Type yes to continue.` prompt and the
 approval prompt block the driver, so any timer that spans one includes human
@@ -568,12 +603,12 @@ Each gap has a suggested bead title. Beads are named where one exists.
    managed-output selection aren't in the real-seat flow. Bead: *Operator
    checklist: add a finish step once protected finalization joins the
    real-seat flow (#99).*
-5. **Timestamped phase markers.** This gap is addressed by sts-56mm, which
-   adds the opt-in host-only markers described in section 3. They are tested
-   offline only; no seat run has written them yet. The markers go to a
-   separate file, not the final JSON. One gap remains: the graceful-stop
-   sub-phase (stop request to stop proven) has no marker, because it happens
-   inside the driver.
+5. **Timestamped phase markers.** This gap is addressed by sts-56mm and its
+   follow-up, which add the opt-in host-only markers described in section 3:
+   visible confirmation, the graceful-stop span and explicit aborts. They are
+   tested offline only; no seat run has written them yet. The markers go to
+   a separate file, not the final JSON. One gap remains: the driver's SIGTERM
+   instant inside `stop` isn't marked, because the driver gets no phase log.
 6. **The render gap isn't measured.** On the real seat, "usable review" can
    only be the listener's served read. The gap to the rendered DOM needs its
    own headless measurement. Bead: *X8: measure the served-read to rendered-DOM

@@ -37,26 +37,33 @@ export function bindControlTerminal(input, output, stat = fs.fstatSync) {
 
 // Only a single short, literal answer is accepted. Never echo input or put
 // stdin in raw mode. Cooked terminal echo remains under the operator's control.
-export function confirmAtTerminal(input, output, prompt, timeout = 120_000, signal) {
+// note(reason), when given, receives how the prompt ended for the X8 phase log:
+// "yes", "refused", "timeout", "cancelled" or "lost". The result is unchanged.
+export function confirmAtTerminal(input, output, prompt, timeout = 120_000, signal, note = null) {
+  const tell = (reason) => { try { note?.(reason); } catch {} };
   return new Promise((resolve) => {
     if (signal?.aborted || input.readableEnded || input.destroyed || output.destroyed) {
+      tell(signal?.aborted ? "cancelled" : "lost");
       resolve(false);
       return;
     }
     const answer = Buffer.alloc(5); // "yes" plus CRLF
     let total = 0;
-    const finish = (confirmed) => {
+    const finish = (confirmed, reason) => {
       clearTimeout(timer);
       input.off("data", read);
-      input.off("end", refused);
-      input.off("close", refused);
-      input.off("error", refused);
-      output.off("error", refused);
-      signal?.removeEventListener("abort", refused);
+      input.off("end", lost);
+      input.off("close", lost);
+      input.off("error", lost);
+      output.off("error", lost);
+      signal?.removeEventListener("abort", cancelled);
       input.pause();
+      tell(confirmed ? "yes" : reason);
       resolve(confirmed);
     };
-    const refused = () => finish(false);
+    const refused = () => finish(false, "refused");
+    const lost = () => finish(false, "lost");
+    const cancelled = () => finish(false, "cancelled");
     const read = (chunk) => {
       if (!Buffer.isBuffer(chunk) || total + chunk.length > answer.length) return refused();
       chunk.copy(answer, total);
@@ -64,21 +71,21 @@ export function confirmAtTerminal(input, output, prompt, timeout = 120_000, sign
       const end = answer.indexOf(10);
       if (end === -1) return;
       const line = answer.subarray(0, end).toString("latin1");
-      finish(end === total - 1 && (line === "yes" || line === "yes\r"));
+      finish(end === total - 1 && (line === "yes" || line === "yes\r"), "refused");
     };
-    const timer = setTimeout(refused, timeout);
-    input.once("end", refused);
-    input.once("close", refused);
-    input.once("error", refused);
-    output.once("error", refused);
-    signal?.addEventListener("abort", refused, { once: true });
+    const timer = setTimeout(() => finish(false, "timeout"), timeout);
+    input.once("end", lost);
+    input.once("close", lost);
+    input.once("error", lost);
+    output.once("error", lost);
+    signal?.addEventListener("abort", cancelled, { once: true });
     input.pause();
     input.on("data", read);
     try {
       output.write(`${prompt} Type yes to continue.\n`);
       input.resume();
     } catch {
-      refused();
+      lost();
     }
   });
 }
