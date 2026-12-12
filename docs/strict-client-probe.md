@@ -267,8 +267,9 @@ has no such path.
 The native tools then exercise three separate cases.
 
 - **Read-only link.** Both Write and Edit must refuse `alias-control`
-  specifically because it is a symbolic link.
-- **Hard links.** The host creates two names for one regular file, checks
+  specifically because it is a symbolic link. This is the client's own
+  final-component check. It gives no evidence about sandbox enforcement.
+- **Hard links.** The host creates two names inside `/work` for one regular file, checks
   the shared device and inode, two links and exact bytes, and holds the
   original open. Edit through `hard-peer.txt` must replace only that name.
   Reading `hard-base.txt` must still return the original text.
@@ -294,5 +295,7 @@ Observed on WSL with Claude Code 2.1.346 and Node 22.23.2, 19 tool results
 arrived over 20 local mock requests. A different client may implement edits
 differently. An in-place update, a generic refusal or any layout mismatch
 fails this case. The evidence covers only these fixture names, tool calls and
-mounts. Other home paths, mounts, `/proc` entries and production adoption
-remain open. The case retains `strictState: unverified`.
+mounts. Native writes through intermediate directory links, Write and shell
+writes through hard links, and hard links to files outside the workspace
+remain open. So do other home paths, mounts, `/proc` entries and production
+adoption. The case retains `strictState: unverified`.

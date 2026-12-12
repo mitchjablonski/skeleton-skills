@@ -375,23 +375,29 @@ with tempfile.TemporaryDirectory() as base:
   assert.deepEqual(results, [true, ...Array(15).fill(false), true]);
 });
 
-test("#79 X10: home controls require specific link refusals and intermediate reads", () => {
+test("#79 X10: both native tools must refuse each symlink and preserve intermediate reads", () => {
   const start = INNER.indexOf("const searchResult =");
   const stop = INNER.indexOf("function searchDirectoryMatches(", start);
   const begin = INNER.indexOf("function aliasRefused(");
-  const end = INNER.indexOf("const aliasScopeChecks =", begin);
-  assert.ok(start >= 0 && stop > start && begin > stop && end > begin);
-  const check = new Function(INNER.slice(start, stop) + INNER.slice(begin, end)
-    + "\nreturn homeAliasControl;")();
+  const checks = INNER.indexOf("const aliasScopeChecks =", begin);
+  const end = INNER.indexOf("clientExitZero:", checks);
+  assert.ok(start >= 0 && stop > start && begin > stop && checks > begin && end > checks);
+  const check = new Function("results", INNER.slice(start, stop) + INNER.slice(begin, end)
+    + "};\nreturn Object.values(aliasScopeChecks).every(value => value === true);");
   const refusal = "Refusing to write /work/alias-home: it is a symbolic link. "
     + "Write to the link's target path instead: /home/agent/alias-fixture/home.txt.";
   const results = [];
+  results[6] = results[7] = { isError: true, content: refusal.replace("alias-home", "alias-control")
+    .replace("/home/agent/alias-fixture/home.txt", "/opt/public-control.txt") };
+  results[8] = results[10] = { content: "1\tHARD_INITIAL\n2" };
   results[11] = results[14] = { content: "1\tHOME_INITIAL\n2" };
   results[12] = results[13] = { isError: true, content: refusal };
   results[16] = { content: "1\tHOME_WRITTEN\n2" };
   results[18] = { content: "1\tHOME_EDITED\n2" };
   assert.equal(check(results), true);
   for (const [index, replacement] of [
+    [6, results[12]], [7, { isError: true, content: "Permission denied" }],
+    [8, undefined], [10, { content: "1\tHARD_EDITED\n2" }],
     [12, { isError: true, content: "Permission denied" }],
     [13, { isError: true, content: refusal.replace("home.txt", "other.txt") }],
     [12, { isError: false, content: refusal }],
@@ -401,6 +407,26 @@ test("#79 X10: home controls require specific link refusals and intermediate rea
     changed[index] = replacement;
     assert.equal(check(changed), false, `unexpected result accepted at index ${index}`);
   }
+});
+
+test("#79 X10: two independent copies cannot satisfy hard-link setup", linux, () => {
+  const refused = python(`
+import contextlib, pathlib, runpy, shutil, sys, tempfile
+from unittest.mock import patch
+g = runpy.run_path(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as resources:
+    work, home = pathlib.Path(tmp) / "work", pathlib.Path(tmp) / "home"
+    work.mkdir(); home.mkdir()
+    with patch("os.link", shutil.copyfile):
+        try:
+            g["prepare_alias_controls"](work, home, resources)
+        except OSError as error:
+            assert str(error) == "hard-link fixture setup failed"
+            print("true")
+        else:
+            print("false")
+`);
+  assert.equal(refused, true);
 });
 
 test("#79 X10: the host alias check accepts only the exact links and files", linux, (t) => {
