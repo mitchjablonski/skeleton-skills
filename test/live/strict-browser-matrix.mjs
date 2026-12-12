@@ -119,7 +119,7 @@ try {
   // replaceState the reload would carry Sec-Fetch-Site none and get the shell,
   // and only the spent nonce would keep the capture hidden.
   row("B2", "reload (CDP Page.reload after the app strips the nonce) is refused with the static page; no capture",
-    /can only be opened from the launcher's control window/.test(reloadText) && log.slice(n).some((e) => e.url === "/" && e.code === "document-site")
+    /can only be opened from the terminal tab showing the SKELETON STRICT CONTROL banner/.test(reloadText) && log.slice(n).some((e) => e.url === "/" && e.code === "document-site")
       && !(await tabA.eval("!!document.querySelector('[data-strict-capture]')")),
     { text: reloadText.trim(), listener: logSince(n) });
 
@@ -199,7 +199,7 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   // top-level navigation itself: the hostile tab must end up on the listener
   // origin showing the static refusal page.
   const navSeen = await tabE.waitUntil(`location.origin === ${JSON.stringify(origin)}
-    && /can only be opened from the launcher's control window/.test(document.body.innerText)`, 15000);
+    && /can only be opened from the terminal tab showing the SKELETON STRICT CONTROL banner/.test(document.body.innerText)`, 15000);
   const eText = await tabE.eval("document.body.innerText").catch(() => "");
   const reached = logSince(n);
   const anyOk = log.slice(n).some((e) => e.status < 400 && !e.url.startsWith("/assets/"));
