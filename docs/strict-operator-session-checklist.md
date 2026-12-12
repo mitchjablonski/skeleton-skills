@@ -627,8 +627,8 @@ may be alive. Never type a decision code again in a later prompt or run.**
   answers the console's exact retry from the record and doesn't decide
   twice. See "a server killed after the durable commit loses only the reply"
   in `test/strict-control-composed-recovery.test.mjs`, and
-  `test/strict-control-store.test.mjs`. This runs only through the H3
-  console's `retry`, which the real-seat prompt doesn't offer (gap 3).
+  `test/strict-control-store.test.mjs`. The real-seat prompt offers the H3
+  console's `retry` when the console has kept the approval request.
 - **A crash under the lock or before the rename.** A fresh server refuses and
   leaves the lock, the holder, any staged bytes and the canonical record
   unchanged (same composed test). Recovery from there is manual, and it is

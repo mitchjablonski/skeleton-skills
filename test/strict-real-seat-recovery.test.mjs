@@ -20,7 +20,8 @@ const UNAVAILABLE = Object.freeze({ kind: 'rejected', code: 'unavailable' });
  * verifyAndCommit calls; endSession revokes. `committed` mirrors the launcher's
  * own check: true only after a committed reply for this pair.
  */
-function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke' } = {}) {
+function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke', loseOnEnd = false, abortOnEnd = false } = {}) {
+  const controller = new AbortController();
   const calls = { decide: [], recapture: 0, end: 0, handled: [] };
   let launcherCommitted = false;
   const authority = {
@@ -39,6 +40,7 @@ function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke' } = {}) 
     recapture() { calls.recapture += 1; return UNAVAILABLE; },
     endSession(request) {
       calls.end += 1;
+      if (abortOnEnd) controller.abort();
       return end === 'revoke' ? { kind: 'admissions-revoked', requestId: request.requestId, at: AT } : UNAVAILABLE;
     },
   };
@@ -53,7 +55,8 @@ function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke' } = {}) 
   let text = '';
   Object.assign(output, { isTTY: true, write(value) { text += value; } });
   let unknown = 'not-called';
-  const promise = readOperatorApproval({ input, output, interactive: () => true, console,
+  const promise = readOperatorApproval({ input, output, interactive: () => !loseOnEnd || calls.end === 0, console,
+    signal: controller.signal,
     committed: () => launcherCommitted, timeout: 5000, recover,
     onOutcomeUnknown: (value) => { unknown = value; } });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -90,6 +93,20 @@ test('end closes new decisions and finishes; the outcome stays unknown', async (
   assert.match(s.text(), /New decisions are now closed for this session/);
   assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
 });
+
+for (const interruption of ['loseOnEnd', 'abortOnEnd']) {
+  test(`an interrupted end preserves the unknown approval outcome (${interruption})`, async () => {
+    const s = seat({ [interruption]: true });
+    await s.type(`approve ${CODE}`);
+    await s.type('end');
+    await s.type('yes');
+    assert.equal(await s.promise, false);
+    assert.equal(s.calls.end, 1);
+    assert.equal(s.base.kept(), null);
+    assert.equal(s.unknown(), true);
+    assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
+  });
+}
 
 test('recapture is refused before the console, and a code is never accepted again', async () => {
   const s = seat({ replies: [UNAVAILABLE, 'commit'] });
@@ -164,6 +181,6 @@ test('the contained run turns recovery on and wires end to the store', () => {
   assert.match(source, /const noteUnknown = \(unknown\) => \{ stillUnknown = unknown === true; \};/);
   assert.match(source, /readOperatorApproval\(\{[^}]*recover: true, onOutcomeUnknown: noteUnknown,[^}]*\}\)/s);
   assert.match(source, /approvalRefusal\(reachedAuthority, console, authorityCommitted \|\| stillUnknown\)/);
-  assert.match(source, /endSession\(request\) \{\s*if \(control\.signal\.aborted\) return REFUSED;\s*return authority\.endSession\(request\);/);
+  assert.match(source, /endSession\(request\) \{\s*if \(control\.signal\.aborted \|\| !control\.windowCurrent\(\)\) return REFUSED;\s*return authority\.endSession\(request\);/);
   assert.match(source, /recapture: \(\) => REFUSED,/);
 });

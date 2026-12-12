@@ -133,8 +133,11 @@ export async function readOperatorApproval({ input, output, interactive, console
       if (word === 'retry' || word === 'end') lastCommand = word;
       // A confirmed end gives up a kept request: its outcome stays unknown.
       const givingUp = word === 'yes' && lastCommand === 'end' && keptNow();
+      // The console clears kept before awaiting endSession. Loss or abort
+      // can finish this prompt before the reply callback ever runs.
+      if (givingUp) abandoned = true;
       handled(word, (lines) => {
-        if (givingUp) abandoned = true;
+        if (givingUp && keptNow()) abandoned = false; // no end dispatched
         if (committed() === true) return succeed(lines);
         if (endedNow()) {
           for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
