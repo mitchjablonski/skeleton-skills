@@ -97,9 +97,9 @@ export function phaseMark(phase, mark) {
   try { sink.mark(phase, mark); } catch { /* measurement only */ }
 }
 
-/** Open a span. A no-op while the sink is off. */
+/** Open a span. A no-op while the sink is off or while that span is already open. */
 export function phaseStart(phase) {
-  if (!sink || !PHASES.includes(phase)) return;
+  if (!sink || !PHASES.includes(phase) || open.has(phase)) return;
   open.add(phase);
   phaseMark(phase, "start");
 }
@@ -128,7 +128,8 @@ export function abortReason(code) {
   if (code === "real-seat-interrupted") return "cancelled";
   if (/timeout/.test(code)) return "timeout";
   if (/lost/.test(code)) return "lost";
-  if (/refused|mismatch/.test(code)) return "refused";
+  // Attestation refusals end in -not-excluded, -not-attested or -unconfirmed.
+  if (/refused|mismatch|-not-(?:excluded|attested)$|-unconfirmed$/.test(code)) return "refused";
   return "failed";
 }
 
