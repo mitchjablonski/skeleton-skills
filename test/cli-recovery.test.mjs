@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { configDecision, enrollment } from "../lib/config-hook.mjs";
 import { makeRequestedStandin, STANDIN_SEAM } from "./fixtures/strict-standin.mjs";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -166,12 +167,16 @@ test("inconclusive projectStrictStatus fails closed and omits init --force hints
 
     const statusHuman = spawnSync(process.execPath, [path.join(pluginDir, "bin", "skel.mjs"), "status"], { cwd: projectDir, env: projectEnv, encoding: "utf8" });
     assert.equal(statusHuman.status, 1, label);
+    assert.match(statusHuman.stderr, /strict: inconclusive/, label);
     assert.match(statusHuman.stderr, /strict launcher/, label);
     assert.doesNotMatch(statusHuman.stderr, /--force|! shell mode/i, label);
 
     const statusJson = spawnSync(process.execPath, [path.join(pluginDir, "bin", "skel.mjs"), "status", "--json"], { cwd: projectDir, env: projectEnv, encoding: "utf8" });
     assert.equal(statusJson.status, 1, label);
-    assert.doesNotMatch(JSON.parse(statusJson.stdout).error, /--force|! shell mode/i, label);
+    const parsedInvalidJson = JSON.parse(statusJson.stdout);
+    assert.equal(parsedInvalidJson.strict?.state, "inconclusive", label);
+    assert.equal(parsedInvalidJson.strict?.requested, null, label);
+    assert.doesNotMatch(parsedInvalidJson.error, /--force|! shell mode/i, label);
 
     const toolRes = spawnSync(process.execPath, [path.join(pluginDir, "bin", "skel-hook.mjs")], { cwd: projectDir, env: projectEnv, input: JSON.stringify({ cwd: projectDir, tool_name: "Edit", tool_input: { file_path: path.join(projectDir, "code.js"), old_string: "a", new_string: "b" } }), encoding: "utf8" });
     assert.equal(toolRes.status, 0, toolRes.stderr);
@@ -179,5 +184,157 @@ test("inconclusive projectStrictStatus fails closed and omits init --force hints
     assert.equal(toolOut.permissionDecision, "deny", label);
     assert.match(toolOut.permissionDecisionReason, /strict launcher/, label);
     assert.doesNotMatch(toolOut.permissionDecisionReason, /--force|! shell mode/i, label);
+
+    // Valid state with inconclusive strict status must not silently exit 0 or set strict: null.
+    const validProjectDir = path.join(root, `valid-${label}`);
+    fs.mkdirSync(validProjectDir, { recursive: true });
+    const validEnv = { ...env, CLAUDE_PROJECT_DIR: validProjectDir };
+    const initValid = spawnSync(process.execPath, [path.join(packageRoot, "bin", "skel.mjs"), "init", "valid-inconclusive"], { cwd: validProjectDir, env: validEnv, encoding: "utf8" });
+    assert.equal(initValid.status, 0, initValid.stderr);
+
+    const validHuman = spawnSync(process.execPath, [path.join(pluginDir, "bin", "skel.mjs"), "status"], { cwd: validProjectDir, env: validEnv, encoding: "utf8" });
+    assert.equal(validHuman.status, 1, label);
+    assert.match(validHuman.stdout, /^strict: inconclusive — skel couldn't tell whether strict is requested for this project\./, label);
+    assert.match(validHuman.stdout, /Next: Until `skel status` reads cleanly, don't approve, reshape or finalize/, label);
+    assert.match(validHuman.stdout, /valid-inconclusive — phase: scaffold/, label);
+    assert.doesNotMatch(validHuman.stdout + validHuman.stderr, /--force/i, label);
+
+    const validJson = spawnSync(process.execPath, [path.join(pluginDir, "bin", "skel.mjs"), "status", "--json"], { cwd: validProjectDir, env: validEnv, encoding: "utf8" });
+    assert.equal(validJson.status, 1, label);
+    const parsedValidJson = JSON.parse(validJson.stdout);
+    assert.equal(parsedValidJson.phase, "scaffold", label);
+    assert.equal(parsedValidJson.strict?.state, "inconclusive", label);
+    assert.equal(parsedValidJson.strict?.requested, null, label);
+    assert.match(parsedValidJson.strict?.summary ?? "", /inconclusive/, label);
+    assert.match(parsedValidJson.strict?.next ?? "", /skel status/, label);
+  }
+});
+
+test("enrollment, configDecision, repair hooks, outside target edits, and skel install respect strict hint gating", t => {
+  const { root, env } = fixture(t);
+  const standinDir = path.join(root, "standin-plugin");
+  makeRequestedStandin(packageRoot, standinDir);
+  const projectDir = path.join(root, "project");
+  const outsideDir = path.join(root, "outside");
+  fs.mkdirSync(path.join(projectDir, ".skeleton"), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, ".skeleton", "state.json"), "{");
+
+  // Direct API helpers fail closed unless allowForceHint: true is requested (H16).
+  const directClosed = enrollment(projectDir);
+  assert.equal(directClosed.protected, true);
+  assert.equal(directClosed.invalid, true);
+  assert.match(directClosed.reason, /strict launcher/);
+  assert.doesNotMatch(directClosed.reason, /--force|move an unexpected/i);
+  const directDecisionClosed = configDecision({ cwd: projectDir }, projectDir);
+  assert.equal(directDecisionClosed.decision, "block");
+  assert.match(directDecisionClosed.reason, /strict launcher/);
+  assert.doesNotMatch(directDecisionClosed.reason, /--force|move an unexpected/i);
+  assert.match(enrollment(projectDir, new Map(), { allowForceHint: true }).reason, /skel init --force/);
+  assert.match(configDecision({ cwd: projectDir }, projectDir, { allowForceHint: true }).reason, /skel init --force/);
+
+  // H6: phase-change Bash command when loadGate rejects (both cwd=project and outside cwd with session=project).
+  const runFaultHook = (binDir, cwd, claudeDir) => {
+    const hookUrl = pathToFileURL(path.join(binDir, "lib", "hook.mjs")).href;
+    const code = `import { runHook } from ${JSON.stringify(hookUrl)}; await runHook({ loadGate: () => Promise.reject(new Error("gate load fault")) });`;
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+      cwd,
+      env: { ...env, CLAUDE_PROJECT_DIR: claudeDir },
+      input: JSON.stringify({ cwd, tool_name: "Bash", tool_input: { command: "skel reshape" } }),
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout).hookSpecificOutput;
+  };
+  for (const [label, cwd, claudeDir] of [
+    ["cwd-invalid", projectDir, projectDir],
+    ["session-invalid", outsideDir, projectDir],
+  ]) {
+    const strictFault = runFaultHook(standinDir, cwd, claudeDir);
+    assert.equal(strictFault.permissionDecision, "ask", `strict H6 ${label}`);
+    assert.match(strictFault.permissionDecisionReason, /gate could not run/, `strict H6 ${label}`);
+    assert.match(strictFault.permissionDecisionReason, /state\.json/, `strict H6 ${label}`);
+    assert.match(strictFault.permissionDecisionReason, /strict launcher/, `strict H6 ${label}`);
+    assert.doesNotMatch(strictFault.permissionDecisionReason, /--force|move an unexpected|! shell mode/i, `strict H6 ${label}`);
+
+    const defaultFault = runFaultHook(packageRoot, cwd, claudeDir);
+    assert.equal(defaultFault.permissionDecision, "ask", `default H6 ${label}`);
+    assert.match(defaultFault.permissionDecisionReason, /gate could not run/, `default H6 ${label}`);
+    assert.match(defaultFault.permissionDecisionReason, /state\.json/, `default H6 ${label}`);
+    assert.match(defaultFault.permissionDecisionReason, /skel init --force/, `default H6 ${label}`);
+  }
+
+  // H7: phase-change Bash command when gate runs normally against invalid protection or sessionProtection.
+  const runHookBin = (binDir, cwd, claudeDir, payload) => {
+    const res = spawnSync(process.execPath, [path.join(binDir, "bin", "skel-hook.mjs")], {
+      cwd,
+      env: { ...env, CLAUDE_PROJECT_DIR: claudeDir },
+      input: JSON.stringify({ cwd, ...payload }),
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout).hookSpecificOutput;
+  };
+  for (const [label, cwd, claudeDir] of [
+    ["protection-invalid", projectDir, projectDir],
+    ["sessionProtection-invalid", outsideDir, projectDir],
+  ]) {
+    const payload = { tool_name: "Bash", tool_input: { command: "skel reshape" } };
+    const strictRepair = runHookBin(standinDir, cwd, claudeDir, payload);
+    assert.equal(strictRepair.permissionDecision, "ask", `strict H7 ${label}`);
+    assert.match(strictRepair.permissionDecisionReason, /state\.json/, `strict H7 ${label}`);
+    assert.match(strictRepair.permissionDecisionReason, /strict launcher/, `strict H7 ${label}`);
+    assert.doesNotMatch(strictRepair.permissionDecisionReason, /--force|move an unexpected|! shell mode/i, `strict H7 ${label}`);
+
+    const defaultRepair = runHookBin(packageRoot, cwd, claudeDir, payload);
+    assert.equal(defaultRepair.permissionDecision, "ask", `default H7 ${label}`);
+    assert.match(defaultRepair.permissionDecisionReason, /state\.json/, `default H7 ${label}`);
+    assert.match(defaultRepair.permissionDecisionReason, /skel init --force/, `default H7 ${label}`);
+  }
+
+  // H8: Edit outside cwd targeting an invalid-state project (failureTarget path).
+  const targetEdit = { tool_name: "Edit", tool_input: { file_path: path.join(projectDir, "code.js"), old_string: "a", new_string: "b" } };
+  const strictTarget = runHookBin(standinDir, outsideDir, outsideDir, targetEdit);
+  assert.equal(strictTarget.permissionDecision, "deny");
+  assert.match(strictTarget.permissionDecisionReason, /state\.json/);
+  assert.match(strictTarget.permissionDecisionReason, /strict launcher/);
+  assert.doesNotMatch(strictTarget.permissionDecisionReason, /--force|move an unexpected|! shell mode/i);
+
+  const defaultTarget = runHookBin(packageRoot, outsideDir, outsideDir, targetEdit);
+  assert.equal(defaultTarget.permissionDecision, "deny");
+  assert.match(defaultTarget.permissionDecisionReason, /state\.json/);
+  assert.match(defaultTarget.permissionDecisionReason, /skel init --force/);
+  assert.match(defaultTarget.permissionDecisionReason, /! shell mode/);
+
+  // skel install: fillAtOrBelow above (:694) and nested (:714) paths omit --force in strict mode.
+  const legacySettings = JSON.stringify({
+    hooks: {
+      PreToolUse: [{ matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash", hooks: [{ type: "command", command: 'node "/old/bin/skel-hook.mjs"' }] }],
+    },
+  });
+  for (const [label, corruptRel] of [
+    ["above", [".skeleton", "state.json"]],
+    ["nested", ["nested", ".skeleton", "state.json"]],
+  ]) {
+    const installDir = path.join(root, `install-${label}`);
+    fs.mkdirSync(path.join(installDir, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(installDir, ".claude", "settings.local.json"), legacySettings);
+    const badStatePath = path.join(installDir, ...corruptRel);
+    fs.mkdirSync(path.dirname(badStatePath), { recursive: true });
+    fs.writeFileSync(badStatePath, "{");
+    const installEnv = { ...env, CLAUDE_PROJECT_DIR: installDir };
+
+    const strictInstall = spawnSync(process.execPath, [path.join(standinDir, "bin", "skel.mjs"), "install", installDir], { cwd: installDir, env: installEnv, encoding: "utf8" });
+    assert.equal(strictInstall.status, 0, strictInstall.stderr);
+    assert.match(strictInstall.stdout, /not removing the older install's hooks/, `strict install ${label}`);
+    assert.match(strictInstall.stdout, /state\.json/, `strict install ${label}`);
+    assert.match(strictInstall.stdout, /strict launcher/, `strict install ${label}`);
+    assert.doesNotMatch(strictInstall.stdout + strictInstall.stderr, /--force|move an unexpected/i, `strict install ${label}`);
+
+    const defaultInstall = spawnSync(process.execPath, [path.join(packageRoot, "bin", "skel.mjs"), "install", installDir], { cwd: installDir, env: installEnv, encoding: "utf8" });
+    assert.equal(defaultInstall.status, 0, defaultInstall.stderr);
+    assert.match(defaultInstall.stdout, /not removing the older install's hooks/, `default install ${label}`);
+    assert.match(defaultInstall.stdout, /state\.json/, `default install ${label}`);
+    assert.match(defaultInstall.stdout, /skel init --force/, `default install ${label}`);
   }
 });

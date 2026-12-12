@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { scanRepo, searchable, toSteps, stripMarkers } from "../lib/markers.mjs";
 import { STATE_DIR, findRoot, readState, writeState, initState, insideRoot, legacyConfigDir, projectKey, realish, refreshReceiptIndex, skelStateDir, storePath, writeFileAtomic } from "../lib/state.mjs";
 import { clearConfigNotice, readConfigNotice } from "../lib/config-notice.mjs";
-import { projectStrictStatus, refuseInBoundaryTransition, strictStatusLead } from "../lib/strict-status.mjs";
+import { PROMPT_NOTICE_INCONCLUSIVE, projectStrictStatus, refuseInBoundaryTransition, strictStatusLead } from "../lib/strict-status.mjs";
 import { renderPrBody } from "../lib/pr-body.mjs";
 import { PLUGIN_ID, claudeConfigDir, hasLegacyHooks, installStatus, isSkelConfigHook, isSkelHook, pluginEvidence, pluginStatus, registrationNotice, rulePath, skelStopHook } from "../lib/install-status.mjs";
 import { isLegacyCopy, renderLegacy } from "../lib/legacy-copy.mjs";
@@ -690,9 +690,16 @@ function removeSkelHooks(settings) {
  */
 const FILL_WALK_SKIP = new Set([".git", "node_modules"]);
 const FILL_WALK_DEPTH = 40;
-function fillAtOrBelow(target) {
-  const above = [target, process.env.CLAUDE_PROJECT_DIR].filter(Boolean).map((b) => enrollment(b)).find((s) => s.protected);
-  if (above) return above;
+async function formatEnrollment(hit, base, opts = {}) {
+  if (!hit?.invalid) return hit;
+  return await allowsForceInitHint(hit.root || base) ? enrollment(base, new Map(), { ...opts, allowForceHint: true }) : hit;
+}
+
+async function fillAtOrBelow(target) {
+  for (const base of [target, process.env.CLAUDE_PROJECT_DIR].filter(Boolean)) {
+    const status = enrollment(base);
+    if (status.protected) return formatEnrollment(status, base);
+  }
   const unsure = (why) => ({ protected: true, reason: `skel can't rule out a fill below the project (${why})` });
   const seen = new Set();
   const stack = [[path.resolve(target), 0]];
@@ -712,7 +719,7 @@ function fillAtOrBelow(target) {
       const child = path.join(dir, e.name);
       if (e.name === STATE_DIR) {
         const status = enrollment(dir, new Map(), { boundary: dir });
-        if (status.protected) return status;
+        if (status.protected) return formatEnrollment(status, dir, { boundary: dir });
         continue;
       }
       if (FILL_WALK_SKIP.has(e.name)) continue;
@@ -765,7 +772,7 @@ async function installForPlugin(dir, mode) {
   let removedCopies = [];
   const customized = [];
   if (legacyHooks || copies.length) {
-    const fill = fillAtOrBelow(target);
+    const fill = await fillAtOrBelow(target);
     const evidence = pluginEvidence(target);
     if (fill) {
       kept.push(`not removing the older install's hooks or skill copies: ${fill.reason}. Removing the gate mid-fill is what the settings guard holds, and the running session keeps its hooks anyway. Finish the skeleton or run \`skel reshape\`, then run \`skel install\` again.`);
@@ -977,8 +984,27 @@ const commands = {
     // output has no strict lines; the JSON always carries the field. When
     // strict is requested, the human output leads with them (#229).
     let strict = null;
-    try { strict = await projectStrictStatus(root); } catch { strict = null; }
-    const strictLead = strictStatusLead(strict);
+    let strictInconclusive = false;
+    try {
+      strict = await projectStrictStatus(root);
+    } catch {
+      strictInconclusive = true;
+    }
+    if (!strict || typeof strict.requested !== "boolean") {
+      strictInconclusive = true;
+      strict = Object.freeze({
+        state: "inconclusive",
+        requested: null,
+        summary: `Strict tier: inconclusive. ${PROMPT_NOTICE_INCONCLUSIVE[0]}`,
+        next: PROMPT_NOTICE_INCONCLUSIVE[1],
+      });
+    }
+    const strictLead = strictInconclusive
+      ? [
+          `strict: inconclusive — ${PROMPT_NOTICE_INCONCLUSIVE[0]}`,
+          `Next: ${PROMPT_NOTICE_INCONCLUSIVE[1]}`,
+        ]
+      : strictStatusLead(strict);
     const state = readState(root);
     if (!validState(state)) {
       const stateFile = path.join(root, STATE_DIR, "state.json");
@@ -1005,6 +1031,7 @@ const commands = {
     const stores = await storeNotice(root);
     let registration = null;
     try { registration = registrationNotice(root, "cli"); } catch {}
+    if (strictInconclusive) process.exitCode = 1;
     if (args.includes("--json")) {
       console.log(JSON.stringify({ ...state, errors, drift, ...sourceCheck, configNotice, ...(feedbackLock ? { feedbackLockNotice: feedbackLock } : {}), ...(stores ? { storeNotice: stores } : {}), ...(registration ? { registrationNotice: registration } : {}), strict, steps: steps.map(({ fences, ...s }) => ({
         ...s, fences: fences.map(({ body, ...f }) => f),
@@ -1612,7 +1639,10 @@ const commands = {
     // Finishing a committed move changes nothing a session relies on.
     if (!plan.marked) {
       for (const base of new Set([root, process.env.CLAUDE_PROJECT_DIR].filter(Boolean))) {
-        const status = enrollment(base);
+        let status = enrollment(base);
+        if (status.invalid && await allowsForceInitHint(status.root || base)) {
+          status = enrollment(base, new Map(), { allowForceHint: true });
+        }
         if (status.protected) die(`not migrating: ${status.reason}. Settings reloads are held until then, so the running session may enforce only the rule for ${plan.from}. Finish the skeleton first, or run \`skel reshape\`, which discards the approval so it has to be given again. Then restart Claude Code and run \`skel migrate\`. The records stay where they are, and skel keeps using them.`);
       }
       const install = installStatus(root, plan.to);
