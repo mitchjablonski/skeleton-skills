@@ -4,7 +4,9 @@
 // the caller's prove()/create() callbacks.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { anchorHeadOf, serializeAnchorHead } from "../lib/strict-anchor-head.mjs";
+import {
+  ANCHOR_HEAD_FORMAT, anchorHeadOf, canonicalAnchorJson, humanRecordInstanceId, journalInstanceId, serializeAnchorHead,
+} from "../lib/strict-anchor-head.mjs";
 import { ANCHOR_COORDINATOR_REFUSAL_CODES, createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
 
 const ID = "a".repeat(64), OTHER = "b".repeat(64), T1 = "1".repeat(64), T2 = "2".repeat(64), CTX = "proj/s1";
@@ -12,6 +14,7 @@ const authority = n => ({ journal: Array.from({ length: n }, (_, i) => ({ intent
 const valid = record => ({ state: "valid", record });
 const INITIAL = serializeAnchorHead(anchorHeadOf("authority", authority(0)));
 
+const headCount = entry => Object.values(entry.head.prefixes)[0]?.count;
 function fakeAnchor() {
   const entries = new Map(), pending = new Map(), log = [];
   let locked = false;
@@ -22,7 +25,7 @@ function fakeAnchor() {
     readEntry(id) { inLock("readEntry"); return entries.get(id) ?? null; },
     readPending(ctx) { inLock("readPending"); return pending.get(ctx) ?? null; },
     readLiveEntries(ctx) { inLock("readLiveEntries"); return [...entries.values()].filter(e => e.status === "live" && e.ctx === ctx); },
-    writeEntry(ctx, entry) { inLock("writeEntry"); log.push(["writeEntry", entry.instanceId, entry.head.prefixes.journal?.count]); entries.set(entry.instanceId, { ...entry, ctx }); },
+    writeEntry(ctx, entry) { inLock("writeEntry"); log.push(["writeEntry", entry.instanceId, headCount(entry)]); entries.set(entry.instanceId, { ...entry, ctx }); },
     writePending(ctx, p) { inLock("writePending"); log.push(["writePending", p.instanceId]); pending.set(ctx, p); },
     clearPending(ctx, p) { inLock("clearPending"); assert.deepEqual(pending.get(ctx), p); log.push(["clearPending", p.instanceId]); pending.delete(ctx); },
     // Outside-host cancellation (writers stopped), for vector 34.
@@ -210,4 +213,182 @@ test("resume converts only the exact pending entry seen before the proof (same I
   assert.deepEqual(result, { action: "refuse", code: "enrollment-pending", reason: "pending-replaced" });
   assert.equal(anchor.entries.size, 0);
   assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T2, initialHead: INITIAL });
+});
+
+test("independent contexts: two projects and two sessions of one project do not interfere (vector 18)", () => {
+  const anchor = fakeAnchor();
+  const c = createAnchorCoordinator(anchor);
+  const idA1 = "c".repeat(64), idA2 = "d".repeat(64), idB1 = "e".repeat(64);
+  for (const [contextKey, instanceId, token] of [
+    ["projA/s1", idA1, T1],
+    ["projA/s2", idA2, T2],
+    ["projB/s1", idB1, "3".repeat(64)],
+  ]) {
+    assert.deepEqual(c.enroll({ kind: "authority", contextKey, instanceId, token, initialRecord: authority(0), create: () => {}, prove: () => {} }),
+      { action: "accept" });
+  }
+  assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idA1, contextKey: "projA/s1", snapshot: valid(authority(3)), locked: true, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idA2, contextKey: "projA/s2", snapshot: valid(authority(2)), locked: true, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idB1, contextKey: "projB/s1", snapshot: valid(authority(4)), locked: true, prove: () => {} }),
+    { action: "accept" });
+
+  // Stalled pending enrollment in another session of projA does not block projA/s2 or projB/s2.
+  assert.throws(() => c.enroll({ kind: "authority", contextKey: "projA/s3", instanceId: "f".repeat(64), token: T1,
+    initialRecord: authority(0), create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
+  assert.deepEqual(c.enroll({ kind: "authority", contextKey: "projB/s2", instanceId: "4".repeat(64), token: T2,
+    initialRecord: authority(0), create: () => {}, prove: () => {} }), { action: "accept" });
+
+  anchor.log.length = 0;
+  // Rolling back projA/s1 refuses without affecting projA/s2 or projB/s1.
+  assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idA1, contextKey: "projA/s1", snapshot: valid(authority(1)), locked: true, prove: () => {} }),
+    { action: "refuse", code: "rollback-detected", reason: "journal-behind" });
+  assert.deepEqual(anchor.log, []);
+  assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idA2, contextKey: "projA/s2", snapshot: valid(authority(2)), locked: true, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idA2, contextKey: "projA/s2", snapshot: valid(authority(3)), locked: true, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idB1, contextKey: "projB/s1", snapshot: valid(authority(4)), locked: true, prove: () => {} }),
+    { action: "accept" });
+
+  // Derived human sessions and publication journals stay isolated too.
+  const humanRec = (epochKey, count) => ({ initial: { epoch: { epochId: "e0", keyHex: epochKey } }, policy: { commandCap: 16 },
+    commands: Array.from({ length: count }, (_, i) => ({ command: { requestId: `h${i}` }, at: i })) });
+  const h1 = humanRecordInstanceId(humanRec("aa", 0)), h2 = humanRecordInstanceId(humanRec("bb", 0));
+  const jKey = Buffer.alloc(32, 9);
+  const jA = journalInstanceId(jKey, "projA"), jB = journalInstanceId(jKey, "projB");
+  const journalRec = count => ({ entries: Array.from({ length: count }, (_, i) => ({ requestId: `j${i}` })), pending: null });
+  assert.deepEqual(c.enroll({ kind: "human", contextKey: "projA/r1", instanceId: h1, token: T1, initialRecord: humanRec("aa", 0), create: () => {}, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.enroll({ kind: "human", contextKey: "projA/r2", instanceId: h2, token: T2, initialRecord: humanRec("bb", 0), create: () => {}, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.enroll({ kind: "journal", contextKey: "projA/pub", instanceId: jA, token: T1, initialRecord: journalRec(0), create: () => {}, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.enroll({ kind: "journal", contextKey: "projB/pub", instanceId: jB, token: T2, initialRecord: journalRec(0), create: () => {}, prove: () => {} }),
+    { action: "accept" });
+
+  assert.deepEqual(c.verifyRead({ kind: "human", instanceId: h1, contextKey: "projA/r1", snapshot: valid(humanRec("aa", 2)), locked: true, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.verifyRead({ kind: "journal", instanceId: jB, contextKey: "projB/pub", snapshot: valid(journalRec(2)), locked: true, prove: () => {} }),
+    { action: "accept" });
+  // Roll back both h1 and jB; h2 and jA stay unaffected.
+  assert.equal(c.verifyRead({ kind: "human", instanceId: h1, contextKey: "projA/r1", snapshot: valid(humanRec("aa", 1)), locked: true, prove: () => {} }).code,
+    "rollback-detected");
+  assert.equal(c.verifyRead({ kind: "journal", instanceId: jB, contextKey: "projB/pub", snapshot: valid(journalRec(1)), locked: true, prove: () => {} }).code,
+    "rollback-detected");
+  assert.deepEqual(c.verifyRead({ kind: "human", instanceId: h2, contextKey: "projA/r2", snapshot: valid(humanRec("bb", 1)), locked: true, prove: () => {} }),
+    { action: "accept" });
+  assert.deepEqual(c.verifyRead({ kind: "journal", instanceId: jA, contextKey: "projA/pub", snapshot: valid(journalRec(1)), locked: true, prove: () => {} }),
+    { action: "accept" });
+});
+
+test("corrupt, oversized or non-canonical anchor entries refuse and are never rewritten (vector 20)", () => {
+  const head = anchorHeadOf("authority", authority(2));
+  const canonicalText = serializeAnchorHead(head);
+  // Control: canonical serialized head text is accepted and can roll forward.
+  {
+    const anchor = fakeAnchor();
+    anchor.entries.set(ID, { status: "live", instanceId: ID, head: canonicalText, ctx: CTX });
+    const c = createAnchorCoordinator(anchor);
+    assert.deepEqual(verify(c, { snapshot: valid(authority(2)) }), { action: "accept" });
+    assert.deepEqual(verify(c, { snapshot: valid(authority(3)) }), { action: "accept" });
+    assert.equal(anchor.entries.get(ID).head.prefixes.journal.count, 3);
+  }
+
+  const parsed = JSON.parse(canonicalText);
+  const reordered = JSON.stringify({ state: head.state, prefixes: head.prefixes, kind: head.kind, format: ANCHOR_HEAD_FORMAT });
+  const badDigest = { ...structuredClone(head), prefixes: { journal: { count: 2, digest: "Z".repeat(64) } } };
+  const wrongKind = canonicalAnchorJson({ ...parsed, kind: "journal" });
+  const extraField = canonicalAnchorJson({ ...parsed, extra: 1 });
+  const badFormat = canonicalAnchorJson({ ...parsed, format: "skel/other/v1" });
+  const corruptEntries = [
+    { name: "corrupt JSON", entry: { status: "live", instanceId: ID, head: "{not-json", ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "truncated JSON", entry: { status: "live", instanceId: ID, head: canonicalText.slice(0, -1), ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "empty object", entry: { status: "live", instanceId: ID, head: "{}", ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "extra field", entry: { status: "live", instanceId: ID, head: extraField, ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "wrong head format", entry: { status: "live", instanceId: ID, head: badFormat, ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "wrong kind", entry: { status: "live", instanceId: ID, head: wrongKind, ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "journal head for authority read", entry: { status: "live", instanceId: ID, head: anchorHeadOf("journal", { entries: [], pending: null }), ctx: CTX }, pattern: /kind mismatch/ },
+    { name: "oversized string", entry: { status: "live", instanceId: ID, head: " ".repeat(5000), ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "oversized padded JSON", entry: { status: "live", instanceId: ID, head: canonicalText + " ".repeat(4100), ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "non-canonical reordered JSON", entry: { status: "live", instanceId: ID, head: reordered, ctx: CTX }, pattern: /noncanonical anchor head/ },
+    { name: "non-canonical trailing space", entry: { status: "live", instanceId: ID, head: canonicalText + " ", ctx: CTX }, pattern: /noncanonical anchor head/ },
+    { name: "non-canonical leading BOM", entry: { status: "live", instanceId: ID, head: "\uFEFF" + canonicalText, ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "non-canonical pretty JSON", entry: { status: "live", instanceId: ID, head: JSON.stringify(head, null, 2), ctx: CTX }, pattern: /noncanonical anchor head/ },
+    { name: "corrupt object head", entry: { status: "live", instanceId: ID, head: badDigest, ctx: CTX }, pattern: /invalid anchor head/ },
+    { name: "invalid status", entry: { status: "corrupt", instanceId: ID, head: canonicalText, ctx: CTX }, pattern: /status/ },
+    { name: "invalid instanceId", entry: { status: "live", instanceId: "short", head: canonicalText, ctx: CTX }, pattern: /instance ID/ },
+    { name: "mismatched instanceId", entry: { status: "live", instanceId: OTHER, head: canonicalText, ctx: CTX }, pattern: /another instance/ },
+    { name: "raw string entry", entry: "garbage-entry", pattern: /status/ },
+  ];
+
+  for (const { name, entry, pattern } of corruptEntries) {
+    for (const count of [2, 3]) {
+      const anchor = fakeAnchor();
+      const preserved = structuredClone(entry);
+      anchor.entries.set(ID, structuredClone(entry));
+      const c = createAnchorCoordinator(anchor);
+      let proved = false;
+      assert.throws(() => verify(c, { snapshot: valid(authority(count)), prove: () => { proved = true; } }), pattern, `${name} (${count})`);
+      assert.equal(proved, false, `${name} must not prove`);
+      assert.equal(anchor.isLocked(), false, `${name} must release lock`);
+      assert.deepEqual(anchor.log, [], `${name} must not write`);
+      assert.deepEqual(anchor.entries.get(ID), preserved, `${name} must preserve exact entry bytes`);
+    }
+    // Ordinary enroll also refuses to overwrite or run create/prove against an existing corrupt entry.
+    if (typeof entry === "object" && entry !== null) {
+      const anchor = fakeAnchor();
+      const preserved = structuredClone(entry);
+      anchor.entries.set(ID, structuredClone(entry));
+      let created = false, proved = false;
+      const res = createAnchorCoordinator(anchor).enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1,
+        initialRecord: authority(0), create: () => { created = true; }, prove: () => { proved = true; } });
+      assert.equal(res.action, "refuse", `${name} enroll must refuse`);
+      assert.equal(created, false);
+      assert.equal(proved, false);
+      assert.deepEqual(anchor.log, []);
+      assert.deepEqual(anchor.entries.get(ID), preserved);
+    }
+  }
+
+  // Entry becoming corrupt/oversized/non-canonical during prove() also refuses and is not overwritten.
+  for (const badHead of ["{not-json", canonicalText + " ", " ".repeat(5000)]) {
+    const anchor = fakeAnchor(); liveAt(anchor, 2);
+    const corrupted = { status: "live", instanceId: ID, head: badHead, ctx: CTX };
+    assert.throws(() => verify(createAnchorCoordinator(anchor), {
+      snapshot: valid(authority(3)),
+      prove: () => { anchor.entries.set(ID, structuredClone(corrupted)); },
+    }), /anchor head/);
+    assert.equal(anchor.isLocked(), false);
+    assert.deepEqual(anchor.log, []);
+    assert.deepEqual(anchor.entries.get(ID), corrupted);
+  }
+
+  // Corrupt pending entry when no live entry exists throws and is never modified or cleared.
+  for (const badInitialHead of ["{not-json", INITIAL + " ", " ".repeat(5000)]) {
+    const anchor = fakeAnchor();
+    const pending = { instanceId: ID, token: T1, initialHead: badInitialHead };
+    anchor.pending.set(CTX, structuredClone(pending));
+    let proved = false;
+    assert.throws(() => verify(createAnchorCoordinator(anchor), {
+      snapshot: valid(authority(0)),
+      prove: () => { proved = true; },
+    }), /anchor head/);
+    assert.equal(proved, false);
+    assert.equal(anchor.isLocked(), false);
+    assert.deepEqual(anchor.log, []);
+    assert.deepEqual(anchor.pending.get(CTX), pending);
+  }
+
+  // Retired entry with corrupt head still refuses instance-retired and is never rewritten.
+  {
+    const anchor = fakeAnchor();
+    const retiredCorrupt = { status: "retired", instanceId: ID, head: "{not-json", ctx: CTX };
+    anchor.entries.set(ID, structuredClone(retiredCorrupt));
+    assert.deepEqual(verify(createAnchorCoordinator(anchor), { snapshot: valid(authority(3)) }),
+      { action: "refuse", code: "instance-retired", reason: null });
+    assert.deepEqual(anchor.log, []);
+    assert.deepEqual(anchor.entries.get(ID), retiredCorrupt);
+  }
 });

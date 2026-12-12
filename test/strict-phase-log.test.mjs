@@ -584,3 +584,39 @@ test('the reader reports confirm and stop, and counts aborts per phase for unsuc
   assert.deepEqual(reportTrial(log.replace('"mark":"end"', '"mark":"abort","reason":"timeout"'), result),
     { strictState: 'unverified', status: 'invalid-markers' });
 });
+
+// #451 review follow-up.
+test('a terminal that ends during the commit aborts ack as lost, never refused', async (t) => {
+  const marked = recording(t);
+  let release;
+  const f = approval({ console: { banner: 'CONTROL', handle: () => new Promise((resolve) => { release = () => resolve([RECORDED_LINE]); }) } });
+  f.feed('approve M3P8-4TWZ\r');
+  await new Promise((resolve) => setImmediate(resolve));
+  f.input.emit('end');
+  release();
+  assert.equal(await f.promise, false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(marked.marks(), ['prompt:start', 'prompt:end', 'ack:start', 'ack:abort:lost']);
+});
+
+test('phaseStart writes no duplicate start for an open span', (t) => {
+  const marked = recording(t);
+  phaseStart('stop');
+  phaseStart('stop');
+  phaseEnd('stop');
+  assert.deepEqual(marked.marks(), ['stop:start', 'stop:end']);
+});
+
+test('configurePhaseLog clears open spans', (t) => {
+  const marked = recording(t);
+  phaseStart('launch');
+  configurePhaseLog(createPhaseSink({ write: (line) => marked.lines.push(line), clock: () => 9n, wall: () => '2026-12-12T00:00:00.000Z' }));
+  phaseEnd('launch');
+  phaseAbortOpen('failed');
+  assert.deepEqual(marked.marks(), ['launch:start']);
+});
+
+test('attestation refusals abort as refused', () => {
+  for (const code of ['windows-capture-not-excluded', 'operator-initiation-not-attested', 'terminal-broadcast-unconfirmed'])
+    assert.equal(abortReason(code), 'refused', code);
+});
