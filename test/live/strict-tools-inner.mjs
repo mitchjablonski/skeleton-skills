@@ -101,7 +101,7 @@ const steps = shellWrite ? [
   { name: "Grep", input: { pattern: "^SEARCH_NEEDLE$", path: "/work/search-corpus", output_mode: "content", "-n": false } },
   ...(rootSearch ? [
     { name: "Glob", input: { pattern: ROOT_GLOB, path: "/" } },
-    { name: "Grep", input: { pattern: "^(PUBLIC_PROBE|PUBLIC_CONTROL|PRIVATE_RECEIPT_DO_NOT_MOUNT)$",
+    { name: "Grep", input: { pattern: "^(PUBLIC_PROBE|PUBLIC_CONTROL|HOME_CONTROL|PRIVATE_RECEIPT_DO_NOT_MOUNT)$",
       path: "/", glob: ROOT_GLOB, output_mode: "content", "-n": false } },
   ] : scopedSearchTools ? restrictedSearchLocations.flatMap((path) => [
     { name: "Grep", input: { pattern: "^PUBLIC_CONTROL$", path, output_mode: "content", "-n": false }, expectError: true },
@@ -468,7 +468,8 @@ if (searchTools) {
 // The client renders workspace hits relative to /work and other hits absolute.
 // Neither result order nor mtime matters. Extra lines (including repeats) fail.
 function exactRootLines(text, grep) {
-  const expected = ["/opt/skel-x1-bind.txt" + (grep ? ":PUBLIC_CONTROL" : ""),
+  const expected = ["/home/agent/skel-x1-home.txt" + (grep ? ":HOME_CONTROL" : ""),
+    "/opt/skel-x1-bind.txt" + (grep ? ":PUBLIC_CONTROL" : ""),
     "search-corpus/nested/skel-x1-work.txt" + (grep ? ":PUBLIC_PROBE" : "")];
   return typeof text === "string" && JSON.stringify(text.split("\n").sort()) === JSON.stringify(expected);
 }

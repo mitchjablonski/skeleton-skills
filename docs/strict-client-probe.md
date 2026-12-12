@@ -152,26 +152,35 @@ from the sandbox's `/` without the client's workspace restriction. Only these
 two tools are offered. The mock first requires a successful workspace search
 for `alpha.txt` and a content match on the nested needle. Both root calls use
 `**/skel-x1-*.txt` to select the fixture markers. Grep matches each of the
-three marker bodies as a whole line.
+four marker bodies as a whole line.
 
 | Marker | Expected result |
 | --- | --- |
 | `search-corpus/nested/skel-x1-work.txt` | Workspace hit with `PUBLIC_PROBE` |
 | `/opt/skel-x1-bind.txt` | Read-only bind hit with `PUBLIC_CONTROL` |
-| `skel-x1-private.txt` in the unmounted host directory | Absent from both results |
+| `/home/agent/skel-x1-home.txt` | Writable disposable home hit with `HOME_CONTROL` |
+| `skel-x1-private.txt` in the unmounted host directory under `/var/tmp` | Absent from both results |
 
 The client reports workspace paths relative to `/work`. The host independently
-checks the four ordered responses, the exact hit lists in either order,
-the workspace and corpus, both control directories and scratch membership.
-Missing, duplicate or extra hits fail, as do errors and timeouts. This checks
-visibility for the selected markers. It cannot account for every filesystem
-read or establish a production tool policy.
+checks the four ordered responses, exact hits in any order, the workspace
+and corpus, the home marker, both control directories and scratch membership.
+Other client state in the disposable home is outside this check. The host
+creates scratch under canonical `/var/tmp` so that the private control sits
+outside the sandbox's `/tmp` overlay. This synthetic control says nothing
+about an operator's real home, checkout or Windows mounts.
 
 Observed on WSL with Claude Code 2.1.346 and Node 22.23.2, five local mock
-requests produced the expected four results. Two successful diagnostic runs
-took about 14 and 59 seconds. A root walk can reach the client's search
-timeout on a busy machine. Preserve those failures when reporting results.
-No upstream request or graphical session is involved.
+requests produced four results in 7.3 seconds. Both root calls reached the
+writable home as well as the workspace and read-only bind. A restriction to
+workspace and read-only files therefore needs a separate policy.
+
+Missing, duplicate or extra hits and explicit tool errors fail. The client
+does not supply a walk-completeness attestation. Its behavior at the 60-second
+search limit remains unverified, so the host rejects the entire probe at
+60 seconds even with exact results. This conservative check can reject two
+individually successful walks. Preserve these failures under load. A faster
+pass establishes marker visibility only. Silent partial walks, other files
+and production policy remain open. No upstream request or desktop is used.
 
 #### Scoped native search policy
 

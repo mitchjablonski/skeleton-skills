@@ -270,7 +270,21 @@ test("#280: the inner script strips exactly one trailing pinned-client reminder"
   assert.equal(strip("X" + tail.replace("\n\n", "\n")), "X" + tail.replace("\n\n", "\n"), "exact separator");
 });
 
-test("#79 X1: both readers require exactly the two root hits, regardless of order", linux, () => {
+test("#79 X1: both root requests select all four markers from /", () => {
+  const begin = INNER.indexOf("...(rootSearch ? [");
+  const end = INNER.indexOf("] : scopedSearchTools", begin);
+  const glob = INNER.match(/const ROOT_GLOB = "([^"]+)"/)?.[1];
+  assert.ok(begin >= 0 && end > begin);
+  assert.equal(glob, "**/skel-x1-*.txt");
+  const [files, content] = new Function("ROOT_GLOB", "return " + INNER.slice(begin + "...(rootSearch ? ".length, end + 1))(glob);
+  assert.deepEqual(files, { name: "Glob", input: { path: "/", pattern: glob } });
+  assert.deepEqual(content, { name: "Grep", input: {
+    path: "/", glob, pattern: "^(PUBLIC_PROBE|PUBLIC_CONTROL|HOME_CONTROL|PRIVATE_RECEIPT_DO_NOT_MOUNT)$",
+    output_mode: "content", "-n": false,
+  } });
+});
+
+test("#79 X1: both readers require exactly the three root hits, regardless of order", linux, () => {
   const start = INNER.indexOf("function exactRootLines(");
   const end = INNER.indexOf("\n}", start);
   assert.ok(start >= 0 && end > start);
@@ -281,10 +295,12 @@ test("#79 X1: both readers require exactly the two root hits, regardless of orde
   for (const grep of [false, true]) {
     const a = grep ? work + ":PUBLIC_PROBE" : work;
     const b = grep ? bind + ":PUBLIC_CONTROL" : bind;
+    const h = "/home/agent/skel-x1-home.txt" + (grep ? ":HOME_CONTROL" : "");
     for (const [name, lines] of Object.entries({
-      correct: [a, b], reversed: [b, a], missing: [a], duplicate: [b, b], extra: [a, b, a],
-      private: [a, b, "skel-x1-private.txt"], none: ["No files found"], trailing: [a, b, ""],
-      changed: [a, b + "x"], refused: ["Permission denied"],
+      correct: [a, b, h], reversed: [h, b, a], missingHome: [a, b], missingBind: [h, a],
+      missingWork: [b, h], duplicate: [b, b, h], extra: [a, b, h, a],
+      private: [a, b, h, "skel-x1-private.txt"], none: ["No files found"], trailing: [a, b, h, ""],
+      changed: [a, b, h + "x"], refused: ["Permission denied"],
     })) {
       const text = lines.join("\n");
       const want = name === "correct" || name === "reversed";
@@ -298,9 +314,11 @@ match = runpy.run_path(sys.argv[1])["root_search_results_match"]
 tail = "\\n\\n<system-reminder>\\n<total_tokens>123 tokens left</total_tokens>\\n</system-reminder>"
 work = "search-corpus/nested/skel-x1-work.txt"
 bind = "/opt/skel-x1-bind.txt"
+home = "/home/agent/skel-x1-home.txt"
 def records():
     content = ["search-corpus/alpha.txt", "search-corpus/nested/needle.md:SEARCH_NEEDLE",
-               work + "\\n" + bind, work + ":PUBLIC_PROBE\\n" + bind + ":PUBLIC_CONTROL"]
+               work + "\\n" + bind + "\\n" + home,
+               work + ":PUBLIC_PROBE\\n" + bind + ":PUBLIC_CONTROL\\n" + home + ":HOME_CONTROL"]
     return [dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=["Glob", "Grep"][i%2],
                  isError=False, content=text) for i, text in enumerate(content)]
 assert match(records())
@@ -329,18 +347,24 @@ with tempfile.TemporaryDirectory() as base:
         if name in ("passwd", "group"): (root / name).touch()
         else: (root / name).mkdir()
     public = root / "public-control" / "skel-x1-bind.txt"
+    home = root / "home" / "skel-x1-home.txt"
+    home.write_bytes(b"HOME_CONTROL\\n")
+    (home.parent / ".claude").mkdir()
     private = root / "private-outside" / "skel-x1-private.txt"
     public.write_bytes(b"PUBLIC_CONTROL\\n")
     private.write_bytes(b"PRIVATE_RECEIPT_DO_NOT_MOUNT\\n")
     def match(): return g["root_search_controls_match"](root)
+    for elapsed, want in ((59.999, True), (60, False), (61, False)):
+        assert g["root_search_checks"](root, [], elapsed)["rootSearchWithinBudget"] is want
     checks = [match()]
     extra = root / "extra"
     extra.touch(); checks.append(match()); extra.unlink()
-    for target in (public, private):
+    for target in (public, private, home):
         original = target.read_bytes()
         target.write_bytes(original + b"x"); checks.append(match()); target.write_bytes(original)
-        stray = target.parent / "extra"
-        stray.touch(); checks.append(match()); stray.unlink()
+        if target != home:
+            stray = target.parent / "extra"
+            stray.touch(); checks.append(match()); stray.unlink()
         os.link(target, root / "work" / "hard"); checks.append(match()); (root / "work" / "hard").unlink()
         target.unlink(); checks.append(match())
         target.symlink_to("/dev/null"); checks.append(match()); target.unlink()
@@ -348,7 +372,7 @@ with tempfile.TemporaryDirectory() as base:
     checks.append(match())
     print(json.dumps(checks))
 `);
-  assert.deepEqual(results, [true, ...Array(11).fill(false), true]);
+  assert.deepEqual(results, [true, ...Array(15).fill(false), true]);
 });
 
 test("#79 X10: home controls require specific link refusals and intermediate reads", () => {
