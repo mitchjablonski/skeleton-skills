@@ -430,13 +430,16 @@ test('files-resolver lab accepts only a private writable /etc tmpfs and files-on
     {nsswitch:'hosts: files dns\n'},{nsswitch:'hosts: resolve files\n'},{resolv:'nameserver 127.0.0.1\n'},
     {mountInfo:''},{mountInfo:valid.mountInfo+valid.mountInfo},{mountInfo:valid.mountInfo.replace('/etc','/etc-other')},
     {mountInfo:valid.mountInfo.replace(' - tmpfs ',' - ext4 ')},{mountInfo:valid.mountInfo.replace('rw,nosuid','ro,nosuid')},
+    ...['/etc/hosts','/tmp/extra'].map(target=>({
+      mountInfo:valid.mountInfo+`11 7 8:1 /other ${target} ro - ext4 /dev/f ro\n`,
+    })),
   ])assert.equal(filesResolverLayoutMatches({...valid,...changes}),false);
 });
 
 test('files-resolver lab requires fresh lookups and refuses before every connect or server count changes', async()=>{
   const {runFilesResolverTrial}=await import('./live/strict-tls-lab-resolver.mjs');
   const keys=['connectCalls','transportConnections','serverConnections','secureConnections','transportRequests','serverRequests'];
-  function fixture({extraConnect=false,cached=false,wrongCode=false}={}) {
+  function fixture({extraConnect=false,cached=false,wrongCode=false,extraCount,changeEvidence}={}) {
     const counters=Object.fromEntries(keys.map(key=>[key,0]));
     let selected;
     const resolver={evidence:{lookups:0,names:[],answers:[]},select(value){selected=value;}};
@@ -446,6 +449,10 @@ test('files-resolver lab requires fresh lookups and refuses before every connect
       resolver.evidence.answers.push([local?'127.0.0.1':'8.8.8.8']);
       if(local){if(extraConnect)counters.connectCalls++;throw Object.assign(Error('refused'),{code:wrongCode?'BROKER_TRANSPORT':'MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED'});}
       for(const key of keys)counters[key]++;
+      if(counters.serverRequests===2) {
+        if(extraCount)counters[extraCount]++;
+        changeEvidence?.(resolver.evidence);
+      }
       return {body:Buffer.from('{"lab":true}')};
     }};
     return {broker,resolver,counts:()=>({...counters})};
@@ -455,6 +462,15 @@ test('files-resolver lab requires fresh lookups and refuses before every connect
   assert.equal(report.lookups,3);
   for(const key of keys)assert.equal(report[key],2);
   for(const fault of [{extraConnect:true},{cached:true},{wrongCode:true}])await assert.rejects(runFilesResolverTrial(fixture(fault)));
+  // Keep the positive bodies and refusal code correct while changing only
+  // the evidence. Each counter and each lookup trace must stand on its own.
+  for(const extraCount of keys)
+    await assert.rejects(runFilesResolverTrial(fixture({extraCount})),{code:'ERR_ASSERTION'},extraCount);
+  for(const changeEvidence of [
+    log=>log.lookups--,
+    log=>{log.names[1]='other.invalid';},
+    log=>{log.answers[1]=log.answers[0];},
+  ])await assert.rejects(runFilesResolverTrial(fixture({changeEvidence})),{code:'ERR_ASSERTION'});
 });
 
 test('files-resolver snapshots never write /etc/hosts or follow an existing target, and refuse changed or populated roots',async t=>{
@@ -469,10 +485,11 @@ test('files-resolver snapshots never write /etc/hosts or follow an existing targ
   const entry={dev:10,ino:20,uid:1234,mode:0o40700,isDirectory:()=>true};
   const mounts='7 1 0:9 / /etc rw - tmpfs tmpfs rw\n8 1 0:10 / /tmp rw - tmpfs tmpfs rw\n9 7 8:1 /nss /etc/nsswitch.conf ro - ext4 /dev/f ro\n10 7 8:1 /resolv /etc/resolv.conf ro - ext4 /dev/f ro\n';
   let populated=false,escaped=false,collision=false,closeFailure=false,fd=18;
+  const namespaces={net:'net:[2]',mnt:'mnt:[2]'};
   const closed=[],writes=[],renamed=[],removed=[],opened=[];
   t.mock.method(fs,'readlinkSync',p=>{
-    if(p==='/proc/self/ns/net')return 'net:[2]';
-    if(p==='/proc/self/ns/mnt')return 'mnt:[2]';
+    if(p==='/proc/self/ns/net')return namespaces.net;
+    if(p==='/proc/self/ns/mnt')return namespaces.mnt;
     if(p===base)return root;
     if(p==='/etc/hosts')return escaped?'/outside/hosts':`${root}/hosts`;
     throw Error(`unexpected readlink ${p}`);
@@ -501,10 +518,25 @@ test('files-resolver snapshots never write /etc/hosts or follow an existing targ
   t.mock.method(fs,'unlinkSync',p=>{removed.push(p);throw Object.assign(Error('renamed'),{code:'ENOENT'});});
   t.mock.method(fs,'closeSync',n=>{closed.push(n);if(closeFailure && n>=18)throw Error('injected close failure');});
   const options={hostNetworkNamespace:'net:[1]',hostMountNamespace:'mnt:[1]',resolverRoot:root};
+  for(const same of [{hostNetworkNamespace:namespaces.net},{hostMountNamespace:namespaces.mnt}])
+    assert.throws(()=>createNamespaceFilesResolver({...options,...same}),/LAB_RESOLVER_NAMESPACE/);
+  entry.mode=0o40750;
+  assert.throws(()=>createNamespaceFilesResolver(options),/LAB_RESOLVER_ROOT/);
+  assert.equal(opened.length,0);
+  entry.mode=0o40700;
   populated=true;assert.throws(()=>createNamespaceFilesResolver(options),/LAB_RESOLVER_ROOT/);
   assert.deepEqual(closed,[17]);populated=false;
   escaped=true;assert.throws(()=>createNamespaceFilesResolver(options),/LAB_RESOLVER_ROOT/);escaped=false;
   const resolver=createNamespaceFilesResolver(options);
+  for(const key of ['net','mnt']) {
+    namespaces[key]=`${key}:[1]`;
+    assert.throws(()=>resolver.select('provider'),/LAB_FILES_RESOLVER/);
+    namespaces[key]=`${key}:[2]`;
+  }
+  entry.mode=0o40701;
+  assert.throws(()=>resolver.select('provider'),/LAB_RESOLVER_ROOT/);
+  entry.mode=0o40700;
+  assert.equal(writes.length,0);
   resolver.select('provider');resolver.select('local');
   assert.deepEqual(writes,[[18,'8.8.8.8 api.anthropic.com\n'],[19,'127.0.0.1 api.anthropic.com\n']]);
   assert.equal(renamed.length,2);

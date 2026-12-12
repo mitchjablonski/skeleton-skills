@@ -134,7 +134,7 @@ resolution/pinning, launcher crossings, credential storage,
 streaming/backpressure, durable monetary reservations, human authentication,
 completion, publication and rollback protection remain separate gates.
 
-On 2026-12-12, an automated WSL trial of commit `cdd4ec6` with pinned Node
+On 2026-12-12, an automated WSL rerun of commit `0368371` with pinned Node
 22.23.2 (SHA-256
 `3517c2df0b2f8cd7f422b4b8450ef81c6889f08eb03e281d6de9079b15e6a327`)
 passed all eight original rows and the files-resolver case. The latter recorded
@@ -145,4 +145,4 @@ also passed. No human desktop or upstream request was involved. This is
 files-backed OS lookup evidence, with no wire DNS proof or X14 qualification.
 
 Offline controls (no lookup or network activity):
-`node --test test/strict-model-broker.test.mjs test/strict-model-policy.test.mjs`.
+`node --test test/strict-model-broker.test.mjs test/strict-model-policy.test.mjs test/strict-verification-matrix.test.mjs`.
