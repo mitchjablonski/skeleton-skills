@@ -4389,6 +4389,37 @@ test("skel serve --stop clears a dead server's record when the reused port does 
   }
 });
 
+test("skel serve refuses when a stalled server record has a missing or invalid pid", { timeout: 20_000 }, async () => {
+  const { dir, run } = project();
+  run("init", "T");
+  const listener = await olderServer(dir, { stallVersion: true });
+  try {
+    const markerPath = path.join(dir, ".skeleton", "serve.json");
+    const baseMarker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+    const missingPid = { ...baseMarker };
+    delete missingPid.pid;
+    for (const candidate of [
+      missingPid,
+      { ...baseMarker, pid: 0 },
+      { ...baseMarker, pid: "999999999" },
+    ]) {
+      const mutated = Buffer.from(JSON.stringify(candidate));
+      fs.writeFileSync(markerPath, mutated);
+      const result = spawnSync(process.execPath, [BIN, "serve"], { cwd: dir, encoding: "utf8", timeout: 10_000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /review server did not respond in time/);
+      assert.match(result.stderr, /confirmed the server stopped.*\.skeleton\/serve\.json/);
+      assert.doesNotMatch(result.stdout, /skel review:/);
+      assert.equal(listener.alive(), true);
+      assert.deepEqual(fs.readFileSync(markerPath), mutated);
+    }
+    assert.deepEqual(listener.routes(), ["/api/version", "/api/version", "/api/version"]);
+  } finally {
+    await listener.stop();
+  }
+});
+
 // Each of these answers with its recorded id, so it can be replaced; none has
 // shown that its reads need the token, so none can be reused.
 const UNPROVEN = {
