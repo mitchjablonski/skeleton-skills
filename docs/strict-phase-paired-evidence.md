@@ -90,4 +90,4 @@ to these sample counts. These sample floors are reporting rules, not evidence of
 statistical precision or acceptable latency.
 
 Run the offline checks with:
-`node --test test/strict-phase-paired-report.test.mjs test/strict-phase-log.test.mjs`.
+`node --test test/strict-phase-log.test.mjs`.
