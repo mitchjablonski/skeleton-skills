@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { observeFilesystem } from "./strict-benchmark-root.mjs";
 
 const WARMUP = 5;
 const SAMPLES = 20;
@@ -57,7 +58,7 @@ function benchmark(fn) {
     times.push(Number(process.hrtime.bigint() - start) / 1e6);
     rss.push(process.memoryUsage.rss());
   }
-  return { ...summarize(times), rss: summarizeRss(rss) };
+  return { ...summarize(times), samplesMs: times.map(round), rss: summarizeRss(rss) };
 }
 function fixtureText(token) {
   const lines = ["// SKEL[1] benchmark", `export const revision = "${token}";`];
@@ -275,10 +276,11 @@ async function main() {
     ...(options.mountParent ? [{ name: "mounted-workspace", parent: options.mountParent }] : []),
   ];
   for (const entry of roots) {
-    const rootResult = { name: entry.name, operations: [] };
+    const rootResult = { name: entry.name, filesystem: null, operations: [], cleanupMs: null };
     let temp;
     try {
       temp = ownedTemp(entry.parent, entry.name);
+      rootResult.filesystem = observeFilesystem(temp.root);
       rootResult.status = "running";
       for (const count of DATASETS) {
         rootResult.operations.push(...runCaptureDataset(temp.root, count, modules.captureStrictManifest, modules.validateStoredCapture, modules.createCaptureStore));
@@ -290,11 +292,13 @@ async function main() {
       rootResult.reason = String(error?.code ?? error?.message ?? error).slice(0, 240);
     } finally {
       if (temp) {
+        const started = process.hrtime.bigint();
         try { rootResult.cleanupVerified = cleanupOwned(temp); }
         catch (error) {
           rootResult.cleanupVerified = false;
           rootResult.cleanupReason = String(error?.code ?? error?.message ?? error).slice(0, 200);
         }
+        rootResult.cleanupMs = round(Number(process.hrtime.bigint() - started) / 1e6);
       } else rootResult.cleanupVerified = true;
     }
     result.roots.push(rootResult);
