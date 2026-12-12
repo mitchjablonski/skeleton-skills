@@ -29,10 +29,10 @@ function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke', loseOnE
     verifyAndCommit(request) {
       calls.decide.push({ ...request });
       const next = replies.shift() ?? UNAVAILABLE;
-      if (next === 'commit') {
-        launcherCommitted = true;
+      if (next === 'commit' || next === 'wrong-pair') {
+        launcherCommitted = next === 'commit';
         return { kind: 'committed', requestId: request.requestId, action: 'approve', revision: 1,
-          reviewVersion: SHAPE, captureVersion: CAPTURE, at: AT };
+          reviewVersion: SHAPE, captureVersion: launcherCommitted ? CAPTURE : 'c'.repeat(64), at: AT };
       }
       if (next === 'stale') return { kind: 'rejected', requestId: request.requestId, code: 'stale-review' };
       return next;
@@ -46,7 +46,7 @@ function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke', loseOnE
   };
   let n = 0;
   const base = createControlConsole({ authority, newRequestId: () => `req-${++n}` });
-  const console = { banner: base.banner, kept: base.kept, ended: base.ended,
+  const console = { banner: base.banner, kept: base.kept, ended: base.ended, cancelConfirmation: base.cancelConfirmation,
     handle(text) { calls.handled.push(text); return base.handle(text); } };
   const input = new EventEmitter(), output = new EventEmitter();
   Object.assign(input, { isTTY: true, isRaw: false, paused: true,
@@ -125,6 +125,31 @@ test('recapture is refused before the console, and a code is never accepted agai
   await s.type('retry');
   await s.type('yes');
   assert.equal(await s.promise, true);
+});
+
+test('a locally handled line cancels the outstanding question without sending a decision', async () => {
+  for (const [command, line] of [['end', 'recapture'], ['retry', CODE], ['end', 'help']]) {
+    const s = seat({ replies: [UNAVAILABLE, 'commit'] });
+    await s.type(`approve ${CODE}`);
+    for (const word of [command, line, 'yes']) await s.type(word);
+    assert.equal(s.calls.end, 0);
+    assert.equal(s.calls.decide.length, 1);
+    assert.equal(s.base.kept().requestId, 'req-1');
+    await s.type('retry');
+    await s.type('yes');
+    assert.equal(await s.promise, true);
+    assert.deepEqual(s.calls.decide[1], s.calls.decide[0]);
+  }
+});
+
+test('a retry recorded for a different capture never confirms the selected capture', async () => {
+  const s = seat({ replies: [UNAVAILABLE, 'wrong-pair'] });
+  await s.type(`approve ${CODE}`);
+  await s.type('retry');
+  await s.type('yes');
+  assert.equal(await s.promise, false);
+  assert.equal(s.unknown(), true);
+  assert.doesNotMatch(s.text(), /Recorded:/);
 });
 
 test('a resend settled as not recorded finishes as a refusal, not an unknown outcome', async () => {

@@ -233,7 +233,9 @@ prompts, and keeps its own copy of the codes.
     `stale-review`) finishes as `protected-operator-approval-refused`.
   - `recapture` is refused with "Recapture isn't available in this real-seat
     run …", because the run reviews one fixed capture. Nothing is sent.
-  - Any other line, including a code, is refused and never echoed or sent.
+  - `help` lists recovery commands. Any other line, including a code, is
+    refused and never echoed or sent. Help and refused lines cancel any
+    pending confirmation. Type `retry` or `end` again for a fresh question.
   - The prompt takes at most eight recovery lines. A ninth closes it, and
     the outcome stays unknown.
   - Each recovery prompt is its own `prompt` pair in the phase log. The

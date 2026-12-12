@@ -127,25 +127,36 @@ export async function readOperatorApproval({ input, output, interactive, console
         return finish(false, 'failed');
       }
       const word = text.trim().toLowerCase();
-      if (word === 'recapture') return reply([RECOVERY_COPY.recapture]);
-      if (word === 'help') return reply([RECOVERY_COPY.help]);
-      if (!RECOVERY_WORDS.has(word)) return reply([RECOVERY_COPY.refused]);
-      if (word === 'retry' || word === 'end') lastCommand = word;
+      if (!RECOVERY_WORDS.has(word)) {
+        // Never leave an older yes/no question armed behind a local reply.
+        try { console.cancelConfirmation(); } catch { return finish(false, 'failed'); }
+        lastCommand = null;
+        return reply([word === 'recapture' ? RECOVERY_COPY.recapture :
+          word === 'help' ? RECOVERY_COPY.help : RECOVERY_COPY.refused]);
+      }
+      const answering = lastCommand;
+      lastCommand = word === 'retry' || word === 'end' ? word : null;
       // A confirmed end gives up a kept request: its outcome stays unknown.
-      const givingUp = word === 'yes' && lastCommand === 'end' && keptNow();
+      const givingUp = word === 'yes' && answering === 'end' && keptNow();
       // The console clears kept before awaiting endSession. Loss or abort
       // can finish this prompt before the reply callback ever runs.
       if (givingUp) abandoned = true;
       handled(word, (lines) => {
         if (givingUp && keptNow()) abandoned = false; // no end dispatched
         if (committed() === true) return succeed(lines);
+        // The console can recognize a commit for a different capture. The
+        // launcher must never echo it as confirmation for this review.
+        if (parseRecordedLine(lines) !== null) {
+          abandoned = true;
+          return finish(false, 'failed');
+        }
         if (endedNow()) {
           for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
           return finish(false, 'cancelled');
         }
         // Without a kept request or a pending question there is nothing left
         // to recover: a resend settled it as not recorded, or end gave it up.
-        if (!keptNow() && !abandoned && (word === 'yes' || word === 'no') && lastCommand === 'retry') {
+        if (!keptNow() && !abandoned && word === 'yes' && answering === 'retry') {
           for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
           return finish(false, 'refused');
         }
