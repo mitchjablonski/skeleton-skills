@@ -20,7 +20,7 @@ const TAB = "T".repeat(43);
 // The per-bind view key the listener would return; tests MAC replies with it.
 const KEY = randomBytes(32);
 const macOf = (key, status, tab, text) => createHmac("sha256", key).update(`${status}\n${tab}\n`).update(text).digest("base64url");
-const REOPEN = "Reopen the decision page from the launcher's control window.";
+const REOPEN = "Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner.";
 const CONNECTION_FAILED = "The connection to the decision page failed, so nothing is shown and Re-read is held. "
   + `This page can't tell whether the service stopped or restarted. ${REOPEN}`;
 const MALFORMED = "The stored capture was malformed, so nothing is shown. Re-read to try again.";
@@ -518,9 +518,32 @@ test("sts-sj8i and sts-tij9: the page names the control tab by its banner and sh
     assert.doesNotMatch(pageText(page.ids), /window titled|STRICT CONTROL window/);
   });
 
-test("sts-sj8i: every code prompt on the page names the control tab, including reshape", () => {
+test("sts-sj8i: the rendered reshape code names the control tab",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const base = servedBody();
+    const { capture } = base;
+    const binding = { ...base.binding, phase: "fill",
+      approvedVersion: capture.shapeVersion, approvedCaptureVersion: capture.captureVersion };
+    const body = {
+      view: buildStrictCaptureViewModel({ binding, capture }),
+      codes: { reshape: { code: "R4ZN-8WQK", revision: 3, reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion } },
+      codesDropped: false,
+      windowPhrase: "amber river stone",
+    };
+    const page = await openPage(t, [() => json(200, body)]);
+    const byId = (id) => all(page.ids.decide).find((n) => n.attrs?.id === id);
+    const show = byId("show-reshape");
+    assert.ok(show, "the reshape panel rendered");
+    show.click();
+    const ack = byId("reshape-ack");
+    ack.checked = true;
+    for (const fn of ack.listeners.change) fn();
+    assert.ok(page.ids.decide.textContent.includes(`To reshape, type in ${CONTROL_TAB}:`));
+    assert.ok(page.ids.decide.textContent.includes("R4ZN-8WQK"));
+    assert.doesNotMatch(pageText(page.ids), /window titled|STRICT CONTROL window|control window/);
+  });
+
+test("sts-tij9: the page has no capture slice of its own", () => {
   const source = fs.readFileSync(new URL("../lib/strict-decision-app.mjs", import.meta.url), "utf8");
-  assert.ok(source.includes("`To reshape, type in ${CONTROL_TAB}:`"));
-  assert.ok(source.includes("`To approve this snapshot, type in ${CONTROL_TAB}:`"));
-  assert.doesNotMatch(source, /window titled|CONTROL_BANNER\} window|\.slice\(0, 12\)/);
+  assert.doesNotMatch(source, /\.slice\(0, 12\)/);
 });

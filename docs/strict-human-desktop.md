@@ -266,8 +266,10 @@ on the Windows desktop, not from an agent pane, and report the results under
 7. [ ] **Try the browser side:** click in the owned window and type. Report
    whether anything is accepted. Expected: it is read-only, with no decision
    control.
-8. [ ] **Decide in the control window:** enter the decision in the
-   separately identified control window. Confirm it is accepted there only.
+8. [ ] **Decide in the control tab:** enter the decision in the terminal
+   tab showing the `SKELETON STRICT CONTROL` banner, the one that started the
+   launcher. A banner or tab title doesn't prove which tab it is. Confirm the
+   decision is accepted there only.
 9. [ ] **Clipboard and title:** record the terminal emulator's behavior
    from an isolated test session using fixture-owned test data and windows.
    Confirm that agent output leaves the protected clipboard and title

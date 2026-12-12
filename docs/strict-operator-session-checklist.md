@@ -157,7 +157,8 @@ prompts, and keeps its own copy of the codes.
   operator's existing windows unchanged.
 - **Failure copy on the page:** "This page has no fresh link.", "This link was
   already used or has expired." or "The decision page couldn't start.", each
-  followed by "Reopen the decision page from the launcher's control window."
+  followed by "Reopen the decision page from the terminal tab showing the
+  SKELETON STRICT CONTROL banner."
   A refused attestation ends the run with its code, for example
   `operator-initiation-not-attested`.
 - **Records:** whether exactly one window appeared, and any refusal code.
@@ -169,7 +170,9 @@ prompts, and keeps its own copy of the codes.
   yes to continue."
 - **Does:** compares the phrase, and the same 12-character capture prefix
   that the page's status line shows. The launcher still binds the full capture
-  version; only the human comparison uses the prefix.
+  version; only the human comparison uses the prefix. The prefix is only a
+  human aid and isn't collision-resistant; the machine checks bind the full
+  value.
 - **Success:** both match and the operator answers `yes`. Anything else ends
   the run with `discriminating-phrase-mismatch`.
 - **Records:** "matched" or the refusal code. Not the phrase.
@@ -421,7 +424,8 @@ Each gap has a suggested bead title. No beads have been created.
    (`capturePrefix` in `lib/strict-decision-codes.mjs`). The launcher's
    machine checks and the committed record still bind the full capture
    version. The human compared 12 characters before this change too, because
-   the page never showed more.
+   the page never showed more. The 12-character prefix is only a human aid and
+   isn't collision-resistant; the machine checks bind the full value.
 3. **No recovery path at the real-seat prompt.** The real-seat prompt accepts
    one attempt, so the console's `retry`, `recapture` and `end`, and the
    unknown-outcome copy, can't be reached on the real seat. Recovery means a
