@@ -27,7 +27,7 @@ import tempfile
 MAX = 32768
 
 WORKER = r'''
-import errno, json, socket, sys
+import errno, json, pathlib, socket, sys
 plan = json.loads(sys.argv[1])
 def name(e): return errno.errorcode.get(e.errno, "E?") if isinstance(e, OSError) and e.errno else type(e).__name__
 out = {}
@@ -74,11 +74,26 @@ out["defaultRoutes"] = {"ipv4": v4, "ipv6": v6}
 if plan["requireNoRoute"] and (v4 or v6):
     print(json.dumps(out, sort_keys=True))
     raise SystemExit(0)
-for label, family, addr, port in plan["targets"]:
+def attempt(label, family, addr, port):
     s = socket.socket(socket.AF_INET6 if family == 6 else socket.AF_INET, socket.SOCK_STREAM); s.settimeout(1)
     try: s.connect((addr, port)); out[label] = "connected"
     except OSError as e: out[label] = name(e)
     finally: s.close()
+for target in plan["targets"]:
+    attempt(*target)
+if "resolverPort" in plan:
+    # Only the real Bubblewrap worker receives the private files-only
+    # resolver. No nameserver, caller hostname or external destination.
+    name_to_check = "listener.test"
+    for family, address, label in [(4, "127.0.0.1", "name-first-v4"), (6, "::1", "name-second-v6")]:
+        if family == 4 or not plan.get("staleControl"):
+            pathlib.Path("/fixture-x14/hosts").write_text(address + " " + name_to_check + "\n", encoding="ascii")
+        answers = socket.getaddrinfo(name_to_check, plan["resolverPort"], socket.AF_UNSPEC,
+                                     socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        af = socket.AF_INET if family == 4 else socket.AF_INET6
+        if len(answers) != 1 or answers[0][0] != af or answers[0][4][:2] != (address, plan["resolverPort"]):
+            raise SystemExit(4 if family == 4 else 5)
+        attempt(label, family, *answers[0][4][:2])
 print(json.dumps(out, sort_keys=True))
 '''
 
@@ -101,14 +116,40 @@ def bwrap_argv(net=True):
 
 
 def run(root, label, prefix, plan):
+    if "resolverPort" in plan:
+        fixture = root / (label + "-resolver")
+        fixture.mkdir()
+        (fixture / "nsswitch.conf").write_text("hosts: files\n", encoding="ascii")
+        prefix = prefix + ["--bind", str(fixture), "/fixture-x14", "--tmpfs", "/etc",
+                           "--ro-bind", str(fixture / "nsswitch.conf"), "/etc/nsswitch.conf",
+                           "--symlink", "/fixture-x14/hosts", "/etc/hosts"]
     argv = prefix + ["--", "/usr/bin/python3", "-I", "-c", WORKER, json.dumps(plan)]
     with (root / (label + ".out")).open("wb") as out, (root / (label + ".err")).open("wb") as err:
         process = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env={},
                                  preexec_fn=limits, timeout=60)
+    if plan.get("staleControl"):
+        assert process.returncode == 5, "stale control must refuse the second lookup"
+        return
     assert process.returncode == 0, label + " worker failed or refused to read its route tables"
     data = (root / (label + ".out")).read_bytes()
     assert len(data) <= MAX
     return json.loads(data)
+
+
+def accepted_counts(any4, dual):
+    counts = {}
+    for listener, label in ((any4, "any4"), (dual, "dual")):
+        listener.setblocking(False)
+        count = 0
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except BlockingIOError:
+                break
+            conn.close()
+            count += 1
+        counts[label] = count
+    return counts
 
 
 def interface_ipv4():
@@ -172,19 +213,30 @@ def main():
         # the sandbox's own empty loopback; the host address has no route there.
         expected = {"any4-via-loopback": "ECONNREFUSED", "any4-via-unspecified": "ECONNREFUSED",
                     "any4-via-host-address": "ENETUNREACH", "dual-via-ipv6-loopback": "ECONNREFUSED",
-                    "dual-via-unspecified": "ECONNREFUSED", "dual-via-mapped-loopback": "ECONNREFUSED"}
+                    "dual-via-unspecified": "ECONNREFUSED", "dual-via-mapped-loopback": "ECONNREFUSED",
+                    "name-first-v4": "ECONNREFUSED", "name-second-v6": "ECONNREFUSED"}
+        plan = {"targets": targets, "resolverPort": port6, "requireNoRoute": True}
         # The sandbox worker reads its own route tables and connects only if it
         # has no default route, in the same namespace and process.
-        agent = run(root, "agent", bwrap_argv(), {"targets": targets, "requireNoRoute": True})
+        agent = run(root, "agent", bwrap_argv(), plan)
         failed = "sandbox has a default route"
         assert agent.pop("defaultRoutes") == {"ipv4": 0, "ipv6": 0}, failed
         failed = "a fixture listener answered or failed unexpectedly in the sandbox"
         assert agent == expected, failed
+        isolated_accepts = accepted_counts(any4, dual)
+        assert isolated_accepts == {"any4": 0, "dual": 0}, failed
+        # Deliberately keep the first mapping. Even though either address
+        # gives ECONNREFUSED, a stale lookup must fail before the second dial.
+        failed = "stale resolver control"
+        run(root, "stale", bwrap_argv(), {**plan, "targets": [], "staleControl": True})
+        assert accepted_counts(any4, dual) == {"any4": 0, "dual": 0}, failed
         # Gate control: a worker that does see a default route (shared namespace)
         # must stop before connecting, reporting only its routes.
-        gated = run(root, "gate-control", bwrap_argv(net=False), {"targets": targets, "requireNoRoute": True})
+        gated = run(root, "gate-control", bwrap_argv(net=False), plan)
         failed = "gate control: a worker with a default route went on to connect"
         assert list(gated) == ["defaultRoutes"] and sum(gated["defaultRoutes"].values()) >= 1, failed
+        assert not (root / "gate-control-resolver" / "hosts").exists(), failed
+        assert accepted_counts(any4, dual) == {"any4": 0, "dual": 0}, failed
         # Parser controls on synthetic tables (run directly, no sandbox).
         synthetic = root / "tables"
         synthetic.mkdir()
@@ -213,35 +265,25 @@ def main():
                 assert proc.returncode == 0 and json.loads(proc.stdout)["defaultRoutes"] == want, failed
         # Positive controls: the same reader in the shared namespace sees the
         # host's default route, and every fixture listener connects.
-        shared = run(root, "shared-net", bwrap_argv(net=False), {"targets": targets, "requireNoRoute": False})
+        shared = run(root, "shared-net", bwrap_argv(net=False), {**plan, "requireNoRoute": False})
         host_routes = shared.pop("defaultRoutes")
         failed = "route reader positive control saw no default route"
         assert host_routes["ipv4"] + host_routes["ipv6"] >= 1, failed
         failed = "shared-netns positive control failed"
-        assert shared == {t[0]: "connected" for t in targets}, failed
+        assert shared == {label: "connected" for label in expected}, failed
         # And the fixture's own listeners took exactly those connections.
-        accepted = {}
-        for listener, label in ((any4, "any4"), (dual, "dual")):
-            listener.setblocking(False)
-            count = 0
-            while True:
-                try:
-                    conn, _ = listener.accept()
-                except BlockingIOError:
-                    break
-                conn.close()
-                count += 1
-            accepted[label] = count
+        accepted = accepted_counts(any4, dual)
         failed = "the fixture listeners did not take exactly the positive-control connections"
-        assert accepted == {"any4": 3, "dual": 3}, failed
+        assert accepted == {"any4": 3, "dual": 5}, failed
         failed = None
 
         result.update(ok=True, code="listener-address-fixture-passed", agent=agent,
-                      agentDefaultRoutes=0, positiveSharedNet=shared, acceptedByFixtureListeners=accepted,
+                      agentDefaultRoutes=0, acceptedDuringIsolation=isolated_accepts, staleLookupRejected=True,
+                      positiveSharedNet=shared, acceptedByFixtureListeners=accepted,
                       platform={"kernelRelease": platform.release()[:256], "machine": platform.machine(),
                                 "pythonVersion": platform.python_version()},
                       limitations=["fixture-owned listeners only, not the real decision listener",
-                                   "DNS-rebinding names are not tested: the sandbox has no resolver or route",
+                                   "files-only OS resolution, no DNS packets or caching test",
                                    "model egress and AF_VSOCK (#160) are separate",
                                    "measured host only"])
         exit_code = 0

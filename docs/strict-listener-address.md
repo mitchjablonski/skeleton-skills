@@ -20,9 +20,21 @@ listener here is owned by the fixture:
 | Dual-stack `[::]` listener via `[::1]` | `ECONNREFUSED` | connects |
 | Dual-stack `[::]` listener via `[::]` | `ECONNREFUSED` | connects |
 | Dual-stack `[::]` listener via `[::ffff:127.0.0.1]` | `ECONNREFUSED` | connects |
+| `listener.test` first resolves to IPv4 loopback | `ECONNREFUSED` | connects |
+| Same name and port then resolve to IPv6 loopback | `ECONNREFUSED` | connects |
 
-**Who answered the positive controls.** The fixture's own listeners must
-have accepted exactly those connections: three each.
+**Name changes.** The worker calls the operating system's `getaddrinfo`
+twice, using a private `/etc` and a files-only resolver. The fixture changes
+one entry between calls. Each lookup must return exactly the expected
+family, address and port before the worker attempts a connection. A separate
+control deliberately keeps the first mapping and must refuse the second
+lookup. The route gate runs before any fixture lookup.
+
+**Who answered the positive controls.** The host checks for zero accepts
+after the isolated worker, stale control and route gate separately. Only
+the shared-network control may reach the listeners. The IPv4 listener must
+accept three connections and the dual-stack listener five, including both
+name-based connections.
 
 **Routes.** The **same sandbox worker** that makes the connections first reads
 its own IPv4 and IPv6 route tables, and connects only if neither shows a
@@ -59,16 +71,16 @@ same as the other fixtures:
 ## Limits
 
 - Fixture-owned listeners only, not the real decision listener.
-- DNS-rebinding names aren't tested: the sandbox has no resolver and no
-  route, so names can't resolve there. That is recorded here, not measured.
+- The private files resolver exercises changing answers without DNS packets.
+  DNS server behavior, caching and live network resolution remain open.
 - Model egress and AF_VSOCK (#160, which still reaches the Hyper-V host)
   are separate.
 
-Observed on 2026-11-17 on WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`,
+Observed on 2026-12-12 on WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`,
 x86_64, system Python 3.12.3:
 - **Sandbox:** no default route. Every loopback-local address was refused,
   and the interface address had no route.
-- **Shared network namespace:** all six addresses connected, and the
+- **Shared network namespace:** all eight attempts connected, and the
   fixture's listeners accepted exactly those connections.
 
 Strict remained `unverified`.
