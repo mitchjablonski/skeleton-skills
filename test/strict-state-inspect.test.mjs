@@ -17,19 +17,19 @@ import { isExt4 } from './ext4-store-root.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./live/strict-state-inspect.mjs', import.meta.url));
 const linux = { skip: process.platform !== 'linux' };
-// The inspector reads only /tmp/skel-wslg-state-*, so its enrolled fixtures
-// must create their stores under /tmp. Strict stores admit ext4 only (F1), so
-// on a host whose /tmp is not ext4 (tmpfs, say) those tests skip and say why.
-const linuxStores = { skip: process.platform !== 'linux' || (isExt4('/tmp') ? false
-  : '/tmp is not ext4, and the inspector reads only /tmp/skel-wslg-state-*; strict stores admit ext4 only (F1)') };
+// Only fixtures choose a root automatically. The inspector gets one exact
+// path, and an operator must explicitly select /var/tmp for a live launch.
+const storeParent = linux.skip ? undefined : ['/tmp', '/var/tmp'].find(isExt4);
+const linuxStores = { skip: linux.skip || (storeParent ? false
+  : 'neither inspector root (/tmp, /var/tmp) admits ext4 stores (F1)') };
 const KEY = Buffer.alloc(32, 7);
 
-// A state directory shaped as the launcher's mkdtemp makes it, /tmp/skel-wslg-state-<8 of [a-z0-9_]>,
+// A state directory shaped as the launcher's mkdtemp makes it, skel-wslg-state-<8 of [a-z0-9_]>,
 // because the shape check needs the real prefix. The suffix starts with the
 // marker "t_" as a hint only. Only a successful mkdir establishes ownership.
-function stateDirectory(t) {
+function stateDirectory(t, parent = '/tmp') {
   const suffix = 't_' + [...randomBytes(6)].map((b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
-  return createFixture(t, `/tmp/skel-wslg-state-${suffix}`);
+  return createFixture(t, `${parent}/skel-wslg-state-${suffix}`);
 }
 
 function createFixture(t, dir) {
@@ -48,13 +48,12 @@ test('a name collision never schedules cleanup of an existing state directory', 
 
 // The contained run's layout: a candidate workspace, history/captures and history/authority.
 function enrolled(t) {
-  const state = stateDirectory(t);
+  const state = stateDirectory(t, storeParent);
   const work = path.join(state, 'candidate'); fs.mkdirSync(work, { mode: 0o700 });
   fs.writeFileSync(path.join(work, 'file'), '// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n');
   const fd = fs.openSync(work, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY); t.after(() => fs.closeSync(fd));
   const capture = () => captureStrictManifest(fd, [{ path: 'file', mode: 'fenced' }]), observed = capture();
-  // Real records at the required /tmp path (tests using this skip unless /tmp
-  // is ext4). This disposable layout is never admitted as durable history.
+  // Real records on ext4. This disposable layout is never admitted as durable history.
   // strict-directories.test.mjs separately verifies the production refusal.
   const history = path.join(state, 'history');
   const layout = { captures: path.join(history, 'captures'), authority: path.join(history, 'authority') };
@@ -170,7 +169,7 @@ test('it refuses other path shapes, symlinks at any level and non-private direct
   const suffix = state.slice(-8);
   for (const bad of [undefined, '', 'skel-wslg-state-abcdefgh', `${state}/`, `/tmp/./skel-wslg-state-${suffix}`,
     `/tmp/../tmp/skel-wslg-state-${suffix}`, '/tmp/skel-wslg-state-short', '/tmp/skel-wslg-state-ABCDEFGH', `${state}x`,
-    '/dev/shm/skel-wslg-abcdefgh', `/var/tmp/skel-wslg-state-${suffix}`, `${state}/history`]) {
+    '/dev/shm/skel-wslg-abcdefgh', `/var//tmp/skel-wslg-state-${suffix}`, `${state}/history`]) {
     assert.equal(inspectStateDirectory(bad).refused, 'path-shape', String(bad));
   }
   // The state directory itself is a symlink with the right name.

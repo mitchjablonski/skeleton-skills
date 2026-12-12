@@ -2,7 +2,7 @@
 // #231 first slice: a READ-ONLY inventory of the candidate human-desktop seat.
 //
 //   node test/live/strict-desktop-inventory.mjs [--chrome-sha256 <hex>]
-//   node test/live/strict-desktop-inventory.mjs --real-seat-preflight
+//   node test/live/strict-desktop-inventory.mjs --real-seat-preflight [--state-root /tmp|/var/tmp]
 //   node test/live/strict-desktop-inventory.mjs --real-seat-rehearsal
 //
 // It identifies a possible seat only. It observes no window, no input path and
@@ -52,10 +52,14 @@ function sessionBus() {
   return { address: m ? "unix-path" : /^unix:abstract=/.test(v) ? "unix-abstract" : "other", socket: m ? statLabel(m[1]) : "not-a-path" };
 }
 
-if (process.argv.length === 3 && process.argv[2] === "--real-seat-preflight") {
-  const { code } = preflightRealSeat();
-  const ok = code === "real-seat-preflight-passed";
-  finish({ ok, strictState: "unverified", code }, ok ? 0 : 2);
+if (process.argv[2] === "--real-seat-preflight") {
+  const args = process.argv.slice(3);
+  if (args.length && (args.length !== 2 || args[0] !== "--state-root")) {
+    finish({ ok: false, strictState: "unverified", code: "state-root-unsupported" }, 2);
+  }
+  const report = preflightRealSeat({ stateRoot: args[1] });
+  const ok = report.code === "real-seat-preflight-passed";
+  finish({ ok, strictState: "unverified", ...report }, ok ? 0 : 2);
 }
 if (process.argv.length === 3 && process.argv[2] === "--real-seat-rehearsal") {
   const code = await rehearseRealSeat({

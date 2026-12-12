@@ -5,15 +5,122 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { randomBytes } from 'node:crypto';
 import { createControlConsole } from '../lib/strict-control-console.mjs';
 import { RECOVERY_COPY, RECOVERY_LIMIT, readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
-import { APPROVAL_OUTCOME_UNKNOWN, APPROVAL_REFUSED, approvalRefusal } from './live/strict-real-seat-contained.mjs';
+import { APPROVAL_OUTCOME_UNKNOWN, APPROVAL_REFUSED, approvalRefusal, configureContainedRun } from './live/strict-real-seat-contained.mjs';
+import { isAgentSocket, STATE_DIRECTORY } from './live/strict-real-seat-paths.mjs';
+import { inspectStateDirectory } from './live/strict-state-inspect.mjs';
+import { preflightRealSeat } from './live/strict-real-seat-preflight.mjs';
 import { configurePhaseLog, createPhaseSink } from './live/strict-phase-log.mjs';
 
 const CODE = 'M3P8-4TWZ';
 const SHAPE = 'a'.repeat(64), CAPTURE = 'b'.repeat(64);
 const AT = '2026-12-12T01:02:03.456Z';
 const UNAVAILABLE = Object.freeze({ kind: 'rejected', code: 'unavailable' });
+
+test('passive inventory CLI accepts only a single fixed root or the default', { skip: process.platform !== 'linux' }, () => {
+  const cli = fileURLToPath(new URL('./live/strict-desktop-inventory.mjs', import.meta.url));
+  const flag = '--state-root';
+  const check = (...args) => {
+    const child = spawnSync(process.execPath, [cli, '--real-seat-preflight', ...args],
+      { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, 2, child.stderr);
+    const report = JSON.parse(child.stdout);
+    assert.equal(report.strictState, 'unverified');
+    assert.equal(report.ok, false);
+    return report;
+  };
+  assert.equal(check().stateRoot, '/tmp');
+  for (const root of ['/tmp', '/var/tmp']) assert.equal(check(flag, root).stateRoot, root);
+  for (const args of [[flag], [flag, '/tmp/'], [flag, '/tmp', flag, '/var/tmp'], ['--other', '/tmp']]) {
+    assert.deepEqual(check(...args), { ok: false, strictState: 'unverified', code: 'state-root-unsupported' });
+  }
+});
+
+test('explicit state root stays fixed across launcher, restart, agent pane and inspection', { skip: process.platform !== 'linux' }, () => {
+  const entry = name => fileURLToPath(new URL('./live/strict-real-seat-' + name + '.py', import.meta.url));
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', `
+import json, os, runpy, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+launcher = runpy.run_path(sys.argv[1])
+op = launcher['operation']
+restart = runpy.run_path(sys.argv[2])
+valid = restart['valid_state_path']
+contained = ['--real-seat-contained', '/receipt', 'a'*64]
+interactive = ['--real-seat-interactive', '/receipt', 'a'*64, '/client', 'b'*64]
+alt = ['--state-root', '/var/tmp']
+assert op(['--real-seat-launcher'])[3] is None
+assert op(['--real-seat-launcher'] + alt) is None
+for args in (contained, interactive):
+    assert op(args)[3] == '/tmp'
+    assert op(args + alt)[2:] == (args[1:], '/var/tmp')
+    assert op(args + alt + alt) is None
+    for bad in ('/tmp/', '/var//tmp', '/tmp/../tmp', '/mnt/c', '', 'tmp'):
+        assert op(args + ['--state-root', bad]) is None
+with patch.object(tempfile, 'mkdtemp', side_effect=OSError) as make:
+    try: launcher['create_workspace'](op(contained + alt)[3])
+    except OSError: pass
+    else: raise AssertionError()
+    make.assert_called_once_with(prefix='skel-wslg-state-', dir='/var/tmp')
+with patch.object(os.path, 'realpath', return_value='/redirected'), patch.object(tempfile, 'mkdtemp') as make:
+    with patch.object(sys.stdin, 'isatty', return_value=True), patch.object(sys.stdout, 'isatty', return_value=True):
+        for call, arg in [(launcher['run'], contained + alt), (launcher['create_workspace'], '/var/tmp')]:
+            try: call(arg)
+            except OSError as exc: assert str(exc) == 'invalid state root'
+            else: raise AssertionError()
+    make.assert_not_called()
+target = '/var/tmp/skel-wslg-state-t_123456'
+with patch.object(Path, 'resolve', return_value=Path('/redirected')) as resolve, patch.object(Path, 'lstat') as stat:
+    assert restart['main']([target, '/node', '/runtime'] + ['a'*64]*3) == 1
+    resolve.assert_called_once()
+    stat.assert_not_called()
+paths = []
+for root in ('/tmp', '/var/tmp'):
+    state = launcher['create_workspace'](op(interactive + ['--state-root', root])[3])
+    try:
+        assert os.path.dirname(state) == root and valid(state)
+        paths.append(state)
+    finally: os.rmdir(state)
+assert not any(valid(p) for p in json.loads(sys.argv[3]))
+print(json.dumps(paths))
+`, entry('launcher'), entry('restart'), JSON.stringify(invalidPaths())], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(child.status, 0, child.stderr);
+  function invalidPaths() {
+    return ['/var//tmp', '/tmp/../tmp', '/dev/shm', '/mnt/c', 'tmp'].map(root => root + '/skel-wslg-state-abcdefgh')
+      .concat('/var/tmp/skel-wslg-state-abcdefgh/', '/var/tmp/skel-wslg-state-ABCDEFGH');
+  }
+  for (const path of JSON.parse(child.stdout)) {
+    assert.ok(STATE_DIRECTORY.test(path));
+    assert.ok(isAgentSocket(path + '/agent.sock'));
+    assert.equal(inspectStateDirectory(path).refused, 'state-directory-missing');
+  }
+  for (const path of invalidPaths()) {
+    assert.ok(!STATE_DIRECTORY.test(path));
+    assert.ok(!isAgentSocket(path + '/agent.sock'));
+    assert.throws(() => configureContainedRun(path, '/receipt', SHAPE));
+  }
+});
+
+test('an explicit /var/tmp workspace prepares inspectable history only on admitted storage', { skip: process.platform !== 'linux' }, (t) => {
+  const stateRoot = '/var/tmp';
+  const dir = stateRoot + '/skel-wslg-state-t_' + randomBytes(3).toString('hex');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const run = configureContainedRun(dir, '/receipt', SHAPE);
+  const probe = preflightRealSeat({ stateRoot, bind: () => ({ code: 'offline' }) });
+  if (probe.stateStorage !== 'state-filesystem-allowed') {
+    const code = probe.stateStorage === 'state-filesystem-unknown' ? 'filesystem-unknown' : 'filesystem-not-allowed';
+    assert.throws(() => run.prepare({}), { code });
+    return;
+  }
+  const prepared = run.prepare({});
+  assert.ok(prepared.review.read().codes.approve);
+  assert.equal(inspectStateDirectory(dir).store, 'present');
+});
 
 /**
  * A real console over a scripted authority. `replies` answers successive

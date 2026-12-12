@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
+import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
@@ -12,6 +13,50 @@ import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/stric
 
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const refusal = (code) => (e) => e?.name === "DirectoryRefusal" && e.code === code;
+
+linux("passive seat preflight checks the launcher's state filesystem even after seat refusal", () => {
+  const passed = "real-seat-preflight-passed";
+  for (const [type, mountType, expected] of [
+    [FILESYSTEM_TYPES.ext, "ext4", "state-filesystem-allowed"],
+    [FILESYSTEM_TYPES.ext, "ext3", "state-filesystem-not-allowed"],
+    [FILESYSTEM_TYPES.tmpfs, "tmpfs", "state-filesystem-not-allowed"],
+    [0x01021997, "9p", "state-filesystem-not-allowed"],
+    [100, "private-device", "state-filesystem-not-allowed"],
+    [FILESYSTEM_TYPES.ext, null, "state-filesystem-unknown"],
+    [null, null, "state-filesystem-unknown"],
+  ]) {
+    for (const seat of [passed, "seat-anchor-mismatch"]) {
+      const observed = [];
+      const report = preflightRealSeat({
+        bind: () => ({ code: seat }),
+        observe(dir) {
+          observed.push(dir);
+          if (type === null) throw Error("unreadable private path");
+          return { type, mountType };
+        },
+      });
+      assert.deepEqual(observed, ["/tmp"]);
+      const code = seat === passed && expected !== "state-filesystem-allowed" ? expected : seat;
+      const stateFilesystem = mountType === "private-device" ? "other" : mountType ?? "unknown";
+      assert.deepEqual(report, { code, stateStorage: expected, stateRoot: "/tmp", stateFilesystem });
+    }
+  }
+});
+
+test("state preflight probes only the selected fixed root and never falls back", () => {
+  const seen = [];
+  const options = {
+    bind: () => ({ code: "real-seat-preflight-passed" }),
+    observe(dir) { seen.push(dir); return { type: FILESYSTEM_TYPES.tmpfs, mountType: "tmpfs" }; },
+  };
+  const result = preflightRealSeat({ ...options, stateRoot: "/var/tmp" });
+  assert.equal(result.code, "state-filesystem-not-allowed");
+  assert.equal(result.stateRoot, "/var/tmp");
+  for (const stateRoot of ["/var/tmp/", "/var/../tmp", "/home/private", "", null]) {
+    assert.deepEqual(preflightRealSeat({ ...options, stateRoot }), { code: "state-root-unsupported" });
+  }
+  assert.deepEqual(seen, ["/var/tmp"]);
+});
 
 function base(t) {
   const dir = fs.mkdtempSync(path.join(storeRoot(), "strict-dirs-"));

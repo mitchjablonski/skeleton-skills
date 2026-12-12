@@ -37,6 +37,7 @@ node test/live/strict-desktop-inventory.mjs [--chrome-sha256 <hex>]
 
 ```sh
 node test/live/strict-desktop-inventory.mjs --real-seat-preflight
+node test/live/strict-desktop-inventory.mjs --real-seat-preflight --state-root /var/tmp
 ```
 
 This opt-in check samples the x86-64 WSL2 seat before and after inspecting
@@ -48,6 +49,43 @@ its identity and the path chain. It only reads passive evidence. Root and
 filesystem trust, the isolation preflight, operator conditions and the
 actual window all have separate checks. Success still reports
 `strictState: "unverified"`.
+
+Check `stateStorage` even when the primary `code` reports a seat or browser
+failure. The first command checks the launcher's default `/tmp`. The second
+checks `/var/tmp` separately for planning. The preflight does not move state;
+the trailing launcher option selects `/var/tmp` for an eligible run. Without
+that option the launcher's `/tmp` default remains. These are the only two
+accepted roots. There is no fallback. The preflight reports `stateRoot` and
+`stateFilesystem` from the selected directory without creating state.
+
+| `stateStorage` | Operator action |
+| --- | --- |
+| `state-filesystem-allowed` | Check the other preflight results. Enrollment checks the actual directories again. |
+| `state-filesystem-not-allowed` | Stop. Use a qualified seat where the state directory is on ext4. A memory-backed `/tmp` cannot hold durable history. |
+| `state-filesystem-unknown` | Stop. Have the host owner check directory access and mount evidence, then repeat the preflight. |
+
+The command exits 2 if either check refuses. A seat or browser refusal keeps
+its original `code`. Browser profile scratch still requires its own tmpfs.
+
+### Selecting the contained-run state root
+
+The contained and interactive Python launcher modes accept a trailing
+`--state-root /var/tmp`. This option is available only with
+`--real-seat-contained` and `--real-seat-interactive`; it does not apply to
+the window-only launcher or `--real-seat-rehearsal`. Without it, runs keep
+using `/tmp`. Preflight the selected root first with
+`--real-seat-preflight --state-root /var/tmp`. `/var/tmp` must be on ext4 for
+durable history. Stop on any preflight refusal, including a seat refusal
+alongside allowed storage. The launcher never falls back to `/tmp`.
+
+The state inspector accepts the exact retained directory path under either
+fixed parent, for example
+`node test/live/strict-state-inspect.mjs /var/tmp/skel-wslg-state-XXXXXXXX`.
+It has no state-root flag. Keep the matching phase-log file outside both
+`/tmp/skel-wslg-state-*` and `/var/tmp/skel-wslg-state-*`; both launchers
+refuse a log path inside either run directory. A retained `/var/tmp` directory
+may persist across reboots, so keep it private until process cleanup is
+independently proven. A live `/var/tmp` run remains unverified.
 
 ### Interactive rehearsal
 
@@ -339,12 +377,13 @@ refusal. If the result has a `leftover` list, usually after
 retain them until the owned process tree and its descendants have been
 independently verified stopped. Process-name searches and open-file listings
 can help diagnosis. Empty listings do not prove the process tree is gone.
-A retained `/tmp/skel-wslg-state-*` may hold a held authority lock or a
-staged record. Never remove either by hand. See the operator checklist's
+A retained `/tmp/skel-wslg-state-*` or
+`/var/tmp/skel-wslg-state-*` may hold a held authority lock or a staged
+record. Never remove either by hand. See the operator checklist's
 [recovery section](strict-operator-session-checklist.md#4-recovery-a-held-authority-lock-or-a-staged-record).
 The `/dev/shm/skel-wslg-*` scratch holds the Chrome profile. The contained
-and interactive runs' `/tmp/skel-wslg-state-*` holds the protected key
-snapshot and client transcripts. Never attach either to the issue.
+and interactive runs' selected state root holds the protected key snapshot
+and client transcripts. Never attach either to the issue.
 
 The success code is `real-seat-window-checkpoint-passed`. This command
 serves a fixed synthetic capture with no decision codes. It checks the
@@ -390,6 +429,15 @@ Continue only after the runtime receipt command succeeds.
 wc -l /mnt/wslg/stderr.log
 /usr/bin/python3 -I test/live/strict-real-seat-launcher.py --real-seat-contained "$receipt" "$terminal_pin"
 wc -l /mnt/wslg/stderr.log
+```
+
+The command above uses the default `/tmp` state root. To select `/var/tmp`,
+preflight it as described above, then append the option after the positional
+arguments:
+
+```bash
+/usr/bin/python3 -I test/live/strict-real-seat-launcher.py --real-seat-contained \
+  "$receipt" "$terminal_pin" --state-root /var/tmp
 ```
 
 1. Answer the attestations yourself. Compare the phrase and capture on the
@@ -469,6 +517,9 @@ else
   echo "STOP: no pinned executable at that path; nothing was launched"
 fi
 ```
+
+The interactive command uses `/tmp` by default. After preflighting `/var/tmp`,
+append `--state-root /var/tmp` after `"$claude_pin"` to select it.
 
 The launcher runs only inside the `then` branch. Pasting the whole block
 after a mismatch prints STOP and launches nothing. The placeholder path in

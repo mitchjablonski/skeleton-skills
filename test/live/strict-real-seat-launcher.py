@@ -26,15 +26,31 @@ UNPROVEN = "real-seat-cleanup-unproven"
 
 def operation(argv):
     if argv == ["--real-seat-launcher"]:
-        return "--supervised-wslg-window", SUCCESS, []
+        return "--supervised-wslg-window", SUCCESS, [], None
+    state_root = "/tmp"
+    if len(argv) >= 2 and argv[-2] == "--state-root":
+        state_root = argv[-1]
+        if state_root not in ("/tmp", "/var/tmp"):
+            return None
+        argv = argv[:-2]
     if (len(argv) == 3 and argv[0] == "--real-seat-contained"
             and Path(argv[1]).is_absolute() and re.fullmatch(r"[0-9a-f]{64}", argv[2])):
-        return "--supervised-wslg-contained", CONTAINED_SUCCESS, argv[1:]
+        return "--supervised-wslg-contained", CONTAINED_SUCCESS, argv[1:], state_root
     if (len(argv) == 5 and argv[0] == "--real-seat-interactive"
             and all(Path(value).is_absolute() for value in (argv[1], argv[3]))
             and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (argv[2], argv[4]))):
-        return "--supervised-wslg-interactive", INTERACTIVE_SUCCESS, argv[1:]
+        return "--supervised-wslg-interactive", INTERACTIVE_SUCCESS, argv[1:], state_root
     return None
+
+
+def check_state_root(root):
+    if root not in ("/tmp", "/var/tmp") or os.path.realpath(root, strict=True) != root:
+        raise OSError("invalid state root")
+
+
+def create_workspace(root):
+    check_state_root(root)
+    return tempfile.mkdtemp(prefix="skel-wslg-state-", dir=root)
 
 
 def foreground_terminal():
@@ -50,7 +66,11 @@ def run(argv):
     selected = operation(argv)
     if selected is None or not (sys.stdin.isatty() and sys.stdout.isatty()):
         return REFUSED
-    flag, success, args = selected
+    flag, success, args, state_root = selected
+    # Refuse before allocating scratch. Check again at workspace creation,
+    # where an OSError follows the normal supervised cleanup path.
+    if state_root is not None:
+        check_state_root(state_root)
     terminal = None
     terminal_settings = None
     if flag != "--supervised-wslg-window":
@@ -88,7 +108,7 @@ def run(argv):
     try:
         try:
             if flag != "--supervised-wslg-window":
-                workspace = tempfile.mkdtemp(prefix="skel-wslg-state-", dir="/tmp")
+                workspace = create_workspace(state_root)
                 LEFT.append(workspace)
                 args = [workspace, *args]
             environment = {"DISPLAY": os.environ.get("DISPLAY", ""), "PATH": "/usr/bin:/bin"}
@@ -224,7 +244,7 @@ RECORDED = {}
 # names an absolute file; see test/live/strict-phase-log.mjs for the format.
 PHASE_LOG_ENV = "SKEL_STRICT_PHASE_LOG"
 PHASE_LOG = {"path": None, "fd": None}
-_RUN_DIRECTORIES = (re.compile(r"^/dev/shm/skel-wslg-"), re.compile(r"^/tmp/skel-wslg-state-"))
+_RUN_DIRECTORIES = (re.compile(r"^/dev/shm/skel-wslg-"), re.compile(r"^/(?:var/)?tmp/skel-wslg-state-"))
 
 
 def phase_log_path(value):

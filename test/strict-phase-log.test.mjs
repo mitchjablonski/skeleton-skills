@@ -302,6 +302,10 @@ function refusalCases(t) {
   // A real run-directory name, so the refusal can't rest on the directory being absent.
   const runDir = fs.mkdtempSync('/tmp/skel-wslg-state-');
   t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(runDir, { recursive: true, force: true }); });
+  const altRun = fs.mkdtempSync('/var/tmp/skel-wslg-state-');
+  t.after(() => fs.rmSync(altRun, { recursive: true, force: true }));
+  const altLink = path.join(dir, 'alt-link');
+  fs.symlinkSync(altRun, altLink);
   const owned = path.join(dir, 'owned.jsonl');
   fs.writeFileSync(owned, '', { mode: 0o600 });
   const fifo = path.join(dir, 'fifo.jsonl');
@@ -322,6 +326,8 @@ function refusalCases(t) {
       shared,
       runDirectory: path.join(runDir, 'phases.jsonl'),
       symlinkedParent: path.join(viaParent, 'phases.jsonl'),
+      alternateDirectory: path.join(altRun, 'phases.jsonl'),
+      alternateSymlink: path.join(altLink, 'phases.jsonl'),
     },
   };
 }

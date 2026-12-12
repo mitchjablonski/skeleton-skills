@@ -171,12 +171,16 @@ def exercise(root, node, runtime, terminal_pin, review, capture, profile=None):
     return result if proven else 125
 
 
+def valid_state_path(value):
+    return re.fullmatch(r"/(?:var/)?tmp/skel-wslg-state-[a-z0-9_]{8}", value) is not None
+
+
 def main(args):
     if len(args) not in (6, 9) or sys.flags.optimize or sys.executable != "/usr/bin/python3":
         return 1
     root, node, runtime = map(Path, args[:3])
     if (not all(path.is_absolute() for path in (root, node, runtime))
-            or not re.fullmatch(r"/tmp/skel-wslg-state-[a-z0-9_]{8}", str(root)) or root.resolve() != root
+            or not valid_state_path(args[0]) or root.resolve() != root
             or not all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in args[3:6])):
         return 1
     status = root.lstat()
