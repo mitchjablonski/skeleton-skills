@@ -1,6 +1,8 @@
 // Directory manager (bootstrap step 2): durable history reopen/first-enrollment
 // and fresh scratch, with refusals. Linux only.
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
+// Tests that need no real store run on every host (sts-ibcl).
+import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -14,7 +16,7 @@ import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/stric
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const refusal = (code) => (e) => e?.name === "DirectoryRefusal" && e.code === code;
 
-linux("passive seat preflight checks the launcher's state filesystem even after seat refusal", () => {
+plainTest("passive seat preflight checks the launcher's state filesystem even after seat refusal", { skip: process.platform !== "linux" }, () => {
   const passed = "real-seat-preflight-passed";
   for (const [type, mountType, expected] of [
     [FILESYSTEM_TYPES.ext, "ext4", "state-filesystem-allowed"],
@@ -43,7 +45,7 @@ linux("passive seat preflight checks the launcher's state filesystem even after 
   }
 });
 
-test("state preflight probes only the selected fixed root and never falls back", () => {
+plainTest("state preflight probes only the selected fixed root and never falls back", () => {
   const seen = [];
   const options = {
     bind: () => ({ code: "real-seat-preflight-passed" }),
