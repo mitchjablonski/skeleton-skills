@@ -264,7 +264,7 @@ These requirements follow #83 (`docs/strict-authority.md`) and strict-boundary.m
 - **R4. Journal full.** At #83's 1024-entry cap, new transactions refuse without pruning, and existing retries still resolve. The page should tell a full journal, an unreadable record and a transient `unavailable` apart. **Interim:** #83 currently answers `unavailable` for both a full journal and a missing record, so until Sol adds codes the page can only show the unknown-outcome copy.
 - **R5. Session end.** No new action is accepted for the ended session. The page doesn't say whether an earlier request committed.
 - **R6. Kept intents live only in tab memory.** A new or reloaded tab shows the current authoritative state. Without the retained request identity, it can't determine whether an earlier request committed. It offers no retry of that lost request. Current state never settles a historical outcome: another decision may have changed the state since. Historical certainty needs the retained request ID and an authoritative journal lookup.
-- **R7. Connection failure.** An old tab's request can fail as a network error, for example because the listener stopped and the next one uses a new port. The page doesn't diagnose a restart from a network error. It treats the outcome as unknown, tells the human to reopen through the launcher's control window, and holds actions.
+- **R7. Connection failure.** An old tab's request can fail as a network error, for example because the listener stopped and the next one uses a new port. The page doesn't diagnose a restart from a network error. It treats the outcome as unknown, tells the human to reopen from the terminal tab showing the SKELETON STRICT CONTROL banner, and holds actions.
   - **An unauthenticated response counts as a connection failure.** A browser may resend a request after the listener stops, and another process may have taken the port by then. So the page renders a response, or acts on its status, only when it carries a valid MAC under the per-tab view key from the bind, over the `/api/view` path and that load's own fresh request nonce (`docs/strict-decision-listener.md`). A response replayed from an earlier load fails the check. A missing or bad MAC gets the R7 copy, with Re-read held and no retry.
   - **Should Firefox ever be supported,** its launcher-owned profile also sets `network.http.request.max-attempts=1`.
 
@@ -322,9 +322,9 @@ Recovery copy, per state:
 
 | Condition | Who detects | Proposed state / reason | Next step |
 |---|---|---|---|
-| Public `.skeleton/` disagrees with the authority | Authority, at launch or Recapture | `unverified:state-diverged` | "This project's public review state doesn't match the strict record." Next: "Return to the launcher's control window. Don't edit, restore or delete `.skeleton/` to make it match." |
+| Public `.skeleton/` disagrees with the authority | Authority, at launch or Recapture | `unverified:state-diverged` | "This project's public review state doesn't match the strict record." Next: "Return to the terminal tab showing the SKELETON STRICT CONTROL banner. Don't edit, restore or delete `.skeleton/` to make it match." |
 | Record missing, corrupt or full | Authority | `unverified:authority-refusing` | One string for R3 and R4 until the record can tell them apart: "The strict record for this project can't be read or is full, so new decisions are refused across sessions." Next: "It needs recovery outside this session. Don't edit or delete `.skeleton/` to work around it." |
-| Listener not running while evidence is fresh | Launcher | Not a status state; shown on the control channel | "Reopen the decision page from the control window." |
+| Listener not running while evidence is fresh | Launcher | Not a status state; shown on the control channel | "Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner." |
 | Skill asked to approve in strict | Skill | n/a | Tell the human to decide on the decision page, then stop. Never run `skel approve`, never ask for a token (SKILL.md already says this) |
 
 **Needs from Sol.**

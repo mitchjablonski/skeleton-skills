@@ -288,7 +288,8 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
   result decide it. A missing notice leaves completeness unverified.
 - **Decision page connection lost.** The page shows the R7 copy ("The
   connection to the decision page failed, so nothing is shown and Re-read is
-  held. …"). Reopen only from the launcher's control window.
+  held. …"). Reopen only from the terminal tab showing the SKELETON STRICT
+  CONTROL banner.
 - **Held lock, staged record or unknown approval outcome:** see
   [section 4](#4-recovery-a-held-authority-lock-or-a-staged-record).
 - **Records:** the code, what the operator saw, and the cleanup observations.
