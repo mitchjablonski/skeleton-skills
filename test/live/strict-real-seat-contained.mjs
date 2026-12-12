@@ -14,7 +14,7 @@ import { deriveHumanCode } from "../../lib/strict-human-command.mjs";
 import { Fail } from "./strict-browser-fixture.mjs";
 import { FIXTURE_CONTEXT, FIXTURE_PLAN } from "./strict-candidate-inner.mjs";
 import { readOperatorApproval } from "./strict-operator-terminal-input.mjs";
-import { phaseMark } from "./strict-phase-log.mjs";
+import { phaseEnd, phaseStart } from "./strict-phase-log.mjs";
 
 const DRIVER = fileURLToPath(new URL("./strict-real-seat-restart.py", import.meta.url));
 const REFUSED = Object.freeze({ kind: "rejected", code: "unavailable" });
@@ -144,12 +144,15 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
       phase++;
       if (step === "1") output.write("First contained worker is running from the approved capture.\n");
       if (step === "R") {
-        phaseMark("restart", "start");
+        // X8: the driver reports "R" once the stop is proven; restart runs from
+        // that proof to the new worker's readiness.
+        phaseEnd("stop");
+        phaseStart("restart");
         output.write("The first worker stopped. Confirm the retained review before restart.\n");
         await confirmRestart(promptSignal);
       }
       if (step === "2") {
-        phaseMark("restart", "end");
+        phaseEnd("restart");
         output.write("A new contained worker is running from the same approved capture.\n");
         await confirmRetained(promptSignal);
       }
@@ -167,6 +170,9 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
           throw new Fail("interactive-agent-witness-refused");
       }
       if (signal.aborted || !windowCurrent()) throw new Fail("wslg-owned-window-lost");
+      // X8: the host's answer to "1" releases the driver's graceful stop of the
+      // first worker, so stop runs from this write to the driver's "R" proof.
+      if (step === "1") phaseStart("stop");
       child.stdin.write("y");
     }
   } catch (error) {
@@ -253,6 +259,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
           });
           if (!accepted) throw new Fail("protected-operator-approval-refused");
           output.write("Approval recorded for the selected capture.\n");
+          phaseEnd("confirm");
           await runNamespace({ scratch: workspace, receipt, terminalPin, review, output, control,
             client, terminal, confirmAgent });
         },
