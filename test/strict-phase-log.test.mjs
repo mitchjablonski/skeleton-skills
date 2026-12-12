@@ -1,5 +1,8 @@
 // #79 X8 (sts-56mm): opt-in, host-only phase markers on the real-seat path.
 import { test } from 'node:test';
+// Tests that open a real sink need an ext4 directory (phase logs are ext4-only, sts-66pc).
+import { storeTest, storeRoot } from './ext4-store-root.mjs';
+import { isExt4Observation } from '../lib/strict-storage-filesystem.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
@@ -10,7 +13,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   abortReason, configurePhaseLog, createPhaseSink, markedPrompt, openPhaseLogFromEnvironment, PHASE_LOG_ENV,
-  phaseAbort, phaseAbortOpen, phaseEnd, phaseLogActive, phaseLogPath, phaseMark, phaseStart,
+  phaseAbort, phaseAbortOpen, phaseEnd, phaseLogActive, phaseLogHost, phaseLogPath, phaseMark, phaseStart,
 } from './live/strict-phase-log.mjs';
 import { confirmAtTerminal } from './live/strict-real-seat-rehearsal.mjs';
 import { readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
@@ -244,8 +247,8 @@ test('a missing owner API fails closed before inspecting or opening a configured
   assert.equal(open.mock.callCount(), 0);
 });
 
-test('Linux sink closes the opened descriptor when fstat or a trust check throws', { skip: process.platform !== 'linux' }, t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-fstat-'));
+storeTest('Linux sink closes the opened descriptor when fstat or a trust check throws', { skip: process.platform !== 'linux' }, t => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-fstat-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const originalOpen = fs.openSync, originalStat = fs.fstatSync;
   let opened;
@@ -260,8 +263,8 @@ test('Linux sink closes the opened descriptor when fstat or a trust check throws
   assert.equal(close.mock.calls[1].arguments[0], opened);
   assert.throws(() => originalStat(opened), { code: 'EBADF' });
 });
-test('the environment sink opens an owner-only file, unsets the variable and appends', { skip: process.platform !== 'linux' }, (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-'));
+storeTest('the environment sink opens an owner-only file, unsets the variable and appends', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-'));
   t.after(() => { configurePhaseLog(null); fs.rmSync(dir, { recursive: true, force: true }); });
   const environment = {};
   assert.equal(openPhaseLogFromEnvironment(environment), null);
@@ -303,9 +306,9 @@ test('the launcher wires launch, cleanup and prompt markers, and observes the li
   assert.match(source, /configurePhaseLog\(openPhaseLogFromEnvironment\(\)\)/);
 });
 
-test('the Python wrapper marks cleanup end only when on, and refuses an unusable path', { skip: process.platform !== 'linux' }, (t) => {
+storeTest('the Python wrapper marks cleanup end only when on, and refuses an unusable path', { skip: process.platform !== 'linux' }, (t) => {
   const entry = fileURLToPath(new URL('./live/strict-real-seat-launcher.py', import.meta.url));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-py-'));
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-py-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'phases.jsonl');
   const script = `
@@ -348,7 +351,7 @@ const NODE_SINK = new URL('./live/strict-phase-log.mjs', import.meta.url).href;
 
 /** Unusable phase-log paths, each one existing on disk so only the check under test can refuse it. */
 function refusalCases(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-refuse-'));
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-refuse-'));
   // A real run-directory name, so the refusal can't rest on the directory being absent.
   const runDir = fs.mkdtempSync('/tmp/skel-wslg-state-');
   t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(runDir, { recursive: true, force: true }); });
@@ -382,7 +385,7 @@ function refusalCases(t) {
   };
 }
 
-test('the Node sink refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+storeTest('the Node sink refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
   const { owned, refused } = refusalCases(t);
   const script = `
 const { openPhaseLogFromEnvironment } = await import(process.argv[1]);
@@ -403,7 +406,7 @@ console.log(JSON.stringify(out));
   assert.equal(fs.readdirSync(path.dirname(refused.runDirectory)).length, 0, 'nothing created in the run directory');
 });
 
-test('the Python wrapper refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+storeTest('the Python wrapper refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
   const { owned, refused } = refusalCases(t);
   const script = `
 import json, runpy, sys
@@ -426,7 +429,7 @@ print(json.dumps(out))
   assert.equal(fs.readdirSync(path.dirname(refused.runDirectory)).length, 0, 'nothing created in the run directory');
 });
 
-test('the Python wrapper reports real-seat-phase-log-invalid for a FIFO instead of hanging', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+storeTest('the Python wrapper reports real-seat-phase-log-invalid for a FIFO instead of hanging', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
   const { refused } = refusalCases(t);
   const script = `
 import json, runpy, sys
@@ -439,8 +442,8 @@ print(json.dumps("ran" if module["open_phase_log"](env) else "real-seat-phase-lo
   assert.equal(JSON.parse(child.stdout), 'real-seat-phase-log-invalid');
 });
 
-test('Node and Python markers interleave on one monotonic clock', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-clock-'));
+storeTest('Node and Python markers interleave on one monotonic clock', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-clock-'));
   t.after(() => { configurePhaseLog(null); fs.rmSync(dir, { recursive: true, force: true }); });
   const file = path.join(dir, 'phases.jsonl');
   configurePhaseLog(openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: file }));
@@ -675,4 +678,341 @@ test('configurePhaseLog clears open spans', (t) => {
 test('attestation refusals abort as refused', () => {
   for (const code of ['windows-capture-not-excluded', 'operator-initiation-not-attested', 'terminal-broadcast-unconfirmed'])
     assert.equal(abortReason(code), 'refused', code);
+});
+
+// sts-66pc: the host gate, the filesystem rule and the open order.
+test('the host gate needs Linux, getuid, positive O_NOFOLLOW/O_NONBLOCK/O_NOCTTY/O_EXCL and a usable uid', () => {
+  const constants = { O_NOFOLLOW: 0o400000, O_NONBLOCK: 0o4000, O_NOCTTY: 0o400, O_EXCL: 0o200 };
+  const host = (changes = {}) => phaseLogHost({ platform: 'linux', getuid: () => 1000, constants, ...changes });
+  assert.equal(host(), 1000);
+  assert.equal(host({ getuid: () => 0 }), 0);
+  for (const flag of Object.keys(constants)) {
+    for (const bad of [undefined, 0, -1, 1.5, '256']) {
+      assert.throws(() => host({ constants: { ...constants, [flag]: bad } }), /phase log platform unsupported/, `${flag}=${bad}`);
+    }
+  }
+  assert.throws(() => host({ constants: undefined }), /phase log platform unsupported/);
+  assert.throws(() => host({ platform: 'darwin' }), /phase log platform unsupported/);
+  assert.throws(() => host({ getuid: undefined }), /phase log platform unsupported/);
+  for (const uid of [-1, 1.5, NaN, 2 ** 53, '1000', undefined, null]) {
+    assert.throws(() => host({ getuid: () => uid }), /phase log owner unavailable/, String(uid));
+  }
+});
+
+test('procfs, sysfs and device paths are refused before any open', { skip: process.platform !== 'linux' }, (t) => {
+  const opened = t.mock.method(fs, 'openSync');
+  for (const bad of ['/proc/self/clear_refs', '/proc/self/mem', '/proc', '/sys/fs/cgroup/cgroup.procs', '/dev/null', '/dev/tty',
+    '/dev/shm/phases.jsonl', '/dev']) {
+    assert.equal(phaseLogPath(bad), null, bad);
+    assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: bad }), /phase log path invalid/, bad);
+  }
+  assert.equal(opened.mock.callCount(), 0);
+  // Prefixes only match whole components.
+  assert.notEqual(phaseLogPath(path.join(storeRootOrTmp(), 'device-notes.jsonl')), null);
+});
+const storeRootOrTmp = () => { try { return storeRoot(); } catch { return os.tmpdir(); } };
+
+storeTest('only an ext4 regular file is admitted: tmpfs or any other filesystem is refused after the open', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-fs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const statfs = fs.statfsSync, read = fs.readFileSync;
+  let magic = null, mounted = null;
+  t.mock.method(fs, 'statfsSync', (p, ...rest) => magic !== null && String(p).startsWith('/proc/self/fd/')
+    ? { ...statfs(p, ...rest), type: magic } : statfs(p, ...rest));
+  t.mock.method(fs, 'readFileSync', (p, ...rest) => {
+    const text = read(p, ...rest);
+    return mounted !== null && p === '/proc/self/mountinfo' ? text.replace(/ - ext4 /g, ` - ${mounted} `) : text;
+  });
+  for (const [name, m, n] of [['tmpfs', 0x01021994, null], ['procfs', 0x9fa0, null], ['xfs', 0x58465342, null],
+    ['ext3-by-name', null, 'ext3'], ['unknown', 0x12345678, null]]) {
+    magic = m; mounted = n;
+    assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: path.join(dir, `${name}.jsonl`) }),
+      /phase log filesystem refused/, name);
+  }
+  magic = null; mounted = null;
+  const sink = openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: path.join(dir, 'ext4.jsonl') });
+  assert.equal(typeof sink.mark, 'function');
+});
+
+storeTest('an existing entry is lstat-ed first: a FIFO is never opened, and an existing log is appended to', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-lstat-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fifo = path.join(dir, 'fifo.jsonl');
+  assert.equal(spawnSync('mkfifo', ['-m', '600', fifo]).status, 0);
+  const open = fs.openSync;
+  const opened = [];
+  t.mock.method(fs, 'openSync', (p, ...rest) => { opened.push(String(p)); return open(p, ...rest); });
+  assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: fifo }), /phase log file untrusted/);
+  assert.equal(opened.includes(fifo), false, 'the FIFO is refused by lstat, not opened');
+  const existing = path.join(dir, 'existing.jsonl');
+  fs.writeFileSync(existing, 'kept\n', { mode: 0o600 });
+  const sink = openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: existing });
+  sink.mark('launch', 'start');
+  const lines = fs.readFileSync(existing, 'utf8').trimEnd().split('\n');
+  assert.equal(lines[0], 'kept');
+  assert.match(lines[1], LINE);
+});
+
+storeTest('an entry swapped between lstat and open, or a descriptor naming another path, is refused', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-swap-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'phases.jsonl');
+  fs.writeFileSync(file, '', { mode: 0o600 });
+  const lstat = fs.lstatSync, readlink = fs.readlinkSync;
+  let ino = null, dev = null;
+  const lstatMock = t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+    const entry = lstat(p, ...rest);
+    if ((ino === null && dev === null) || p !== file) return entry;
+    return Object.assign(Object.create(Object.getPrototypeOf(entry)), entry, ino === null ? {} : { ino }, dev === null ? {} : { dev });
+  });
+  dev = lstat(file).dev + 1;
+  assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: file }), /phase log file untrusted/, 'dev changed');
+  dev = null;
+  ino = lstat(file).ino + 1;
+  assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: file }), /phase log file untrusted/, 'ino changed');
+  ino = null;
+  lstatMock.mock.restore();
+  let named = null;
+  t.mock.method(fs, 'readlinkSync', (p, ...rest) => named !== null && String(p).startsWith('/proc/self/fd/') ? named : readlink(p, ...rest));
+  for (const other of ['/tmp/skel-wslg-state-abcdefgh/phases.jsonl', '/dev/shm/skel-wslg-abcdefgh/phases.jsonl',
+    path.join(dir, 'other.jsonl'), `${file} (deleted)`]) {
+    named = other;
+    assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: file }), /phase log file untrusted/, other);
+  }
+  named = null;
+  assert.equal(typeof openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: file }).mark, 'function');
+});
+
+storeTest('open flags: O_NOCTTY, O_NOFOLLOW and O_NONBLOCK always; O_CREAT|O_EXCL only for a new file; an unreadable entry is refused', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-flags-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_CREAT, O_EXCL, O_APPEND } = fs.constants;
+  const open = fs.openSync;
+  const flags = new Map();
+  t.mock.method(fs, 'openSync', (p, f, ...rest) => { flags.set(String(p), f); return open(p, f, ...rest); });
+  const fresh = path.join(dir, 'fresh.jsonl');
+  openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: fresh });
+  const always = O_NOCTTY | O_NOFOLLOW | O_NONBLOCK | O_APPEND;
+  assert.equal(flags.get(fresh) & (always | O_CREAT | O_EXCL), always | O_CREAT | O_EXCL);
+  openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: fresh });
+  assert.equal(flags.get(fresh) & (always | O_CREAT | O_EXCL), always, 'an existing log is never created over');
+  const lstat = fs.lstatSync;
+  const hidden = path.join(dir, 'hidden.jsonl');
+  t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+    if (p === hidden) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return lstat(p, ...rest);
+  });
+  assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: hidden }), /phase log file untrusted/);
+  assert.equal(flags.has(hidden), false);
+});
+
+storeTest('the Python wrapper applies the same open rules: system paths, lstat first, O_NOCTTY/O_EXCL, dev/ino, readlink and ext4', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-pyrules-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fifo = path.join(dir, 'fifo.jsonl');
+  assert.equal(spawnSync('mkfifo', ['-m', '600', fifo]).status, 0);
+  const existing = path.join(dir, 'existing.jsonl');
+  fs.writeFileSync(existing, 'kept\n', { mode: 0o600 });
+  const script = String.raw`
+import json, os, runpy, sys
+module = runpy.run_path(sys.argv[1])
+open_log = module["open_phase_log"]
+g = open_log.__globals__
+directory = sys.argv[2]
+out = {}
+real_open, opened = os.open, []
+def recording_open(path, flags, *rest):
+    opened.append([path, flags])
+    return real_open(path, flags, *rest)
+os.open = recording_open
+def attempt(path):
+    g["PHASE_LOG"].update(path=None, fd=None)
+    ok = open_log({"SKEL_STRICT_PHASE_LOG": path})
+    if g["PHASE_LOG"]["fd"] is not None:
+        os.close(g["PHASE_LOG"]["fd"])
+    return ok
+out["system"] = {p: attempt(p) for p in ["/dev/tty", "/dev/null", "/proc/self/mem", "/proc/self/clear_refs",
+    "/sys/fs/cgroup/cgroup.procs", "/dev/shm/phases.jsonl", "/proc"]}
+out["system_opened"] = len(opened)
+out["fifo"] = attempt(directory + "/fifo.jsonl")
+out["fifo_opened"] = any(p.endswith("fifo.jsonl") for p, _ in opened)
+del opened[:]
+out["fresh"] = attempt(directory + "/fresh.jsonl")
+out["fresh_flags"] = opened[-1][1]
+out["again"] = attempt(directory + "/fresh.jsonl")
+out["again_flags"] = opened[-1][1]
+out["existing"] = attempt(directory + "/existing.jsonl")
+real_lstat = os.lstat
+def swapped(field):
+    def lstat(path, *rest):
+        entry = real_lstat(path, *rest)
+        if not str(path).endswith("existing.jsonl"):
+            return entry
+        values = list(entry)
+        values[{"ino": 1, "dev": 2}[field]] += 1
+        return os.stat_result(values)
+    return lstat
+for field in ("ino", "dev"):
+    os.lstat = swapped(field)
+    out["swap_" + field] = attempt(directory + "/existing.jsonl")
+os.lstat = real_lstat
+def hidden(path, *rest):
+    if str(path).endswith("hidden.jsonl"):
+        raise PermissionError(13, "EACCES")
+    return real_lstat(path, *rest)
+os.lstat = hidden
+out["lstat_error"] = attempt(directory + "/hidden.jsonl")
+os.lstat = real_lstat
+real_readlink = os.readlink
+for name, value in [("run", "/tmp/skel-wslg-state-abcdefgh/p.jsonl"), ("shm", "/dev/shm/skel-wslg-abcdefgh/p.jsonl"),
+                    ("other", directory + "/other.jsonl"), ("deleted", directory + "/existing.jsonl (deleted)")]:
+    os.readlink = lambda path, *rest, v=value: v if str(path).startswith("/proc/self/fd/") else real_readlink(path, *rest)
+    out["readlink_" + name] = attempt(directory + "/existing.jsonl")
+os.readlink = real_readlink
+real_fs = g["descriptor_filesystem"]
+for name, value in [("tmpfs", (0x01021994, "tmpfs")), ("procfs", (0x9FA0, "proc")), ("ext3", (0xEF53, "ext3")),
+                    ("magic_unknown", (None, "ext4")), ("name_unknown", (0xEF53, None)), ("xfs_named_ext4", (0x58465342, "ext4"))]:
+    g["descriptor_filesystem"] = lambda fd, v=value: v
+    out["fs_" + name] = attempt(directory + "/existing.jsonl")
+g["descriptor_filesystem"] = real_fs
+fd = real_open(directory + "/existing.jsonl", os.O_RDONLY)
+out["observed"] = list(real_fs(fd))
+os.close(fd)
+shm = "/dev/shm/skel-phase-observe-%d" % os.getpid()
+fd = real_open(shm, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+out["observed_shm"] = list(real_fs(fd))
+os.close(fd)
+os.unlink(shm)
+real_getuid = os.getuid
+for uid in (-1, 2 ** 53, "1000"):
+    os.getuid = lambda u=uid: u
+    out["uid_%s" % uid] = g["phase_log_host"]()
+os.getuid = real_getuid
+for flag in ("O_NOCTTY", "O_EXCL", "O_NOFOLLOW", "O_NONBLOCK"):
+    saved = getattr(os, flag)
+    delattr(os, flag)
+    out["gate_" + flag] = g["phase_log_host"]()
+    setattr(os, flag, saved)
+out["gate_ok"] = g["phase_log_host"]() == real_getuid()
+parse = g["parse_mount_type"]
+rows = "701 7 8:1 / /a rw - ext4 /dev/f rw\n70 7 8:1 / /b rw - ext3 /dev/f rw\n7 1 0:57 / /c rw - 9p src rw"
+row7 = "7 1 0:57 / /c rw - 9p src rw"
+out["parse"] = [parse("mnt_id:\t7\n", rows), parse("mnt_id:\t70\n", rows), parse("mnt_id: 701", rows),
+    parse("mnt_id:\t7\n", "\n".join(rows.split("\n")[:2])), parse("mnt_id:\t7\n", row7 + "\n" + row7.replace("9p", "ext4")),
+    parse("mnt_id:\t7\nmnt_id:\t7\n", rows), parse("mnt_id:\t701\nmnt_id:\t7\n", rows), parse("mnt_id:\t7x\n", rows),
+    parse("mnt_id: 7", row7.split(" - ")[0]), parse("mnt_id: 7", row7.replace("9p", "/private")), parse("", rows)]
+print(json.dumps(out))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, dir], { encoding: 'utf8', timeout: 15000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const out = JSON.parse(child.stdout);
+  for (const [file, ok] of Object.entries(out.system)) assert.equal(ok, false, file);
+  assert.equal(out.system_opened, 0, 'system paths are refused before any open');
+  assert.equal(out.fifo, false);
+  assert.equal(out.fifo_opened, false, 'a FIFO is refused by lstat, never opened');
+  const { O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_CREAT, O_EXCL, O_APPEND } = fs.constants;
+  const always = O_NOCTTY | O_NOFOLLOW | O_NONBLOCK | O_APPEND;
+  assert.equal(out.fresh, true);
+  assert.equal(out.fresh_flags & (always | O_CREAT | O_EXCL), always | O_CREAT | O_EXCL);
+  assert.equal(out.again, true);
+  assert.equal(out.again_flags & (always | O_CREAT | O_EXCL), always, 'an existing log is never created over');
+  assert.equal(out.existing, true);
+  for (const key of ['swap_ino', 'swap_dev', 'lstat_error', 'readlink_run', 'readlink_shm', 'readlink_other', 'readlink_deleted',
+    'fs_tmpfs', 'fs_procfs', 'fs_ext3', 'fs_magic_unknown', 'fs_name_unknown', 'fs_xfs_named_ext4']) {
+    assert.equal(out[key], false, key);
+  }
+  assert.deepEqual(out.observed, [0xef53, 'ext4']);
+  assert.deepEqual(out.observed_shm, [0x01021994, 'tmpfs']);
+  for (const key of ['uid_-1', `uid_${2 ** 53}`, 'uid_1000', 'gate_O_NOCTTY', 'gate_O_EXCL', 'gate_O_NOFOLLOW', 'gate_O_NONBLOCK']) {
+    assert.equal(out[key], null, key);
+  }
+  assert.equal(out.gate_ok, true);
+  // The same vectors as the Node parser (lib/strict-storage-filesystem.mjs).
+  assert.deepEqual(out.parse, ['9p', 'ext3', 'ext4', null, null, null, null, null, null, null, null]);
+});
+
+test('isExt4Observation needs the ext4 magic and the mountinfo name ext4', () => {
+  assert.equal(isExt4Observation({ type: 0xef53, mountType: 'ext4' }), true);
+  for (const observed of [{ type: 0xef53, mountType: null }, { type: 0xef53, mountType: undefined }, { type: 0xef53, mountType: 'ext3' },
+    { type: 0x01021994, mountType: 'ext4' }, { type: 0xef53n, mountType: 'ext4' }, { type: '61267', mountType: 'ext4' }, null, undefined, {}]) {
+    assert.equal(isExt4Observation(observed), false, JSON.stringify(observed, (_, v) => typeof v === 'bigint' ? `${v}n` : v));
+  }
+  assert.equal(isExt4Observation({ type: 0xef53 | 0xffff0000, mountType: 'ext4' }), false);
+});
+
+storeTest('the Python wrapper refuses when ctypes, fstatfs or the host gate fail, and reads mountinfo past non-UTF-8 paths', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'skel-phase-pyfail-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'existing.jsonl'), '', { mode: 0o600 });
+  const script = String.raw`
+import ctypes, io, json, os, runpy, sys
+module = runpy.run_path(sys.argv[1])
+open_log = module["open_phase_log"]
+g = open_log.__globals__
+target = sys.argv[2] + "/existing.jsonl"
+out = {}
+def attempt():
+    g["PHASE_LOG"].update(path=None, fd=None)
+    ok = open_log({"SKEL_STRICT_PHASE_LOG": target})
+    if g["PHASE_LOG"]["fd"] is not None:
+        os.close(g["PHASE_LOG"]["fd"])
+    return ok
+out["baseline"] = attempt()
+real_cdll = ctypes.CDLL
+def raising(*args, **kwargs):
+    raise OSError("no libc")
+ctypes.CDLL = raising
+out["cdll_raises"] = attempt()
+fd = os.open(target, os.O_RDONLY)
+out["cdll_raises_observed"] = list(g["descriptor_filesystem"](fd))
+class FailingLibc:
+    def fstatfs(self, *args):
+        return -1
+ctypes.CDLL = lambda *args, **kwargs: FailingLibc()
+out["fstatfs_fails"] = attempt()
+out["fstatfs_fails_observed"] = list(g["descriptor_filesystem"](fd))
+ctypes.CDLL = real_cdll
+real_host, opened = g["phase_log_host"], []
+real_open = os.open
+os.open = lambda *args: opened.append(args[0]) or real_open(*args)
+g["phase_log_host"] = lambda: None
+out["host_refused"] = attempt()
+out["host_refused_opened"] = len(opened)
+g["phase_log_host"] = real_host
+os.open = real_open
+import builtins
+real_builtin_open = builtins.open
+def non_utf8_mountinfo(file, *args, **kwargs):
+    if file != "/proc/self/mountinfo":
+        return real_builtin_open(file, *args, **kwargs)
+    with real_builtin_open(file, "rb") as raw:
+        data = raw.read()
+    data = b"99999 1 0:1 /\xff /mnt/\xfe\xff rw - ext4 /dev/x rw\n" + data
+    return io.TextIOWrapper(io.BytesIO(data), encoding=kwargs.get("encoding"), errors=kwargs.get("errors", "strict"))
+g["open"] = non_utf8_mountinfo
+out["non_utf8_observed"] = list(g["descriptor_filesystem"](fd))
+out["non_utf8"] = attempt()
+del g["open"]
+os.close(fd)
+parse = g["parse_mount_type"]
+out["short"] = [parse("mnt_id: 7", "7 1 0:57 / /c rw - 9p"), parse("mnt_id: 7", "7 1 0:57 / /c rw - 9p src"),
+    parse("mnt_id: 7", "7 1 0:57 / /c rw - 9p src rw")]
+print(json.dumps(out))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, dir], { encoding: 'utf8', timeout: 15000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const out = JSON.parse(child.stdout);
+  assert.equal(out.baseline, true);
+  assert.equal(out.cdll_raises, false, 'no libc means no magic, which refuses');
+  assert.deepEqual(out.cdll_raises_observed, [null, 'ext4']);
+  assert.equal(out.fstatfs_fails, false, 'a failed fstatfs refuses');
+  assert.deepEqual(out.fstatfs_fails_observed, [null, 'ext4']);
+  assert.equal(out.host_refused, false);
+  assert.equal(out.host_refused_opened, 0, 'a refused host opens nothing');
+  assert.deepEqual(out.non_utf8_observed, [0xef53, 'ext4']);
+  assert.equal(out.non_utf8, true);
+  // A row needs the type, the source and the super options after " - ".
+  assert.deepEqual(out.short, [null, null, '9p']);
 });

@@ -13,9 +13,20 @@
 // code, phrase, tab token, path or prompt text. The file is opened here, in the
 // host launcher, and the variable is removed from this process's environment
 // so no child inherits it. Its descriptor is close-on-exec.
+//
+// The sink is a regular file on ext4 only (sts-66pc), the same filesystem rule
+// as the strict stores (F1): statfs magic 0xef53 and a mountinfo name of ext4,
+// observed through the open descriptor. That refuses procfs, sysfs, devtmpfs,
+// tmpfs (including /dev/shm) and every other type. Paths under /proc, /sys and
+// /dev are refused before any open. An existing entry is lstat-ed first and
+// must already be an owner-only regular file, so a device or FIFO is never
+// opened; a new file is created with O_EXCL. After the open, the descriptor
+// must be that same entry (dev/ino), and /proc/self/fd/<fd> must name the
+// checked path, outside every run directory.
 import fs from "node:fs";
 import path from "node:path";
 import { STATE_PREFIX } from "./strict-real-seat-paths.mjs";
+import { isExt4Observation, observeDescriptorFilesystem } from "../../lib/strict-storage-filesystem.mjs";
 
 export const PHASE_LOG_ENV = "SKEL_STRICT_PHASE_LOG";
 export const PHASES = Object.freeze(["launch", "ack", "confirm", "stop", "restart", "cleanup", "prompt"]);
@@ -24,6 +35,9 @@ const MARKS = Object.freeze(["start", "end", "abort"]);
 export const ABORT_REASONS = Object.freeze(["timeout", "refused", "cancelled", "lost", "failed"]);
 // Run directories the launcher creates; the log must live outside them.
 const RUN_DIRECTORIES = [/^\/dev\/shm\/skel-wslg-/, STATE_PREFIX];
+// Pseudo and device filesystems: never a phase log, whatever they report.
+const SYSTEM_TREES = /^\/(?:proc|sys|dev)(?:\/|$)/;
+const refusedPath = (candidate) => SYSTEM_TREES.test(candidate) || RUN_DIRECTORIES.some((re) => re.test(candidate));
 
 let sink = null;
 
@@ -33,16 +47,37 @@ let sink = null;
  * realpath, so a symlinked parent cannot reach a run directory.
  */
 export function phaseLogPath(value) {
+  return resolvePhaseLogPath(value)?.value ?? null;
+}
+
+// The validated path and its parent-resolved form, or null.
+function resolvePhaseLogPath(value) {
   if (typeof value !== "string" || !path.isAbsolute(value) || value.includes("\0") || value.length > 4096) return null;
-  if (path.normalize(value) !== value || RUN_DIRECTORIES.some((re) => re.test(value))) return null;
+  if (path.normalize(value) !== value || refusedPath(value)) return null;
   let resolved;
   try {
     resolved = path.join(fs.realpathSync(path.dirname(value)), path.basename(value));
   } catch {
     return null;
   }
-  if (RUN_DIRECTORIES.some((re) => re.test(resolved))) return null;
-  return value;
+  if (refusedPath(resolved)) return null;
+  return { value, resolved };
+}
+
+/**
+ * The host gate, with the host injected for tests: Linux, getuid, positive
+ * O_NOFOLLOW, O_NONBLOCK, O_NOCTTY and O_EXCL, and a usable uid. Returns the
+ * uid or throws. Runs before any configured path is inspected or opened.
+ */
+export function phaseLogHost(host = { platform: process.platform, getuid: process.getuid, constants: fs.constants }) {
+  const { platform, getuid, constants } = host;
+  // This sink relies on Linux ownership and no-follow/non-blocking open semantics.
+  if (platform !== "linux" || typeof getuid !== "function" ||
+      ![constants?.O_NOFOLLOW, constants?.O_NONBLOCK, constants?.O_NOCTTY, constants?.O_EXCL].every(flag => Number.isInteger(flag) && flag > 0))
+    throw new Error("phase log platform unsupported");
+  const uid = getuid();
+  if (!Number.isSafeInteger(uid) || uid < 0) throw new Error("phase log owner unavailable");
+  return uid;
 }
 
 /**
@@ -69,23 +104,36 @@ export function openPhaseLogFromEnvironment(environment = process.env) {
   const value = environment[PHASE_LOG_ENV];
   delete environment[PHASE_LOG_ENV];
   if (value === undefined) return null;
-  // This sink relies on Linux ownership and no-follow/non-blocking open semantics.
-  // Refuse before even inspecting a configured path when those guarantees are absent.
-  if (process.platform !== "linux" || typeof process.getuid !== "function" ||
-      ![fs.constants.O_NOFOLLOW, fs.constants.O_NONBLOCK].every(flag => Number.isInteger(flag) && flag > 0))
-    throw new Error("phase log platform unsupported");
-  const uid = process.getuid();
-  if (!Number.isSafeInteger(uid) || uid < 0) throw new Error("phase log owner unavailable");
-  const file = phaseLogPath(value);
-  if (!file) throw new Error("phase log path invalid");
-  // O_NONBLOCK: a FIFO with no reader fails with ENXIO instead of blocking
-  // before the checks below run. It has no effect on regular-file writes.
-  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT
-    | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+  // Refuse before even inspecting a configured path when the host lacks the guarantees.
+  const uid = phaseLogHost();
+  const checked = resolvePhaseLogPath(value);
+  if (!checked) throw new Error("phase log path invalid");
+  const { value: file, resolved } = checked;
+  const trusted = (entry) => entry.isFile() && entry.uid === uid && (entry.mode & 0o077) === 0;
+  // lstat first, so a device, FIFO or socket is refused without being opened.
+  let before = null;
+  try {
+    before = fs.lstatSync(file);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw new Error("phase log file untrusted");
+  }
+  if (before && !trusted(before)) throw new Error("phase log file untrusted");
+  // An absent file is created exclusively; an existing one is never created
+  // over. O_NONBLOCK and O_NOCTTY stay as defence in depth for an entry
+  // swapped after the lstat; the checks below then refuse it.
+  const { O_WRONLY, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_NOCTTY } = fs.constants;
+  const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY
+    | (before ? 0 : O_CREAT | O_EXCL), 0o600);
   try {
     const entry = fs.fstatSync(fd);
-    if (!entry.isFile() || entry.uid !== uid || (entry.mode & 0o077) !== 0)
-      throw new Error("phase log file untrusted");
+    if (!trusted(entry)) throw new Error("phase log file untrusted");
+    if (before && (entry.dev !== before.dev || entry.ino !== before.ino)) throw new Error("phase log file untrusted");
+    // The descriptor's own path: the checked path, outside every run directory.
+    const opened = fs.readlinkSync(`/proc/self/fd/${fd}`);
+    if (opened !== resolved || refusedPath(opened)) throw new Error("phase log file untrusted");
+    const observed = observeDescriptorFilesystem(fd);
+    if (!isExt4Observation(observed) || observed.dev !== entry.dev || observed.ino !== entry.ino)
+      throw new Error("phase log filesystem refused");
     return createPhaseSink({ write: (line) => fs.writeSync(fd, line) });
   } catch (error) {
     try { fs.closeSync(fd); } catch { /* retain the original check failure */ }
