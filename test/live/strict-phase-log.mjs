@@ -69,18 +69,28 @@ export function openPhaseLogFromEnvironment(environment = process.env) {
   const value = environment[PHASE_LOG_ENV];
   delete environment[PHASE_LOG_ENV];
   if (value === undefined) return null;
+  // This sink relies on Linux ownership and no-follow/non-blocking open semantics.
+  // Refuse before even inspecting a configured path when those guarantees are absent.
+  if (process.platform !== "linux" || typeof process.getuid !== "function" ||
+      ![fs.constants.O_NOFOLLOW, fs.constants.O_NONBLOCK].every(flag => Number.isInteger(flag) && flag > 0))
+    throw new Error("phase log platform unsupported");
+  const uid = process.getuid();
+  if (!Number.isSafeInteger(uid) || uid < 0) throw new Error("phase log owner unavailable");
   const file = phaseLogPath(value);
   if (!file) throw new Error("phase log path invalid");
   // O_NONBLOCK: a FIFO with no reader fails with ENXIO instead of blocking
   // before the checks below run. It has no effect on regular-file writes.
   const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT
     | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
-  const entry = fs.fstatSync(fd);
-  if (!entry.isFile() || entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0) {
-    fs.closeSync(fd);
-    throw new Error("phase log file untrusted");
+  try {
+    const entry = fs.fstatSync(fd);
+    if (!entry.isFile() || entry.uid !== uid || (entry.mode & 0o077) !== 0)
+      throw new Error("phase log file untrusted");
+    return createPhaseSink({ write: (line) => fs.writeSync(fd, line) });
+  } catch (error) {
+    try { fs.closeSync(fd); } catch { /* retain the original check failure */ }
+    throw error;
   }
-  return createPhaseSink({ write: (line) => fs.writeSync(fd, line) });
 }
 
 // Spans opened in this process and not yet ended or aborted.
