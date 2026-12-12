@@ -17,7 +17,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createDecisionListener, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
+import { createDecisionListener, REQUEST_HEADER, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { parseStrictCaptureViewModel } from "../lib/strict-capture-view-dom.mjs";
@@ -122,7 +122,7 @@ async function setup(t) {
   const tab = JSON.parse(bound.text).tab;
   // What the page does: fetch, validate the view, then check the codes against the rendered binding.
   const page = async () => {
-    const r = await req("GET", "/api/view", { "sec-fetch-site": "same-origin", [TAB_HEADER]: tab });
+    const r = await req("GET", "/api/view", { "sec-fetch-site": "same-origin", [TAB_HEADER]: tab, [REQUEST_HEADER]: "R".repeat(43) });
     assert.equal(r.status, 200);
     const body = JSON.parse(r.text);
     const model = parseStrictCaptureViewModel(body.view);

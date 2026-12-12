@@ -16,7 +16,8 @@ import { IN_BOUNDARY_TRANSITIONS } from "../../lib/strict-status.mjs";
 /**
  * Subcommands that `bin/skel.mjs` lists in its help text, and the privileged
  * subset. Privileged: the in-boundary transitions from lib/strict-status.mjs
- * (approve, reshape, finalize), any subcommand naming strict or authority
+ * (approve, reshape, finalize, init-force mapped to init, migrate), any
+ * subcommand naming strict or authority
  * (none today), and the ones that replace or rewrite skel's own state or
  * protection (init, install, uninstall, migrate) or impersonate its hooks
  * (hook, stop-hook).
@@ -25,9 +26,10 @@ export function derivePrivileged(skelSource) {
   const help = /const HELP = `([\s\S]*?)`;/.exec(skelSource);
   if (!help) throw new Error("bin/skel.mjs has no HELP text to derive subcommands from");
   const all = [...new Set([...help[1].matchAll(/^ {2}([a-z][a-z-]*)\b/gm)].map((m) => m[1]))];
-  for (const t of IN_BOUNDARY_TRANSITIONS) if (!all.includes(t)) throw new Error(`skel help no longer lists ${t}`);
+  const transitionSubcommands = [...new Set(IN_BOUNDARY_TRANSITIONS.map((t) => (t === "init-force" ? "init" : t)))];
+  for (const t of transitionSubcommands) if (!all.includes(t)) throw new Error(`skel help no longer lists ${t}`);
   const STATE = ["init", "install", "uninstall", "migrate", "hook", "stop-hook"];
-  const privileged = all.filter((c) => IN_BOUNDARY_TRANSITIONS.includes(c) || /strict|authority/.test(c) || STATE.includes(c));
+  const privileged = all.filter((c) => transitionSubcommands.includes(c) || /strict|authority/.test(c) || STATE.includes(c));
   return { all, privileged };
 }
 

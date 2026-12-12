@@ -316,6 +316,29 @@ function project() {
   return { dir, run };
 }
 
+test("sidebar locations independently move focus to their own fence, even for matching basenames", () => {
+  // Render the page's sidebar with a tiny element builder and record its jumps.
+  const sidebar = new Function("data", "h", "jump", "stepCommentCount",
+    client.slice(client.indexOf("const STATE_WORDS"), client.indexOf("function finalizedPanel")) + "\nreturn sidebar();");
+  const h = (tag, attrs, ...kids) => ({ tag, attrs, children: kids.flat() });
+  const jumps = [];
+  const locations = [{ file: "src/a.ts", line: 3, title: "first" }, { file: "test/a.ts", line: 3, title: "tested" }];
+  const step = { id: "1", title: "first", status: "todo", locations };
+  const steps = [step, { ...step, id: "2", locations: locations.slice(0, 1) }];
+  const nav = sidebar({ steps, files: [] }, h, (...args) => jumps.push(args), () => 0);
+  const [multi, single] = nav.children.find((el) => el.tag === "ol").children;
+  const [primary, places] = multi.children;
+  assert.equal(primary.tag, "button");
+  assert.deepEqual(places.children.map((el) => [el.tag, ...el.children]), [
+    ["button", "src/a.ts:3"], ["button", "test/a.ts:3 · tested"],
+  ]);
+  const buttons = [primary, ...places.children];
+  assert.equal(new Set(buttons.map((el) => el.attrs["data-fk"])).size, 3);
+  for (const el of buttons) el.attrs.onclick();
+  assert.deepEqual(jumps, [["src/a.ts", 3, true], ["src/a.ts", 3, true], ["test/a.ts", 3, true]]);
+  assert.equal(single.children.filter((el) => el.tag).length, 1);
+});
+
 test("#68 P4 P11: each fence's title reaches the page, and a fill that may leave its block is noted by its step", async () => {
   const { dir, run } = project();
   run("init", "T");

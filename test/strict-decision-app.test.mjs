@@ -19,7 +19,8 @@ const NONCE = "A".repeat(43);
 const TAB = "T".repeat(43);
 // The per-bind view key the listener would return; tests MAC replies with it.
 const KEY = randomBytes(32);
-const macOf = (key, status, tab, text) => createHmac("sha256", key).update(`${status}\n${tab}\n`).update(text).digest("base64url");
+const macOf = (key, status, tab, request, text, path = "/api/view") => createHmac("sha256", key)
+  .update(`${status}\n${path}\n${tab}\n${request}\n`).update(text).digest("base64url");
 const REOPEN = "Reopen the decision page from the terminal tab showing the SKELETON STRICT CONTROL banner.";
 const CONNECTION_FAILED = "The connection to the decision page failed, so nothing is shown and Re-read is held. "
   + `This page can't tell whether the service stopped or restarted. ${REOPEN}`;
@@ -69,14 +70,26 @@ const settle = async () => {
     for (let j = 0; j < 5; j += 1) await new Promise((resolve) => setImmediate(resolve));
   }
 };
-// An authenticated listener reply: the fetch stub MACs it for the tab the request sent.
+// An authenticated listener reply: the fetch stub MACs it for the tab and request nonce the request sent.
 const authed = (status, text, { key = KEY, macFor = macOf } = {}) => ({ scripted: true, status, text, key, macFor });
 const json = (status, body) => authed(status, JSON.stringify(body));
 // A reply from whoever holds the port, without the view key.
 const stranger = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers });
-const asResponse = (reply, tab) => (reply?.scripted
-  ? new Response(reply.text, { status: reply.status, headers: { "x-skel-mac": reply.macFor(reply.key, reply.status, tab, reply.text) } })
-  : reply);
+// Every response the stub returns, with its MAC, so a test can replay one later.
+const sentResponses = [];
+const asResponse = (reply, tab, request) => {
+  if (!reply?.scripted) return reply;
+  const mac = reply.macFor(reply.key, reply.status, tab, request, reply.text);
+  sentResponses.push({ status: reply.status, text: reply.text, mac, request });
+  return new Response(reply.text, { status: reply.status, headers: { "x-skel-mac": mac } });
+};
+// Replays the last authenticated response byte for byte, MAC included, and
+// also hands back that load's nonce, so a page that took its nonce from the
+// response instead of from what it sent would verify the replay.
+const replayLast = () => {
+  const last = sentResponses.at(-1);
+  return new Response(last.text, { status: last.status, headers: { "x-skel-mac": last.mac, "x-skel-req": last.request } });
+};
 let run = 0;
 const restoring = new WeakSet();
 
@@ -100,13 +113,13 @@ async function openPage(t, viewReplies, { hash = `#n=${NONCE}`, transport = null
   define("location", { hash });
   define("history", { replaceState: (...args) => calls.push({ history: args }) });
   define("fetch", async (url, init = {}) => {
-    calls.push({ url, method: init.method ?? "GET", tab: init.headers?.["x-skel-tab"] });
+    calls.push({ url, method: init.method ?? "GET", tab: init.headers?.["x-skel-tab"], request: init.headers?.["x-skel-req"] });
     if (transport) return transport(url, init);
     if (url === "/api/bind") return { status: 200, ok: true, json: async () => ({ tab: TAB, key: KEY.toString("base64url") }) };
     if (url !== "/api/view") throw new Error(`unexpected fetch ${url}`);
     const reply = viewReplies.shift();
     if (!reply) throw new Error("no scripted view reply");
-    return asResponse(await reply(), init.headers?.["x-skel-tab"]);
+    return asResponse(await reply(), init.headers?.["x-skel-tab"], init.headers?.["x-skel-req"]);
   });
   await import(`${APP.href}?run=${run += 1}`);
   await settle();
@@ -424,9 +437,13 @@ test("C14: a view without a valid MAC is a connection failure, whatever it says"
     "no MAC, 403": () => stranger(403, { error: "tab-binding" }),
     "malformed MAC": () => stranger(200, body, { "x-skel-mac": "not-a-mac" }),
     "MAC under another key": () => authed(200, text, { key: otherKey }),
-    "MAC over the body only": () => authed(200, text, { macFor: (key, _s, _t, x) => createHmac("sha256", key).update(x).digest("base64url") }),
-    "MAC for another tab": () => authed(200, text, { macFor: (key, status, _t, x) => macOf(key, status, "U".repeat(43), x) }),
-    "MAC for another status": () => authed(503, text, { macFor: (key, _s, tab, x) => macOf(key, 200, tab, x) }),
+    "MAC over the body only": () => authed(200, text, { macFor: (key, _s, _t, _r, x) => createHmac("sha256", key).update(x).digest("base64url") }),
+    "MAC for another tab": () => authed(200, text, { macFor: (key, status, _t, request, x) => macOf(key, status, "U".repeat(43), request, x) }),
+    "MAC for another status": () => authed(503, text, { macFor: (key, _s, tab, request, x) => macOf(key, 200, tab, request, x) }),
+    "MAC for another request nonce": () => authed(200, text, { macFor: (key, status, tab, _r, x) => macOf(key, status, tab, "R".repeat(43), x) }),
+    "MAC without the request nonce": () => authed(200, text, { macFor: (key, status, tab, _r, x) => createHmac("sha256", key).update(`${status}\n/api/view\n${tab}\n`).update(x).digest("base64url") }),
+    "MAC for /api/state (a state answer passed off as a view answer)": () => authed(200, text, { macFor: (key, status, tab, request, x) => macOf(key, status, tab, request, x, "/api/state") }),
+    "MAC without the path": () => authed(200, text, { macFor: (key, status, tab, request, x) => createHmac("sha256", key).update(`${status}\n${tab}\n${request}\n`).update(x).digest("base64url") }),
   };
   for (const [name, reply] of Object.entries(cases)) {
     const page = await openPage(t, [reply]);
@@ -470,6 +487,7 @@ test("C14: after the listener stops, a fake server on the old port answering the
     const served = servedBody();
     const listener = createDecisionListener({ provider: { read: () => ({ binding: served.binding, capture: served.capture }) } });
     const { origin } = await listener.start();
+    t.after(() => listener.close()); // also on an early assertion failure, so the run can exit
     const port = Number(new URL(origin).port);
     const hash = new URL(listener.mintNavigation()).hash;
     const page = await openPage(t, [], { hash, transport: forwardTo(port) });
@@ -547,3 +565,44 @@ test("sts-tij9: the page has no capture slice of its own", () => {
   const source = fs.readFileSync(new URL("../lib/strict-decision-app.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(source, /\.slice\(0, 12\)/);
 });
+
+test("C14: the request nonce is 32 bytes from crypto.getRandomValues, never Math.random",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const source = fs.readFileSync(APP, "utf8");
+    assert.doesNotMatch(source, /Math\.random/, "the app never calls Math.random");
+    const webcrypto = globalThis.crypto;
+    const real = webcrypto.getRandomValues;
+    const drawn = [];
+    webcrypto.getRandomValues = function (array) {
+      const out = real.call(this, array);
+      drawn.push(Buffer.from(out));
+      return out;
+    };
+    const realRandom = Math.random;
+    let mathRandomCalls = 0;
+    Math.random = () => { mathRandomCalls += 1; return realRandom(); };
+    t.after(() => { delete webcrypto.getRandomValues; Math.random = realRandom; });
+    const page = await openPage(t, [() => json(200, servedBody())]);
+    assert.match(page.ids.status.textContent, /^Showing stored capture /);
+    const [request] = page.calls.filter((c) => c.url === "/api/view").map((c) => c.request);
+    const fromCrypto = drawn.filter((b) => b.length === 32).map((b) => b.toString("base64url"));
+    assert.ok(fromCrypto.includes(request), "the sent nonce is the bytes crypto.getRandomValues returned");
+    assert.equal(mathRandomCalls, 0, "Math.random is never consulted");
+  });
+
+test("C14: each load sends a fresh request nonce, and an authenticated view replayed from an earlier load goes to R7",
+  { skip: process.platform !== "linux" && "capture needs Linux" }, async (t) => {
+    const page = await openPage(t, [() => json(200, servedBody()), replayLast]);
+    assert.match(page.ids.status.textContent, /^Showing stored capture /, "the first load's authenticated view renders");
+    page.ids.reread.click();
+    await settle();
+    const requests = page.calls.filter((c) => c.url === "/api/view").map((c) => c.request);
+    assert.equal(requests.length, 2);
+    for (const request of requests) assert.match(request, /^[A-Za-z0-9_-]{43}$/);
+    assert.notEqual(requests[0], requests[1], "a fresh nonce per load");
+    assert.equal(sentResponses.at(-1).request, requests[0], "the replay carries the first load's nonce back");
+    assert.equal(page.ids.status.textContent, CONNECTION_FAILED, "the replayed response doesn't verify for the new load");
+    assert.equal(page.ids.reread.disabled, true);
+    assert.equal(page.ids.view.children.length, 0);
+    assert.equal(page.ids.decide.children.length, 0);
+  });
