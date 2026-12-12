@@ -67,6 +67,9 @@ way a confusable such as Cyrillic `а` (U+0430) can't pass for Latin `a`.
 Fence ids are ASCII-only already. Titles and line text are prose, so ordinary
 non-ASCII letters there stay unescaped. This flags confusables in paths; it
 doesn't detect lookalikes among ASCII characters (`l` and `1`, `O` and `0`).
+C3 is decided (agent-aligned, Mitch-approved 2026-12-11): ASCII lookalikes are not flagged. They stay a recorded
+residual risk, because the decision binds the exact bytes and the view shows
+them verbatim.
 
 These checks are defence in depth. Authenticity comes only from the protected
 origin that served the model.

@@ -55,6 +55,59 @@ storeTest("durable store adapters refuse 9p before creating or opening private d
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
+storeTest("durable store adapters refuse NFS, SMB/CIFS, and FUSE by filesystem type on create and open", t => {
+  const cases = [
+    [0x6969, /strict stores refuse NFS/],
+    [0x517b, /strict stores refuse SMB/],
+    [0xff534d42, /strict stores refuse CIFS\/SMB/],
+    [0xfe534d42, /strict stores refuse SMB2/],
+    [0x65735546, /strict stores refuse FUSE/],
+  ];
+  const statfs = fs.statfsSync;
+  for (const [magic, refusal] of cases) {
+    const { root, dir } = fixture(t);
+    const parse = value => value;
+    const authority = authorityFile(dir, parse);
+    const human = humanAuthorityFile(dir);
+    const output = managedOutputDirectory(dir);
+    const journal = publicationJournalFile(dir);
+    const stop = stopReceiptFile(dir, parse);
+    const existing = path.join(root, "existing-authority");
+    createAuthorityStore(existing, initial());
+    const record = path.join(existing, "authority.json");
+    const original = fs.readFileSync(record);
+    const emptyDir = path.join(root, "empty-adapters");
+    fs.mkdirSync(emptyDir, { mode: 0o700 });
+
+    let mounted = root;
+    const mock = t.mock.method(fs, "statfsSync", candidate => candidate === mounted ? { type: magic } : statfs(candidate));
+    try {
+      for (const create of [authority.createDirectory, human.createDirectory, output.initialize,
+        () => journal.initialize(() => assert.fail("must refuse before constructing a journal")), stop.createDirectory]) {
+        assert.throws(create, refusal);
+        assert.equal(fs.existsSync(dir), false);
+      }
+      mounted = existing;
+      assert.throws(() => openAuthorityStore(existing), refusal);
+      const existingAuth = authorityFile(existing, parse);
+      assert.throws(existingAuth.read, refusal);
+      assert.throws(() => existingAuth.replace({}), refusal);
+      assert.throws(() => existingAuth.sync(), refusal);
+      assert.deepEqual(fs.readFileSync(record), original);
+
+      mounted = emptyDir;
+      for (const open of [humanAuthorityFile(emptyDir).read, managedOutputDirectory(emptyDir).check,
+        publicationJournalFile(emptyDir).read, stopReceiptFile(emptyDir, parse).read,
+        () => openPublicationPointerFile(emptyDir, "p")]) {
+        assert.throws(open, refusal);
+      }
+      assert.deepEqual(fs.readdirSync(emptyDir), []);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+});
+
 storeTest("authority storage refuses unavailable filesystem evidence on create and open", t => {
   const { root, dir } = fixture(t);
   createAuthorityStore(dir, initial());

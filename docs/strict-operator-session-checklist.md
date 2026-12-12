@@ -1,0 +1,397 @@
+# One protected session: operator checklist and X8 timing boundaries
+
+Status: a review document for #19 (sts-mfzc) and the proposed X8 budgets in
+[#79](https://github.com/mitchjablonski/skeleton-skills/issues/79#issuecomment-7635097909).
+It runs nothing and changes no behavior. Strict remains `unverified`. Every
+run described here produces a record for review, not support evidence. The
+[verification matrix](strict-verification-matrix.md) stays the only claim
+gate.
+
+This page reorders steps that already exist into the order an operator meets
+them, and it quotes the UI copy those steps show. The commands themselves stay
+in their runbooks:
+
+- [Operator run for protected approval and contained restart](strict-human-desktop.md#operator-run-for-protected-approval-and-contained-restart)
+- [Operator run for the interactive Claude CLI](strict-human-desktop.md#operator-run-for-the-interactive-claude-cli)
+- [Fixed candidate preflight](strict-human-desktop.md#fixed-candidate-preflight) and the [launcher isolation prerequisite](strict-human-desktop.md#launcher-isolation-prerequisite)
+- [Host-only upstream authentication witness](strict-model-broker.md#host-only-upstream-authentication-witness-79)
+
+Page copy comes from `lib/strict-decision-app.mjs`, console copy from
+`lib/strict-control-console.mjs`, and launcher lines from
+`test/live/strict-real-seat-contained.mjs`,
+`test/live/strict-real-seat-rehearsal.mjs` and
+`test/live/strict-operator-terminal-input.mjs`.
+
+## 1. Four records, kept apart
+
+Each record names its own commit and is never merged into another. A record
+made on one commit says nothing about another commit.
+
+| Record | Who runs it | Where | What it contains |
+| --- | --- | --- | --- |
+| **A. Passive and headless rehearsal** | An agent, or the operator for the passive parts | The passive seat and desktop isolation preflights, and `--real-seat-rehearsal`, run on the WSL host. They are stat-only or read-only and open no window. The private-Xvfb launch and restart cases run on a host with no human desktop. The build box has no interactive Windows user, so its runs belong here only | Commit, clean-tree status, Node, Bubblewrap and Chrome pins, CPU affinity and load, filesystem of scratch and stores, every success or refusal code, and any `leftover` list. The passive parts are labelled stat-only or read-only |
+| **B1. Witnessed approval and restart** | Mitch, in person | The WSLg desktop, a fresh foreground Windows Terminal tab, `--real-seat-contained` | Commit, clean-tree status, Windows Terminal and Node versions, pins, WSLg log line counts before and after, the final JSON, and which visual checks the operator could witness. Human observations and fixture output are listed separately |
+| **B2. Interactive local fixture** | Mitch, in person | The same desktop, `--real-seat-interactive`, with the local API fixture and a fresh HOME | Everything in B1, plus the Claude version shown in the pane, the Claude executable pin, both pane exchanges, tab titles and the clipboard marker check |
+| **C. Upstream auth check** | Mitch, in a trusted terminal | Host only, no launcher, no WSLg | The receipt code (success is `upstream-authenticated-count-passed`) and the checkout commit. Nothing else |
+
+None of these runs uses personal credentials except C, and C's key is typed
+only at its hidden prompt. Every attestation is answered by the operator.
+Nothing answers one automatically on the real seat.
+
+**Diagnostic versus release pins.** `dae1109a437a4fbd348f9378070df6ff33813e51`
+is the preserved diagnostic checkout (an earlier head of draft #363, which
+merged later as `7e57637`; `dae1109` itself is not on `main`). Records made on it are labelled **diagnostic**. They help find
+operator problems and are never cited as evidence for a release candidate.
+The earlier operator pins `ae315cc` and `6497808` are diagnostic in the same
+way. A release candidate gets its own final build, and all four records are
+repeated on that exact commit.
+
+**Safe to report:**
+- the commit and clean-tree status;
+- the tool versions and the published pins;
+- success and refusal codes;
+- the sanitized final JSON;
+- WSLg log line counts;
+- yes/no observations.
+
+**Never in any record:**
+- approval codes;
+- the window phrase;
+- navigation URLs or nonces;
+- the API key;
+- the contents of `/dev/shm/skel-wslg-*` or `/tmp/skel-wslg-state-*`;
+- home paths.
+
+### Which window receives input
+
+| Window | Accepts | Never |
+| --- | --- | --- |
+| The control tab, which started the launcher and prints `SKELETON STRICT CONTROL` before the approval prompt | Attestation and comparison answers (`yes`), `approve <code>` typed by hand, and Ctrl-C | A paste of the code, or anything from the agent pane |
+| The agent pane tab (B2 only) | The printed `/usr/bin/env -i …` command, pasted unchanged and run only after the marker check, then `witness` typed once | The approval code, the phrase |
+| The owned Chrome window | Local clicks and scrolling, the notes choice ("I have no unsent notes …" or "I have notes …") and Re-read. None of these sends a decision; the page has no decision control | Typing a code into it. Approval is typed only into the tab showing the `SKELETON STRICT CONTROL` banner |
+| A scratch editor (B2) | Copying the harmless marker, and pasting to check it | The phrase, the code, the attach command |
+
+### How to stop
+
+- **At the approval prompt:** Ctrl-C cancels. The run reports an approval
+  refusal, `protected-operator-approval-refused`.
+- **At a `Type yes to continue.` prompt:** any answer other than `yes`
+  refuses, and so does the prompt's 120 s timeout.
+- **Anywhere else:** Ctrl-C (or SIGTERM or SIGHUP) in the control tab gives
+  `real-seat-interrupted`. The launcher forwards the stop and allows up to
+  8 s for cleanup.
+- **Other ways a run ends:**
+  - Losing the foreground control terminal gives
+    `protected-control-terminal-lost`.
+  - The whole-run watchdog (19, 24 or 29 minutes for the window, approval-restart
+    and interactive modes) gives `real-seat-timeout`.
+- **After any stop:** check by hand that the owned window is gone. Follow the
+  `leftover` guidance if the result lists directories.
+
+### Repeating for a deliberate loss
+
+The loss run is a separate run on the same commit and receipt:
+- **B1:** close only the owned Chrome window after "A new contained worker is
+  running …" and before answering the comparison prompt.
+- **B2:** close only the owned Chrome window during the second agent
+  exchange, after running the second attach command and before confirming
+  its reply in the control tab.
+
+The expected code is `wslg-owned-window-lost`. Record it as its own entry
+with its own WSLg line counts, and never merge it with the healthy run.
+Remove the receipt only after both runs are recorded.
+
+## 2. Checklist for one protected session
+
+Each step lists what the operator sees, what they do, what counts as success,
+and what goes into records B1 and B2. The private-Xvfb part of record A runs
+the same sequence on a private display, with the fixture answering the
+prompts, and keeps its own copy of the codes.
+
+### Step 0: before launch
+
+- **Sees:** a fresh foreground WSL tab.
+- **Does:** checks out the selected commit and confirms `git status --porcelain`
+  is empty. Notes the Windows Terminal and Node versions and the WSLg log line
+  count. Prepares the runtime receipt as the runbook shows.
+- **B2 only:** puts a harmless marker on the clipboard from an empty scratch
+  editor and notes both tab titles.
+- **Checks for CLI drift before opening the desktop (B2):**
+  1. Selects the executable: either a separately kept pinned executable by
+     its absolute path, or the default from `readlink -f "$(command -v
+     claude)"`. The default on PATH may already be newer than the diagnostic
+     pin.
+  2. Checks that the path is non-empty and is a regular executable file. If
+     not, stop. The launcher would refuse an empty path with
+     `real-desktop-invocation-invalid`.
+  3. Compares `sha256sum` of that path with the pin. If it differs, stop
+     before launching. A new version needs its own review and pin, not a run
+     against the old pin.
+  4. Only after both checks pass, runs `"$claude" --version` and notes it.
+- **A receipt that no longer matches:** the runtime receipt has no clock
+  expiry. It goes stale when anything it binds changes, such as Node,
+  Bubblewrap, the kernel after a WSL update, the filesystem or the user. The
+  launcher then refuses the fresh observation against it. Record the
+  refusal, find out what changed, and prepare a new receipt on the same
+  checkout only if the change is expected. An unexplained change stops the
+  session.
+- **Success:** the runtime receipt command exits 0, and the passive preflight
+  reports `real-seat-preflight-passed` on the same checkout.
+- **Records:** commit, clean status, versions, pins, WSLg line count, preflight
+  code.
+
+### Step 1: launch
+
+- **Sees:** seven attestation questions in the control tab, each ending
+  "Type yes to continue." The first is "Did you personally start this command
+  in a fresh dedicated terminal tab with no other jobs?". The rest cover other
+  agents, broadcast input, screen capture, UI Automation, clipboard managers
+  and input methods.
+- **Does:** answers the literal `yes` only when it holds. Each prompt times out
+  after 120 s.
+- **Then sees:** one new Chrome window titled `Skeleton decision (prototype)`.
+  Its status line moves from "Loading the stored capture…" to "Showing stored
+  capture `<12 hex>`… for review round `<id>`.", and the page shows a line
+  reading "Window phrase — `<phrase>`".
+- **Success:** a single new window in a fresh browser data directory, with the
+  operator's existing windows unchanged.
+- **Failure copy on the page:** "This page has no fresh link.", "This link was
+  already used or has expired." or "The decision page couldn't start.", each
+  followed by "Reopen the decision page from the launcher's control window."
+  A refused attestation ends the run with its code, for example
+  `operator-initiation-not-attested`.
+- **Records:** whether exactly one window appeared, and any refusal code.
+
+### Step 2: compare the capture
+
+- **Sees:** in the control tab, "Match the review window phrase “…” and
+  capture `<capture version>`. Do both match? Type yes to continue."
+- **Does:** compares the phrase and the page's 12-character capture prefix with
+  the terminal's values.
+- **Success:** both match and the operator answers `yes`. Anything else ends
+  the run with `discriminating-phrase-mismatch`.
+- **Records:** "matched" or the refusal code. Not the phrase.
+
+### Step 3: decide
+
+- **Sees:** on the page, the "Before approving" choice. "I have no unsent notes
+  on this version" reveals "To approve this snapshot, type in the SKELETON
+  STRICT CONTROL window:" with the code. "I have notes on this version" holds
+  the code back. The page also shows "Files whose last line has been fully on
+  screen: n of m."
+- **Sees, in the control tab:** "Reveal the approval command on the page. Type
+  it in this terminal, then press Enter.", the banner `SKELETON STRICT CONTROL`,
+  and "Type approve CODE from the decision page, then Enter. Ctrl-C cancels."
+- **Does:** types `approve <code>`, without pasting, and presses Enter once.
+  The real-seat prompt accepts only `approve` in lower case followed by the
+  code exactly as the page shows it, in capitals with its hyphen.
+  Backspace and Ctrl-U edit the line. A mistyped line, an arrow key, a marked
+  paste or the 120 s timeout ends the prompt as a refusal.
+- **Success:** the launcher prints "Approval recorded for the selected
+  capture." That is the only acknowledgment the operator sees. The console
+  computes a line "Recorded: approve · shape `<12 hex>`… · capture `<12 hex>`…
+  · revision 1 · `<time>`." (`lib/strict-control-console.mjs`), but the
+  real-seat prompt discards it (`test/live/strict-operator-terminal-input.mjs`),
+  so the committed shape and capture aren't shown (gap 8).
+- **Failure:** `protected-operator-approval-refused`. The page stays read-only
+  throughout.
+- **Records:** the "n of m" count, whether the code was typed in the control
+  tab only, and the result line without the code.
+
+### Step 4: restart
+
+- **Sees:**
+  1. "First contained worker is running from the approved capture."
+  2. In the interactive run, "In a separate WSL tab run: /usr/bin/env -i …".
+     The agent pane opens with "Agent witness pane. After Claude opens, type
+     witness and press Enter once."
+  3. In the control tab, "Did the separate agent pane show its expected
+     reply?"
+  4. "The first worker stopped. Confirm the retained review before restart."
+  5. A restart prompt that rechecks the seat and repeats the step 2
+     comparison: "… Do both still match, and do all your attestations still
+     hold for this restart?"
+  6. "A new contained worker is running from the same approved capture."
+  7. Another comparison prompt, and in the interactive run a second
+     agent-pane exchange.
+- **Does (B1 and B2):** answers each prompt in the control tab.
+- **Does (B2 only), once per generation:**
+  1. Copies the printed attach command.
+  2. Pastes it unchanged into the separate agent tab **without pressing
+     Enter**.
+  3. Copies the marker again from the scratch editor, and pastes once there
+     to check it is back.
+  4. Only then presses Enter in the agent tab.
+  5. Types `witness` once and checks that `DESKTOP-WITNESS` and
+     `LOCAL-FIXTURE-REPLY` appear in the agent pane and nowhere else.
+  6. Pastes into the scratch editor again to check the marker is unchanged,
+     before copying the next generation's command.
+  7. Confirms the reply in the control tab.
+  
+  The operator never copies the phrase or the code, and never records the
+  attach command.
+- **Success:** the same window, phrase and capture before and after the
+  restart, and the success code at the end:
+  - `real-seat-contained-restart-passed` for the approval run;
+  - `real-seat-interactive-restart-passed` for the interactive run.
+- **Records:** for B1 and B2, whether the window, phrase and capture stayed the
+  same. For B2 only, the Claude version shown in the pane, both pane
+  exchanges, tab titles and each marker check.
+
+### Step 5: recover (separate runs)
+
+These are deliberate fault runs. Each gets its own B1 or B2 entry.
+
+- **Owned window lost.** Close only the owned Chrome window at the point
+  given in [Repeating for a deliberate loss](#repeating-for-a-deliberate-loss):
+  - B1: after the "new worker" line and before answering;
+  - B2: during the second agent exchange.
+  
+  Expect `wslg-owned-window-lost`. Record
+  the refusal, whether the owned window and processes are gone, and the WSLg
+  line counts.
+- **Teardown not proven.** A code starting `wslg-window-teardown-unproven`
+  carries a suffix naming the missing proof, as listed in the runbook. Check
+  the window by hand, because this code can hide the first failure.
+- **Cleanup not proven.** `real-seat-cleanup-unproven` may come with a
+  `leftover` list. Keep those directories private and retained until the
+  owned process tree is independently shown stopped. Empty process listings
+  don't establish that.
+- **Agent pane incomplete.** The control tab may print "Agent pane output may
+  be incomplete for worker N. The filter ended inside KIND with N withheld
+  bytes." Record the witness as incomplete. The expected reply and the final
+  result decide it. A missing notice leaves completeness unverified.
+- **Decision page connection lost.** The page shows the R7 copy ("The
+  connection to the decision page failed, so nothing is shown and Re-read is
+  held. …"). Reopen only from the launcher's control window.
+- **Records:** the code, what the operator saw, and the cleanup observations.
+  A refusal or a rise in WSLg log lines is investigated before any retry.
+
+### Step 6: finish
+
+- **Sees:** the launcher closes its browser window and agent connections, and
+  prints the final JSON. Existing windows stay open.
+- **Does:** checks for leftover Chrome windows. Notes the WSLg line count.
+  Removes the receipt with `rm -- "$receipt"` once both runs are recorded.
+- **Success:** the expected success code, no leftover windows, and no new WSLg
+  log lines.
+- **Records:** the final JSON (sanitized), the line counts, and the cleanup
+  observations. The result stays `strictState: unverified`.
+
+Finalize isn't part of this session. The
+[operator guide](strict-operator-guide.md#4-normal-finish) says the proposed
+v1 offers no finalize, and the protected finalization fixture (X9) isn't wired
+into the real-seat flow.
+
+## 3. X8 timing boundaries against the operator UI
+
+Codex's four phases are below. Each gets a host-side start and end event.
+Where the operator sees a matching line, the table names it. One end marker,
+for the acknowledgment, exists only on the host on the real seat. No marker relies on the browser DOM on the real
+seat, because reading the DOM needs a debugging channel that the protected
+window must not have (C20). The DOM states are listed so that the headless
+browser rows can measure the render gap separately.
+
+| Phase | Start | End | Human think time inside today |
+| --- | --- | --- | --- |
+| **Launch to usable review** | The control tab's answer to the last attestation | The listener's completed, authenticated read of `/api/view` for the selected navigation. This is the readiness condition the [protected browser window fixture](strict-namespace-admission.md#protected-browser-window) already uses, via the listener's `observe` callback. Page equivalent: `#status` reads "Showing stored capture …", `#decide` is populated and `#window-phrase` is visible | The seven attestations, if the timer starts at process launch. Each can take up to 120 s |
+| **Submit to durable acknowledgment** | The Enter keystroke that hands the line to `console.handle` | Host only: the return of `console.handle`, which comes after `verifyAndCommit` has synced the record. Its result, the console's `Recorded: approve · …` line, isn't shown on the real seat and isn't logged today. The operator-visible event is the launcher's later "Approval recorded for the selected capture.", which adds bookkeeping after the commit. Time to it is an upper bound, not the phase | None, if the timer starts at Enter. Choosing notes, revealing the code and typing are think time and stay outside. The page sends nothing under H3, so browser time isn't part of this phase |
+| **Restart to usable window** | "The first worker stopped. …", meaning the stop is proven | "A new contained worker is running from the same approved capture." | The restart prompt (seat recheck and comparison) sits between these two lines, and the agent-pane prompts sit nearby. Subtract the prompt intervals, or have the rehearsal answer them at once |
+| **Cleanup** | The end of the driver, or the launcher detecting loss in the loss run (not the operator's click) | The final JSON with teardown proofs | None in a healthy run. The fixed deadlines in the [runbook](strict-human-desktop.md#operator-run-for-the-real-wslg-window) apply: browser exit 4 s after SIGTERM, a 2 s window check, and an 800 ms inventory query |
+
+**The restart label.** The browser window is kept across a restart and isn't
+reloaded, so it stays usable throughout. The measured interval is really
+"stop proven to new worker ready". The graceful-stop interval (stop request to
+stop proven) is a separate sub-phase worth timing on its own. Calling the
+phase "restart to new worker" would avoid suggesting a window reload.
+
+**Where think time leaks.** Every `Type yes to continue.` prompt and the
+approval prompt block the driver, so any timer that spans one includes human
+time. This applies to the earlier 17.34–19.67 s private launch-and-restart
+range, which also included deliberate fixture waits. Two rules prevent the
+leak:
+
+1. Stop the clock at each prompt's write and restart it at the answer. Report
+   prompt intervals as their own column.
+2. Take X8 percentiles only from record A, where prompts are answered at once.
+   Records B1 and B2 give only wall-clock observations and refusals, and never feeds
+   the percentiles.
+
+A prompt that reaches its 120 s timeout is a refusal, not a latency sample.
+
+### D3 from the operator's chair
+
+D3 is decided conditionally in
+[strict-anti-rollback.md](strict-anti-rollback.md#decisions): anchor on every
+commit, but only if the measured tail of the synced anchor write meets an X8
+threshold that is written down. This section is input to that threshold. It
+doesn't change D3.
+
+- **250 ms p95, submit to acknowledgment.** For a typed command whose result
+  is one echoed line, this reads as immediate. The tail matters more to the
+  operator than the median. The human channel closes after a fixed 1 s reply
+  cap (`HUMAN_CHANNEL_CAPS.timeoutMs` in `lib/strict-human-channel.mjs`). On
+  the channel path (the composed C12/C14 fixtures), a commit slower than that
+  reaches the operator as "The service didn't give a usable answer, so whether
+  the request was recorded is unknown. Type retry to resend the same request."
+  #416 found that its replay server's ten synchronous fsyncs per request miss
+  the 1 s cap once each fsync takes more than about 95 ms. It reproduced that with a 250 ms
+  slow-fsync preload. The real-seat witness commits through an in-process
+  store with no channel, so this cap doesn't apply there. A slow commit there
+  only delays "Approval recorded …", within the prompt's 120 s timer.
+  - So it would help to time the channel path, not only the in-process store,
+    and report p99 and the maximum against the 1 s cap.
+  - Count cap expiries as their own outcome, as the proposal already does for
+    refusals and timeouts.
+  - State the headroom left between the budget and the cap.
+- **100 ms p99 of added anchor syncs per operation.** With per-commit
+  anchoring, this cost lands in the acknowledgment the operator waits for. On
+  its own it isn't noticeable. It matters only when it pushes the tail toward
+  the channel's 1 s cap. So the threshold is clearest when stated together with the
+  existing commit's syncs and the cap.
+- **Sample counts.** The 1,000 samples per condition for p99 can only come
+  from an offline harness. A witnessed run produces a handful.
+
+## 4. Gaps
+
+Each gap has a suggested bead title. No beads have been created.
+
+1. **The page names a window title the WSLg tab doesn't have.** The page says
+   "type in the SKELETON STRICT CONTROL window". The real-seat control tab
+   prints that banner as a line, and its title is whatever the operator's tab
+   shows. Bead: *Decision page: name the control window by its printed banner
+   on the WSLg control tab.*
+2. **Capture comparison lengths differ.** The page status shows 12 hex
+   characters, while the terminal's comparison prompt prints the whole capture
+   version. The operator compares a prefix against a longer string. Bead:
+   *Show the same capture-version prefix on the decision page and in the
+   control-terminal comparison.*
+3. **No recovery path at the real-seat prompt.** The real-seat prompt accepts
+   one attempt, so the console's `retry`, `recapture` and `end`, and the
+   unknown-outcome copy, can't be reached on the real seat. Recovery means a
+   refusal and a fresh run. Bead: *Real-seat witness: decide whether the
+   operator prompt offers the console's retry after an unknown outcome
+   (C12/C14 on the operator path).*
+4. **No finish step.** The checklist ends at cleanup, because finalize and
+   managed-output selection aren't in the real-seat flow. Bead: *Operator
+   checklist: add a finish step once protected finalization joins the
+   real-seat flow (#99).*
+5. **No timestamped phase markers.** The launcher lines, prompt open and
+   answer, and the listener's `observe` events carry no timestamps. The
+   console's `Recorded:` line carries the commit time (`r.at`), but the real
+   seat neither shows nor logs it. So X8 has to infer phases. Bead: *X8: emit monotonic
+   phase markers (prompt open and answer, view served, `console.handle` return, worker ready,
+   teardown proven) in the launcher's final JSON.*
+6. **The render gap isn't measured.** On the real seat, "usable review" can
+   only be the listener's served read. The gap to the rendered DOM needs its
+   own headless measurement. Bead: *X8: measure the served-read to rendered-DOM
+   gap in the headless browser rows.*
+7. **Held locks and staged records are manual.** C14 records that host lock
+   and temp recovery are manual, and no operator procedure exists for a held
+   authority lock or a staged record. Bead: *Document operator recovery for a
+   held authority lock or staged temp record (C14).*
+8. **The commit isn't echoed.** The real seat discards the console's
+   `Recorded:` line (shape, capture, revision), so the operator never sees
+   which capture was committed. They see only "Approval recorded for the
+   selected capture." Bead: *Real-seat witness: echo the console's Recorded
+   line (shape, capture, revision) after approval.*
