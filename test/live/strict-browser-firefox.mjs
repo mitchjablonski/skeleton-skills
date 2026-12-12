@@ -191,7 +191,7 @@ try {
   // B2: reload refuses with the static page; nothing re-binds.
   let n = log.length;
   await tabA.reload();
-  await tabA.waitUntil("/fresh link|already used|launcher's control window/.test(document.body.innerText)");
+  await tabA.waitUntil("/fresh link|already used|showing the SKELETON STRICT CONTROL banner/.test(document.body.innerText)");
   const reloadText = await tabA.eval("document.body.innerText");
   // Firefox differs from Chrome here: a BiDi browsingContext.reload goes out
   // with Sec-Fetch-Site none even after the app's history.replaceState, so the
@@ -200,7 +200,7 @@ try {
   // app shows "no fresh link" and never sends a bind. Both are asserted, so a
   // change in either mechanism shows up.
   const reloadLog = log.slice(n);
-  const refusedStatic = /can only be opened from the launcher's control window/.test(reloadText) && reloadLog.some((e) => e.url === "/" && e.code === "document-site");
+  const refusedStatic = /can only be opened from the terminal tab showing the SKELETON STRICT CONTROL banner/.test(reloadText) && reloadLog.some((e) => e.url === "/" && e.code === "document-site");
   const shellNoBind = reloadLog.some((e) => e.method === "GET" && e.url === "/" && e.status === 200) && !reloadLog.some((e) => e.url === "/api/bind")
     && /no fresh link/.test(await statusText(tabA));
   row("B2", "reload (BiDi browsingContext.reload after the app strips the nonce) shows no capture and binds nothing; on Firefox the shell is served (Sec-Fetch-Site none) and finds no nonce, rather than Chrome's static refusal page",
@@ -284,7 +284,7 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   // top-level navigation itself: the hostile tab must end up on the listener
   // origin showing the static refusal page.
   const navSeen = await tabE.waitUntil(`location.origin === ${JSON.stringify(origin)}
-    && /can only be opened from the launcher's control window/.test(document.body.innerText)`, 15000);
+    && /can only be opened from the terminal tab showing the SKELETON STRICT CONTROL banner/.test(document.body.innerText)`, 15000);
   const eText = await tabE.eval("document.body.innerText").catch(() => "");
   const reached = logSince(n);
   const anyOk = log.slice(n).some((e) => e.status < 400 && !e.url.startsWith("/assets/"));
@@ -762,7 +762,7 @@ setTimeout(() => { location.href = "${url}"; }, 1500);
     const ran = await until(() => xhits.some((h) => h.url === "/ran" && /^evil\.test:/.test(h.host)));
     const evilOrigin = await tabE.eval("location.origin").catch(() => "");
     const navSeen = await tabE.waitUntil(`location.origin === ${JSON.stringify(xorigin)}
-      && /can only be opened from the launcher's control window/.test(document.body.innerText)`, 15000);
+      && /can only be opened from the terminal tab showing the SKELETON STRICT CONTROL banner/.test(document.body.innerText)`, 15000);
     const tabText = await tabE.eval("document.body.innerText").catch(() => "");
     const evs = since(k);
     const okAny = evs.some((e) => e.status < 400 && !e.url.startsWith("/assets/"));
