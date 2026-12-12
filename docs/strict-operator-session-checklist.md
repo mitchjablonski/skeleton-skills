@@ -118,8 +118,8 @@ prompts, and keeps its own copy of the codes.
 - **State root (B1/B2 only):** `/tmp` remains the default. To select
   `/var/tmp`, first run
   `node test/live/strict-desktop-inventory.mjs --real-seat-preflight --state-root /var/tmp`
-  and continue only when its `stateStorage` is `state-filesystem-allowed`;
-  ext4 is required and the launchers do not fall back. Append
+  and continue only when the entire preflight passes. An allowed ext4
+  filesystem alone cannot clear a seat refusal. The launcher never falls back. Append
   `--state-root /var/tmp` after the positional arguments to
   `--real-seat-contained` or `--real-seat-interactive`. The option is not
   available for the window-only launcher or rehearsal.

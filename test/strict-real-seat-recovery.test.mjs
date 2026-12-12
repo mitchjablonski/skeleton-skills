@@ -80,7 +80,8 @@ test('an explicit /var/tmp workspace prepares inspectable history only on admitt
   const run = configureContainedRun(dir, '/receipt', SHAPE);
   const probe = preflightRealSeat({ stateRoot, bind: () => ({ code: 'offline' }) });
   if (probe.stateStorage !== 'state-filesystem-allowed') {
-    assert.throws(() => run.prepare({}), { code: 'filesystem-not-allowed' });
+    const code = probe.stateStorage === 'state-filesystem-unknown' ? 'filesystem-unknown' : 'filesystem-not-allowed';
+    assert.throws(() => run.prepare({}), { code });
     return;
   }
   const prepared = run.prepare({});

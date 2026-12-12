@@ -75,8 +75,8 @@ The contained and interactive Python launcher modes accept a trailing
 the window-only launcher or `--real-seat-rehearsal`. Without it, runs keep
 using `/tmp`. Preflight the selected root first with
 `--real-seat-preflight --state-root /var/tmp`. `/var/tmp` must be on ext4 for
-durable history. If its filesystem is unsupported or unknown, stop; the
-launcher refuses and never falls back to `/tmp`.
+durable history. Stop on any preflight refusal, including a seat refusal
+alongside allowed storage. The launcher never falls back to `/tmp`.
 
 The state inspector accepts the exact retained directory path under either
 fixed parent, for example
@@ -85,8 +85,7 @@ It has no state-root flag. Keep the matching phase-log file outside both
 `/tmp/skel-wslg-state-*` and `/var/tmp/skel-wslg-state-*`; both launchers
 refuse a log path inside either run directory. A retained `/var/tmp` directory
 may persist across reboots, so keep it private until process cleanup is
-independently proven. This documents the option; no live evidence for a
-`/var/tmp` run is claimed.
+independently proven. A live `/var/tmp` run remains unverified.
 
 ### Interactive rehearsal
 
