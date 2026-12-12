@@ -115,3 +115,24 @@ unproven namespace death retains scratch instead of deleting writable storage.
 This does not qualify arbitrary hostile containment, race-free process census,
 pending async I/O, real network/TLS or monetary spend controls, human authority,
 completion, publication or rollback safety. Strict remains disabled.
+
+## Offline relay destination checks
+
+On Linux, run `node --test test/strict-model-broker.test.mjs`. The X14
+cases send one length-prefixed request per fresh relay over an inherited
+socketpair. The service uses the real broker with simulated DNS, TLS and
+provider responses. Every transport connection is counted and routed solely
+to a disposable listener on the fixture's own loopback interface. No address
+from a request or DNS answer is dialed.
+
+| Input | Expected evidence |
+| --- | --- |
+| Local shim Host and a valid request | The broker overwrites Host with the fixed provider, the listener accepts one connection and the provider receives one request. |
+| Absolute URL targeting loopback or a synthetic private host, or an unrelated Host override | Refusal before resolution, zero transport attempts and listener accepts. |
+| Loopback, IPv4-mapped loopback, private or mixed public and local DNS answers | One resolution of the fixed provider, refusal before connecting and zero accepts. |
+
+Each case checks the framed reply and the closed broker's outstanding work.
+The private address represents a possible WSL host address. The fixture
+neither discovers nor contacts a real WSL host. This checks relay policy
+and accounting only. Live name changes, the actual network route and
+whether every agent path uses the broker remain unverified.

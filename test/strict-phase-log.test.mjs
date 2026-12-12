@@ -210,7 +210,57 @@ test('restart starts at the first-worker stop and ends when the new worker runs'
   assert.ok(text.indexOf('The first worker stopped') < text.indexOf('A new contained worker'));
 });
 
-test('the environment sink opens an owner-only file, unsets the variable and appends', (t) => {
+function replaceProperty(t, target, key, value) {
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { configurable: true, value });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(target, key, descriptor);
+    else delete target[key];
+  });
+}
+
+test('unsupported platforms refuse configured logs before inspecting or opening paths; off still works', t => {
+  replaceProperty(t, process, 'platform', 'win32');
+  const inspect = t.mock.method(fs, 'realpathSync', () => { throw new Error('unexpected path inspection'); });
+  const open = t.mock.method(fs, 'openSync', () => { throw new Error('unexpected file open'); });
+  assert.equal(openPhaseLogFromEnvironment({}), null);
+  const environment = { [PHASE_LOG_ENV]: path.join(os.tmpdir(), 'phase-unsupported'), OTHER: 'kept' };
+  assert.throws(() => openPhaseLogFromEnvironment(environment), /phase log platform unsupported/);
+  assert.deepEqual(environment, { OTHER: 'kept' });
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.equal(open.mock.callCount(), 0);
+});
+
+test('a missing owner API fails closed before inspecting or opening a configured path', t => {
+  replaceProperty(t, process, 'platform', 'linux');
+  replaceProperty(t, process, 'getuid', undefined);
+  const inspect = t.mock.method(fs, 'realpathSync', () => { throw new Error('unexpected path inspection'); });
+  const open = t.mock.method(fs, 'openSync', () => { throw new Error('unexpected file open'); });
+  assert.equal(openPhaseLogFromEnvironment({}), null);
+  const environment = { [PHASE_LOG_ENV]: path.join(os.tmpdir(), 'phase-no-owner') };
+  assert.throws(() => openPhaseLogFromEnvironment(environment), /phase log platform unsupported/);
+  assert.deepEqual(environment, {});
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.equal(open.mock.callCount(), 0);
+});
+
+test('Linux sink closes the opened descriptor when fstat or a trust check throws', { skip: process.platform !== 'linux' }, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-fstat-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const originalOpen = fs.openSync, originalStat = fs.fstatSync;
+  let opened;
+  t.mock.method(fs, 'openSync', (...args) => { opened = originalOpen(...args); return opened; });
+  const failedStat = t.mock.method(fs, 'fstatSync', () => { throw new Error('injected fstat failure'); });
+  const close = t.mock.method(fs, 'closeSync');
+  assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: path.join(dir, 'fstat.jsonl') }), /injected fstat failure/);
+  assert.equal(close.mock.calls[0].arguments[0], opened);
+  assert.throws(() => originalStat(opened), { code: 'EBADF' });
+  failedStat.mock.mockImplementation(() => ({ isFile() { throw new Error('injected trust check failure'); } }));
+  assert.throws(() => openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: path.join(dir, 'check.jsonl') }), /injected trust check failure/);
+  assert.equal(close.mock.calls[1].arguments[0], opened);
+  assert.throws(() => originalStat(opened), { code: 'EBADF' });
+});
+test('the environment sink opens an owner-only file, unsets the variable and appends', { skip: process.platform !== 'linux' }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-'));
   t.after(() => { configurePhaseLog(null); fs.rmSync(dir, { recursive: true, force: true }); });
   const environment = {};

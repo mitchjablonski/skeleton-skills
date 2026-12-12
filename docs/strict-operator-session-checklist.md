@@ -233,8 +233,12 @@ prompts, and keeps its own copy of the codes.
   `end`, `status`, and the answers `yes` and `no` to the console
   (`lib/strict-control-console.mjs`).
   - `retry`, then `yes`, resends the same kept request, with the same
-    request id and code. The service then returns its original answer
-    instead of deciding twice. A commit continues the run as above.
+    request id and code. If the service already recorded the request, it
+    can return its original answer. A commit continues the run as above.
+    If the service still gives no usable answer, the outcome stays unknown.
+    A storage lock can prevent progress. Never enter the code again. You
+    can confirm another `retry` while the prompt is open, or stop the run
+    and report the unknown outcome. Leave storage locks alone.
   - `end`, then `yes`, asks the store to close new decisions. If the store
     confirms, the run finishes with `protected-operator-approval-outcome-unknown`.
     A `yes` that answers no pending `end` question (for example `end`,
@@ -257,8 +261,10 @@ prompts, and keeps its own copy of the codes.
   - `help` lists recovery commands. Any other line, including a code, is
     refused and never echoed or sent. Help and refused lines cancel any
     pending confirmation. Type `retry` or `end` again for a fresh question.
-  - The prompt takes at most eight recovery lines. A ninth closes it, and
-    the outcome stays unknown.
+  - The prompt takes at most eight recovery lines. A command and its
+    confirmation each count as one line. A ninth line closes the prompt
+    without sending anything, even if that line is `yes`. The outcome
+    stays unknown.
   - Each recovery prompt is its own `prompt` pair in the phase log. The
     first `ack` aborts as `failed`, so a recovered run is never a timing
     sample: the reader reports it as `invalid-markers`.
@@ -687,8 +693,10 @@ may be alive. Never type a decision code again in a later prompt or run.**
   `stillUnavailable` in `lib/strict-control-console.mjs`, tested in
   `test/strict-control-console.test.mjs`,
   `test/strict-operator-recovery.test.mjs` and
-  `test/strict-control-composed-recovery.test.mjs`). This isn't reachable
-  on the real seat today (gap 3).
+  `test/strict-control-composed-recovery.test.mjs`). The launcher prompt
+  also shows this warning after a second unavailable answer. The repeated
+  retry and the recovery limit are tested offline with a scripted authority
+  in `test/strict-real-seat-recovery.test.mjs` (sts-myey).
 
 ## 5. Gaps
 
@@ -723,10 +731,10 @@ Each gap has a suggested bead title. Beads are named where one exists.
    tested offline only; no seat run has written them yet. The markers go to
    a separate file, not the final JSON. One gap remains: the driver's SIGTERM
    instant inside `stop` isn't marked, because the driver gets no phase log.
-6. **The render gap isn't measured.** On the real seat, "usable review" can
-   only be the listener's served read. The gap to the rendered DOM needs its
-   own headless measurement. Bead: *X8: measure the served-read to rendered-DOM
-   gap in the headless browser rows.*
+6. **The seat records the served read.** X8 measures the remaining interval
+   separately in the [headless render fixture](strict-render-gap.md).
+   Keep these synthetic observations separate from operator timings. The
+   protected window has no debugging channel.
 7. **Held locks and staged records are manual.** Addressed by sts-h8ot for
    what the operator can see: see [section 4](#4-recovery-a-held-authority-lock-or-a-staged-record).
    An unknown approval outcome now has its own code,

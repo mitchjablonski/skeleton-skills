@@ -27,13 +27,13 @@ function removeDir(dir) {
  * --no-sandbox (needed where user namespaces are unavailable); callers record
  * it in their evidence. The profile is removed on close or launch failure.
  */
-export async function launchChrome(chrome, { sandbox = true, extraArgs = [] } = {}) {
+export async function launchChrome(chrome, { sandbox = true, extraArgs = [], env = process.env } = {}) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "skel-cdp-"));
   let proc;
   try {
     proc = spawn(chrome, ["--headless=new", ...(sandbox ? [] : ["--no-sandbox"]), "--disable-gpu", "--no-first-run",
       "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", `--user-data-dir=${profile}`,
-      "--remote-debugging-pipe", ...extraArgs, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+      "--remote-debugging-pipe", ...extraArgs, "about:blank"], { env, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   } catch (e) { removeDir(profile); throw e; }
   const out = proc.stdio[3], inp = proc.stdio[4];
   let id = 0, buf = Buffer.alloc(0), dead = null;
@@ -102,15 +102,24 @@ export async function launchChrome(chrome, { sandbox = true, extraArgs = [] } = 
     };
   }
 
+  function waitForExit(ms) {
+    if (proc.exitCode !== null || proc.signalCode !== null || !proc.pid) return true;
+    return new Promise(resolve => {
+      const exited = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => { proc.off("exit", exited); resolve(false); }, ms);
+      proc.once("exit", exited);
+    });
+  }
   async function close() {
-    if (!dead) { try { await send("Browser.close"); } catch {} }
-    if (proc.exitCode === null && proc.signalCode === null) {
-      await new Promise((r) => {
-        const t = setTimeout(() => { proc.kill("SIGKILL"); r(); }, 5000);
-        proc.once("exit", () => { clearTimeout(t); r(); });
-      });
+    if (!dead) send("Browser.close").catch(() => {});
+    let exited = await waitForExit(5000);
+    if (!exited) {
+      proc.kill("SIGKILL");
+      exited = await waitForExit(2000);
     }
-    if (!removeDir(profile)) console.error(`warning: could not remove ${profile}`);
+    const removed = removeDir(profile);
+    if (!removed) console.error("warning: could not remove temporary Chrome profile");
+    return exited && removed;
   }
 
   try {
