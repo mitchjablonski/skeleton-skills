@@ -9,7 +9,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createDecisionListener, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
+import { createDecisionListener, REQUEST_HEADER, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
 import { buildStrictCaptureViewModel } from "../lib/strict-capture-view-model.mjs";
@@ -77,7 +77,7 @@ async function startMockFlow(t, { authority, read }) {
   const nonce = new URL(listener.mintNavigation()).hash.slice(3);
   const bound = await req("POST", "/api/bind", { origin, "sec-fetch-site": "same-origin", "content-type": "application/json" }, JSON.stringify({ nonce }));
   const tab = JSON.parse(bound.text).tab;
-  const rawView = () => req("GET", "/api/view", { "sec-fetch-site": "same-origin", [TAB_HEADER]: tab });
+  const rawView = () => req("GET", "/api/view", { "sec-fetch-site": "same-origin", [TAB_HEADER]: tab, [REQUEST_HEADER]: "R".repeat(43) });
   // What the page does: fetch, validate the view, then check the codes against the rendered binding.
   const page = async () => {
     const r = await rawView();

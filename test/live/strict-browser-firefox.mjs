@@ -24,7 +24,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
 import { createDecisionListener, DECISION_LISTENER_CSP } from "../../lib/strict-decision-listener.mjs";
-import { runListenerStopRow, B22_NAME } from "./strict-listener-stop-row.mjs";
+import { runListenerStopRow, B22_NAME, B22R_NAME } from "./strict-listener-stop-row.mjs";
 import { buildStrictCaptureViewModel } from "../../lib/strict-capture-view-model.mjs";
 import { launchFirefox } from "./bidi-firefox.mjs";
 
@@ -467,7 +467,7 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
   const fetchListener = (url, headers) => new Promise((resolve) => http.get(`${origin}${url}`, { headers }, (res) => {
     let b = ""; res.on("data", (c) => { b += c; }); res.on("end", () => resolve(b)); }));
   const shellHtml = await fetchListener("/", { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" });
-  const realView = JSON.parse(await fetchListener("/api/view", { "sec-fetch-site": "same-origin", "x-skel-tab": realTab })).view;
+  const realView = JSON.parse(await fetchListener("/api/view", { "sec-fetch-site": "same-origin", "x-skel-tab": realTab, "x-skel-req": "R".repeat(43) })).view;
   const fakeTab = "F".repeat(43), fakeKey = randomBytes(32);
   const fake = http.createServer((req, res) => {
     if (req.url === "/") { res.writeHead(200, { "content-type": "text/html" }); return res.end(shellHtml); }
@@ -475,11 +475,12 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
     if (m) { res.writeHead(200, { "content-type": m[1].endsWith(".css") ? "text/css" : "text/javascript" }); return res.end(fs.readFileSync(new URL(`../../lib/${m[1]}`, import.meta.url))); }
     // B18 checks the page's own code re-check, so this fake authenticates its
     // view the way a listener does: a view key at bind, then a MAC over the
-    // status, the tab and the body (#77/C14).
+    // status, the tab, this load's request nonce and the body (#77/C14).
     if (req.url === "/api/bind") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ tab: fakeTab, key: fakeKey.toString("base64url") })); }
     if (req.url === "/api/view") {
       const body = JSON.stringify({ view: realView, codes: { approve: approveEntry(cap2) }, codesDropped: false });
-      const mac = createHmac("sha256", fakeKey).update(`200\n${fakeTab}\n`).update(body).digest("base64url");
+      const request = req.headers["x-skel-req"];
+      const mac = createHmac("sha256", fakeKey).update(`200\n/api/view\n${fakeTab}\n${request}\n`).update(body).digest("base64url");
       res.writeHead(200, { "content-type": "application/json", "x-skel-mac": mac });
       return res.end(body);
     }
@@ -495,17 +496,16 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
     k.panel === 0 && /don't match this capture/.test(k.status), k);
 
   // B22 (#79/C14): the listener stops mid-request; see strict-listener-stop-row.mjs.
-  const b22 = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }) });
+  // Firefox resends the dropped GET itself (a Necko transaction restart): once
+  // when the next listener answers (503), and 9 times when it resets each
+  // connection (measured 3 of 3 on Firefox 162: the default
+  // network.http.request.max-attempts of 10, less the original attempt).
+  const FIREFOX_RESET_ALLOWANCE = 9;
+  const b22 = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }), allowResend: 1 });
   row("B22", B22_NAME, b22.ok, b22.evidence);
-  // B22b, diagnostic only: the same row in a second Firefox with transaction
-  // restarts off, which shows whether a B22 failure comes from Firefox's own
-  // resend of the dropped request rather than from the page.
-  const B22B_PREFS = { "network.http.request.max-attempts": 1 };
-  const restartsOff = await launchFirefox(FIREFOX, { prefs: B22B_PREFS });
-  try {
-    const b22b = await runListenerStopRow({ newPage: () => restartsOff.newPage(), read: () => ({ binding, capture: cap, codes: {} }) });
-    row("B22b", `diagnostic, not a matrix row: B22 with Firefox pref ${JSON.stringify(B22B_PREFS)} (no transaction restart)`, b22b.ok, { prefs: B22B_PREFS, ...b22b.evidence });
-  } finally { await restartsOff.close(); }
+  // B22r: the same, with the watcher resetting connections instead of answering 503.
+  const b22r = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }), watcherMode: "reset", allowResend: FIREFOX_RESET_ALLOWANCE });
+  row("B22r", B22R_NAME, b22r.ok, b22r.evidence);
 
   // Rows that need a decision route (not in the prototype, on any browser).
   row("B9", "Approve arms late after focus/visibility and needs a separate confirm", null, "not applicable on any browser: no decision route in the prototype");
