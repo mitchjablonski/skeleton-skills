@@ -190,8 +190,11 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
       || !path.isAbsolute(receipt ?? "") || !/^[0-9a-f]{64}$/.test(terminalPin ?? "")
       || (client && (!path.isAbsolute(client.path ?? "") || !/^[0-9a-f]{64}$/.test(client.pin ?? ""))))
     throw new Fail("contained-runtime-selection-invalid");
+  // The console's Recorded line after approval, for the run's result packet.
+  let recorded = null;
   return {
     success: client ? INTERACTIVE_SUCCESS : SUCCESS,
+    recorded: () => recorded,
     prepare({ input, output, interactive, confirmAgent }) {
       const entry = fs.lstatSync(workspace);
       if (!entry.isDirectory() || entry.uid !== process.getuid() || (entry.mode & 0o7777) !== 0o700
@@ -227,6 +230,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
           output.write("Reveal the approval command on the page. Type it in this terminal, then press Enter.\n");
           const accepted = await readOperatorApproval({
             input, output, interactive, console, signal: control.signal, committed: () => committed,
+            onRecorded: (line) => { recorded = line; },
           });
           if (!accepted) throw new Fail("protected-operator-approval-refused");
           output.write("Approval recorded for the selected capture.\n");

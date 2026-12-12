@@ -180,12 +180,16 @@ prompts, and keeps its own copy of the codes.
   code exactly as the page shows it, in capitals with its hyphen.
   Backspace and Ctrl-U edit the line. A mistyped line, an arrow key, a marked
   paste or the 120 s timeout ends the prompt as a refusal.
-- **Success:** the launcher prints "Approval recorded for the selected
-  capture." That is the only acknowledgment the operator sees. The console
-  computes a line "Recorded: approve · shape `<12 hex>`… · capture `<12 hex>`…
-  · revision 1 · `<time>`." (`lib/strict-control-console.mjs`), but the
-  real-seat prompt discards it (`test/live/strict-operator-terminal-input.mjs`),
-  so the committed shape and capture aren't shown (gap 8).
+- **Success:** the control tab shows the console's commit line, "Recorded:
+  approve · shape `<12 hex>`… · capture `<12 hex>`… · revision 1 · `<time>`."
+  (`lib/strict-control-console.mjs`, echoed by
+  `test/live/strict-operator-terminal-input.mjs`). The launcher then prints
+  "Approval recorded for the selected capture." The two lines are kept apart
+  because they come from different checks. The first is the authority's
+  answer. The second means the launcher's own check also passed: approve, at
+  revision 1, for the selected shape and capture. The operator compares the
+  capture prefix with the one from step 2. On success the final JSON carries
+  the same fields under `recorded`.
 - **Failure:** `protected-operator-approval-refused`. The page stays read-only
   throughout.
 - **Records:** the "n of m" count, whether the code was typed in the control
@@ -261,8 +265,9 @@ into the real-seat flow.
 ## 3. X8 timing boundaries against the operator UI
 
 Codex's four phases are below. Each gets a host-side start and end event.
-Where the operator sees a matching line, the table names it. One end marker,
-for the acknowledgment, exists only on the host on the real seat. No marker relies on the browser DOM on the real
+Where the operator sees a matching line, the table names it. The
+acknowledgment's end marker is the console's commit line, which the real
+seat now echoes. No marker relies on the browser DOM on the real
 seat, because reading the DOM needs a debugging channel that the protected
 window must not have (C20). The DOM states are listed so that the headless
 browser rows can measure the render gap separately.
@@ -270,7 +275,7 @@ browser rows can measure the render gap separately.
 | Phase | Start | End | Human think time inside today |
 | --- | --- | --- | --- |
 | **Launch to usable review** | The control tab's answer to the last attestation | The listener's completed, authenticated read of `/api/view` for the selected navigation. This is the readiness condition the [protected browser window fixture](strict-namespace-admission.md#protected-browser-window) already uses, via the listener's `observe` callback. Page equivalent: `#status` reads "Showing stored capture …", `#decide` is populated and `#window-phrase` is visible | The seven attestations, if the timer starts at process launch. Each can take up to 120 s |
-| **Submit to durable acknowledgment** | The Enter keystroke that hands the line to `console.handle` | Host only: the return of `console.handle`, which comes after `verifyAndCommit` has synced the record. Its result, the console's `Recorded: approve · …` line, isn't shown on the real seat and isn't logged today. The operator-visible event is the launcher's later "Approval recorded for the selected capture.", which adds bookkeeping after the commit. Time to it is an upper bound, not the phase | None, if the timer starts at Enter. Choosing notes, revealing the code and typing are think time and stay outside. The page sends nothing under H3, so browser time isn't part of this phase |
+| **Submit to durable acknowledgment** | The Enter keystroke that hands the line to `console.handle` | The return of `console.handle`, which comes after `verifyAndCommit` has synced the record. The operator sees its result as the echoed `Recorded: approve · …` line. The launcher's later "Approval recorded for the selected capture." adds bookkeeping after the commit, so time to it is an upper bound, not the phase | None, if the timer starts at Enter. Choosing notes, revealing the code and typing are think time and stay outside. The page sends nothing under H3, so browser time isn't part of this phase |
 | **Restart to usable window** | "The first worker stopped. …", meaning the stop is proven | "A new contained worker is running from the same approved capture." | The restart prompt (seat recheck and comparison) sits between these two lines, and the agent-pane prompts sit nearby. Subtract the prompt intervals, or have the rehearsal answer them at once |
 | **Cleanup** | The end of the driver, or the launcher detecting loss in the loss run (not the operator's click) | The final JSON with teardown proofs | None in a healthy run. The fixed deadlines in the [runbook](strict-human-desktop.md#operator-run-for-the-real-wslg-window) apply: browser exit 4 s after SIGTERM, a 2 s window check, and an 800 ms inventory query |
 
@@ -353,8 +358,9 @@ Each gap has a suggested bead title. No beads have been created.
    real-seat flow (#99).*
 5. **No timestamped phase markers.** The launcher lines, prompt open and
    answer, and the listener's `observe` events carry no timestamps. The
-   console's `Recorded:` line carries the commit time (`r.at`), but the real
-   seat neither shows nor logs it. So X8 has to infer phases. Bead: *X8: emit monotonic
+   echoed `Recorded:` line and the JSON `recorded.at` carry the authority's
+   commit time (`r.at`), but nothing records when Enter was read. So X8 has
+   to infer phases. Bead: *X8: emit monotonic
    phase markers (prompt open and answer, view served, `console.handle` return, worker ready,
    teardown proven) in the launcher's final JSON.*
 6. **The render gap isn't measured.** On the real seat, "usable review" can
@@ -365,8 +371,8 @@ Each gap has a suggested bead title. No beads have been created.
    and temp recovery are manual, and no operator procedure exists for a held
    authority lock or a staged record. Bead: *Document operator recovery for a
    held authority lock or staged temp record (C14).*
-8. **The commit isn't echoed.** The real seat discards the console's
-   `Recorded:` line (shape, capture, revision), so the operator never sees
-   which capture was committed. They see only "Approval recorded for the
-   selected capture." Bead: *Real-seat witness: echo the console's Recorded
-   line (shape, capture, revision) after approval.*
+8. **The commit wasn't echoed (addressed by sts-1j7b).** The real seat used
+   to discard the console's `Recorded:` line, so the operator never saw which
+   capture was committed. It now echoes that line to the control tab. On
+   success it also reports the fields under `recorded` in the final JSON.
+   This is offline-tested only; no live seat run has shown it yet.

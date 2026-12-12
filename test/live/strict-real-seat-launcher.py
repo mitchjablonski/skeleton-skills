@@ -163,18 +163,46 @@ def run(argv):
         return "protected-control-terminal-lost"
     if interrupted_at is not None:
         return "real-seat-interrupted"
-    if not re.fullmatch(rb"[a-z][a-z0-9-]{0,95}\n", packet):
+    parsed = parse_packet(packet, success)
+    if parsed is None:
         return "real-seat-evidence-unavailable"
-    result = packet.decode("ascii").strip()
+    result, recorded = parsed
     if (result == success) != (child.returncode == 0):
         return "real-seat-evidence-unavailable"
+    if recorded is not None:
+        RECORDED.update(recorded)
     return result
+
+
+# The Node child's result: one code line, and on success the approval's
+# Recorded fields from the control console (#78, sts-1j7b).
+PACKET = re.compile(
+    rb"([a-z][a-z0-9-]{0,95})\n"
+    rb"(?:recorded (approve) ([0-9a-f]{12}) ([0-9a-f]{12}) ([1-9][0-9]{0,8}) "
+    rb"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z)\n)?")
+
+
+def parse_packet(packet, success):
+    """Return (code, recorded or None), or None for a malformed packet."""
+    match = PACKET.fullmatch(packet)
+    if match is None:
+        return None
+    code = match.group(1).decode("ascii")
+    if match.group(2) is None:
+        return code, None
+    if code != success:
+        return None
+    action, shape, capture, revision, at = (value.decode("ascii") for value in match.group(2, 3, 4, 5, 6))
+    return code, {"action": action, "shapePrefix": shape, "capturePrefix": capture,
+                  "revision": int(revision), "at": at}
 
 
 # Run directories, so the result can name any left behind. Unproven cleanup
 # deliberately keeps them: a surviving process may still use them, and the
 # state directory holds the key snapshot and client transcripts (#270).
 LEFT = []
+# The approval's Recorded fields, reported only with the success code.
+RECORDED = {}
 
 
 if __name__ == "__main__":
@@ -193,6 +221,7 @@ if __name__ == "__main__":
         "ok": code == success, "strictState": "unverified", "code": code,
         "scope": scope,
         "windowAttribution": "attribution-unavailable",
+        **({"recorded": RECORDED} if RECORDED and code == success else {}),
         **({"leftover": leftover} if leftover else {}),
     }), flush=True)
     sys.exit(0 if code == success else 2 if code == REFUSED else 1)

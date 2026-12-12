@@ -396,8 +396,11 @@ wc -l /mnt/wslg/stderr.log
    attempt: Backspace and Ctrl-U edit, but a mistyped line, an arrow or
    other escape key, or the 120 s timeout ends the prompt as a refusal.
    Ctrl-C cancels, and the run reports that as an approval refusal, not an
-   interrupt. The browser page stays read-only. Wait for the approval and first-worker
-   messages.
+   interrupt. The browser page stays read-only. After Enter the control
+   terminal echoes the console's `Recorded: approve · shape … · capture … ·
+   revision 1 · <time>.` line. Check its capture prefix against the window,
+   then wait for the approval and first-worker messages. On success the final
+   JSON reports the same fields under `recorded`.
 3. When the launcher reports that the first worker stopped, compare the
    retained window and attest again. After the **new worker** message,
    confirm the same window, phrase and capture once more.

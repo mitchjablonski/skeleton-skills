@@ -2,7 +2,21 @@ import { createControlInput } from '../../lib/strict-control-input.mjs';
 
 // The caller owns terminal identity and the witness-bound console. TTY flags
 // and byte framing cannot establish human origin against terminal injection.
-export async function readOperatorApproval({ input, output, interactive, console, committed, signal, timeout = 120_000 }) {
+// The console's commit echo: "Recorded: approve · shape <12 hex>… · capture
+// <12 hex>… · revision N · <UTC time>." (lib/strict-control-console.mjs).
+const RECORDED = /^Recorded: (approve) · shape ([0-9a-f]{12})… · capture ([0-9a-f]{12})… · revision ([1-9][0-9]{0,8}) · ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z)\.$/;
+
+/** The console's single Recorded line, parsed, or null for any other result. */
+export function parseRecordedLine(lines) {
+  if (!Array.isArray(lines) || lines.length !== 1 || typeof lines[0] !== 'string') return null;
+  const m = RECORDED.exec(lines[0]);
+  return m ? Object.freeze({ line: m[0], action: m[1], shapePrefix: m[2], capturePrefix: m[3],
+    revision: Number(m[4]), at: m[5] }) : null;
+}
+
+// After a commit the operator sees the console's Recorded line (#78, sts-1j7b),
+// and onRecorded receives it parsed. Echoing never changes the result.
+export async function readOperatorApproval({ input, output, interactive, console, committed, signal, timeout = 120_000, onRecorded = null }) {
   const isInteractive = () => { try { return typeof interactive === 'function' && interactive() === true; } catch { return false; } };
   if (!isInteractive() || input?.isTTY !== true || output?.isTTY !== true
       || typeof input.setRawMode !== 'function' || typeof console?.handle !== 'function'
@@ -54,8 +68,15 @@ export async function readOperatorApproval({ input, output, interactive, console
       Promise.resolve().then(() => {
         if (!done && isInteractive()) return console.handle(event.text);
         throw new Error('Operator terminal unavailable');
-      }).then(() => {
-        if (!done) finish(isInteractive() && committed() === true);
+      }).then((lines) => {
+        if (done) return;
+        const accepted = isInteractive() && committed() === true;
+        const recorded = accepted ? parseRecordedLine(lines) : null;
+        if (recorded) {
+          try { output.write(`${recorded.line}\r\n`); } catch {}
+          try { onRecorded?.(recorded); } catch {}
+        }
+        finish(accepted);
       }).catch(fail);
     }
     try {
