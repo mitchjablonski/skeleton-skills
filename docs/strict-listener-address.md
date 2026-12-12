@@ -20,15 +20,17 @@ listener here is owned by the fixture:
 | Dual-stack `[::]` listener via `[::1]` | `ECONNREFUSED` | connects |
 | Dual-stack `[::]` listener via `[::]` | `ECONNREFUSED` | connects |
 | Dual-stack `[::]` listener via `[::ffff:127.0.0.1]` | `ECONNREFUSED` | connects |
-| `listener.test` first resolves to IPv4 loopback | `ECONNREFUSED` | connects |
-| Same name and port then resolve to IPv6 loopback | `ECONNREFUSED` | connects |
+| Dual-stack `[::]` listener via `listener.test` on IPv4 loopback | `ECONNREFUSED` | connects |
+| Same dual-stack listener via `listener.test` on IPv6 loopback | `ECONNREFUSED` | connects |
 
 **Name changes.** The worker calls the operating system's `getaddrinfo`
 twice, using a private `/etc` and a files-only resolver. The fixture changes
 one entry between calls. Each lookup must return exactly the expected
 family, address and port before the worker attempts a connection. A separate
 control deliberately keeps the first mapping and must refuse the second
-lookup. The route gate runs before any fixture lookup.
+lookup. If a cache such as `nscd` ever returns the first address again on
+the normal run, the worker refuses before the second connection and the
+trial fails. The route gate runs before any fixture lookup.
 
 **Who answered the positive controls.** The host checks for zero accepts
 after the isolated worker, stale control and route gate separately. Only
