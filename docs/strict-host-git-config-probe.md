@@ -54,7 +54,35 @@ the probe. Failed cases retain their observations in the result when available.
 
 This is evidence about these helper mechanisms and the exact Git version used.
 It does not prove universal non-execution, containment, protection from every Git
-configuration option, or resistance to a malicious Git/Node executable. Windows
-Git and mounted-path behavior are explicitly untested. Running the Linux probe
+configuration option, or resistance to a malicious Git/Node executable. Running the Linux probe
 from a mounted checkout does not test Windows Git interop or establish mounted
 filesystem semantics generally. No production strict-state claim changes.
+
+## Native Git for Windows
+
+Run from Windows PowerShell with trusted local Node and Git for Windows
+installations. The native fixture uses `C:\Program Files\Git\cmd\git.exe`
+and the running Node executable. It records their versions without pinning
+their digests. It accepts only this invocation.
+
+```powershell
+node test/live/strict-host-git-windows-probe.mjs --native-windows
+```
+
+The fixture creates fresh root and nested repositories on a native drive
+under the user's temporary directory. Each scope has its own home, Git
+configuration, hooks and marker directory. System Git configuration is off.
+Only fixed, harmless scripts run in the controls. Discovery runs in a fresh
+Node process with the same isolated environment and a restricted search path.
+The probe bounds each direct child to 30 seconds and 256 KiB of captured
+output per stream. It does not supervise a Windows process tree. On forced
+termination or uncertain cleanup, check the reported `retainedScratch`
+privately before removing anything.
+
+Observed on 2026-12-11 with Git 2.55.0.windows.3 and Node v24.18.0,
+both global and repository-local fixtures passed. Each root and nested
+repository ran all four control helpers. Discovery left no marker, matched
+neutral membership exactly, found ten eligible files and the nested
+repository, and counted two ignored files. Cleanup succeeded. This covers
+native Windows paths only. WSL interop, mounted paths and broader Git
+configuration remain open. Strict remains `unverified`.
