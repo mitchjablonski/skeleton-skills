@@ -734,6 +734,8 @@ test("headless render observation rejects a stale, incomplete or already reveale
 
 test("headless render fixture accepts only pinned, fixed-size synthetic trials", async () => {
   const pin = ["--chrome-sha256", "a".repeat(64)];
+  assert.deepEqual(await renderTrial([...pin, "--files", "1"], AbortSignal.abort()),
+    { strictState: "unverified", ok: false, code: "interrupted" });
   for (const args of [[], ["--chrome-sha256", "bad", "--files", "1"], [...pin, "--files", "2"],
     [...pin, "--files", "1", "--no-sandbox"], [...pin, "--url", "32"]])
     assert.deepEqual(await renderTrial(args), { strictState: "unverified", ok: false, code: "invalid-input" });

@@ -102,15 +102,24 @@ export async function launchChrome(chrome, { sandbox = true, extraArgs = [], env
     };
   }
 
+  function waitForExit(ms) {
+    if (proc.exitCode !== null || proc.signalCode !== null || !proc.pid) return true;
+    return new Promise(resolve => {
+      const exited = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => { proc.off("exit", exited); resolve(false); }, ms);
+      proc.once("exit", exited);
+    });
+  }
   async function close() {
-    if (!dead) { try { await send("Browser.close"); } catch {} }
-    if (proc.exitCode === null && proc.signalCode === null) {
-      await new Promise((r) => {
-        const t = setTimeout(() => { proc.kill("SIGKILL"); r(); }, 5000);
-        proc.once("exit", () => { clearTimeout(t); r(); });
-      });
+    if (!dead) send("Browser.close").catch(() => {});
+    let exited = await waitForExit(5000);
+    if (!exited) {
+      proc.kill("SIGKILL");
+      exited = await waitForExit(2000);
     }
-    if (!removeDir(profile)) console.error("warning: could not remove temporary Chrome profile");
+    const removed = removeDir(profile);
+    if (!removed) console.error("warning: could not remove temporary Chrome profile");
+    return exited && removed;
   }
 
   try {

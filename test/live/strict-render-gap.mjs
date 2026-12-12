@@ -82,12 +82,14 @@ function syntheticCapture(count) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-async function measure(browser, listener, fixture, clock) {
+async function measure(browser, listener, fixture, clock, cancellation) {
   const page = await browser.newPage();
   const nav = listener.mintWindowNavigation(fixture.binding, { windowPhrase: PHRASE });
   const origin = new URL(nav.url).origin;
   let timer, signal;
   const completed = new Promise(resolve => { signal = resolve; });
+  const cancel = () => signal(false);
+  cancellation.addEventListener("abort", cancel, { once: true });
   const off = browser.on(message => {
     if (message.sessionId === page.sessionId && message.method === "Runtime.bindingCalled" &&
         message.params.name === EVENT && message.params.payload === "ready") {
@@ -96,6 +98,7 @@ async function measure(browser, listener, fixture, clock) {
     }
   });
   try {
+    cancellation.throwIfAborted();
     await page.send("Runtime.addBinding", { name: EVENT, executionContextName: WORLD });
     const ready = `location.origin === ${JSON.stringify(origin)} && !location.hash &&
       (${completeView})(document, ${JSON.stringify(fixture.expected)})`;
@@ -105,21 +108,24 @@ async function measure(browser, listener, fixture, clock) {
       });
       observer.observe(document, { childList: true, subtree: true, attributes: true });
     }` });
-    timer = setTimeout(() => signal(false), LIMIT_MS);
+    cancellation.throwIfAborted();
+    timer = setTimeout(cancel, LIMIT_MS);
     const response = await page.send("Page.navigate", { url: nav.url });
     if (response.errorText || !await completed || !await page.eval(ready)) return null;
     return clock.sample(nav);
   } finally {
     clearTimeout(timer);
+    cancellation.removeEventListener("abort", cancel);
     off();
     await page.close();
   }
 }
 
-export async function renderTrial(args) {
+export async function renderTrial(args, cancellation = new AbortController().signal) {
   const failure = code => ({ strictState: "unverified", ok: false, code });
   if (args.length !== 4 || args[0] !== "--chrome-sha256" || !/^[a-f0-9]{64}$/.test(args[1]) ||
       args[2] !== "--files" || !["1", "32"].includes(args[3])) return failure("invalid-input");
+  if (cancellation.aborted) return failure("interrupted");
   if (process.platform !== "linux" || process.getuid() === 0) return failure("unsupported");
   let browser, listener, home, result;
   try {
@@ -129,9 +135,11 @@ export async function renderTrial(args) {
     const clock = renderClock();
     listener = createDecisionListener({ provider: { read: fixture.read }, observe: clock.observe });
     await listener.start();
+    cancellation.throwIfAborted();
     home = fs.mkdtempSync(path.join(os.tmpdir(), "skel-render-home-"));
     browser = await launchChrome(CHROME, { env: { HOME: home, TMPDIR: home, LANG: "C.UTF-8", PATH: "/usr/bin:/bin" } });
-    const ms = await measure(browser, listener, fixture, clock);
+    cancellation.throwIfAborted();
+    const ms = await measure(browser, listener, fixture, clock, cancellation);
     result = ms === null ? failure("incomplete-view") : {
       strictState: "unverified", ok: true, code: "headless-dom-observed", servedToDomObservedMs: ms,
       files, bytes: fixture.bytes, lines: files * LINES, node: process.version,
@@ -141,18 +149,22 @@ export async function renderTrial(args) {
   finally {
     try { await listener?.close(); } catch { result = failure("cleanup-failed"); }
     try {
-      await browser?.close();
-      if (browser && fs.existsSync(browser.profile)) result = failure("cleanup-failed");
+      if (browser && !await browser.close()) result = failure("cleanup-failed");
     } catch { result = failure("cleanup-failed"); }
     try {
       if (home) fs.rmSync(home, { recursive: true, force: true });
     } catch { result = failure("cleanup-failed"); }
   }
-  return result;
+  return cancellation.aborted && result.code !== "cleanup-failed" ? failure("interrupted") : result;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = await renderTrial(process.argv.slice(2));
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const signal of signals) process.on(signal, interrupt);
+  const result = await renderTrial(process.argv.slice(2), controller.signal);
+  for (const signal of signals) process.off(signal, interrupt);
   console.log(JSON.stringify(result));
   process.exitCode = result.ok ? 0 : ["invalid-input", "unsupported", "chrome-pin-mismatch"].includes(result.code) ? 2 : 1;
 }
