@@ -89,3 +89,16 @@ approval for the exact enrolled capture. The fixture checks the exact
 terminal responses and verifies that durable fixture files contain no copy
 of the code outside the private authority record. It uses an owned PTY and
 runs without a browser or an agent session.
+
+Observed on 2026-12-11 (local time; 2026-12-12 03:56 UTC), base 76921a1:
+both commands above passed, run headless with DISPLAY, WAYLAND_DISPLAY and
+XAUTHORITY unset, on WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`, x86_64,
+system Python 3.12.3, with Node v20.20.0 pinned by SHA-256
+`d01614ef369e36eee9ab8d86fbfa93ddf44931010add45e5262a63e3ddda784e`.
+Without `--protected-decision`, the status, incomplete-input, hangup and
+refused-terminal-setup cases passed, with durable bytes unchanged. With it,
+the multiline-paste refusal, the paste that waits for Enter and the single
+synthetic decision committed. Each run exited 0, printed `strictState`
+`unverified` and left no scratch directory. This is one synthetic run on one
+WSL2 setup: no supported terminal emulator, real paste framing, browser
+profile or human seat was involved. Strict remained `unverified`.

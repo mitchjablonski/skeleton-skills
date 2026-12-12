@@ -123,9 +123,15 @@ export function withinResendAllowance(ids, requests, droppedTab, allowance) {
     && typeof droppedTab === "string" && r.tab === droppedTab);
 }
 
-/** `newPage()` returns a harness page ({ goto, eval, waitUntil, close }). Returns { ok, evidence }. */
-export async function runListenerStopRow({ newPage, read, quietMs = 4000, watcherMode = "503", allowResend = 0 }) {
+/**
+ * `newPage()` returns a harness page ({ goto, eval, waitUntil, close }). Returns { ok, evidence }.
+ * `createListener` (default createDecisionListener) and `keepAliveWaitMs` are
+ * offline-test seams: the live harnesses pass neither.
+ */
+export async function runListenerStopRow({ newPage, read, quietMs = 4000, watcherMode = "503", allowResend = 0,
+  createListener = createDecisionListener, keepAliveWaitMs = KEEP_ALIVE_WAIT_MS }) {
   if (!["503", "reset"].includes(watcherMode) || !Number.isInteger(allowResend) || allowResend < 0) throw new TypeError("B22 options");
+  if (typeof createListener !== "function" || !Number.isInteger(keepAliveWaitMs) || keepAliveWaitMs < 0) throw new TypeError("B22 options");
   const log = [];
   let stopNext = false, stopped = null, stopAt = null, port = 0;
   // Shared with the watcher worker: [state, phase, bindError]; state 0 = idle,
@@ -138,7 +144,7 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
   const connectionLog = [], earlyIds = [], connectionRecords = [];
   let stopAtMs = 0;
   // A fixed label for the step in progress, reported if the row throws.
-  let step = "open-tab";
+  let step = "listener-start";
   watcher.on("message", (m) => {
     if (m.connection === 0) earlyIds.push(m.id);
     if (m.connection !== undefined) {
@@ -171,17 +177,21 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
     // 3. Drop the in-flight request before any response byte.
     if (server) realCloseAll.call(server);
   };
-  lst = createDecisionListener({
-    provider: { read: () => {
-      if (stopNext) { stopNext = false; stopAt = log.length; droppedTab = lastViewTab; stopAtMs = Date.now(); stopNow(); }
-      return read();
-    } },
-    observe: (e) => log.push(e),
-  });
-  const { origin } = await lst.start();
-  port = Number(new URL(origin).port);
-  listenerHost = new URL(origin).host;
+  // The worker and the subscription already exist, so the listener is created
+  // and started inside the try: a refused start still reaches the sanitized
+  // exception evidence and the finally that releases them.
   try {
+    lst = createListener({
+      provider: { read: () => {
+        if (stopNext) { stopNext = false; stopAt = log.length; droppedTab = lastViewTab; stopAtMs = Date.now(); stopNow(); }
+        return read();
+      } },
+      observe: (e) => log.push(e),
+    });
+    const { origin } = await lst.start();
+    port = Number(new URL(origin).port);
+    listenerHost = new URL(origin).host;
+    step = "open-tab";
     const tab = await newPage();
     step = "navigate";
     await tab.goto(lst.mintNavigation());
@@ -191,7 +201,7 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
     step = "count-fetches";
     await tab.eval(COUNT_FETCHES);
     step = "keep-alive-wait";
-    await sleep(KEEP_ALIVE_WAIT_MS); // idle keep-alive sockets close: the Re-read opens a fresh connection
+    await sleep(keepAliveWaitMs); // idle keep-alive sockets close: the Re-read opens a fresh connection
     stopNext = true;
     step = "click-reread";
     await tab.eval("document.getElementById('reread').click()");
@@ -216,7 +226,7 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
 
     // The new tab, through a new listener on a new port, shows current state.
     step = "fresh-listener";
-    fresh = createDecisionListener({ provider: { read } });
+    fresh = createListener({ provider: { read } });
     await fresh.start();
     step = "fresh-render";
     const tab2 = await newPage();
@@ -257,7 +267,7 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
   } finally {
     diagnostics.unsubscribe("http.server.request.start", onRequest);
     const errors = [];
-    for (const close of [() => lst.close(), () => fresh?.close(),
+    for (const close of [() => lst?.close(), () => fresh?.close(),
       async () => { watcher.postMessage({ close: true }); const t = setTimeout(() => watcher.terminate(), 3000); await watcherExit; clearTimeout(t); }]) {
       try { await close(); } catch (e) { errors.push(e); }
     }

@@ -426,6 +426,33 @@ lt("codes are served in the same response as the capture they bind; mismatched c
   }
 });
 
+// sts-p09u: an earlier decision whose outcome is unknown withholds every code.
+lt("a lost historical outcome is served as unknown, and the listener withholds valid codes beside it", async (t) => {
+  const cap = realCapture();
+  const codes = { approve: { code: CODE, revision: 3, reviewVersion: cap.shapeVersion, captureVersion: cap.captureVersion } };
+  let outcome;
+  const s = await setup(t, { provider: { read: () => ({ binding: bindingFor(cap), capture: cap, codes, ...(outcome === undefined ? {} : { outcome }) }) } });
+  const tab = JSON.parse((await s.bind(s.nonceOf(s.l.mintNavigation()))).text).tab;
+  const get = async () => { const r = await s.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: tab }); assert.equal(r.status, 200); return JSON.parse(r.text); };
+  const none = await get();
+  assert.deepEqual(none.codes, codes);
+  assert.equal(Object.hasOwn(none, "outcome"), false, "no outcome field unless the provider reports one");
+  for (const [sent, reason] of [
+    [{ state: "unknown", reason: "record-unreadable" }, "record-unreadable"],
+    [{ state: "unknown", reason: "outcome-unknown" }, "outcome-unknown"],
+    [{ state: "unknown", reason: "request-missing" }, "request-missing"],
+    [{ state: "approved", reason: "outcome-unknown" }, "unrecognized"],
+    [{ state: "unknown" }, "unrecognized"],
+    [null, "unrecognized"],
+  ]) {
+    outcome = sent;
+    const body = await get();
+    assert.deepEqual(body.outcome, { state: "unknown", reason }, JSON.stringify(sent));
+    assert.deepEqual([body.codes, body.codesDropped], [{}, false], "codes withheld, not reported as mismatched");
+    parseStrictCaptureViewModel(body.view); // the current capture is still served
+  }
+});
+
 // --- #77/C14: response authentication and close() ---------------------------------
 
 // Computed independently of the listener: HMAC-SHA256(key, "<status>\n<path>\n<tab>\n<request>\n" + body).
