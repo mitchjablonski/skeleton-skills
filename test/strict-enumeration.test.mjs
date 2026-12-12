@@ -1,7 +1,6 @@
-import test from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import vm from "node:vm";
@@ -34,7 +33,7 @@ test("newline and whitespace candidate scans finish in a bounded child",()=>{
  `],{timeout:15000,stdio:"pipe"});
 });
 function fixture(t){
- const base=fs.mkdtempSync(path.join(os.tmpdir(),"skel-enumeration-")),root=path.join(base,"work");fs.mkdirSync(root);
+ const base=fs.mkdtempSync(path.join(storeRoot(),"skel-enumeration-")),root=path.join(base,"work");fs.mkdirSync(root);
  const fd=fs.openSync(root,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
  t.after(()=>{fs.closeSync(fd);fs.rmSync(base,{recursive:true,force:true});});
  const write=(name,text="text")=>{const file=path.join(root,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,text);return file;};

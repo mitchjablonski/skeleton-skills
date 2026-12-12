@@ -1,7 +1,6 @@
-import test from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { createAuthorityStore, openAuthorityStore, inspectAuthorityStore } from "../lib/strict-authority-store.mjs";
@@ -22,7 +21,7 @@ const request = (changes = {}) => ({ protocolVersion: 1, requestId: "req1", acti
   projectId: "p", sessionId: "s", reviewRoundId: "round1", reviewVersion: "v1", expectedRevision: 0, ...changes });
 const facts = (changes = {}) => ({ contentVersion: "v1", nextReviewRoundId: null, completionVerified: false, ...changes });
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-authority-store-"));
+  const root = fs.mkdtempSync(path.join(storeRoot(), "skel-authority-store-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const dir = path.join(root, "private-authority");
   return { root, dir, record: () => JSON.parse(fs.readFileSync(path.join(dir, "authority.json"), "utf8")) };

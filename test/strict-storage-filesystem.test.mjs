@@ -2,10 +2,9 @@
 // adapters and durable history admit ext4 only, by statfs magic and the
 // mountinfo filesystem name. Everything else, including an unknown type, is
 // refused. Also sts-cqmf: a sign-extended 32-bit f_type is normalised.
-import test from 'node:test';
+import { storeTest as test, storeRoot, isExt4 } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { observeStoreFilesystem, parseMountType, requireStoreFilesystem } from '../lib/strict-storage-filesystem.mjs';
 import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from '../lib/strict-directories.mjs';
@@ -18,7 +17,7 @@ const EXT = 0xef53;
 const RECOVERY = 'Could not verify the store. A write may already have completed. Do not manually move or copy the store. Verify its state through outside-host recovery before retrying.';
 
 function scratch(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-fs-'));
+  const dir = fs.mkdtempSync(path.join(storeRoot(), 'store-fs-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -48,7 +47,7 @@ function as(t, dir, magic, mounted) {
 }
 
 test('the test host keeps its stores on ext4', linux, (t) => {
-  // Everything below assumes os.tmpdir() is ext4, as on the CI runner and WSL's root filesystem.
+  // Everything below runs in the ext4 scratch root (test/ext4-store-root.mjs); a host without one skips.
   const dir = scratch(t);
   assert.equal(fs.statfsSync(dir).type, EXT);
   const { dev, ino } = fs.lstatSync(dir);
@@ -251,4 +250,10 @@ test('F1 refusals use the create copy before mkdir, which names ext4', linux, as
       assert.throws(() => requireStoreFilesystem(dir, { operation: 'create' }), { message });
     });
   }
+});
+
+test('store tests take an ext4 scratch root and never a tmpfs one', linux, () => {
+  assert.equal(isExt4(storeRoot()), true);
+  if (fs.statfsSync('/dev/shm').type === 0x01021994) assert.equal(isExt4('/dev/shm'), false);
+  assert.equal(isExt4('/nonexistent-store-root'), false);
 });

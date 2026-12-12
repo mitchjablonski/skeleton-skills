@@ -1,9 +1,8 @@
-import { test } from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fork } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { MAX_STOP_RECEIPT_BYTES, stopReceiptFile } from "../lib/strict-authority-file.mjs";
 import {
@@ -111,7 +110,7 @@ function makeRetirementInput(overrides = {}) {
 }
 
 function fixture(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "stop-receipt-retirement-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "stop-receipt-retirement-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const dir = path.join(base, "stop-evidence");
   return { base, dir, file: path.join(dir, "stop-evidence.json"), lock: path.join(dir, ".stop-lock") };

@@ -1,7 +1,6 @@
-import test from 'node:test';
+import { storeTest as test, storeRoot } from './ext4-store-root.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fork } from 'node:child_process';
 import { captureStrictManifest } from '../lib/strict-capture.mjs';
@@ -11,7 +10,7 @@ import { createCaptureStore, openCaptureStore } from '../lib/strict-capture-stor
 const statfsTarget = candidate => String(candidate).startsWith('/proc/self/fd/') ? fs.readlinkSync(candidate) : candidate;
 const linuxTest=(name,fn)=>test(name,{skip:process.platform!=='linux'},fn);
 function fixture(t) {
- const base=fs.mkdtempSync(path.join(os.tmpdir(),'skel-capture-store-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+ const base=fs.mkdtempSync(path.join(storeRoot(),'skel-capture-store-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
  const root=path.join(base,'work');fs.mkdirSync(root);fs.writeFileSync(path.join(root,'file'),'// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n');
  const fd=fs.openSync(root,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);t.after(()=>fs.closeSync(fd));
  const capture=captureStrictManifest(fd,[{path:'file',mode:'fenced'}]);

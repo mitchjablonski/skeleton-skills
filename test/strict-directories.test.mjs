@@ -1,9 +1,8 @@
 // Directory manager (bootstrap step 2): durable history reopen/first-enrollment
 // and fresh scratch, with refusals. Linux only.
-import test from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -15,7 +14,7 @@ const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, f
 const refusal = (code) => (e) => e?.name === "DirectoryRefusal" && e.code === code;
 
 function base(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "strict-dirs-"));
+  const dir = fs.mkdtempSync(path.join(storeRoot(), "strict-dirs-"));
   fs.chmodSync(dir, 0o700);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;

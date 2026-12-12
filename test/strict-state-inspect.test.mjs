@@ -13,9 +13,15 @@ import { createHumanAuthorityStore } from '../lib/strict-human-authority-store.m
 import { HUMAN_AUTHORITY_POLICY } from '../lib/strict-human-authority.mjs';
 import { deriveHumanCode } from '../lib/strict-human-command.mjs';
 import { inspectStateDirectory } from './live/strict-state-inspect.mjs';
+import { isExt4 } from './ext4-store-root.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./live/strict-state-inspect.mjs', import.meta.url));
 const linux = { skip: process.platform !== 'linux' };
+// The inspector reads only /tmp/skel-wslg-state-*, so its enrolled fixtures
+// must create their stores under /tmp. Strict stores admit ext4 only (F1), so
+// on a host whose /tmp is not ext4 (tmpfs, say) those tests skip and say why.
+const linuxStores = { skip: process.platform !== 'linux' || (isExt4('/tmp') ? false
+  : '/tmp is not ext4, and the inspector reads only /tmp/skel-wslg-state-*; strict stores admit ext4 only (F1)') };
 const KEY = Buffer.alloc(32, 7);
 
 // A state directory shaped as the launcher's mkdtemp makes it, /tmp/skel-wslg-state-<8 of [a-z0-9_]>,
@@ -47,8 +53,8 @@ function enrolled(t) {
   fs.writeFileSync(path.join(work, 'file'), '// SKEL[1] body\nreturn 1;\n// /SKEL[1]\n');
   const fd = fs.openSync(work, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY); t.after(() => fs.closeSync(fd));
   const capture = () => captureStrictManifest(fd, [{ path: 'file', mode: 'fenced' }]), observed = capture();
-  // Exercise inspection of real records at the required /tmp path even when
-  // /tmp is tmpfs. This disposable layout is never admitted as durable history.
+  // Real records at the required /tmp path (tests using this skip unless /tmp
+  // is ext4). This disposable layout is never admitted as durable history.
   // strict-directories.test.mjs separately verifies the production refusal.
   const history = path.join(state, 'history');
   const layout = { captures: path.join(history, 'captures'), authority: path.join(history, 'authority') };
@@ -94,14 +100,14 @@ function inspectUnchanged(state) {
   return report;
 }
 
-test('a clean enrolled store: no lock, no staged record, revision 0', linux, (t) => {
+test('a clean enrolled store: no lock, no staged record, revision 0', linuxStores, (t) => {
   const { state } = enrolled(t);
   assert.deepEqual(inspectUnchanged(state), { strictState: 'unverified', tool: 'strict-state-inspect', store: 'present',
     lock: 'absent', holderPid: null, holderLive: null, stagedRecords: 0,
     record: { status: 'readable', phase: 'skeleton', revision: 0, admissions: 'live' } });
 });
 
-test('after a commit it reports the committed revision and phase, and never a code, key or capture', linux, (t) => {
+test('after a commit it reports the committed revision and phase, and never a code, key or capture', linuxStores, (t) => {
   const { state, authority, code, keyHex, observed } = enrolled(t);
   assert.equal(authority.verifyAndCommit({ action: 'approve', code, requestId: 'r-1' }).kind, 'committed');
   const report = inspectUnchanged(state);
@@ -113,7 +119,7 @@ test('after a commit it reports the committed revision and phase, and never a co
   }
 });
 
-test('a lock held by a live process, with a staged record beside it', linux, (t) => {
+test('a lock held by a live process, with a staged record beside it', linuxStores, (t) => {
   const { state, dir } = enrolled(t);
   holdLock(dir, holderFor(process.pid, startTimeOf(process.pid)));
   stage(dir);
@@ -127,7 +133,7 @@ test('a lock held by a live process, with a staged record beside it', linux, (t)
   assert.equal(inspectUnchanged(state).stagedRecords, 2, 'each staged record counts');
 });
 
-test('an abandoned lock (holder gone) and an unreadable holder are reported, not removed', linux, (t) => {
+test('an abandoned lock (holder gone) and an unreadable holder are reported, not removed', linuxStores, (t) => {
   const { state, dir } = enrolled(t);
   holdLock(dir, holderFor(process.pid, '0'));
   let report = inspectUnchanged(state);
@@ -142,7 +148,7 @@ test('an abandoned lock (holder gone) and an unreadable holder are reported, not
   assert.ok(fs.existsSync(path.join(dir, '.authority-lock', 'holder.json')));
 });
 
-test('a corrupt or missing record is reported by status only', linux, (t) => {
+test('a corrupt or missing record is reported by status only', linuxStores, (t) => {
   const { state, dir } = enrolled(t);
   const file = path.join(dir, 'human-authority.json');
   fs.writeFileSync(file, '{"secret":"' + 'Z'.repeat(43) + '"}\n');
@@ -159,7 +165,7 @@ test('a state directory without an enrolled store says so', linux, (t) => {
   assert.deepEqual(inspectUnchanged(state), { strictState: 'unverified', tool: 'strict-state-inspect', store: 'absent' });
 });
 
-test('it refuses other path shapes, symlinks at any level and non-private directories', linux, (t) => {
+test('it refuses other path shapes, symlinks at any level and non-private directories', linuxStores, (t) => {
   const { state } = enrolled(t);
   const suffix = state.slice(-8);
   for (const bad of [undefined, '', 'skel-wslg-state-abcdefgh', `${state}/`, `/tmp/./skel-wslg-state-${suffix}`,
@@ -197,7 +203,7 @@ test('it refuses other path shapes, symlinks at any level and non-private direct
   assert.equal(inspectStateDirectory('/tmp/skel-wslg-state-zzzzzzz_').refused, 'state-directory-missing');
 });
 
-test('a FIFO swapped in for the record after the lstat can\'t hang the read', linux, (t) => {
+test('a FIFO swapped in for the record after the lstat can\'t hang the read', linuxStores, (t) => {
   const { state, dir } = enrolled(t);
   const record = path.join(dir, 'human-authority.json');
   fs.unlinkSync(record);
@@ -221,7 +227,7 @@ process.stdout.write(JSON.stringify(inspectStateDirectory(process.argv[3]).recor
   assert.deepEqual(JSON.parse(child.stdout), { status: 'unreadable' });
 });
 
-test('a FIFO swapped in for the record is refused even when its writer sends the canonical record bytes', linux, (t) => {
+test('a FIFO swapped in for the record is refused even when its writer sends the canonical record bytes', linuxStores, (t) => {
   const { state, dir } = enrolled(t);
   const record = path.join(dir, 'human-authority.json');
   const canonical = fs.readFileSync(record);
@@ -263,7 +269,7 @@ process.stdout.write(JSON.stringify({ result, written }));
   assert.deepEqual(result, { status: 'unreadable' }, 'a FIFO is never read as the record');
 });
 
-test('the command prints one JSON line and exits 0, or 2 when it refuses', linux, (t) => {
+test('the command prints one JSON line and exits 0, or 2 when it refuses', linuxStores, (t) => {
   const { state } = enrolled(t);
   const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', timeout: 10_000 });
   const ok = run(state);

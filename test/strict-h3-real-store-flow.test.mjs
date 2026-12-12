@@ -11,11 +11,10 @@
 // no launcher, protected process, key custody or human input is involved.
 // The mock flow (test/strict-h3-mock-flow.test.mjs) keeps the listener-only
 // and fill-phase selection cases the real store has no counterpart for.
-import { test } from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createDecisionListener, REQUEST_HEADER, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -54,7 +53,7 @@ function issueCodes(r) {
 }
 
 async function setup(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "skel-h3-real-"));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "skel-h3-real-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const work = path.join(base, "work"); fs.mkdirSync(work);
   const source = path.join(work, "a.js");

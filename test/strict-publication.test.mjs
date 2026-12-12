@@ -1,7 +1,6 @@
-import { test } from "node:test";
+import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { STRICT_ENUMERATION_POLICY_IDENTITY } from "../lib/strict-enumeration.mjs";
@@ -18,7 +17,7 @@ const plan = (current, completed, intent) => planStrictPublicationRecovery(proje
 test("managed output identity verifies exact paths, modes and bytes under the fixed coverage policy", {
   skip: process.platform !== "linux",
 }, t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-output-"));
+  const root = fs.mkdtempSync(path.join(storeRoot(), "skel-output-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const src = path.join(root, "src");
   const file = path.join(src, "script.sh");
@@ -78,7 +77,7 @@ test("managed output identity verifies exact paths, modes and bytes under the fi
 });
 
 function outputStoreFixture(t, text = "#!/bin/sh\r\nexit 0\r\n") {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-output-store-"));
+  const root = fs.mkdtempSync(path.join(storeRoot(), "skel-output-store-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "source");
   fs.mkdirSync(source);
