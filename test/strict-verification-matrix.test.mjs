@@ -147,9 +147,7 @@ function invokedProbes(text) {
 }
 // Cited C-row probes that currently lack a recorded run of their own; asserting
 // the gap remains open forces removing the entry once a real run is recorded.
-const KNOWN_UNRECORDED_RUN_GAPS = new Map([
-  ["test/live/strict-terminal-host-probe.py", { bead: "sts-8be9", doc: "docs/strict-pty-separation.md" }],
-]);
+const KNOWN_UNRECORDED_RUN_GAPS = new Map([]);
 function hasCompanionRun(docPath, probe, runRe) {
   if (!exists(docPath)) return false;
   const text = read(docPath);
