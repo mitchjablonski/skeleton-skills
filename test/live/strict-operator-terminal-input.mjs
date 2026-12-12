@@ -37,6 +37,7 @@ export const RECOVERY_COPY = Object.freeze({
   help: 'Commands here: retry (resend the same request), end (close new decisions and finish), status. Never type the code again.',
   refused: 'Only retry, end, status, yes or no are accepted here. Nothing was sent. Never type the code again.',
   limit: "That's the last recovery command for this run. The approval's outcome stays unknown. Stop and report this run.",
+  unconfirmed: "The service's answer couldn't be confirmed by this run, so the approval's outcome is unknown. Stop and report this run. Never type the code again.",
 });
 // Console replies are fixed copy; anything with a control character is dropped.
 const printable = (line) => typeof line === 'string' && !/[\x00-\x1f\x7f-\x9f]/.test(line);
@@ -44,7 +45,8 @@ const printable = (line) => typeof line === 'string' && !/[\x00-\x1f\x7f-\x9f]/.
 // After a commit the operator sees the console's Recorded line (#78, sts-1j7b),
 // and onRecorded receives it parsed. Echoing never changes the result.
 // onOutcomeUnknown(true|false) is called when a recovery ends without a commit:
-// true when the request is still kept, or was given up by end.
+// true when the request is still kept, was given up by end, or was answered
+// with a Recorded line that the launcher's check rejected.
 export async function readOperatorApproval({ input, output, interactive, console, committed, signal, timeout = 120_000, onRecorded = null,
   recover = false, onOutcomeUnknown = null }) {
   const isInteractive = () => { try { return typeof interactive === 'function' && interactive() === true; } catch { return false; } };
@@ -58,7 +60,7 @@ export async function readOperatorApproval({ input, output, interactive, console
   const wasPaused = input.isPaused();
   return new Promise((resolve) => {
     let done = false, submitted = false, swallowLF = false, timer, pasteEnabled = false, rawSet = false, echoing = false;
-    let mode = 'approve', recoveryLines = 0, abandoned = false, lastCommand = null;
+    let mode = 'approve', recoveryLines = 0, abandoned = false, unconfirmed = false, lastCommand = null;
     const keptNow = () => { try { return console.kept?.() != null; } catch { return false; } };
     const endedNow = () => { try { return console.ended?.() === true; } catch { return false; } };
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => fail('timeout'), timeout); };
@@ -69,7 +71,7 @@ export async function readOperatorApproval({ input, output, interactive, console
       done = true;
       phaseAbort('prompt', reason);
       phaseAbort('ack', reason);
-      if (mode === 'recover' && !result) { try { onOutcomeUnknown?.(keptNow() || abandoned); } catch {} }
+      if (mode === 'recover' && !result) { try { onOutcomeUnknown?.(keptNow() || abandoned || unconfirmed); } catch {} }
       clearTimeout(timer);
       input.removeListener('data', data);
       input.removeListener('end', lost);
@@ -131,11 +133,20 @@ export async function readOperatorApproval({ input, output, interactive, console
       if (word === 'help') return reply([RECOVERY_COPY.help]);
       if (!RECOVERY_WORDS.has(word)) return reply([RECOVERY_COPY.refused]);
       if (word === 'retry' || word === 'end') lastCommand = word;
-      // A confirmed end gives up a kept request: its outcome stays unknown.
-      const givingUp = word === 'yes' && lastCommand === 'end' && keptNow();
+      const keptBefore = keptNow();
       handled(word, (lines) => {
-        if (givingUp) abandoned = true;
+        // A confirmed end gives up a kept request: its outcome stays unknown.
+        // Decided from the console's state, so a stray yes (end, status, yes)
+        // that leaves the request kept gives nothing up.
+        if (word === 'yes' && lastCommand === 'end' && keptBefore && !keptNow()) abandoned = true;
         if (committed() === true) return succeed(lines);
+        // A Recorded line that fails the launcher's own check is never echoed:
+        // the outcome is unknown, and there is no kept request left to retry.
+        if (parseRecordedLine(lines) !== null) {
+          unconfirmed = true;
+          try { output.write(`${RECOVERY_COPY.unconfirmed}\r\n`); } catch {}
+          return finish(false, 'failed');
+        }
         if (endedNow()) {
           for (const line of lines) if (printable(line)) output.write(`${line}\r\n`);
           return finish(false, 'cancelled');

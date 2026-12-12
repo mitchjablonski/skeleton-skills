@@ -33,12 +33,16 @@ function seat({ replies = [UNAVAILABLE], recover = true, end = 'revoke' } = {}) 
         return { kind: 'committed', requestId: request.requestId, action: 'approve', revision: 1,
           reviewVersion: SHAPE, captureVersion: CAPTURE, at: AT };
       }
+      // A Recorded answer that the launcher's own check then rejects.
+      if (next === 'unchecked') return { kind: 'committed', requestId: request.requestId, action: 'approve', revision: 1,
+        reviewVersion: SHAPE, captureVersion: CAPTURE, at: AT };
       if (next === 'stale') return { kind: 'rejected', requestId: request.requestId, code: 'stale-review' };
       return next;
     },
     recapture() { calls.recapture += 1; return UNAVAILABLE; },
     endSession(request) {
       calls.end += 1;
+      calls.endIds = [...(calls.endIds ?? []), request.requestId];
       return end === 'revoke' ? { kind: 'admissions-revoked', requestId: request.requestId, at: AT } : UNAVAILABLE;
     },
   };
@@ -166,4 +170,66 @@ test('the contained run turns recovery on and wires end to the store', () => {
   assert.match(source, /approvalRefusal\(reachedAuthority, console, authorityCommitted \|\| stillUnknown\)/);
   assert.match(source, /endSession\(request\) \{\s*if \(control\.signal\.aborted\) return REFUSED;\s*return authority\.endSession\(request\);/);
   assert.match(source, /recapture: \(\) => REFUSED,/);
+});
+
+const pending = (promise, ms = 300) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve('pending'), ms))]);
+
+test('a revoked end finishes the prompt at once, not by its timeout', async () => {
+  const s = seat();
+  await s.type(`approve ${CODE}`);
+  await s.type('end');
+  await s.type('yes');
+  assert.equal(await pending(s.promise), false);
+  assert.equal(s.unknown(), true);
+});
+
+test('a stray yes after end and status gives nothing up', async () => {
+  const s = seat({ replies: [UNAVAILABLE, 'stale'] });
+  await s.type(`approve ${CODE}`);
+  await s.type('end');
+  await s.type('status'); // clears the console's end question
+  await s.type('yes');
+  assert.equal(s.calls.end, 0, 'nothing was ended');
+  assert.notEqual(s.base.kept(), null, 'the request is still kept');
+  // The resend settles as not recorded: a refusal, at once, not an unknown outcome.
+  await s.type('retry');
+  await s.type('yes');
+  assert.equal(await pending(s.promise), false);
+  assert.equal(s.unknown(), false);
+  assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_REFUSED);
+});
+
+test('a Recorded line that fails the launcher check is not echoed; the outcome is unknown', async () => {
+  const s = seat({ replies: [UNAVAILABLE, 'unchecked'] });
+  await s.type(`approve ${CODE}`);
+  await s.type('retry');
+  await s.type('yes');
+  assert.equal(await pending(s.promise), false);
+  assert.doesNotMatch(s.text(), /Recorded:/);
+  assert.ok(s.text().includes(RECOVERY_COPY.unconfirmed));
+  assert.equal(s.unknown(), true);
+  assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
+});
+
+test('end under a held lock: the prompt stays open, retry is blocked, end resends the same request, and the cap leaves the outcome unknown', async () => {
+  const s = seat({ end: 'unavailable' });
+  await s.type(`approve ${CODE}`);
+  await s.type('end');
+  await s.type('yes');
+  assert.equal(await pending(s.promise, 50), 'pending', 'the prompt stays open');
+  assert.match(s.text(), /Whether new decisions were closed is unknown/);
+  assert.equal(s.base.ended(), false);
+  await s.type('retry');
+  assert.match(s.text(), /Closing new decisions is in progress/);
+  assert.equal(s.calls.decide.length, 1, 'retry sent nothing');
+  await s.type('end');
+  await s.type('yes');
+  assert.equal(s.calls.end, 2);
+  assert.equal(s.calls.endIds[1], s.calls.endIds[0], 'the same end request is resent');
+  for (let i = 0; i < RECOVERY_LIMIT; i++) await s.type('status');
+  assert.equal(await pending(s.promise), false);
+  assert.ok(s.text().includes(RECOVERY_COPY.limit));
+  assert.equal(s.unknown(), true);
+  assert.equal(approvalRefusal(true, s.base, s.unknown()), APPROVAL_OUTCOME_UNKNOWN);
+  assert.equal(s.calls.decide.length, 1);
 });

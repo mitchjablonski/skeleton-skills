@@ -220,15 +220,28 @@ prompts, and keeps its own copy of the codes.
   prompt stays open. It shows the console's own unknown-outcome copy, then
   "The approval's outcome is unknown. Type retry to resend the same request,
   or end to close new decisions and finish. …". The prompt accepts only
-  these exact words: `retry`, `end`, `status`, and `yes` or `no` to answer
-  the console's question. The console parses and handles each of them
-  (`lib/strict-control-console.mjs`).
+  these words: `retry`, `end`, `status`, `help`, and `yes` or `no` to answer
+  the console's question. Matching ignores case and surrounding whitespace.
+  `help` lists the commands locally; the console parses and handles each of
+  the others (`lib/strict-control-console.mjs`).
   - `retry`, then `yes`, resends the same kept request, with the same
     request id and code. The service then returns its original answer
     instead of deciding twice. A commit continues the run as above.
   - `end`, then `yes`, closes new decisions in the store and finishes. The
     outcome stays unknown, so the run ends with
+    `protected-operator-approval-outcome-unknown`. A `yes` that answers no
+    pending `end` question (for example `end`, `status`, `yes`) gives
+    nothing up: the request stays kept.
+  - `end` under a held lock: if the store can't be reached, the console
+    answers "Whether new decisions were closed is unknown. Type end again,
+    …" (its `endUnknown` copy) and the prompt stays open. `retry` is then
+    blocked; `end`, then `yes`, resends the same end request. If the cap or
+    the prompt's timeout closes the prompt first, the run ends with
     `protected-operator-approval-outcome-unknown`.
+  - A resend answered with a Recorded line that the launcher's own check
+    rejects is never echoed. The prompt shows "The service's answer couldn't
+    be confirmed by this run, so the approval's outcome is unknown. …" and
+    the run ends with `protected-operator-approval-outcome-unknown`.
   - A resend that settles the request as not recorded (for example
     `stale-review`) finishes as `protected-operator-approval-refused`.
   - `recapture` is refused with "Recapture isn't available in this real-seat
