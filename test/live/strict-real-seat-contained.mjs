@@ -185,13 +185,32 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
   if (status.code !== 0 || phase !== steps.length) throw new Fail("contained-restart-refused");
 }
 
+/**
+ * Holds the console's parsed Recorded line from readOperatorApproval, for the
+ * run's result packet (#78, sts-1j7b). Only the commit echo's shape is kept.
+ */
+export function approvalRecorder() {
+  let value = null;
+  return Object.freeze({
+    onRecorded(recorded) {
+      if (recorded && typeof recorded === "object" && recorded.action === "approve"
+          && /^[0-9a-f]{12}$/.test(recorded.shapePrefix ?? "") && /^[0-9a-f]{12}$/.test(recorded.capturePrefix ?? "")
+          && Number.isSafeInteger(recorded.revision) && recorded.revision > 0 && typeof recorded.at === "string")
+        value = recorded;
+    },
+    recorded: () => value,
+  });
+}
+
 export function configureContainedRun(workspace, receipt, terminalPin, client = null) {
   if (!/^\/tmp\/skel-wslg-state-[a-z0-9_]{8}$/.test(workspace ?? "")
       || !path.isAbsolute(receipt ?? "") || !/^[0-9a-f]{64}$/.test(terminalPin ?? "")
       || (client && (!path.isAbsolute(client.path ?? "") || !/^[0-9a-f]{64}$/.test(client.pin ?? ""))))
     throw new Fail("contained-runtime-selection-invalid");
+  const recorder = approvalRecorder();
   return {
     success: client ? INTERACTIVE_SUCCESS : SUCCESS,
+    recorded: recorder.recorded,
     prepare({ input, output, interactive, confirmAgent }) {
       const entry = fs.lstatSync(workspace);
       if (!entry.isDirectory() || entry.uid !== process.getuid() || (entry.mode & 0o7777) !== 0o700
@@ -227,6 +246,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
           output.write("Reveal the approval command on the page. Type it in this terminal, then press Enter.\n");
           const accepted = await readOperatorApproval({
             input, output, interactive, console, signal: control.signal, committed: () => committed,
+            onRecorded: recorder.onRecorded,
           });
           if (!accepted) throw new Fail("protected-operator-approval-refused");
           output.write("Approval recorded for the selected capture.\n");
