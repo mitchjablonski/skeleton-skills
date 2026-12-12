@@ -141,12 +141,31 @@ function validState(state) {
   return !!state && ["scaffold", "fill", "done"].includes(state.phase) && ["ask", "deny"].includes(state.gate) && typeof state.title === "string" && Array.isArray(state.files) && state.files.every(file => typeof file === "string") && (state.activeStep === null || typeof state.activeStep === "string") && Number.isFinite(state.reviewEpoch);
 }
 
-function requireState(root) {
+async function allowsForceInitHint(root, strict) {
+  try {
+    const status = strict === undefined ? await projectStrictStatus(root) : strict;
+    return status?.requested === false;
+  } catch {
+    return false;
+  }
+}
+
+function readValidStateOrDie(root, allowForce) {
   const state = readState(root);
   if (!validState(state)) {
-    die(`can't read valid state from ${path.join(root, STATE_DIR, "state.json")}; repair it from a terminal or Claude Code's ! shell mode, or run skel init --force "<title>" from ${root} to replace the prior fill state`);
+    const stateFile = path.join(root, STATE_DIR, "state.json");
+    if (allowForce) {
+      die(`can't read valid state from ${stateFile}; repair it from a terminal or Claude Code's ! shell mode, or run skel init --force "<title>" from ${root} to replace the prior fill state`);
+    }
+    die(`can't read valid state from ${stateFile}; leave it in place and ask the operator to repair or check the project from the strict launcher`);
   }
   return state;
+}
+
+async function requireState(root) {
+  const state = readState(root);
+  if (validState(state)) return state;
+  return readValidStateOrDie(root, await allowsForceInitHint(root));
 }
 
 function clearConfigNotices(root) {
@@ -155,7 +174,7 @@ function clearConfigNotices(root) {
   }
 }
 
-function snapshot(root, state = requireState(root)) {
+function snapshot(root, state) {
   const { fences, errors, files } = scanSkeleton(root, state);
   return { steps: toSteps(fences), errors, files };
 }
@@ -926,10 +945,10 @@ const commands = {
     if (!gitignoresStateDir(root)) console.log(`note: ${STATE_DIR}/ holds local working state; you can add it to .gitignore (skel doesn't edit .gitignore here)`);
   },
 
-  track(args) {
+  async track(args) {
     if (!args.length) die("usage: skel track <file...>");
     const root = requireRoot();
-    const state = requireState(root);
+    const state = await requireState(root);
     const rels = args.map((a) => path.relative(root, path.resolve(a)).split(path.sep).join("/"));
     const missing = rels.filter((r) => !fs.existsSync(path.join(root, r)));
     if (missing.length) die(`not found: ${missing.join(", ")}`);
@@ -957,11 +976,15 @@ const commands = {
     // in this release. There is no way to request strict yet, so the human
     // output has no strict lines; the JSON always carries the field. When
     // strict is requested, the human output leads with them (#229).
-    const strict = await projectStrictStatus(root);
+    let strict = null;
+    try { strict = await projectStrictStatus(root); } catch { strict = null; }
     const strictLead = strictStatusLead(strict);
     const state = readState(root);
     if (!validState(state)) {
-      const error = `can't read ${path.join(root, STATE_DIR, "state.json")}; repair that file or run \`skel init --force "<title>"\` from ${root} (requires approval in Claude Code)`;
+      const stateFile = path.join(root, STATE_DIR, "state.json");
+      const error = (await allowsForceInitHint(root, strict))
+        ? `can't read ${stateFile}; repair that file or run \`skel init --force "<title>"\` from ${root} (requires approval in Claude Code)`
+        : `can't read ${stateFile}; leave it in place and ask the operator to repair or check the project from the strict launcher`;
       if (args.includes("--json")) {
         console.log(JSON.stringify({ error, configNotice, ...(feedbackLock ? { feedbackLockNotice: feedbackLock } : {}), strict }, null, 2));
         process.exitCode = 1;
@@ -972,7 +995,7 @@ const commands = {
       if (feedbackLock) console.error(feedbackLock);
       die(error);
     }
-    const { steps, errors, files } = snapshot(root);
+    const { steps, errors, files } = snapshot(root, state);
     // The skeleton's own files only: agents run this constantly, and discovery and hashing every member can take many seconds.
     const drift = state.phase === "fill" ? verifySnapshot(root, state, files) : null;
     const record = state.phase === "fill" && !drift.reason ? readSnapshot(root) : null;
@@ -1026,9 +1049,9 @@ const commands = {
     }
   },
 
-  pr() {
+  async pr() {
     const root = requireRoot();
-    const state = requireState(root);
+    const state = await requireState(root);
     // One scan; the approval record is used only when it belongs to this
     // skeleton (the same guard as status), so a stale record isn't shown.
     const scan = state.phase === "done" ? { steps: [], errors: [], files: [] } : snapshot(root, state);
@@ -1045,7 +1068,7 @@ const commands = {
 
   async review() {
     const root = requireRoot();
-    const out = writeReview(root, requireState(root), await loadEscapeCheck());
+    const out = writeReview(root, await requireState(root), await loadEscapeCheck());
     console.log(out);
     console.log(`file://${out}`);
     // On WSL a Windows browser can't open /tmp/... or file:///mnt/c/...
@@ -1063,7 +1086,7 @@ const commands = {
       fs.rmSync(servePath(root), { force: true });
       return;
     }
-    requireState(root);
+    await requireState(root);
     const feedbackEnabled = args.includes("--send");
     const mode = feedbackEnabled ? "feedback enabled" : "read-only";
     const explainMode = () => console.log(feedbackEnabled
@@ -1315,7 +1338,7 @@ const commands = {
       );
     }
     if (taken.status === "ok") {
-      const state = requireState(root);
+      const state = await requireState(root);
       console.log(feedbackMarkdown(state.title, mergeRecords(taken.records, state.reviewRound ?? null), state.phase));
     }
     else if (readonly) console.log("READ_ONLY: the review is read-only; the human's feedback arrives as a chat message. Wait for it; don't poll. Only if the human asks for direct Send: skel serve --send.");
@@ -1328,9 +1351,9 @@ const commands = {
     if (given !== null && !isVersion(given)) die('--reviewed takes the 12-character version the human reviewed (the "Reviewed skeleton version: …" line of their feedback)');
     const root = requireRoot();
     await refuseInStrict(root, "approve");
-    let state = requireState(root);
+    let state = await requireState(root);
     if (state.phase !== "scaffold") die(`the skeleton is already ${state.phase === "fill" ? "approved and being filled" : "finalized"}`);
-    const { steps, errors, files } = snapshot(root);
+    const { steps, errors, files } = snapshot(root, state);
     if (errors.length) die(`fix marker errors first:\n  ${errors.join("\n  ")}`);
     if (!steps.length) die("no SKEL[...] fences found — nothing to approve");
     // The loaded hook requests permission (see evaluateBash); permission modes
@@ -1341,9 +1364,10 @@ const commands = {
     // a lock taken for the checks below (#50's feedback lock) isn't held through it.
     const sourceStart = Date.now();
     const { record, source } = await captureApproval(root, state, files);
+    const allowForce = await allowsForceInitHint(root);
     const capturedState = state;
     const review = withFeedbackLock(root, () => {
-      const checked = requireState(root);
+      const checked = readValidStateOrDie(root, allowForce);
       if (checked.reviewEpoch !== capturedState.reviewEpoch || checked.reviewRound !== capturedState.reviewRound || JSON.stringify(checked.files) !== JSON.stringify(capturedState.files)) die("review state changed during source capture; retry approval");
       if (checked.phase !== "scaffold") die("the skeleton is no longer open for approval; retry after the other operation");
       state = ensureReviewRound(root);
@@ -1414,11 +1438,11 @@ const commands = {
     catch (err) { console.error(`note: approval succeeded; storage notice unavailable (${err.message})`); }
   },
 
-  next() {
+  async next() {
     const root = requireRoot();
-    const state = requireState(root);
+    const state = await requireState(root);
     if (state.phase !== "fill") die(`phase is ${state.phase} — the skeleton must be approved first (skel approve)`);
-    const { steps } = snapshot(root);
+    const { steps } = snapshot(root, state);
     if (state.activeStep) {
       const active = steps.find((s) => s.id === state.activeStep);
       if (active) {
@@ -1436,14 +1460,14 @@ const commands = {
     setActive(root, state, step);
   },
 
-  start(args) {
+  async start(args) {
     const force = args.includes("--force");
     const id = args.find((a) => a !== "--force");
     if (!id) die("usage: skel start <id> [--force]");
     const root = requireRoot();
-    const state = requireState(root);
+    const state = await requireState(root);
     if (state.phase !== "fill") die(`phase is ${state.phase} — the skeleton must be approved first (skel approve)`);
-    const { steps } = snapshot(root);
+    const { steps } = snapshot(root, state);
     const step = steps.find((s) => s.id === id);
     if (!step) die(`no step ${id}; steps are ${steps.map((s) => s.id).join(", ") || "(none)"}`);
     const active = steps.find((s) => s.id === state.activeStep);
@@ -1457,9 +1481,9 @@ const commands = {
 
   async done() {
     const root = requireRoot();
-    const state = requireState(root);
+    const state = await requireState(root);
     if (!state.activeStep) die("no active step");
-    const { steps, errors, files } = snapshot(root);
+    const { steps, errors, files } = snapshot(root, state);
     if (errors.length) die(`fix marker errors first:\n  ${errors.join("\n  ")}`);
     await requireNoDrift(root, state, files, `finish step ${state.activeStep}`);
     const step = steps.find((s) => s.id === state.activeStep);
@@ -1490,8 +1514,9 @@ const commands = {
   async reshape(args) {
     const root = requireRoot();
     await refuseInStrict(root, "reshape");
+    const allowForce = await allowsForceInitHint(root);
     return withFeedbackLock(root, () => {
-      const state = requireState(root);
+      const state = readValidStateOrDie(root, allowForce);
       if (state.phase !== "fill") die(state.phase === "done" ? "this skeleton is finalized; start a new one with skel init" : "the skeleton is already open for changes");
       let record = { legacyFill: true };
       if (Array.isArray(state.startedSteps)) {
@@ -1509,7 +1534,7 @@ const commands = {
   async finalize() {
     const root = requireRoot();
     await refuseInStrict(root, "finalize");
-    const state = requireState(root);
+    const state = await requireState(root);
     const phase = state.phase;
     if (phase !== "fill") die(phase === "done" ? "already finalized" : "the skeleton hasn't been approved and filled yet");
     const { fences, errors, files: fenced } = scanSkeleton(root, state);
