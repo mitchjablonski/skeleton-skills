@@ -20,12 +20,22 @@ const RUN_DIRECTORIES = [/^\/dev\/shm\/skel-wslg-/, /^\/tmp\/skel-wslg-state-/];
 
 let sink = null;
 
-/** Validate a configured path. Returns the normalized path or null. */
+/**
+ * Validate a configured path. Returns it or null. The refusal of run
+ * directories is checked both on the path as given and on its parent after
+ * realpath, so a symlinked parent cannot reach a run directory.
+ */
 export function phaseLogPath(value) {
   if (typeof value !== "string" || !path.isAbsolute(value) || value.includes("\0") || value.length > 4096) return null;
-  const normalized = path.normalize(value);
-  if (normalized !== value || RUN_DIRECTORIES.some((re) => re.test(normalized))) return null;
-  return normalized;
+  if (path.normalize(value) !== value || RUN_DIRECTORIES.some((re) => re.test(value))) return null;
+  let resolved;
+  try {
+    resolved = path.join(fs.realpathSync(path.dirname(value)), path.basename(value));
+  } catch {
+    return null;
+  }
+  if (RUN_DIRECTORIES.some((re) => re.test(resolved))) return null;
+  return value;
 }
 
 /**
@@ -52,8 +62,10 @@ export function openPhaseLogFromEnvironment(environment = process.env) {
   if (value === undefined) return null;
   const file = phaseLogPath(value);
   if (!file) throw new Error("phase log path invalid");
+  // O_NONBLOCK: a FIFO with no reader fails with ENXIO instead of blocking
+  // before the checks below run. It has no effect on regular-file writes.
   const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT
-    | fs.constants.O_NOFOLLOW, 0o600);
+    | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
   const entry = fs.fstatSync(fd);
   if (!entry.isFile() || entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0) {
     fs.closeSync(fd);

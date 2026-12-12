@@ -204,3 +204,120 @@ print(json.dumps(out))
   assert.match(source, /if PHASE_LOG\["path"\] is not None:\n(?:\s*#.*\n)?\s*environment\[PHASE_LOG_ENV\] = PHASE_LOG\["path"\]/);
   assert.match(source, /code = run\(sys\.argv\[1:\]\) if open_phase_log\(os\.environ\) else "real-seat-phase-log-invalid"/);
 });
+
+// Review of #445: refusals run in a child with a timeout, so a blocking open fails the test instead of hanging it.
+const PY_ENTRY = fileURLToPath(new URL('./live/strict-real-seat-launcher.py', import.meta.url));
+const NODE_SINK = new URL('./live/strict-phase-log.mjs', import.meta.url).href;
+
+/** Unusable phase-log paths, each one existing on disk so only the check under test can refuse it. */
+function refusalCases(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-refuse-'));
+  // A real run-directory name, so the refusal can't rest on the directory being absent.
+  const runDir = fs.mkdtempSync('/tmp/skel-wslg-state-');
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(runDir, { recursive: true, force: true }); });
+  const owned = path.join(dir, 'owned.jsonl');
+  fs.writeFileSync(owned, '', { mode: 0o600 });
+  const fifo = path.join(dir, 'fifo.jsonl');
+  const made = spawnSync('/usr/bin/mkfifo', ['-m', '600', fifo]);
+  assert.equal(made.status, 0, 'mkfifo');
+  const link = path.join(dir, 'link.jsonl');
+  fs.symlinkSync(owned, link);
+  const shared = path.join(dir, 'shared.jsonl');
+  fs.writeFileSync(shared, '');
+  fs.chmodSync(shared, 0o660);
+  const viaParent = path.join(dir, 'run-link');
+  fs.symlinkSync(runDir, viaParent);
+  return {
+    owned,
+    refused: {
+      fifo,
+      symlink: link,
+      shared,
+      runDirectory: path.join(runDir, 'phases.jsonl'),
+      symlinkedParent: path.join(viaParent, 'phases.jsonl'),
+    },
+  };
+}
+
+test('the Node sink refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const { owned, refused } = refusalCases(t);
+  const script = `
+const { openPhaseLogFromEnvironment } = await import(process.argv[1]);
+const out = {};
+for (const [name, file] of JSON.parse(process.argv[2])) {
+  try { out[name] = openPhaseLogFromEnvironment({ SKEL_STRICT_PHASE_LOG: file }) ? 'opened' : 'off'; }
+  catch { out[name] = 'refused'; }
+}
+console.log(JSON.stringify(out));
+`;
+  const cases = [['owned', owned], ...Object.entries(refused)];
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, NODE_SINK, JSON.stringify(cases)],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const expected = Object.fromEntries(cases.map(([name]) => [name, name === 'owned' ? 'opened' : 'refused']));
+  assert.deepEqual(JSON.parse(child.stdout), expected);
+  assert.equal(fs.readdirSync(path.dirname(refused.runDirectory)).length, 0, 'nothing created in the run directory');
+});
+
+test('the Python wrapper refuses a FIFO without blocking, a symlink, a shared file and run directories', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const { owned, refused } = refusalCases(t);
+  const script = `
+import json, runpy, sys
+module = runpy.run_path(sys.argv[1])
+out = {}
+for name, file in json.loads(sys.argv[2]):
+    module["PHASE_LOG"].update(path=None, fd=None)
+    out[name] = "opened" if module["open_phase_log"]({"SKEL_STRICT_PHASE_LOG": file}) else "refused"
+    if module["PHASE_LOG"]["fd"] is not None and name != "owned":
+        out[name] = "fd-left-open"
+print(json.dumps(out))
+`;
+  const cases = [['owned', owned], ...Object.entries(refused)];
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, JSON.stringify(cases)],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const expected = Object.fromEntries(cases.map(([name]) => [name, name === 'owned' ? 'opened' : 'refused']));
+  assert.deepEqual(JSON.parse(child.stdout), expected);
+  assert.equal(fs.readdirSync(path.dirname(refused.runDirectory)).length, 0, 'nothing created in the run directory');
+});
+
+test('the Python wrapper reports real-seat-phase-log-invalid for a FIFO instead of hanging', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const { refused } = refusalCases(t);
+  const script = `
+import json, runpy, sys
+module = runpy.run_path(sys.argv[1])
+env = {"SKEL_STRICT_PHASE_LOG": sys.argv[2]}
+print(json.dumps("ran" if module["open_phase_log"](env) else "real-seat-phase-log-invalid"))
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, PY_ENTRY, refused.fifo], { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(JSON.parse(child.stdout), 'real-seat-phase-log-invalid');
+});
+
+test('Node and Python markers interleave on one monotonic clock', { skip: process.platform !== 'linux', timeout: 20000 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skel-phase-clock-'));
+  t.after(() => { configurePhaseLog(null); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = path.join(dir, 'phases.jsonl');
+  configurePhaseLog(openPhaseLogFromEnvironment({ [PHASE_LOG_ENV]: file }));
+  const python = () => {
+    const child = spawnSync('/usr/bin/python3', ['-I', '-c', `
+import runpy, sys
+module = runpy.run_path(sys.argv[1])
+assert module["open_phase_log"]({"SKEL_STRICT_PHASE_LOG": sys.argv[2]})
+module["phase_mark"]("cleanup", "end")
+`, PY_ENTRY, file], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, 0, child.stderr);
+  };
+  phaseMark('launch', 'start');
+  python();
+  phaseMark('cleanup', 'start');
+  python();
+  phaseMark('launch', 'end');
+  const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l.replace(/"t":(\d+)/, '"t":"$1"')));
+  assert.deepEqual(lines.map((l) => `${l.phase}:${l.mark}`),
+    ['launch:start', 'cleanup:end', 'cleanup:start', 'cleanup:end', 'launch:end']);
+  const ts = lines.map((l) => BigInt(l.t));
+  for (let i = 1; i < ts.length; i += 1) assert.ok(ts[i] > ts[i - 1], `marker ${i} follows marker ${i - 1} on the shared clock`);
+});

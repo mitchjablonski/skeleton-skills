@@ -217,9 +217,16 @@ _RUN_DIRECTORIES = (re.compile(r"^/dev/shm/skel-wslg-"), re.compile(r"^/tmp/skel
 
 
 def phase_log_path(value):
-    """The validated absolute path, or None."""
+    """The validated absolute path, or None. Run directories are refused on the
+    path as given and on its parent after realpath."""
     if (not isinstance(value, str) or not os.path.isabs(value) or "\0" in value or len(value) > 4096
             or os.path.normpath(value) != value or any(r.match(value) for r in _RUN_DIRECTORIES)):
+        return None
+    try:
+        parent = os.path.realpath(os.path.dirname(value), strict=True)
+    except (OSError, ValueError):
+        return None
+    if any(r.match(os.path.join(parent, os.path.basename(value))) for r in _RUN_DIRECTORIES):
         return None
     return value
 
@@ -233,7 +240,10 @@ def open_phase_log(environment):
     if path is None:
         return False
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        # O_NONBLOCK: a FIFO with no reader fails with ENXIO instead of blocking
+        # before the watchdog exists. It has no effect on regular-file writes.
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+                     | os.O_NONBLOCK, 0o600)
     except OSError:
         return False
     entry = os.fstat(fd)

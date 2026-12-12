@@ -312,9 +312,16 @@ file. That file must be outside the run directories. With the variable unset,
 the run's behaviour and output are unchanged, and no file is opened.
 
 Only the host processes write the file: the Python wrapper and the Node
-launcher. Both open it with append, owner-only and no-follow, and clear the
-variable from their own environment. The bubblewrap driver, the agent and the
-browser are started with a fixed environment, so they never receive it.
+launcher. Both open it with append, owner-only, no-follow and non-blocking.
+A FIFO with no reader is therefore refused at once instead of hanging the
+wrapper before its watchdog starts. The run-directory refusal checks the path
+as given and its parent after realpath. A refused path ends the run with
+`real-seat-phase-log-invalid`. Both processes clear the variable from their
+own environment, so later spawns cannot pass it on. The bubblewrap driver
+and the agent are started with a fixed environment. Two spawns in
+`test/live/strict-browser-fixture.mjs` (the supervised re-exec and the
+subreaper probe) inherit `process.env`. They are clean only because the
+launcher deletes the variable first, so keep that delete ahead of any spawn.
 
 Each marker is one JSON line,
 `{"phase":"launch|ack|restart|cleanup|prompt","mark":"start|end","t":<ns>,"wall":"<ISO UTC>"}`.
@@ -324,6 +331,14 @@ line carries no code, phrase, tab token, path or prompt text. The format is in
 `test/strict-phase-log.test.mjs`. `prompt` pairs wrap every
 `Type yes to continue.` prompt and the approval prompt, so think time can be
 subtracted.
+
+An `ack` start with no matching end is a failed sample, not a slow one.
+Enter was read, but `console.handle` never returned to the prompt, because
+of a refusal, a lost terminal, an interrupt or a timeout. Leave it out of the
+percentiles and count it with the refusals. The same applies to any start
+without an end, in any phase. A refused approval can still close its `ack`
+pair, so a complete pair counts only when the run's final JSON reports
+success.
 
 | Phase | Start | End | Human think time inside today |
 | --- | --- | --- | --- |
