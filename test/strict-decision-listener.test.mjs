@@ -7,7 +7,8 @@ import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createDecisionListener, DECISION_LISTENER_CSP, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
+import { createHmac } from "node:crypto";
+import { createDecisionListener, DECISION_LISTENER_CSP, MAC_HEADER, TAB_HEADER } from "../lib/strict-decision-listener.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { parseStrictCaptureViewModel } from "../lib/strict-capture-view-dom.mjs";
 
@@ -368,4 +369,83 @@ lt("codes are served in the same response as the capture they bind; mismatched c
     assert.deepEqual([body.codes, body.codesDropped], [{}, true], `case ${i}`);
     parseStrictCaptureViewModel(body.view); // the capture itself is still served
   }
+});
+
+// --- #77/C14: response authentication and close() ---------------------------------
+
+// Computed independently of the listener: HMAC-SHA256(key, "<status>\n<tab>\n" + body).
+const expectedMac = (key, status, tab, text) => createHmac("sha256", Buffer.from(key, "base64url"))
+  .update(`${status}\n${tab}\n`).update(Buffer.from(text, "utf8")).digest("base64url");
+
+lt("C14: bind returns a view key; every view-route response carries a MAC over status, tab and the exact body", async (t) => {
+  let fail = false;
+  const cap = realCapture();
+  const s = await setup(t, { provider: { read: () => {
+    if (fail) throw Object.assign(new Error("x"), { code: "VIEW_UNAVAILABLE" });
+    return { binding: bindingFor(cap), capture: cap };
+  } } });
+  const first = JSON.parse((await s.bind(s.nonceOf(s.l.mintNavigation()))).text);
+  assert.deepEqual(Object.keys(first).sort(), ["key", "tab"]);
+  assert.match(first.key, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(first.key, first.tab);
+  for (const route of ["/api/view", "/api/state"]) {
+    const r = await s.req("GET", route, { ...s.api, [TAB_HEADER]: first.tab });
+    assert.equal(r.status, 200, route);
+    assert.equal(r.headers[MAC_HEADER], expectedMac(first.key, 200, first.tab, r.text), route);
+    assert.notEqual(r.headers[MAC_HEADER], createHmac("sha256", Buffer.from(first.key, "base64url")).update(r.text).digest("base64url"),
+      "the MAC covers more than the body");
+  }
+  fail = true;
+  const unavailable = await s.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: first.tab });
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers[MAC_HEADER], expectedMac(first.key, 503, first.tab, unavailable.text));
+  fail = false;
+
+  // A replaced tab gets a refusal its own page can authenticate, and no other tab's key verifies it.
+  const second = JSON.parse((await s.bind(s.nonceOf(s.l.mintNavigation()))).text);
+  assert.notEqual(second.key, first.key);
+  const revoked = await s.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: first.tab });
+  assert.equal(revoked.status, 403);
+  assert.equal(revoked.headers[MAC_HEADER], expectedMac(first.key, 403, first.tab, revoked.text));
+  assert.notEqual(revoked.headers[MAC_HEADER], expectedMac(second.key, 403, first.tab, revoked.text));
+  // A malformed tab gets no MAC at all.
+  const junk = await s.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: "junk" });
+  assert.equal(junk.status, 403);
+  assert.equal(junk.headers[MAC_HEADER], undefined);
+  // The bind response itself is the only place the key travels; it is never echoed.
+  const live = await s.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: second.tab });
+  assert.doesNotMatch(live.text + JSON.stringify(live.headers), new RegExp(second.key));
+});
+
+lt("C14: start() after close() rejects the old tab and the old nonce, and the old key verifies nothing", async (t) => {
+  const s = await setup(t);
+  // A nonce mint revokes the live tab, so each survivor gets its own close/start cycle.
+  const restart = async () => {
+    await s.l.close();
+    const { origin } = await s.l.start();
+    const port = Number(new URL(origin).port);
+    const host = `127.0.0.1:${port}`;
+    const req = (method, url, headers, body) => new Promise((resolve, reject) => {
+      const r = http.request({ host: "127.0.0.1", port, method, path: url, headers: { host, ...headers }, agent: false }, (res) => {
+        const chunks = []; res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") }));
+      });
+      r.on("error", reject);
+      if (body !== undefined) r.write(body);
+      r.end();
+    });
+    return { origin, req };
+  };
+  const bound = JSON.parse((await s.bind(s.nonceOf(s.l.mintNavigation()))).text);
+  const first = await restart();
+  const view = await first.req("GET", "/api/view", { ...s.api, [TAB_HEADER]: bound.tab });
+  assert.equal(view.status, 403, "the old tab is not live after a restart");
+  assert.notEqual(view.headers[MAC_HEADER], expectedMac(bound.key, 403, bound.tab, view.text), "the old key verifies nothing");
+
+  const pending = s.nonceOf(s.l.mintNavigation()); // minted on the restarted listener, never bound
+  const second = await restart();
+  const rebind = await second.req("POST", "/api/bind", { ...s.api, origin: second.origin, "content-type": "application/json" },
+    JSON.stringify({ nonce: pending }));
+  assert.equal(rebind.status, 403, "no nonce minted before close() binds after it");
+  assert.equal(JSON.parse(rebind.text).error, "nonce");
 });
