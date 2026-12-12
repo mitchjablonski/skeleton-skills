@@ -14,7 +14,9 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 binding = runpy.run_path(str(HERE / 'strict-launcher-binding-probe.py'))
-LaunchAdmission = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-launch-admission.py'))['LaunchAdmission']
+admission_types = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-launch-admission.py'))
+LaunchAdmission = admission_types['LaunchAdmission']
+WorkspaceStage = admission_types['WorkspaceStage']
 Launcher, Enrollment, WORKER, TIMEOUT, UNAVAILABLE, read_json, snapshot, encode_request = (
     binding[name] for name in ('Launcher', 'Enrollment', 'WORKER', 'TIMEOUT',
                                'UNAVAILABLE', 'read_json', 'snapshot', 'encode_request'))
@@ -86,24 +88,33 @@ class CaptureLauncher(Launcher):
                                      or not self.restart_proved(previous, report, stop)):
             return None
         sequence = 0 if previous is None else 1
+        workspace = WorkspaceStage(self.scratch, stage)
 
         def materialize(review, capture):
+            if not workspace.prepare():
+                return False
             process = self.spawn([self.node, WORKER, 'materialize-approved', selected.directory,
                                   selected.identity, stage, review, capture])
             status = process.wait(TIMEOUT)
             if status == 23:
                 return False
             assert status == 0
-            return True
+            return workspace.materialized()
 
-        return self.admission.admit(selected, report, sequence, materialize,
-                                    lambda generation: self.start_fill(generation, stage))
+        try:
+            return self.admission.admit(selected, report, sequence, materialize,
+                                        lambda generation: self.start_fill(generation, workspace))
+        finally:
+            workspace.close()
 
     def restart_proved(self, previous, report, stop):
         return (stop is not None and self.stopped.get(previous.child) is stop
                 and previous.child.poll() is not None)
 
-    def start_fill(self, generation, stage):
+    def start_fill(self, generation, workspace):
+        if not workspace.ready():
+            return None
+        stage = workspace.path
         read, write = os.pipe()
         lifetime_read, lifetime_write = os.pipe()
         with os.fdopen(read, 'rb', buffering=0) as observation:

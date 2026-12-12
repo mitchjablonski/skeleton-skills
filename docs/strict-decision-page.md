@@ -57,7 +57,7 @@ It checks the **resolved address it actually connects to**, not the requested na
 **Agent-driven browser paths are a launcher requirement, not residual risk.** The agent must not be able to start or steer the human's browser. If any of these is visible inside the boundary, the launcher refuses to start:
 
 - WSL interop (`cmd.exe`, `powershell.exe`, binfmt `WSLInterop`);
-- any `/mnt/*` mount, including the workspace. F3 ([strict-filesystem-boundary.md](strict-filesystem-boundary.md)) is decided (agent-aligned, Mitch-approved 2026-12-11): the agent's stage always lives in scratch, so a `/mnt/c` workspace refuses too. Not implemented yet. A drvfs workspace would be visible to and writable by Windows processes;
+- any `/mnt/*` mount, including the workspace. F3 ([strict-filesystem-boundary.md](strict-filesystem-boundary.md)) is decided (agent-aligned, Mitch-approved 2026-12-11): the agent's stage always lives in scratch, so a `/mnt/c` workspace refuses too. Managed fill and restart enforce this stage rule. The remaining X13 checks are open. A drvfs workspace would be visible to and writable by Windows processes;
 - a session D-Bus or XDG portal (OpenURI);
 - `xdg-open`, or any browser binary that reaches the host display;
 - the host's browser profile directories.
