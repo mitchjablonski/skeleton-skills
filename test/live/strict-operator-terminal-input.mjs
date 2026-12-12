@@ -1,5 +1,5 @@
 import { createControlInput } from '../../lib/strict-control-input.mjs';
-import { phaseMark } from './strict-phase-log.mjs';
+import { phaseAbort, phaseEnd, phaseStart } from './strict-phase-log.mjs';
 
 // The caller owns terminal identity and the witness-bound console. TTY flags
 // and byte framing cannot establish human origin against terminal injection.
@@ -29,18 +29,20 @@ export async function readOperatorApproval({ input, output, interactive, console
   const wasPaused = input.isPaused();
   return new Promise((resolve) => {
     let done = false, submitted = false, swallowLF = false, timer, pasteEnabled = false, rawSet = false, echoing = false;
-    let promptOpen = false;
-    function finish(result = false) {
+    // X8 (sts-56mm): a span this prompt opened and didn't end is aborted
+    // with the class of what ended it. Ending spans first makes these no-ops.
+    function finish(result = false, reason = 'failed') {
       if (done) return;
       done = true;
-      if (promptOpen) { promptOpen = false; phaseMark('prompt', 'end'); }
+      phaseAbort('prompt', reason);
+      phaseAbort('ack', reason);
       clearTimeout(timer);
       input.removeListener('data', data);
-      input.removeListener('end', fail);
-      input.removeListener('close', fail);
-      input.removeListener('error', fail);
-      output.removeListener('error', fail);
-      signal?.removeEventListener('abort', fail);
+      input.removeListener('end', lost);
+      input.removeListener('close', lost);
+      input.removeListener('error', lost);
+      output.removeListener('error', lost);
+      signal?.removeEventListener('abort', cancelled);
       parser.reset();
       try { if (pasteEnabled) output.write('\x1b[?2004l'); } catch { result = false; }
       try { if (rawSet) input.setRawMode(wasRaw); } catch { result = false; }
@@ -48,7 +50,9 @@ export async function readOperatorApproval({ input, output, interactive, console
       resolve(result);
     }
     // An output error raised by the commit echo itself is not fatal (#78, sts-1j7b).
-    function fail() { if (!echoing) finish(false); }
+    function fail(reason = 'refused') { if (!echoing) finish(false, reason); }
+    const lost = () => fail('lost');
+    const cancelled = () => fail('cancelled');
     function data(chunk) {
       if (done) return;
       if (submitted && swallowLF && chunk instanceof Uint8Array && chunk.length === 1 && chunk[0] === 10) {
@@ -57,7 +61,8 @@ export async function readOperatorApproval({ input, output, interactive, console
       }
       // Permit OS typing bursts, but never a batch with trailing commands or
       // partial input after Enter. Paste is refused even when printable.
-      if (submitted || !isInteractive() || !(chunk instanceof Uint8Array) || chunk.includes(27)) return fail();
+      if (!isInteractive()) return lost();
+      if (submitted || !(chunk instanceof Uint8Array) || chunk.includes(27)) return fail();
       const enter = chunk.findIndex((byte) => byte === 13 || byte === 10);
       if (enter !== -1 && enter !== chunk.length - 1
           && !(enter === chunk.length - 2 && chunk[enter] === 13 && chunk[enter + 1] === 10)) return fail();
@@ -65,47 +70,53 @@ export async function readOperatorApproval({ input, output, interactive, console
       try { events = parser.push(chunk); } catch { return fail(); }
       if (!events.length) return;
       const event = events[0];
+      if (event.type === 'interrupt') return cancelled();
       if (events.length !== 1 || event.type !== 'line'
           || !/^approve [0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/.test(event.text)) return fail();
       submitted = true;
       // X8 (sts-56mm): Enter closes the prompt and starts the acknowledgment.
-      promptOpen = false;
-      phaseMark('prompt', 'end');
-      phaseMark('ack', 'start');
+      phaseEnd('prompt');
+      phaseStart('ack');
       swallowLF = chunk[chunk.length - 1] === 13;
+      let reason = 'failed';
       Promise.resolve().then(() => {
         if (!done && isInteractive()) return console.handle(event.text);
+        reason = 'lost';
         throw new Error('Operator terminal unavailable');
       }).then((lines) => {
         if (done) return;
-        phaseMark('ack', 'end');
         const accepted = isInteractive() && committed() === true;
-        const recorded = accepted ? parseRecordedLine(lines) : null;
+        // ack ends only on a commit. Visible confirmation (confirm) runs from
+        // the commit's return to the echoed Recorded line; without an echo the
+        // launcher's "Approval recorded" line ends it.
+        if (!accepted) return finish(false, 'refused');
+        phaseEnd('ack');
+        phaseStart('confirm');
+        const recorded = parseRecordedLine(lines);
         if (recorded) {
           echoing = true;
-          try { output.write(`${recorded.line}\r\n`); } catch {} finally { echoing = false; }
+          try { output.write(`${recorded.line}\r\n`); phaseEnd('confirm'); } catch {} finally { echoing = false; }
           try { onRecorded?.(recorded); } catch {}
         }
-        finish(accepted);
-      }).catch(fail);
+        finish(true);
+      }).catch(() => fail(reason));
     }
     try {
       input.on('data', data);
-      input.on('end', fail);
-      input.on('close', fail);
-      input.on('error', fail);
-      output.on('error', fail);
-      signal?.addEventListener('abort', fail, { once: true });
-      timer = setTimeout(fail, timeout);
+      input.on('end', lost);
+      input.on('close', lost);
+      input.on('error', lost);
+      output.on('error', lost);
+      signal?.addEventListener('abort', cancelled, { once: true });
+      timer = setTimeout(() => fail('timeout'), timeout);
       // Set flags before mutations so partial failures still trigger cleanup.
       rawSet = true;
       input.setRawMode(true);
       pasteEnabled = true;
       output.write(`\x1b[?2004h${console.banner}\r\nType approve CODE from the decision page, then Enter. Ctrl-C cancels.\r\n`);
-      promptOpen = true;
-      phaseMark('prompt', 'start');
+      phaseStart('prompt');
       input.resume();
-      if (signal?.aborted) fail();
-    } catch { fail(); }
+      if (signal?.aborted) cancelled();
+    } catch { fail('failed'); }
   });
 }
