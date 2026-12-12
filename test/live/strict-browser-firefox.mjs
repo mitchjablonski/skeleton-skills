@@ -24,7 +24,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
 import { createDecisionListener, DECISION_LISTENER_CSP } from "../../lib/strict-decision-listener.mjs";
-import { runListenerStopRow, B22_NAME } from "./strict-listener-stop-row.mjs";
+import { runListenerStopRow, B22_NAME, B22R_NAME } from "./strict-listener-stop-row.mjs";
 import { buildStrictCaptureViewModel } from "../../lib/strict-capture-view-model.mjs";
 import { launchFirefox } from "./bidi-firefox.mjs";
 
@@ -495,8 +495,16 @@ setTimeout(() => { location.href = "${url4}"; }, 1500);
     k.panel === 0 && /don't match this capture/.test(k.status), k);
 
   // B22 (#79/C14): the listener stops mid-request; see strict-listener-stop-row.mjs.
-  const b22 = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }) });
+  // Firefox resends the dropped GET itself (a Necko transaction restart): once
+  // when the next listener answers (503), and 9 times when it resets each
+  // connection (measured 3 of 3 on Firefox 162: the default
+  // network.http.request.max-attempts of 10, less the original attempt).
+  const FIREFOX_RESET_ALLOWANCE = 9;
+  const b22 = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }), allowResend: 1 });
   row("B22", B22_NAME, b22.ok, b22.evidence);
+  // B22r: the same, with the watcher resetting connections instead of answering 503.
+  const b22r = await runListenerStopRow({ newPage: () => browser.newPage(), read: () => ({ binding, capture: cap, codes: {} }), watcherMode: "reset", allowResend: FIREFOX_RESET_ALLOWANCE });
+  row("B22r", B22R_NAME, b22r.ok, b22r.evidence);
 
   // Rows that need a decision route (not in the prototype, on any browser).
   row("B9", "Approve arms late after focus/visibility and needs a separate confirm", null, "not applicable on any browser: no decision route in the prototype");

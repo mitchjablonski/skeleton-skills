@@ -20,13 +20,20 @@
 // watcher counts TCP connections, each tagged as before or after the R7 copy
 // showed, or after a click on the held Re-read.
 //
-// B22 judges the page: it passes only if the page made exactly one
-// /api/view fetch (the Re-read), shows the R7 copy, and keeps Re-read held
-// after the quiet window and after a click. The page's fetches are counted by
-// wrapping its global fetch. Connections the browser makes on its own are
-// recorded as `browserResend` (watcher connections beyond the page's extra
-// fetches), a diagnostic, not a failure. The listener itself must have seen
-// exactly one bind. If the old port can't be bound (EADDRINUSE: the listener
+// Verdict, from the watcher's ground truth: no connection after the R7 copy
+// or after the held click, in any browser; before the copy at most
+// `allowResend` connections (the harness passes Chrome 0, Firefox 1), each
+// carrying exactly the dropped GET /api/view with the same x-skel-tab (read
+// from the listener's own request stream via diagnostics_channel). Those are
+// recorded as `browserResend`. The page must show the R7 copy and keep
+// Re-read held. A count of the page's own fetches (a wrapper on its global
+// fetch) is supporting evidence only: XHR, a Request object or an early
+// captured fetch escape it. The listener itself must have seen exactly one
+// bind.
+//
+// watcherMode "reset" (row B22r) resets each watcher connection instead of
+// answering 503, so a browser resend makes the page's fetch reject and the
+// fetch-error path runs. If the old port can't be bound (EADDRINUSE: the listener
 // didn't really stop), the row fails.
 // Then a new listener on a new port serves a fresh tab with current state
 // (docs/strict-decision-page.md, "Listener stopped mid-request").
@@ -44,11 +51,13 @@
 // may be resent once by the browser as a transport retry; that case is out of
 // scope here.
 
+import diagnostics from "node:diagnostics_channel";
 import http from "node:http";
 import { Worker } from "node:worker_threads";
 import { createDecisionListener } from "../../lib/strict-decision-listener.mjs";
 
-export const B22_NAME = "listener stops mid-request (during Re-read): the old tab shows the R7 reopen copy, clears the capture and holds Re-read; the page fetched exactly once, so it never retried (a watcher bound on the old port at the moment of the stop records any connection the browser makes on its own as browserResend) and the listener saw one bind; a new listener serves a fresh tab";
+export const B22_NAME = "listener stops mid-request (during Re-read): the old tab shows the R7 reopen copy, clears the capture and holds Re-read; a watcher bound on the old port at the moment of the stop, answering 503, gets no connection after the copy or after a click on the held Re-read, and before the copy at most the browser's allowance (Chrome 0, Firefox 1), each carrying exactly the dropped GET /api/view with its tab; the listener saw one bind; a new listener serves a fresh tab";
+export const B22R_NAME = "B22 with the watcher resetting each connection (RST, no response) instead of answering 503, so a resend makes the page's fetch reject; same checks and per-browser allowance";
 
 const R7 = "The connection to the decision page failed, so nothing is shown and Re-read is held. This page can't tell whether the service stopped or restarted. Reopen the decision page from the launcher's control window.";
 const BIND_ERRORS = ["error", "EADDRINUSE", "EACCES"];
@@ -56,12 +65,14 @@ const BIND_ERRORS = ["error", "EADDRINUSE", "EACCES"];
 // every TCP connection and request, tagged with the phase in shared[1].
 const WATCHER_SOURCE = `
 const http = require("node:http");
-const { parentPort, workerData: { shared } } = require("node:worker_threads");
+const { parentPort, workerData: { shared, mode } } = require("node:worker_threads");
 const server = http.createServer((req, res) => {
-  parentPort.postMessage({ request: { phase: Atomics.load(shared, 1), line: req.method + " " + req.url + (req.headers["x-skel-tab"] ? " (with tab header)" : "") } });
-  res.writeHead(503); res.end();
+  parentPort.postMessage({ request: { phase: Atomics.load(shared, 1), at: Date.now(), port: req.socket.remotePort, method: req.method, url: req.url, tab: req.headers["x-skel-tab"] ?? null } });
+  if (mode === "reset") return req.socket.resetAndDestroy(); // RST, no response byte
+  // Connection: close, so a later request can't ride this connection unseen.
+  res.writeHead(503, { connection: "close" }); res.end();
 });
-server.on("connection", () => parentPort.postMessage({ connection: Atomics.load(shared, 1) }));
+server.on("connection", (socket) => parentPort.postMessage({ connection: Atomics.load(shared, 1), at: Date.now(), port: socket.remotePort }));
 const settle = (state, code) => { Atomics.store(shared, 2, code); Atomics.store(shared, 0, state); Atomics.notify(shared, 0); };
 server.once("error", (e) => settle(3, ["EADDRINUSE", "EACCES"].indexOf(e.code) + 1));
 parentPort.on("message", (m) => {
@@ -71,12 +82,15 @@ parentPort.on("message", (m) => {
 // Counts the page's own /api/view fetches (the page calls the global fetch), so
 // the evidence tells a page retry (two fetches before the copy) from a browser
 // transport resend (one fetch, but a connection at the watcher).
+// Supporting evidence only: a retry through XHR, a Request object or a fetch
+// captured before this wrapper escapes it. The verdict comes from the watcher.
 const COUNT_FETCHES = "(() => { if (window.__skelViewFetches !== undefined) return true; window.__skelViewFetches = 0; const f = window.fetch; window.fetch = function (u) { if (String(u).includes('/api/view')) window.__skelViewFetches++; return f.apply(this, arguments); }; return true; })()";
 const KEEP_ALIVE_WAIT_MS = 6000; // > Node's default server keepAliveTimeout (5000 ms)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** `newPage()` returns a harness page ({ goto, eval, waitUntil, close }). Returns { ok, evidence }. */
-export async function runListenerStopRow({ newPage, read, quietMs = 4000 }) {
+export async function runListenerStopRow({ newPage, read, quietMs = 4000, watcherMode = "503", allowResend = 0 }) {
+  if (!["503", "reset"].includes(watcherMode) || !Number.isInteger(allowResend) || allowResend < 0) throw new TypeError("B22 options");
   const log = [];
   let stopNext = false, stopped = null, stopAt = null, port = 0;
   // Shared with the watcher worker: [state, phase, bindError]; state 0 = idle,
@@ -85,9 +99,19 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000 }) {
   const shared = new Int32Array(new SharedArrayBuffer(12));
   const connections = [], requests = [];
   let watcherBind = "not-started", watcherExit = null, fresh = null;
-  const watcher = new Worker(WATCHER_SOURCE, { eval: true, workerData: { shared } });
-  watcher.on("message", (m) => { if (m.connection !== undefined) connections.push(PHASES[m.connection]);
-    if (m.request) requests.push(`${PHASES[m.request.phase]} ${m.request.line}`); });
+  const watcher = new Worker(WATCHER_SOURCE, { eval: true, workerData: { shared, mode: watcherMode } });
+  const connectionLog = [];
+  let stopAtMs = 0;
+  watcher.on("message", (m) => {
+    if (m.connection !== undefined) { connections.push(PHASES[m.connection]); connectionLog.push(`${PHASES[m.connection]} +${m.at - stopAtMs}ms :${m.port}`); }
+    if (m.request) requests.push(m.request);
+  });
+  // The dropped request's tab, read from the listener's own request stream.
+  let listenerHost = null, lastViewTab = null, droppedTab = null;
+  const onRequest = ({ request }) => {
+    if (request.headers.host === listenerHost && request.url === "/api/view") lastViewTab = request.headers["x-skel-tab"] ?? null;
+  };
+  diagnostics.subscribe("http.server.request.start", onRequest);
   watcherExit = new Promise((resolve) => watcher.once("exit", resolve));
   let lst = null;
   const stopNow = () => {
@@ -107,13 +131,14 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000 }) {
   };
   lst = createDecisionListener({
     provider: { read: () => {
-      if (stopNext) { stopNext = false; stopAt = log.length; stopNow(); }
+      if (stopNext) { stopNext = false; stopAt = log.length; droppedTab = lastViewTab; stopAtMs = Date.now(); stopNow(); }
       return read();
     } },
     observe: (e) => log.push(e),
   });
   const { origin } = await lst.start();
   port = Number(new URL(origin).port);
+  listenerHost = new URL(origin).host;
   try {
     const tab = await newPage();
     await tab.goto(lst.mintNavigation());
@@ -147,17 +172,29 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000 }) {
 
     const binds = log.filter((e) => e.method === "POST" && e.url === "/api/bind");
     const held = (s) => s.status === R7 && s.rereadDisabled === true && s.view === 0 && s.panel === 0;
+    // The verdict is the watcher's: nothing after the R7 copy, and before it
+    // at most `allowResend` connections (the browser's own resend), each
+    // carrying exactly the dropped GET /api/view with the same tab.
+    // Connections and requests are both counted: either alone can hide a retry.
+    const earlyRequests = requests.filter((r) => r.phase === 0);
+    const early = Math.max(connections.filter((p) => p === "before-r7").length, earlyRequests.length);
     const checks = { rendered, stoppedMidRequest: stopAt !== null, oldPortRebound: watcherBind === "bound", r7Shown,
-      heldAfterQuiet: held(afterQuiet), heldAfterClick: held(afterClick), onePageFetch: pageFetchesTotal === 1,
+      heldAfterQuiet: held(afterQuiet), heldAfterClick: held(afterClick),
+      noConnectionAfterR7: connections.every((p) => p === "before-r7") && requests.every((r) => r.phase === 0),
+      resendWithinAllowance: early <= allowResend
+        && earlyRequests.every((r) => r.method === "GET" && r.url === "/api/view" && droppedTab !== null && r.tab === droppedTab),
       oneBind: binds.length === 1 && binds[0].status === 200, noViewAnsweredAfterStop: stopAt !== null && log.slice(stopAt).length === 0,
       freshRenders };
+    const tabOf = (r) => r.tab === null ? "no tab" : r.tab === droppedTab ? "dropped request's tab" : "another tab";
     return { ok: Object.values(checks).every(Boolean),
-      evidence: { port, checks, watcherBind, connections, requests, pageFetchesBeforeClick, pageFetchesTotal,
-        browserResend: Math.max(0, connections.length - Math.max(0, (pageFetchesTotal ?? 1) - 1)), afterQuiet, afterClick,
+      evidence: { watcherMode, allowResend, port, checks, watcherBind, connections,
+        requests: requests.map((r) => `${PHASES[r.phase]} +${r.at - stopAtMs}ms :${r.port} ${r.method} ${r.url} (${tabOf(r)})`), connectionLog,
+        browserResend: early, pageFetchesBeforeClick, pageFetchesTotal, afterQuiet, afterClick,
         listener: log.map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`) } };
   } catch (error) {
-    return { ok: false, evidence: { error: String(error?.message ?? error).slice(0, 200), connections, requests } };
+    return { ok: false, evidence: { watcherMode, error: String(error?.message ?? error).slice(0, 200), connections, requests } };
   } finally {
+    diagnostics.unsubscribe("http.server.request.start", onRequest);
     const errors = [];
     for (const close of [() => lst.close(), () => fresh?.close(),
       async () => { watcher.postMessage({ close: true }); const t = setTimeout(() => watcher.terminate(), 3000); await watcherExit; clearTimeout(t); }]) {
