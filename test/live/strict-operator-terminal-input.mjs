@@ -37,6 +37,7 @@ export const RECOVERY_COPY = Object.freeze({
   help: 'Commands here: retry (resend the same request), end (close new decisions and finish), status. Never type the code again.',
   refused: 'Only retry, end, status, yes or no are accepted here. Nothing was sent. Never type the code again.',
   limit: "That's the last recovery command for this run. The approval's outcome stays unknown. Stop and report this run.",
+  unconfirmed: "The service's answer couldn't be confirmed by this run, so the approval's outcome is unknown. Stop and report this run. Never type the code again.",
 });
 // Console replies are fixed copy; anything with a control character is dropped.
 const printable = (line) => typeof line === 'string' && !/[\x00-\x1f\x7f-\x9f]/.test(line);
@@ -44,7 +45,8 @@ const printable = (line) => typeof line === 'string' && !/[\x00-\x1f\x7f-\x9f]/.
 // After a commit the operator sees the console's Recorded line (#78, sts-1j7b),
 // and onRecorded receives it parsed. Echoing never changes the result.
 // onOutcomeUnknown(true|false) is called when a recovery ends without a commit:
-// true when the request is still kept, or was given up by end.
+// true when the request is still kept, was given up by end, or was answered
+// with a Recorded line that the launcher's check rejected.
 export async function readOperatorApproval({ input, output, interactive, console, committed, signal, timeout = 120_000, onRecorded = null,
   recover = false, onOutcomeUnknown = null }) {
   const isInteractive = () => { try { return typeof interactive === 'function' && interactive() === true; } catch { return false; } };
@@ -148,6 +150,7 @@ export async function readOperatorApproval({ input, output, interactive, console
         // launcher must never echo it as confirmation for this review.
         if (parseRecordedLine(lines) !== null) {
           abandoned = true;
+          try { output.write(`${RECOVERY_COPY.unconfirmed}\r\n`); } catch {}
           return finish(false, 'failed');
         }
         if (endedNow()) {

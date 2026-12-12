@@ -228,9 +228,19 @@ prompts, and keeps its own copy of the codes.
     instead of deciding twice. A commit continues the run as above.
   - `end`, then `yes`, asks the store to close new decisions. If the store
     confirms, the run finishes with `protected-operator-approval-outcome-unknown`.
-    If the store is locked and cannot answer, the prompt stays open. Approval
+    A `yes` that answers no pending `end` question (for example `end`,
+    `status`, `yes`) gives nothing up: the request stays kept.
+  - `end` under a held lock: if the store is locked and cannot answer, the
+    console answers "Whether new decisions were closed is unknown. Type end
+    again, …" (its `endUnknown` copy) and the prompt stays open. Approval
     retries are blocked. Repeat `end`, then `yes`, to resend the same close
-    request, or stop the run. The approval outcome remains unknown.
+    request, or stop the run. If the cap or the prompt's timeout closes the
+    prompt first, the run ends with
+    `protected-operator-approval-outcome-unknown`.
+  - A resend answered with a Recorded line that the launcher's own check
+    rejects is never echoed. The prompt shows "The service's answer couldn't
+    be confirmed by this run, so the approval's outcome is unknown. …" and
+    the run ends with `protected-operator-approval-outcome-unknown`.
   - A resend that settles the request as not recorded (for example
     `stale-review`) finishes as `protected-operator-approval-refused`.
   - `recapture` is refused with "Recapture isn't available in this real-seat
