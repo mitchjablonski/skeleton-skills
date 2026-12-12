@@ -58,6 +58,29 @@ test("one request in flight: concurrent commands are refused, so replies can't r
   assert.ok(c.kept());
 });
 
+test("a resend that again gets no usable answer says retrying won't help and not to re-enter the code (sts-qe9v)", async () => {
+  for (const second of [unavailable, echo({ kind: "rejected", code: "unavailable" }), () => { throw new Error("locked"); }]) {
+    const { m, c } = make({ verify: [unavailable, second, unavailable, committed()] });
+    const first = await c.handle("approve K7M2-QX9D");
+    assert.deepEqual(first, [C.unknownOutcome]);
+    assert.match(C.unknownOutcome, /whether the request was recorded is unknown\. Don't type the code again\. Type retry/);
+    await c.handle("retry");
+    assert.deepEqual(await c.handle("yes"), [C.stillUnavailable]);
+    assert.match(C.stillUnavailable, /still unknown/);
+    assert.match(C.stillUnavailable, /retrying won't help/);
+    assert.match(C.stillUnavailable, /Don't type the code again/);
+    assert.doesNotMatch(C.stillUnavailable, /Type retry/);
+    // The request stays kept with its id: a new code is still refused, and an explicit retry still resends it.
+    assert.ok(c.kept());
+    assert.deepEqual(await c.handle("approve M3P8-4TWZ"), [C.keptBlocksNew]);
+    await c.handle("retry");
+    assert.deepEqual(await c.handle("yes"), [C.stillUnavailable]);
+    await c.handle("retry");
+    assert.match((await c.handle("yes"))[0], /^Recorded: approve/);
+    assert.deepEqual(new Set(m.calls.filter((x) => x.name === "verify").map((x) => x.arg.requestId)).size, 1);
+  }
+});
+
 test("unknown outcomes keep the request; retyping is refused; retry resends the same id and code after yes", async () => {
   const unknowns = [unavailable, echo({ kind: "rejected", code: "unavailable" }), () => { throw new Error("socket"); },
     committed("reshape"), committed("approve", { at: "yesterday" }), committed("approve", { reviewVersion: `${A}\x1b]0;X\x07` }),

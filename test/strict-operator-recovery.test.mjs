@@ -62,6 +62,11 @@ test('a held authority lock gives the distinct outcome-unknown code and leaves t
     assert.equal(s.refusal(), APPROVAL_OUTCOME_UNKNOWN);
     assert.equal(APPROVAL_OUTCOME_UNKNOWN, 'protected-operator-approval-outcome-unknown');
     assert.deepEqual(fs.readFileSync(file), before, 'nothing recorded');
+    // The H3 console's retry can't get past the held lock, and its copy says so (sts-qe9v).
+    await s.console.handle('retry');
+    assert.deepEqual(await s.console.handle('yes'), [CONSOLE_COPY.stillUnavailable]);
+    assert.equal(s.console.kept().requestId, 'seat-1');
+    assert.deepEqual(fs.readFileSync(file), before, 'still nothing recorded');
     assert.equal(fs.readFileSync(path.join(lock, 'holder.json'), 'utf8'), holder, 'the store never removes a held lock');
     assert.equal(inspectAuthorityStore(dir).lock, 'held');
   });

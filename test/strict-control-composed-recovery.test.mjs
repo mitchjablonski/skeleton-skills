@@ -84,7 +84,8 @@ async function retryUntilRecorded(ui, server, setCurrent, attempts = 5) {
     assert.match(ask[0], /same request id/);
     const reply = await ui.handle("yes");
     if (/^Recorded: approve/.test(reply[0])) return i;
-    assert.deepEqual(reply, [CONSOLE_COPY.unknownOutcome], "the only acceptable miss is an unknown outcome");
+    // Every call here is a resend, so a miss shows the still-unavailable copy.
+    assert.deepEqual(reply, [CONSOLE_COPY.stillUnavailable], "the only acceptable miss is an unknown outcome");
     if (i >= attempts) {
       const alive = server.child.exitCode === null && server.child.signalCode === null;
       assert.fail(`no recorded answer after ${i} retries; replay server ${alive ? "alive" : "exited"}; stderr: ${server.stderr() || "(empty)"}`);
@@ -185,7 +186,8 @@ for (const [mode, expectsTemp] of [["crash-under-lock", false], ["crash-before-r
           ui.handle("yes"),
         ]);
         assert.deepEqual(JSON.parse(report), { kind: "rejected", code: "unavailable", attemptedObservation });
-        assert.deepEqual(reply, [CONSOLE_COPY.unknownOutcome]);
+        // A held lock answers every resend unavailable: the copy says retrying won't help (sts-qe9v).
+        assert.deepEqual(reply, [CONSOLE_COPY.stillUnavailable]);
         assert.equal(ui.kept().requestId, "console-1");
         assert.equal(ids, 1);
         assert.deepEqual(sent.at(-1), sent[0]);
