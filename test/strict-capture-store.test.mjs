@@ -45,7 +45,9 @@ linuxTest('capture storage refuses NFS, SMB/CIFS, and FUSE on create and open', 
   [0x6969, /strict stores refuse NFS/],
   [0x517b, /strict stores refuse SMB/],
   [0xff534d42, /strict stores refuse CIFS\/SMB/],
+  [0xff534d42 | 0, /strict stores refuse CIFS\/SMB/],
   [0xfe534d42, /strict stores refuse SMB2/],
+  [0xfe534d42 | 0, /strict stores refuse SMB2/],
   [0x65735546, /strict stores refuse FUSE/],
  ];
  const statfs = fs.statfsSync;
