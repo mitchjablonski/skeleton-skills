@@ -134,3 +134,110 @@ test("connectionDetail carries only phase, timing and a request count, never a t
   for (const secret of [TAB, "/api/view", "41234", "41235", "#n="]) assert.ok(!text.includes(secret), secret);
   assert.deepEqual(connectionDetail(records.slice(0, 1), [], 0), [{ phase: "before-r7", atMs: null, requests: 0 }]);
 });
+
+// sts-h0t2: the watcher worker and the diagnostics subscription exist before
+// the listener starts. A refused start must still return sanitized evidence
+// with its step and release both, and a second run must finish. The runs
+// happen in a child process that ends on its own: a leaked worker, socket or
+// timer keeps it alive past the timeout.
+const START_CHILD = `
+import diagnostics from "node:diagnostics_channel";
+import http from "node:http";
+import { runListenerStopRow } from ${JSON.stringify(STOP_ROW.href)};
+const TOKEN = "Tk".repeat(21) + "Z";
+// A real refused bind: the listener tries a port this process already holds.
+const busy = http.createServer();
+await new Promise((r) => busy.listen(0, "127.0.0.1", r));
+const busyPort = busy.address().port;
+let closes = 0;
+const refusedListener = () => {
+  const server = http.createServer();
+  return {
+    start: () => new Promise((resolve, reject) => {
+      server.once("error", (e) => reject(Object.assign(e, { message: e.message + " http://127.0.0.1:" + busyPort + "/#n=" + TOKEN + " x-skel-tab: " + TOKEN })));
+      server.listen(busyPort, "127.0.0.1", () => resolve({ origin: "http://127.0.0.1:" + server.address().port }));
+    }),
+    mintNavigation() { throw new Error("not started"); },
+    close() { closes++; return new Promise((r) => server.close(() => r())); },
+  };
+};
+const unexpected = () => { throw new Error("unexpected"); };
+const refused = await runListenerStopRow({ newPage: unexpected, read: unexpected, createListener: refusedListener });
+const thrown = await runListenerStopRow({ newPage: unexpected, read: unexpected, createListener: () => { throw new TypeError("factory " + TOKEN); } });
+const subscribed = diagnostics.hasSubscribers("http.server.request.start");
+// A second run, with the real listener, still finishes.
+const second = await runListenerStopRow({ newPage: async () => { throw new Error("no browser"); }, read: unexpected });
+await new Promise((r) => busy.close(r));
+process.stdout.write(JSON.stringify({ refused, thrown, second, subscribed, closes, busyPort, TOKEN }));
+`;
+
+test("B22: a refused listener start returns sanitized evidence, releases the watcher and subscription, and a second run finishes", async () => {
+  const { execFile } = await import("node:child_process");
+  const os = await import("node:os"), path = await import("node:path");
+  // A file, not --input-type=module: eval workers inherit that flag, and the
+  // watcher's source is CommonJS.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "b22-start-"));
+  const script = path.join(dir, "child.mjs");
+  fs.writeFileSync(script, START_CHILD);
+  const { stdout, stderr } = await new Promise((resolve, reject) => {
+    execFile(process.execPath, [script], { timeout: 20000, killSignal: "SIGKILL" },
+      (error, stdout, stderr) => error ? reject(Object.assign(error, { stdout, stderr })) : resolve({ stdout, stderr }));
+  }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(stderr, "", "cleanup reported no error");
+  const { refused, thrown, second, subscribed, closes, busyPort, TOKEN } = JSON.parse(stdout);
+  const failed = (step, errorName, errorCode) => ({ ok: false, evidence: { watcherMode: "503", error: "listener-stop-row-failed",
+    step, errorName, errorCode, watcherBind: "not-started", connections: [],
+    connectionCounts: { "before-r7": 0, "after-r7": 0, "after-held-click": 0 }, connectionDetail: [], requestCount: 0 } });
+  assert.deepEqual(refused, failed("listener-start", "Error", "EADDRINUSE"));
+  assert.deepEqual(thrown, failed("listener-start", "TypeError", null));
+  assert.deepEqual(second, failed("open-tab", "Error", null));
+  assert.equal(closes, 1, "the refused listener was closed");
+  assert.equal(subscribed, false, "the diagnostics subscription was released");
+  const text = JSON.stringify({ refused, thrown });
+  for (const secret of [TOKEN, "#n=", "x-skel-tab", "http://", `:${busyPort}`, "listen ", "factory"]) assert.ok(!text.includes(secret), secret);
+});
+
+test("B22 exception evidence counts a real watcher connection when the row fails after the stop", async () => {
+  const http = await import("node:http");
+  const TOKEN = "Tk".repeat(21) + "Z", NONCE = "Nn".repeat(21) + "Q";
+  const free = http.createServer();
+  await new Promise((r) => free.listen(0, "127.0.0.1", r));
+  const port = free.address().port;
+  await new Promise((r) => free.close(r));
+  let provider = null;
+  const listener = (options) => { provider = options.provider; return {
+    start: async () => ({ origin: `http://127.0.0.1:${port}` }),
+    mintNavigation: () => `http://127.0.0.1:${port}/#n=${NONCE}`,
+    close: async () => {},
+  }; };
+  // After the stop the watcher holds the old port: one GET /api/view reaches
+  // it before the R7 copy, then the wait for the copy fails.
+  const viewAtWatcher = () => new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port, path: "/api/view", agent: false, headers: { "x-skel-tab": TOKEN } }, (res) => {
+      res.resume(); res.on("end", () => resolve(res.statusCode));
+    }).on("error", reject);
+  });
+  let waits = 0, status = null;
+  const page = { goto: async () => {}, eval: async (expr) => { if (expr.includes("reread').click()")) provider.read(); return true; },
+    waitUntil: async () => {
+      if (waits++ === 0) return true; // rendered
+      status = await viewAtWatcher();
+      await new Promise((r) => setTimeout(r, 300)); // let the watcher's reports arrive
+      throw new Error(`no R7 at http://127.0.0.1:${port}/#n=${NONCE} x-skel-tab: ${TOKEN}`);
+    } };
+  const result = await runListenerStopRow({ newPage: async () => page, read: () => ({}), createListener: listener, keepAliveWaitMs: 0, quietMs: 0 });
+  assert.equal(status, 503);
+  assert.equal(result.ok, false);
+  const { evidence } = result;
+  assert.equal(evidence.step, "wait-r7");
+  assert.equal(evidence.watcherBind, "bound");
+  assert.deepEqual(evidence.connections, ["before-r7"]);
+  assert.deepEqual(evidence.connectionCounts, { "before-r7": 1, "after-r7": 0, "after-held-click": 0 });
+  assert.equal(evidence.requestCount, 1);
+  assert.equal(evidence.connectionDetail.length, 1);
+  assert.equal(evidence.connectionDetail[0].phase, "before-r7");
+  assert.equal(evidence.connectionDetail[0].requests, 1);
+  assert.ok(Number.isInteger(evidence.connectionDetail[0].atMs) && evidence.connectionDetail[0].atMs >= 0);
+  const text = JSON.stringify(result);
+  for (const secret of [TOKEN, NONCE, "#n=", "/api/view", "x-skel-tab", `:${port}`, "no R7"]) assert.ok(!text.includes(secret), secret);
+});
