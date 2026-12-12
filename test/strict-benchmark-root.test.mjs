@@ -63,6 +63,32 @@ test("guard benchmark refuses project ancestors and unbounded work", { skip: pro
   }
 });
 
+test("a queued interrupt on the final trial suppresses timings after cleanup", { skip: process.platform !== "linux" }, t => {
+  const parent = benchmarkParent(t);
+  const report = measure(parent, ["--files", "1"], `
+    import cp from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawn = cp.spawnSync;
+    cp.spawnSync = (exe, argv, opts) => {
+      const result = spawn(exe, argv, opts);
+      // Model deferred delivery during the last synchronous child. Only
+      // emit in this benchmark process, without signalling the test runner.
+      if (argv[1] === "done" && result.status === 0)
+        setImmediate(() => process.emit("SIGINT"));
+      return result;
+    };
+    syncBuiltinESMExports();
+    await import("./test/live/strict-guard-benchmark.mjs");
+  `);
+  assert.equal(report.status, "failed");
+  assert.equal(report.completed, 1);
+  assert.equal(report.stage, "interrupted");
+  assert.equal(report.cleanupVerified, true);
+  assert.equal(report.samplesMs, undefined);
+  assert.equal(report.summaryMs, undefined);
+  assert.deepEqual(fs.readdirSync(parent), []);
+});
+
 test("silent Stop on drift invalidates even earlier trials", { skip: process.platform !== "linux" }, t => {
   const parent = benchmarkParent(t);
   const report = measure(parent, ["--files", "1", "--trials", "3"], `
