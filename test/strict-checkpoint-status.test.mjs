@@ -118,6 +118,10 @@ test("the decision page gets its own next step; it never points at actions it do
     assert.doesNotMatch(s.pageNext, /Restart|from this window|End the session|launcher's stop/i, label(r ?? {}));
   }
   assert.equal(checkpointStatus(report({ phase: "awaiting-review" })).pageNext, "Review the stored snapshot on this page.");
+  // sts-sj8i: elsewhere the page names the control tab by its banner.
+  assert.equal(checkpointStatus(report({ phase: "checked" })).pageNext,
+    "Use the terminal tab showing the SKELETON STRICT CONTROL banner for the next step.");
+  for (const r of [...ALL(), null]) assert.doesNotMatch(text(checkpointStatus(r)), /control window/, label(r ?? {}));
 });
 
 test("checked is a future gate: not stored, not delivered, nothing in the checkout", () => {

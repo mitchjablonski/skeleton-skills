@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus, strictStatusLead } from "../lib/strict-status.mjs";
+import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
+import { CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import { makeRequestedStandin } from "./fixtures/strict-standin.mjs";
 import { ACTIVE, CONTEXT, MALFORMED, NEGATIVE, NOW, POSITIVE, PROFILE, PROJECT, SESSION, UNVERIFIED_REASONS, fixtureVerifier, throwingVerifier } from "./fixtures/strict-evidence.mjs";
 
@@ -92,6 +93,12 @@ test("the default verifier is never active, whatever the context", async () => {
   }
   assert.deepEqual(DEFAULT_VERIFIER.verify(), { kind: "unsupported" });
   assert.ok(Object.isFrozen(DEFAULT_VERIFIER));
+});
+
+test("the control tab is named by its banner, the same words as the decision page (sts-sj8i)", () => {
+  assert.equal(CONTROL_TAB_COPY, CONTROL_TAB);
+  const src = fs.readFileSync(path.join(HERE, "..", "lib", "strict-status.mjs"), "utf8");
+  assert.doesNotMatch(src.replace(/^\s*\/\/.*$/gm, ""), /control window/);
 });
 
 test("the status module reads no files, settings or environment", () => {
@@ -198,7 +205,7 @@ test("unverified and ended copy says refused only when strict was requested", ()
   for (const e of evidence) {
     const on = classifyEvidence(e, CONTEXT), off = classifyEvidence(e, { ...CONTEXT, requested: false });
     const label = `${on.state}:${on.reason}`;
-    assert.match(on.next, /Approve, reshape and finalize are refused in this session\. In strict mode they go only through the protected decision page, opened from the strict launcher's control window\.$/, label);
+    assert.match(on.next, /Approve, reshape and finalize are refused in this session\. In strict mode they go only through the protected decision page, opened from the terminal tab showing the SKELETON STRICT CONTROL banner\.$/, label);
     assert.doesNotMatch(off.next, /refused/, label);
     assert.match(off.next, /Strict wasn't requested for this project, so default mode applies unchanged\.$/, label);
     assert.equal(on.summary, off.summary, label);
@@ -520,7 +527,7 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
 });
 
 const RECORD_NEXT = {
-  "state-diverged": "Return to the launcher's control window. Don't edit, restore or delete .skeleton/ to make it match.",
+  "state-diverged": "Return to the terminal tab showing the SKELETON STRICT CONTROL banner. Don't edit, restore or delete .skeleton/ to make it match.",
   "authority-refusing": "It needs recovery outside this session. Don't edit or delete .skeleton/ to work around it.",
 };
 test("#79 C16: record-side reasons refuse, name no workaround, and arrive through a verifier", async () => {
