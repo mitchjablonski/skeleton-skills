@@ -15,6 +15,44 @@ function fixture(t) {
   return { root, env: { ...process.env, CLAUDE_PROJECT_DIR: root, XDG_STATE_HOME: path.join(root, "state"), XDG_CONFIG_HOME: path.join(root, "config"), LOCALAPPDATA: path.join(root, "localappdata") } };
 }
 
+for (const mode of ["requested", "inconclusive", "session-requested", "session-inconclusive", "default"]) {
+  test(`mixed-root repair guidance follows the invalid target (${mode})`, t => {
+    const { root, env } = fixture(t);
+    const plugin = path.join(root, "plugin");
+    const session = path.join(root, "default-session");
+    const target = path.join(root, "other-project");
+    for (const part of ["bin", "lib", "package.json"])
+      fs.cpSync(path.join(packageRoot, part), path.join(plugin, part), { recursive: true });
+    for (const project of [session, target]) fs.mkdirSync(path.join(project, ".skeleton"), { recursive: true });
+    fs.writeFileSync(path.join(session, ".skeleton/state.json"), JSON.stringify({ phase: "fill" }));
+    fs.writeFileSync(path.join(target, ".skeleton/state.json"), "{");
+
+    const status = path.join(plugin, "lib/strict-status.mjs");
+    const source = fs.readFileSync(status, "utf8");
+    assert.equal(source.split(STANDIN_SEAM).length, 2);
+    const selected = mode.startsWith("session-") ? session : target;
+    const branch = mode.endsWith("inconclusive") ? 'Promise.reject(new Error("test-only unavailable"))'
+      : mode.endsWith("requested") ? STANDIN_SEAM.replace("requested: false", "requested: true") : STANDIN_SEAM;
+    fs.writeFileSync(status, source.replace(STANDIN_SEAM,
+      () => `(root === ${JSON.stringify(selected)} ? ${branch} : ${STANDIN_SEAM})`));
+    const child = spawnSync(process.execPath, [path.join(plugin, "bin/skel-hook.mjs")], {
+      cwd: session, env: { ...env, CLAUDE_PROJECT_DIR: session }, encoding: "utf8",
+      input: JSON.stringify({ cwd: session, tool_name: "Edit", tool_input: { file_path: path.join(target, "code.js") } }),
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const output = JSON.parse(child.stdout).hookSpecificOutput;
+    assert.equal(output.permissionDecision, "deny");
+    const reason = output.permissionDecisionReason;
+    if (mode === "default") {
+      assert.match(reason, /init --force/);
+      assert.match(reason, /! shell mode/);
+    } else {
+      assert.match(reason, /strict launcher/);
+      assert.doesNotMatch(reason, /init --force|! shell mode/);
+    }
+  });
+}
+
 test("ordinary CLI commands diagnose corrupt state without a TypeError stack", t => {
   const { root, env } = fixture(t);
   fs.mkdirSync(path.join(root, ".skeleton"));
