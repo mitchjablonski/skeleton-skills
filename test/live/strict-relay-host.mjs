@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createMockModelBroker} from '../../lib/strict-model-broker.mjs';
 const MAX=2*1024*1024;
-const REFUSAL_REASONS=Object.freeze({MODEL_TARGET:'absolute-target',MODEL_HOST_OVERRIDE:'host-override',MODEL_DNS_ANSWERS:'dns-address',MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED:'dns-address'});
+export const REFUSAL_REASONS=Object.freeze({MODEL_TARGET:'target-not-allowed',MODEL_HOST_OVERRIDE:'host-override',MODEL_DNS_ANSWERS:'dns-address',MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED:'dns-address'});
 const writer=String.raw`import os,pathlib,json,time
 if os.fork():
  os.wait();print('RELAY_PRIVATE_MISSING_WRITER_STARTED',flush=True);os._exit(0)
