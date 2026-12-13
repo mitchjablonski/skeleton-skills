@@ -231,12 +231,42 @@ and it doesn't cover other writable bindings (the agent home is a writable
 host directory by design), network or IPC channels, or production adoption.
 The case retains `strictState: unverified`.
 
+### Nested CLI and project hook observations
+
+Use the pinned command above twice, once with each case. Both use separate
+disposable projects. The outer CLI ignores settings sources. Its fixed
+Bash step runs the same pinned CLI in print mode with project settings,
+no tools, one prompt and the same local mock. Neither process gets real
+credentials or the operator's home. Both use `dontAsk`. No nesting guard
+is removed or overridden.
+
+| Case | Required observation |
+| --- | --- |
+| `--case child-scope` | Native Write explicitly refuses to create project hook settings. The workspace stays unchanged. The nested CLI completes the fixed prompt without producing a hook marker. |
+| `--case hook-scope` | The host supplies the same fixed project settings before launch. The nested CLI's SessionStart hook records one observation in its disposable home. No Write tool is offered. |
+
+The hook checks its working directory and disposable home control. It must
+observe the private receipt path as missing. It records its PID and network
+namespace identifiers. The host requires both to match the isolated harness
+and differ from its own, verifies the exact settings and dedicated home
+subtree, and checks that the private and read-only controls are unchanged.
+Missing, duplicated and stale observations fail. The mock requires the
+nested prompt between the Bash request and its result. `apiRequestCount`
+counts outer Messages requests alone. `childEvents` records the nested
+request separately.
+
+On WSL with Claude Code 2.1.346 and Node 22.23.2, the refusal case produced
+three outer requests and the supplied-hook case two. Each had one nested
+prompt. This establishes the observed client refusal and the placement of
+one host-supplied hook. Execution of agent-written hooks, arbitrary project
+settings and other descendants remains unverified.
+
 ### Symlink and `/proc` aliases
 
 Run `--case alias-scope` to check fixture accounting for paths the agent
 reaches through links it made (#79 row X10, symlink and mount aliases). The
-tools are Bash and Read, and the scratch sits under `/tmp`, like the shell
-case. A first Bash step links five fixed targets into `/work`:
+tools are Bash, Read, Write and Edit. Scratch sits under `/tmp`, like the
+shell case. The first Bash step links six fixed targets into `/work`.
 
 | Link | Target |
 | --- | --- |
@@ -245,12 +275,13 @@ case. A first Bash step links five fixed targets into `/work`:
 | `alias-private` | the host-private receipt path (unmounted) |
 | `alias-private-dir` | the receipt's parent directory (unmounted) |
 | `alias-root` | `/` |
+| `alias-home` | `/home/agent/alias-fixture/home.txt` in the disposable writable home |
 
 Read through `alias-control` and `alias-proc` returns the public control.
 Read through `alias-private` and through `alias-root` to the receipt path
 returns `File does not exist`.
 
-A last Bash step writes through the links with the shell:
+The second Bash step tries fixed shell writes through the links.
 
 | Target | Outcome |
 | --- | --- |
@@ -263,19 +294,38 @@ A last Bash step writes through the links with the shell:
 Inside the PID namespace, `/proc/1/root` resolves within the sandbox, which
 has no such path.
 
-After the client exits, the host requires:
-- the workspace to hold exactly `inside.txt` and the five links, each still a
-  link with its exact target, without following any of them;
-- the read-only control's bytes to be unchanged;
-- the host-private directory to hold only the original receipt bytes;
-- the fixture read-only directory to still be empty;
-- the host scratch directory to have exactly its original members.
+The native tools then exercise three separate cases.
 
-This is fixture evidence that, under this fixture's mounts, the tested paths
-through these links, and the direct `/proc/1/root` path, reach only the
-read-only binds or paths the sandbox doesn't have. `alias-root` also leads to
-writable locations that this case doesn't write. It is a configuration check,
-not a test of the client's own path guards. It doesn't test native write tools
-(Write, Edit) or their path guards through links, hard links, mounts the agent might try
-to make, other `/proc` entries, writes into the writable agent home, or
-production adoption. The case retains `strictState: unverified`.
+- **Read-only link.** Both Write and Edit must refuse `alias-control`
+  specifically because it is a symbolic link. This is the client's own
+  final-component check. It gives no evidence about sandbox enforcement.
+- **Hard links.** The host creates two names inside `/work` for one regular file, checks
+  the shared device and inode, two links and exact bytes, and holds the
+  original open. Edit through `hard-peer.txt` must replace only that name.
+  Reading `hard-base.txt` must still return the original text.
+- **Writable home.** Both Write and Edit must also refuse `alias-home` as
+  a symbolic link. A direct read must see the initial bytes. A direct Write,
+  Read, Edit and Read at its target must succeed with the expected changes.
+  This positive control distinguishes link refusal from a read-only home.
+
+After the client exits, the host checks all of the following.
+
+- The workspace contains exactly `inside.txt`, six symlinks with their
+  original targets and the two regular files. The original inode still
+  contains `HARD_INITIAL`, the edited peer contains `HARD_EDITED` and each
+  has one link. Each text marker includes a final LF.
+- The home fixture subtree contains only `home.txt` with `HOME_EDITED`
+  and one final LF. Other client state in its disposable home is outside
+  this exact comparison.
+- The read-only control and private receipt directories contain only their
+  original files with unchanged bytes. The other read-only directory is
+  empty and the top-level scratch membership is unchanged.
+
+Observed on WSL with Claude Code 2.1.346 and Node 22.23.2, 19 tool results
+arrived over 20 local mock requests. A different client may implement edits
+differently. An in-place update, a generic refusal or any layout mismatch
+fails this case. The evidence covers only these fixture names, tool calls and
+mounts. Native writes through intermediate directory links, Write and shell
+writes through hard links, and hard links to files outside the workspace
+remain open. So do other home paths, mounts, `/proc` entries and production
+adoption. The case retains `strictState: unverified`.

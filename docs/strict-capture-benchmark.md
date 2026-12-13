@@ -50,3 +50,49 @@ activation; local and mounted measurements must not be conflated.
 An unreadable dataset directory can abort the remaining operations for that root;
 inspect root status as well as individual rows. A zero process exit is not an
 acceptance gate: inspect every operation and `cleanupVerified` separately.
+
+## Public guard and completion timings
+
+Use the separate Linux runner for end-to-end process timings of the default
+ask gate, Stop hook and `skel done`. Start with one smoke trial. Reserve a
+trusted scratch parent outside any Git or skel project. Run again on a
+mounted scratch parent to measure that profile separately.
+
+On Linux, default `npm test` runs a one-file functional smoke trial and
+fault-injection controls for this runner. Those checks require the expected
+guard and completion behavior and verified cleanup; they impose no timing
+thresholds and supply no performance baseline. Measurement runs, including
+the 32-file and repeated-trial commands below, remain opt-in.
+
+```sh
+node test/live/strict-guard-benchmark.mjs --parent /tmp --files 1
+node test/live/strict-guard-benchmark.mjs --parent /tmp --files 32 --trials 30
+```
+
+Each trial creates a new disposable project, home and separate state and
+config paths under the selected parent. Setup tracks 1 or 32 fenced 4 KiB
+files and approves this synthetic fixture through the CLI. The code and Node
+executable stay where you launched them. Use the same checkout and runtime
+for comparisons. No agent, credentials, browser or desktop are needed.
+
+Each row measures elapsed milliseconds from spawning a fresh Node process
+through exit, including imports and I/O. The empty Node invocation provides
+context for startup cost. It does not measure a client SessionStart event.
+The order is fixed, with no warmups, cache flushes, subtraction or retries.
+
+1. Propose an in-fence Edit and an outside Edit. Require silence and an
+   explicit ask respectively. The fixture applies only the in-fence edit.
+2. Time the first clean Stop and a second clean Stop with the same session ID.
+   Change the exterior. Require a corrective block followed by a notification
+   without another block on unchanged drift.
+3. Require completion to refuse that drift. Restore the exterior and check
+   that Stop is silent and completion succeeds with the filled body intact.
+
+The default is one trial and 32 files. Choose 1–30 trials. A complete run
+reports raw rows, median, maximum and, only for 30 trials, nearest-rank p95.
+A failed control, child timeout (15 seconds per call) or uncertain cleanup
+returns a nonzero exit and suppresses all timings. Check `stage`, `completed`
+and `cleanupVerified`. Ordinary interrupt handling waits for the synchronous
+trial. A forced exit may leave a `.strict-perf-guard-*` directory for manual
+inspection. These observations establish no performance budget, supported
+storage profile or strict qualification.
