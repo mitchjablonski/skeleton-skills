@@ -105,9 +105,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 repo = pathlib.Path(sys.argv[1])
-admission_mod = runpy.run_path(str(repo / 'lib/strict-launch-admission.py'))
 probe_mod = runpy.run_path(str(repo / 'test/live/strict-capture-admission-probe.py'))
-WorkspaceStage = admission_mod['WorkspaceStage']
+WorkspaceStage = probe_mod['WorkspaceStage']
 CaptureLauncher = probe_mod['CaptureLauncher']
 policy = WorkspaceStage.prepare.__globals__
 
@@ -219,10 +218,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 repo = pathlib.Path(sys.argv[1])
-admission_mod = runpy.run_path(str(repo / 'lib/strict-launch-admission.py'))
 probe_mod = runpy.run_path(str(repo / 'test/live/strict-capture-admission-probe.py'))
-LaunchAdmission = admission_mod['LaunchAdmission']
-WorkspaceStage = admission_mod['WorkspaceStage']
+LaunchAdmission = probe_mod['LaunchAdmission']
+WorkspaceStage = probe_mod['WorkspaceStage']
 CaptureLauncher = probe_mod['CaptureLauncher']
 policy = WorkspaceStage.prepare.__globals__
 state = {'phase': 'fill', 'revision': 0, 'reviewVersion': 'a' * 64, 'captureVersion': 'b' * 64, 'admissions': 'live'}
@@ -298,14 +296,15 @@ with tempfile.TemporaryDirectory() as d:
     # 5. Distinct approved-import source outside scratch: /mnt stage refused without spawning worker, scratch stage succeeds
     selected = SimpleNamespace(directory=outside / 'history', expected=state, identity='selected')
     generation = SimpleNamespace(enrollment=selected)
-    for bad_stage in (pathlib.Path('/mnt/c/stage'), existing_dir):
-        launcher = CaptureLauncher('/unused/node', root)
-        launcher.current = generation
-        launcher.admission = LaunchAdmission(generation, state, lambda _: True)
-        launcher.spawn = Mock(side_effect=AssertionError('spawned on refused stage'))
-        report = SimpleNamespace(origin=generation, state=state, sequence=0)
-        assert launcher.admit_capture(selected, report, bad_stage) is None
-        launcher.spawn.assert_not_called()
+    with patch.dict(policy, _scratch_mount=lambda *_: True):
+        for bad_stage in (pathlib.Path('/mnt/c/stage'), existing_dir):
+            launcher = CaptureLauncher('/unused/node', root)
+            launcher.current = generation
+            launcher.admission = LaunchAdmission(generation, state, lambda _: True)
+            launcher.spawn = Mock(side_effect=AssertionError('spawned on refused stage'))
+            report = SimpleNamespace(origin=generation, state=state, sequence=0)
+            assert launcher.admit_capture(selected, report, bad_stage) is None
+            launcher.spawn.assert_not_called()
 
     good_stage = parent / 'stage-good'
     launcher = CaptureLauncher('/unused/node', root)
