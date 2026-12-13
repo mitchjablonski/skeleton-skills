@@ -128,8 +128,8 @@ from a request or DNS answer is dialed.
 | Input | Expected evidence |
 | --- | --- |
 | Local shim Host and a valid request | The broker overwrites Host with the fixed provider, the listener accepts one connection and the provider receives one request. |
-| Absolute URL targeting loopback or a synthetic private host, or an unrelated Host override | Refusal before resolution with fixed reason (`absolute-target` or `host-override`), zero transport attempts and listener accepts. |
-| Loopback (`127.0.0.1`, `::1`), unspecified (`0.0.0.0`, `::ffff:0.0.0.0`), IPv4-mapped loopback, private, empty or mixed public and local DNS answers | One resolution of the fixed provider, refusal before connecting with fixed reason (`dns-address`), and zero accepts. |
+| Absolute URL targeting loopback or a synthetic private host, a non-allowlisted path, or an unrelated Host override | Refusal before resolution with fixed reason (`target-not-allowed` or `host-override`), zero transport attempts and listener accepts. |
+| Empty DNS answer count, or loopback (`127.0.0.1`, `::1`), unspecified (`0.0.0.0`, `::ffff:0.0.0.0`), IPv4-mapped loopback, private, or mixed public and local DNS answers | One resolution of the fixed provider, refusal before connecting with fixed reason (`dns-address`), and zero accepts. |
 
 Each case checks the framed reply and the closed broker's outstanding work.
 The private address represents a possible WSL host address. The fixture

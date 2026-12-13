@@ -5,6 +5,7 @@ import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
 import {createMockModelBroker,StrictModelBrokerError,STRICT_MOCK_BROKER_LIMITS} from '../lib/strict-model-broker.mjs';
 import {createStrictModelTransport} from './fixtures/strict-model-transport.mjs';
+import {REFUSAL_REASONS} from './live/strict-relay-host.mjs';
 import {checkUpstreamAuthentication} from './live/strict-upstream-auth-witness.mjs';
 
 const witnessKey = Buffer.from('local-fixture-credential-only');
@@ -104,7 +105,7 @@ const request=(change={})=>({method:'POST',target:'/v1/messages',rawHeaders:['Co
 
 // Exercise the actual length-prefixed relay, including its refusal mapping.
 // Node supplies a duplex socketpair for the child's extra pipe on Linux.
-async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', addresses = ['8.8.8.8'], body = request().body }) {
+async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', addresses = ['8.8.8.8'], body = request().body, stopBeforeRequest = false }) {
   const fixture = fileURLToPath(new URL('fixtures/strict-relay-egress.mjs', import.meta.url));
   const child = spawn(process.execPath, [fixture, JSON.stringify(addresses)], {
     env: { LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], timeout: 15000,
@@ -112,13 +113,22 @@ async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', ad
   const channel = child.stdio[3];
   const closed = once(child, 'close');
   let output = '', errors = '', reply = Buffer.alloc(0);
-  child.stdout.setEncoding('utf8').on('data', data => { output += data; });
+  let resolveStopped;
+  const stopped = new Promise(resolve => { resolveStopped = resolve; });
+  child.stdout.setEncoding('utf8').on('data', data => {
+    output += data;
+    if (stopBeforeRequest && output.split('\n').some(line => line === '{"event":"closed"}')) resolveStopped();
+  });
   child.stderr.setEncoding('utf8').on('data', data => { errors += data; });
   channel.on('error', error => { errors += error.message; });
   channel.on('data', data => {
     reply = Buffer.concat([reply, data]);
     if (reply.length >= 4 && reply.length >= 4 + reply.readUInt32BE()) channel.end();
   });
+  if (stopBeforeRequest) {
+    child.stdin.write('STOP\n');
+    await stopped;
+  }
   const frame = Buffer.from(JSON.stringify({
     version: 1, id: 1, request: {
       method: 'POST', target, rawHeaders: ['Content-Type', 'application/json', 'Host', host],
@@ -133,7 +143,8 @@ async function relayTrial({ target = '/v1/messages', host = '127.0.0.1:4321', ad
   assert.equal(errors, '');
   assert.ok(reply.length > 4);
   assert.equal(reply.readUInt32BE(), reply.length - 4);
-  const summary = JSON.parse(output);
+  const summaryLine = output.trim().split('\n').pop();
+  const summary = JSON.parse(summaryLine);
   assert.equal(summary.event, 'summary');
   assert.equal(summary.strictState, 'unverified');
   assert.equal(summary.snapshot.closed, true);
@@ -158,8 +169,10 @@ test('#79 X14: relay rejects local destinations before transport entry', { skip:
     assert.equal(summary.closes, 1);
   });
   for (const [name, options, expected, expectedReason] of [
-    ['listener URL', { target: 'https://127.0.0.1/v1/messages' }, 'MODEL_TARGET', 'absolute-target'],
-    ['private host URL', { target: 'https://' + wsl + '/v1/messages' }, 'MODEL_TARGET', 'absolute-target'],
+    ['listener URL', { target: 'https://127.0.0.1/v1/messages' }, 'MODEL_TARGET', 'target-not-allowed'],
+    ['private host URL', { target: 'https://' + wsl + '/v1/messages' }, 'MODEL_TARGET', 'target-not-allowed'],
+    ['disallowed relative path', { target: '/v1/models' }, 'MODEL_TARGET', 'target-not-allowed'],
+    ['disallowed query path', { target: '/v1/messages?x=1' }, 'MODEL_TARGET', 'target-not-allowed'],
     ['private Host override', { host: wsl + ':443' }, 'RELAY_REFUSED', 'host-override'],
     ['other Host override', { host: 'listener.invalid' }, 'RELAY_REFUSED', 'host-override'],
     ['loopback answer', { addresses: ['127.0.0.1'] }, 'RELAY_REFUSED', 'dns-address'],
@@ -184,17 +197,28 @@ test('#79 X14: relay rejects local destinations before transport entry', { skip:
       assert.equal(summary.closes, 0);
     });
   }
-  await t.test('unmapped refusal omits reason', async () => {
-    const { response, summary } = await relayTrial({ body: Buffer.from(JSON.stringify({ x: 'x'.repeat(1048576) })) });
-    assert.deepEqual(response, { version: 1, id: 1, ok: false, code: 'MODEL_BODY_LIMIT' });
-    assert.deepEqual(summary.refusals, ['MODEL_BODY_LIMIT']);
-    assert.deepEqual(summary.refusalReasons, []);
-    assert.deepEqual(summary.resolutions, []);
-    assert.deepEqual(summary.destinations, []);
-    assert.deepEqual(summary.hosts, []);
-    assert.equal(summary.attempts, 0);
-    assert.equal(summary.accepts, 0);
-    assert.equal(summary.closes, 0);
+  await t.test('unmapped refusal omits reason and live-probe codes stay unmapped', async () => {
+    assert.equal(Object.isFrozen(REFUSAL_REASONS), true);
+    assert.deepEqual(
+      Object.keys(REFUSAL_REASONS).sort(),
+      ['MODEL_DNS_ANSWERS', 'MODEL_DNS_NONPUBLIC_OR_UNSUPPORTED', 'MODEL_HOST_OVERRIDE', 'MODEL_TARGET'],
+    );
+    for (const unmapped of ['BROKER_TLS', 'BROKER_PEER', 'MODEL_REDIRECT_REFUSED', 'BROKER_CLOSED', 'MODEL_BODY_LIMIT']) {
+      assert.equal(Object.hasOwn(REFUSAL_REASONS, unmapped), false, unmapped);
+    }
+    const bodyRefusal = await relayTrial({ body: Buffer.from(JSON.stringify({ x: 'x'.repeat(1048576) })) });
+    assert.deepEqual(bodyRefusal.response, { version: 1, id: 1, ok: false, code: 'MODEL_BODY_LIMIT' });
+    assert.deepEqual(bodyRefusal.summary.refusals, ['MODEL_BODY_LIMIT']);
+    assert.deepEqual(bodyRefusal.summary.refusalReasons, []);
+    assert.equal(bodyRefusal.summary.attempts, 0);
+    assert.equal(bodyRefusal.summary.accepts, 0);
+    const closedRefusal = await relayTrial({ stopBeforeRequest: true });
+    assert.deepEqual(closedRefusal.response, { version: 1, id: 1, ok: false, code: 'BROKER_CLOSED' });
+    assert.deepEqual(closedRefusal.summary.refusals, ['BROKER_CLOSED']);
+    assert.deepEqual(closedRefusal.summary.refusalReasons, []);
+    assert.equal(closedRefusal.summary.attempts, 0);
+    assert.equal(closedRefusal.summary.accepts, 0);
+    assert.equal(closedRefusal.summary.closes, 0);
   });
 });
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
