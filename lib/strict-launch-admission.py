@@ -17,7 +17,7 @@ def _scratch_mount(mount_id, mountinfo):
 
 
 class WorkspaceStage:
-    """F3. Hold the scratch, parent and new stage identities through launch.
+    """F3. Hold every identity from scratch through the new stage at launch.
 
     Only stage destinations are subject to this rule. The approved source
     can be elsewhere. This does not qualify the durable history mount (F5).
@@ -54,15 +54,21 @@ class WorkspaceStage:
         return True
 
     def prepare(self):
+        prepared = False
         try:
+            if self._identities:
+                return False
             root, stage = self.scratch, self.path
             if (root.anchor != "/" or stage.anchor != "/" or root == Path("/")
                     or Path("/mnt") in stage.parents or stage == Path("/mnt")
                     or ".." in stage.parts or root not in stage.parents):
                 return False
             self._mount_id = self._pin(root)
-            if stage.parent != root and self._pin(stage.parent) != self._mount_id:
-                return False
+            parent = root
+            for component in stage.parent.relative_to(root).parts:
+                parent = parent / component
+                if self._pin(parent) != self._mount_id:
+                    return False
             if not _scratch_mount(self._mount_id, Path("/proc/self/mountinfo").read_bytes()):
                 return False
             if not self._current():
@@ -70,16 +76,26 @@ class WorkspaceStage:
             try:
                 stage.lstat()
             except FileNotFoundError:
-                return True
-            return False
+                prepared = True
+            return prepared
         except (OSError, ValueError, RuntimeError):
             return False
+        finally:
+            if not prepared:
+                self.close()
 
     def materialized(self):
+        accepted = False
         try:
-            return self._pin(self.path) == self._mount_id and self.ready()
+            if self.scratch not in self._identities or self.path in self._identities:
+                return False
+            accepted = self._pin(self.path) == self._mount_id and self.ready()
+            return accepted
         except (OSError, ValueError, RuntimeError):
             return False
+        finally:
+            if not accepted:
+                self.close()
 
     def ready(self):
         try:

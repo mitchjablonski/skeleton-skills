@@ -161,7 +161,7 @@ linux("an unsafe ancestor refuses", (t) => {
   assert.throws(() => prepareDurableHistory(path.join(viaLink, "history"), { firstEnrollment: true }), refusal("unsafe-ancestor"));
 });
 
-linux("F3 refuses /mnt scratch before touching the filesystem", (t) => {
+plainTest("F3 refuses /mnt scratch before touching the filesystem", { skip: process.platform !== "linux" }, (t) => {
   const lookup = t.mock.method(fs, "lstatSync", () => assert.fail("unexpected scratch lookup"));
   for (const name of ["/mnt", "/mnt/c/stage", "/mnt/other/stage"]) {
     assert.throws(() => createScratch(name, { statfs: () => ({ type: FILESYSTEM_TYPES.ext }) }),

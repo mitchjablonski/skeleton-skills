@@ -132,8 +132,9 @@ source. None of it is a crash or power-loss result.
 The directory manager refuses scratch at or under `/mnt` before allocation.
 For managed fill and restart, `WorkspaceStage` in `lib/strict-launch-admission.py`
 checks a fresh destination under launcher scratch. It holds descriptors for
-scratch, the stage parent and the newly materialized stage through launch.
-All three must be private directories on the same mount. The launcher reads
+scratch, every intermediate directory and the newly materialized stage through
+launch. All must be private and on the same mount. A refusal during preparation
+or materialization releases the descriptors immediately. The launcher reads
 the filesystem name from mountinfo using the scratch descriptor’s mount ID.
 The Node directory manager checks the scratch filesystem family by statfs.
 The two observations cover ext, XFS, Btrfs and tmpfs.

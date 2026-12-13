@@ -281,6 +281,30 @@ def check_workspace_stage():
             finally:
                 guard.close()
 
+        # A private immediate parent must not hide an unsafe intermediate.
+        nested = owned / 'nested'
+        nested.mkdir(mode=0o700)
+        stage = nested / 'stage'
+        guard = stage_type(root, stage)
+        with patch.dict(policy, _scratch_mount=lambda *_: True):
+            owned.chmod(0o755)
+            before = set(os.listdir('/proc/self/fd'))
+            assert not guard.prepare()
+            assert set(os.listdir('/proc/self/fd')) == before
+            assert not guard.materialized()
+            owned.chmod(0o700)
+            assert guard.prepare()
+            assert not guard.materialized()  # stage has not been created
+            assert set(os.listdir('/proc/self/fd')) == before
+            assert guard.prepare()
+            stage.mkdir(mode=0o700)
+            assert guard.materialized()
+            owned.chmod(0o755)
+            assert not guard.ready()
+            guard.close()
+            assert set(os.listdir('/proc/self/fd')) == before
+            owned.chmod(0o700)
+
         for fault in ('unavailable', 'outside', 'changed', 'ok'):
             stage = owned / ('stage-' + fault)
             selected = SimpleNamespace(directory=owned / 'history', expected=state, identity='selected')
