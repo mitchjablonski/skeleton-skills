@@ -206,19 +206,21 @@ test('#79 X14: relay rejects local destinations before transport entry', { skip:
     for (const unmapped of ['BROKER_TLS', 'BROKER_PEER', 'MODEL_REDIRECT_REFUSED', 'BROKER_CLOSED', 'MODEL_BODY_LIMIT']) {
       assert.equal(Object.hasOwn(REFUSAL_REASONS, unmapped), false, unmapped);
     }
-    const bodyRefusal = await relayTrial({ body: Buffer.from(JSON.stringify({ x: 'x'.repeat(1048576) })) });
-    assert.deepEqual(bodyRefusal.response, { version: 1, id: 1, ok: false, code: 'MODEL_BODY_LIMIT' });
-    assert.deepEqual(bodyRefusal.summary.refusals, ['MODEL_BODY_LIMIT']);
-    assert.deepEqual(bodyRefusal.summary.refusalReasons, []);
-    assert.equal(bodyRefusal.summary.attempts, 0);
-    assert.equal(bodyRefusal.summary.accepts, 0);
-    const closedRefusal = await relayTrial({ stopBeforeRequest: true });
-    assert.deepEqual(closedRefusal.response, { version: 1, id: 1, ok: false, code: 'BROKER_CLOSED' });
-    assert.deepEqual(closedRefusal.summary.refusals, ['BROKER_CLOSED']);
-    assert.deepEqual(closedRefusal.summary.refusalReasons, []);
-    assert.equal(closedRefusal.summary.attempts, 0);
-    assert.equal(closedRefusal.summary.accepts, 0);
-    assert.equal(closedRefusal.summary.closes, 0);
+    for (const [options, expectedCode] of [
+      [{ body: Buffer.from(JSON.stringify({ x: 'x'.repeat(1048576) })) }, 'MODEL_BODY_LIMIT'],
+      [{ stopBeforeRequest: true }, 'BROKER_CLOSED'],
+    ]) {
+      const { response, summary } = await relayTrial(options);
+      assert.deepEqual(response, { version: 1, id: 1, ok: false, code: expectedCode });
+      assert.deepEqual(summary.refusals, [expectedCode]);
+      assert.deepEqual(summary.refusalReasons, []);
+      assert.deepEqual(summary.resolutions, []);
+      assert.deepEqual(summary.destinations, []);
+      assert.deepEqual(summary.hosts, []);
+      assert.equal(summary.attempts, 0);
+      assert.equal(summary.accepts, 0);
+      assert.equal(summary.closes, 0);
+    }
   });
 });
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
