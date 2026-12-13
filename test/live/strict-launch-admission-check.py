@@ -293,6 +293,18 @@ def check_workspace_stage():
             finally:
                 guard.close()
 
+        # Pin the parent and new stage mount checks independently, without mounts.
+        with patch.dict(policy, _scratch_mount=lambda *_: True):
+            stage = owned / 'changed-mount'
+            guard = stage_type(root, stage)
+            with patch.object(guard, '_mount', side_effect=[b'1', b'2']):
+                assert not guard.prepare(), 'different parent mount accepted'
+            with patch.object(guard, '_mount', side_effect=[b'1', b'1', b'2']):
+                assert guard.prepare()
+                stage.mkdir(mode=0o700)
+                assert not guard.materialized(), 'different stage mount accepted'
+                assert not guard.ready()
+
         # A private immediate parent must not hide an unsafe intermediate.
         nested = owned / 'nested'
         nested.mkdir(mode=0o700)
