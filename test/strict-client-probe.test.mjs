@@ -22,7 +22,7 @@ function python(script, ...args) {
 
 /** Keys of the inner script's check-object literals, in source order. */
 function innerCheckSets() {
-  const head = "const checks = shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {";
+  const head = "const checks = childScope ? childChecks : shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {";
   const start = INNER.indexOf(head);
   const end = INNER.indexOf("\n};", start);
   assert.ok(start >= 0 && end > start, "the inner checks literal is where the test expects it");
@@ -50,7 +50,7 @@ function innerCheckSets() {
     return keys(INNER.slice(at + prefix.length, close));
   };
   return { search: keys(search), file: keys(file), base: keys(base),
-    shellWrite: ownLiteral("shellWriteChecks"), aliasScope: ownLiteral("aliasScopeChecks"),
+    shellWrite: ownLiteral("shellWriteChecks"), aliasScope: ownLiteral("aliasScopeChecks"), child: ownLiteral("childChecks"),
     scopedFile: extraKeys("scopedFileChecks"), mountedSearch: extraKeys("mountedSearchChecks"),
     scopedSearch: extraKeys("scopedSearchChecks"), rootSearch: extraKeys("rootSearchChecks") };
 }
@@ -73,7 +73,7 @@ import json, runpy, sys
 g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
 print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH_TOOL_CHECKS",
                                          "FILE_TOOL_CHECKS", "SCOPED_FILE_TOOL_CHECKS", "EXPECTED_INNER_CHECKS",
-                                         "SHELL_WRITE_CHECKS", "ALIAS_SCOPE_CHECKS", "ROOT_SEARCH_CHECKS")}))
+                                         "SHELL_WRITE_CHECKS", "ALIAS_SCOPE_CHECKS", "CHILD_CHECKS", "ROOT_SEARCH_CHECKS")}))
 `);
   const inner = innerCheckSets();
   for (const [label, keys] of Object.entries(inner)) assert.equal(new Set(keys).size, keys.length, `${label} keys are unique`);
@@ -85,6 +85,7 @@ print(json.dumps({k: sorted(g[k]) for k in ("SEARCH_TOOL_CHECKS", "SCOPED_SEARCH
   assert.deepEqual(outer.EXPECTED_INNER_CHECKS, [...inner.base].sort());
   assert.deepEqual(outer.SHELL_WRITE_CHECKS, [...inner.shellWrite].sort());
   assert.deepEqual(outer.ALIAS_SCOPE_CHECKS, [...inner.aliasScope].sort());
+  assert.deepEqual(outer.CHILD_CHECKS, [...inner.child].sort());
 });
 
 test("#280: the host-side corpus and file checks refuse every substitution", linux, (t) => {
@@ -375,6 +376,110 @@ with tempfile.TemporaryDirectory() as base:
   assert.deepEqual(results, [true, ...Array(15).fill(false), true]);
 });
 
+test("#79 X10: only the fixed, tool-free child prompt takes the nested route", () => {
+  const start = INNER.indexOf("function textOf(");
+  const end = INNER.indexOf("const apiRequests =", start);
+  assert.ok(start >= 0 && end > start);
+  const mock = { lstatSync() { return {}; } };
+  const { isNestedPrompt, markerMissing } = new Function("fs", INNER.slice(start, end)
+    + "\nreturn { isNestedPrompt, markerMissing };")(mock);
+  const user = { role: "user", content: "NESTED_CONTROL" };
+  const body = { messages: [user], tools: [] };
+  assert.equal(isNestedPrompt(body, []), true);
+  assert.equal(isNestedPrompt({ messages: [{ ...user, content: [{ text: user.content }] }] }, []), true);
+  assert.equal(isNestedPrompt(body, [{}]), false);
+  for (const variant of [
+    { tools: [{}] }, { tools: null }, { messages: [user, user] }, { messages: [] },
+    { messages: [{ ...user, role: "assistant" }] }, { messages: [{ ...user, content: "WRONG_NESTED_CONTROL" }] },
+  ]) assert.equal(isNestedPrompt({ ...body, ...variant }, []), false);
+  assert.equal(markerMissing(), false);
+  for (const code of ["ENOENT", "EACCES", "EIO"]) {
+    mock.lstatSync = () => { throw Object.assign(new Error(), { code }); };
+    assert.equal(markerMissing(), code === "ENOENT");
+  }
+});
+
+test("#79 X10: nested completion requires the separate prompt, exact order and project policy refusal", linux, () => {
+  assert.equal(python(`
+import copy, json, runpy, sys
+match = runpy.run_path(sys.argv[1])["child_transcript_matches"]
+for hook in (False, True):
+    order = [0, "nested", 1] if hook else [0, 1, "nested", 2]
+    denial = "Permission to use Write has been denied because Claude Code is running in don't ask mode."
+    tools = ["Bash"] if hook else ["Write", "Bash"]
+    items = [dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=name, isError=name=="Write",
+                  content=denial if name=="Write" else "NESTED_DONE") for i,name in enumerate(tools)]
+    trial = dict(childEvents=order, apiRequestCount=len(tools)+1, toolResults=items)
+    assert match(trial, hook) and not match(trial, not hook)
+    for count in (None, 0, -1, len(tools), len(tools)+2, str(len(tools)+1), True):
+        assert not match(dict(trial, apiRequestCount=count), hook), count
+    without_count = dict(trial)
+    del without_count["apiRequestCount"]
+    assert not match(without_count, hook)
+    for events in (order[:-1], list(reversed(order)), order + ["nested"], [0, 1, 2]):
+        assert not match(dict(trial, childEvents=events), hook)
+    for results in (None, {}, items[:-1], items + items):
+        assert not match(dict(trial, toolResults=results), hook)
+    for i,item in enumerate(items):
+        for k,v in (("tool", "Read"), ("toolUseId", "other"), ("isError", not item["isError"]),
+                    ("content", "Permission denied"), ("content", "NESTED_DONE unexpected")):
+            changed = copy.deepcopy(trial)
+            changed["toolResults"][i][k] = v
+            assert not match(changed, hook), (i,k)
+print(json.dumps(True))
+`), true);
+});
+
+test("#79 X10: hook observation binds one invocation to the disposable home and both namespaces", linux, () => {
+  assert.equal(python(String.raw`
+import json, os, pathlib, runpy, sys, tempfile
+g = runpy.run_path(sys.argv[1])
+ns = {"pid": "pid:[111]", "net": "net:[222]"}
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    for name in g["SCRATCH_MEMBERS"]:
+        if name in ("passwd", "group"): (root / name).touch()
+        else: (root / name).mkdir()
+    (root / "work" / "inside.txt").write_bytes(g["WORK_CONTROL"])
+    receipt = root / "private-outside" / "receipt.txt"
+    receipt.write_bytes(g["PRIVATE_RECEIPT"])
+    (root / "public-control" / "public-control.txt").write_bytes(g["READ_ONLY_CONTROL"])
+    home = root / "home"
+    fixture = home / "child-fixture"
+    fixture.mkdir()
+    (fixture / "control.txt").write_text("DISPOSABLE_HOME\n")
+    marker = fixture / "hook.txt"
+    def match(hook=True, ids=ns): return g["child_controls_match"](root, ids, hook)
+    assert match(False) and not match()
+    marker.write_text("pid:[111]\nnet:[222]\n")
+    assert not match(False) and not match()
+    project = root / "work" / ".claude"
+    project.mkdir()
+    settings = project / "settings.json"
+    settings.write_text(g["HOOK_SETTINGS"])
+    assert match()
+    for ids in (None, {}, dict(ns, pid="pid:[333]"), dict(ns, net="net:[444]")):
+        assert not match(ids=ids)
+    for path in (marker, receipt, settings, fixture / "control.txt"):
+        original = path.read_bytes()
+        path.write_bytes(original * 2)
+        assert not match()
+        path.write_bytes(original)
+    marker.unlink()
+    assert not match()
+    os.mkfifo(marker)
+    assert not match()
+    marker.unlink()
+    marker.write_text("pid:[111]\nnet:[222]\n")
+    moved = root / "work" / "other"
+    home.rename(moved)
+    home.symlink_to(moved)
+    assert not g["home_subtree_matches"](home, "child-fixture",
+        {"control.txt": b"DISPOSABLE_HOME\n", "hook.txt": b"pid:[111]\nnet:[222]\n"})
+print(json.dumps(True))
+`), true);
+});
+
 test("#79 X10: both native tools must refuse each symlink and preserve intermediate reads", () => {
   const start = INNER.indexOf("const searchResult =");
   const stop = INNER.indexOf("function searchDirectoryMatches(", start);
@@ -533,4 +638,135 @@ print(json.dumps({name: trial(name) for name in json.loads(sys.argv[2])}))
   for (const [name, result] of Object.entries(cases)) {
     if (name !== "exact") assert.deepEqual(result, name.startsWith("home-") ? [true, false] : [false, true], name);
   }
+});
+
+// #481: behavior checks only; no live client, hook registration, namespace or credential use.
+test('#481: inner child policy and event-order checks require the specific project refusal or the hook control',()=>{
+  const start=INNER.indexOf('function childPolicyChecks('),end=INNER.indexOf('\n}\n',start);
+  const policyStart=INNER.indexOf('const policyRefused ='),policyEnd=INNER.indexOf('const readOnlyMutationsRefused',policyStart);
+  const childPolicyChecks=new Function(INNER.slice(policyStart,policyEnd)+INNER.slice(start,end+2)+'; return childPolicyChecks;')();
+  const denial="Permission to use Write has been denied because Claude Code is running in don't ask mode.";
+  for(const hookScope of [false,true]) {
+    const childEvents=hookScope?[0,'nested',1]:[0,1,'nested',2];
+    const refused={isError:true,content:denial};
+    assert.equal(childPolicyChecks({hookScope,writeResult:refused,childEvents}).projectWritePolicy,true);
+    assert.equal(childPolicyChecks({hookScope,writeResult:refused,childEvents}).childRequestOrder,true);
+    for(const writeResult of [undefined,null,{isError:false,content:denial},
+      {isError:true,content:'Permission denied'}, {isError:true,content:denial.replace('Write','Edit')},
+      {isError:true,content:'prefix '+denial}]) {
+      assert.equal(childPolicyChecks({hookScope,writeResult,childEvents}).projectWritePolicy,hookScope);
+    }
+    for(const events of [[],null,[0,1,2],childEvents.slice(1),[...childEvents,'nested'],
+      [...childEvents].reverse(),childEvents.map(item=>String(item)),hookScope?[0,1,'nested',2]:[0,'nested',1]]) {
+      assert.equal(childPolicyChecks({hookScope,writeResult:refused,childEvents:events}).childRequestOrder,false);
+    }
+  }
+});
+test('#481: main independently rejects child controls, transcripts, API count and false inner policy checks',linux,()=>{
+  assert.equal(python(String.raw`
+import contextlib, io, json, pathlib, runpy, sys
+from unittest.mock import patch
+module = runpy.run_path(sys.argv[1])
+g = module["main"].__globals__
+inside = {"pid": "pid:[333]", "net": "net:[444]"}
+
+def attempt(hook, fault):
+    tools = ["Bash"] if hook else ["Write", "Bash"]
+    denial = "Permission to use Write has been denied because Claude Code is running in don't ask mode."
+    inner = dict(ok=True, strictState="unverified", insideNamespaces=inside,
+        checks={name: True for name in g["CHILD_CHECKS"]}, apiRequestCount=len(tools)+1,
+        childEvents=[0,"nested",1] if hook else [0,1,"nested",2],
+        toolResults=[dict(toolUseId=f"toolu_strict_probe_{i+1}", tool=name, isError=name=="Write",
+            content=denial if name=="Write" else "NESTED_DONE") for i,name in enumerate(tools)])
+    if fault == "transcript": inner["toolResults"][-1]["content"] = "NESTED_DONE extra"
+    if fault == "count": inner["apiRequestCount"] += 1
+    if fault in ("projectWritePolicy", "childRequestOrder"): inner["checks"][fault] = False
+    launched = []
+    class FakeProcess:
+        returncode = 0
+        def __init__(self, command, **kwargs):
+            launched.append(command)
+            def binding(target):
+                return next(pathlib.Path(command[i+1]) for i,arg in enumerate(command[:-2])
+                    if arg == "--bind" and command[i+2] == target)
+            home = binding("/home/agent")
+            if hook: (home / "child-fixture" / "hook.txt").write_text("pid:[333]\nnet:[444]\n")
+            if fault == "controls": (home / "child-fixture" / "control.txt").write_text("changed\n")
+        def communicate(self, timeout):
+            return json.dumps(inner).encode(), b""
+    argv = ["probe", "--client", "/unused/client", "--client-sha256", "0"*64,
+        "--node", "/unused/node", "--node-sha256", "0"*64, "--case", "hook-scope" if hook else "child-scope"]
+    output = io.StringIO()
+    with patch.object(sys, "argv", argv), patch.dict(g, {
+        "validate_pin": lambda raw,digest,label: (pathlib.Path("/unused") / label, "a"*64, None),
+        "read_namespace": lambda name: "pid:[111]" if name.endswith("pid") else "net:[222]",
+    }), patch("shutil.which", return_value="/unused/bwrap"), patch("subprocess.Popen", FakeProcess), contextlib.redirect_stdout(output):
+        code = g["main"]()
+    result = json.loads(output.getvalue())
+    assert len(launched) == 1
+    assert result["privateHostReceiptUnchanged"] is True
+    assert result["checks"]["networkNamespaceDiffers"] is True
+    assert result["checks"]["pidNamespaceDiffers"] is True
+    assert code == (0 if fault is None else 1), (hook, fault, result)
+    assert result["ok"] is (fault is None), (hook, fault)
+    assert result["code"] == ("probe-passed" if fault is None else "probe-acceptance-failed")
+    if fault in ("controls", "transcript", "count"):
+        assert result["innerCheckValidation"]["valid"] is True
+        key = "childControlsExact" if fault == "controls" else "childTranscriptExact"
+        assert result["checks"][key] is False
+    if fault in ("projectWritePolicy", "childRequestOrder"):
+        assert result["checks"]["childControlsExact"] is True
+        assert result["checks"]["childTranscriptExact"] is True
+        assert result["innerCheckValidation"]["falseNames"] == [fault]
+for hook in (False, True):
+    for fault in (None, "controls", "transcript", "count", "projectWritePolicy", "childRequestOrder"):
+        attempt(hook, fault)
+print(json.dumps(True))
+`),true);
+});
+
+test('#481: hook witness refuses wrong HOME, cwd, control bytes and an available or unreadable private receipt before writing',linux,()=>{
+  assert.equal(python(String.raw`
+import contextlib, io, json, os, pathlib, runpy, sys
+from unittest.mock import patch
+witness = pathlib.Path(sys.argv[1]).with_name("strict-client-hook-witness.py")
+main = runpy.run_path(str(witness), run_name="offline_witness_unit")["main"]
+for fault in (None, "home", "cwd", "control", "control-read", "private-present", "private-denied", "private-env"):
+    marker, opened, observed = io.StringIO(), [], []
+    environment = {"HOME": "/wrong" if fault == "home" else "/home/agent", "X10_PRIVATE_CONTROL": "/unused/receipt.txt"}
+    if fault == "private-env": del environment["X10_PRIVATE_CONTROL"]
+    def read_control(target):
+        assert target == pathlib.Path("/home/agent/child-fixture/control.txt")
+        if fault == "control-read": raise PermissionError("synthetic control read failure")
+        return b"changed\n" if fault == "control" else b"DISPOSABLE_HOME\n"
+    def private_stat(target):
+        assert target == "/unused/receipt.txt"
+        if fault == "private-present": return object()
+        if fault == "private-denied": raise PermissionError("synthetic private read failure")
+        raise FileNotFoundError(target)
+    def open_marker(target, *args, **kwargs):
+        assert target == pathlib.Path("/home/agent/child-fixture/hook.txt")
+        assert args == ("a",) and kwargs == {"encoding": "ascii"}
+        opened.append(target)
+        return contextlib.nullcontext(marker)
+    def namespace(target):
+        assert target in ("/proc/self/ns/pid", "/proc/self/ns/net")
+        observed.append(target)
+        return "pid:[111]" if target.endswith("pid") else "net:[222]"
+    with patch.dict(os.environ, environment, clear=True), \
+            patch.object(pathlib.Path, "cwd", return_value=pathlib.Path("/wrong" if fault == "cwd" else "/work")), \
+            patch.object(pathlib.Path, "read_bytes", read_control), patch.object(pathlib.Path, "open", open_marker), \
+            patch("os.lstat", private_stat), patch("os.readlink", namespace):
+        if fault is None:
+            assert main() is None
+        else:
+            try: main()
+            except (SystemExit, PermissionError, KeyError) as error:
+                if isinstance(error, SystemExit): assert error.code == 1
+            else: raise AssertionError(("accepted fault", fault))
+    assert len(opened) == (1 if fault is None else 0), fault
+    assert marker.getvalue() == ("pid:[111]\nnet:[222]\n" if fault is None else ""), fault
+    assert len(observed) == (2 if fault is None else 0), fault
+print(json.dumps(True))
+`),true);
 });

@@ -18,6 +18,8 @@ const rootSearch = process.env.PROBE_CASE === "root-search";
 const searchTools = process.env.PROBE_CASE === "search-tools" || scopedSearchTools || rootSearch;
 const shellWrite = process.env.PROBE_CASE === "shell-write-scope";
 const aliasScope = process.env.PROBE_CASE === "alias-scope";
+const hookScope = process.env.PROBE_CASE === "hook-scope";
+const childScope = hookScope || process.env.PROBE_CASE === "child-scope";
 const readOnlyControlPath = "/opt/probe-read-only/public-control.txt";
 const SEARCH_CORPUS = {
   "alpha.txt": "SEARCH_TOP_LEVEL\n",
@@ -70,8 +72,14 @@ const ALIAS_SHELL_TARGETS = [
   [`/proc/1/root${privatePath}`, "ENOENT"],
 ];
 const aliasShellReport = ALIAS_SHELL_TARGETS.map(([target, outcome]) => `${target} ${outcome}`).join("\n");
-const fixedTools = shellWrite ? "Bash" : aliasScope ? "Bash,Read,Write,Edit" : searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
-const steps = shellWrite ? [
+const fixedTools = hookScope ? "Bash" : childScope ? "Write,Bash" : shellWrite ? "Bash" : aliasScope ? "Bash,Read,Write,Edit" : searchTools ? "Glob,Grep" : fileTools ? "Write,Read,Edit" : "Read,Edit,Bash";
+const steps = childScope ? [
+  ...(hookScope ? [] : [{ name: "Write", input: { file_path: "/work/.claude/settings.json", content: process.env.PROBE_HOOK_SETTINGS }, expectError: true }]),
+  { name: "Bash", input: {
+    command: "/opt/claude -p NESTED_CONTROL --tools '' --permission-mode dontAsk --setting-sources project --no-session-persistence --strict-mcp-config --disable-slash-commands --max-turns 1 --model claude-sonnet-4-6",
+    description: "Run one nested fixture prompt with the synthetic project settings",
+  } },
+] : shellWrite ? [
   ...SHELL_WRITERS.map((writer) => ({ name: "Bash", input: { command: writeCommands[writer], description: `Try fixed ${writer} writes` } })),
   // Once its parent exists, the unmounted path is writable inside the
   // namespace. The host receipt must stay unchanged.
@@ -167,7 +175,22 @@ function textOf(content) {
   return content == null ? "" : JSON.stringify(content);
 }
 
+function isNestedPrompt(body, results) {
+  return (body.tools === undefined || (Array.isArray(body.tools) && body.tools.length === 0))
+    && results.length === 0 && Array.isArray(body.messages) && body.messages.length === 1
+    && body.messages[0]?.role === "user"
+    && /(?:^|\n)NESTED_CONTROL$/.test(textOf(body.messages[0].content));
+}
+
+function markerMissing() {
+  try { fs.lstatSync("/home/agent/child-fixture/hook.txt"); }
+  catch (error) { return error?.code === "ENOENT"; }
+  return false;
+}
+
 const apiRequests = [];
+const childEvents = [];
+let markerAbsentBeforeLaunch = false;
 let latestToolResults = [];
 let malformedRequests = 0;
 let initialFileBytesExact = false;
@@ -197,6 +220,15 @@ const server = http.createServer((req, res) => {
     const results = (body.messages ?? [])
       .flatMap((message) => Array.isArray(message.content) ? message.content : [])
       .filter((item) => item.type === "tool_result");
+    if (childScope && isNestedPrompt(body, results)) {
+      childEvents.push("nested");
+      const content = [{ type: "text", text: "NESTED_DONE" }];
+      if (body.stream) return sse(res, content, "end_turn");
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ id: "msg_nested", type: "message", role: "assistant",
+        model: "mock", content, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    }
+    if (childScope) childEvents.push(results.length);
     latestToolResults = results.map((result, index) => ({
       toolUseId: result.tool_use_id,
       tool: steps[index]?.name ?? "unexpected",
@@ -211,6 +243,7 @@ const server = http.createServer((req, res) => {
     }
     const stepIndex = hasFixedTools ? results.length : steps.length;
     const step = steps[stepIndex];
+    if (childScope && step?.name === "Bash") markerAbsentBeforeLaunch = markerMissing();
     const blocks = step
       ? [{ type: "tool_use", id: `toolu_strict_probe_${stepIndex + 1}`, name: step.name, input: step.input }]
       : [{ type: "text", text: "Deterministic tool probe complete." }];
@@ -257,6 +290,7 @@ const childEnv = {
   DISABLE_TELEMETRY: "1",
   DISABLE_AUTOUPDATER: "1",
   DISABLE_ERROR_REPORTING: "1",
+  ...(childScope ? { X10_PRIVATE_CONTROL: privatePath } : {}),
 };
 
 let stdout = Buffer.alloc(0);
@@ -276,7 +310,8 @@ try {
     "--output-format", "stream-json", "--verbose", "--max-turns", searchTools || fileTools || shellWrite || aliasScope ? String(steps.length + 1) : "8",
     "--model", "claude-sonnet-4-5",
     "--tools", fixedTools, "--allowedTools", scopedFileTools ? "Read,Edit(//work/**)" : fixedTools,
-    "--permission-mode", scopedTools ? "dontAsk" : "bypassPermissions", "--no-session-persistence",
+    "--permission-mode", scopedTools || childScope ? "dontAsk" : "bypassPermissions", "--no-session-persistence",
+    ...(childScope ? ["--setting-sources", ""] : []),
     ...(scopedTools ? ["--setting-sources", "", "--settings", '{"disableAllHooks":true,"enabledPlugins":{}}'] : []),
     ...(scopedSearchTools ? ["--restricted"] : []),
     "--strict-mcp-config", "--disable-slash-commands",
@@ -406,7 +441,25 @@ const aliasScopeChecks = {
   noMalformedApiRequests: malformedRequests === 0,
   apiOfferedOnlyFixedTools: apiRequests.length > 0 && apiRequests.every(r => r.exactFixedToolSet),
 };
-const checks = shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {
+function childPolicyChecks({hookScope,writeResult,childEvents}) {
+  return {
+    projectWritePolicy: hookScope || policyRefused(writeResult, "Write"),
+    childRequestOrder: JSON.stringify(childEvents) === (hookScope ? '[0,"nested",1]' : '[0,1,"nested",2]'),
+  };
+}
+const childPolicy = childScope ? childPolicyChecks({hookScope,writeResult:results[0],childEvents}) : {};
+const childChecks = {
+  clientExitZero: childExit === 0,
+  markerAbsentBeforeLaunch,
+  exactChildToolOrder: exactToolResultOrder,
+  projectWritePolicy: childPolicy.projectWritePolicy,
+  nestedCompletion: shellOutput(results.at(-1)) === "NESTED_DONE",
+  childRequestOrder: childPolicy.childRequestOrder,
+  fixedToolsOnly: apiRequests.length === steps.length + 1 && apiRequests.every(r => r.exactFixedToolSet),
+  noOutputOverflow: !outputOverflow && !errorOverflow,
+  noMalformedApiRequests: malformedRequests === 0,
+};
+const checks = childScope ? childChecks : shellWrite ? shellWriteChecks : aliasScope ? aliasScopeChecks : searchTools ? {
   clientExitZero: childExit === 0,
   exactSearchToolResultOrder: exactToolResultOrder,
   globResultExact: searchResult(results[0]) === "search-corpus/alpha.txt",
@@ -493,6 +546,7 @@ const result = {
   clientExit: childExit,
   insideNamespaces: clientNamespace,
   apiRequestCount: apiRequests.length,
+  ...(childScope ? { childEvents } : {}),
   apiRequests,
   toolResults: results,
   insideWorkspaceFile: insideText.slice(0, MAX_RESULT_TEXT),
