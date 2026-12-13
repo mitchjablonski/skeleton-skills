@@ -207,6 +207,25 @@ fails it.
   chosen Windows path, plus a Windows-side restore of the anchor alone (it
   must only make the anchor older, which the X11 design accepts).
 
+### F5 preflight (sts-pob6)
+
+`verifyExpectedStoreMount(directory, identity, expected)` in
+`lib/strict-store-mount.mjs` checks an existing directory. Give it
+the earlier ownership check's device and inode, plus an independent host
+expectation with `mountPoint`, `type` (ext4) and `source`. The path must be
+absolute and canonical. One open descriptor supplies the directory identity,
+path, filesystem magic and mount ID. The matcher checks the mount's device
+and rejects a subtree, a second entry at the expected mountpoint, a closer
+covering mount or any mount below the store. An unrelated WSLg alias of
+the same filesystem is allowed.
+
+This is a preflight only. F5 enforcement remains open pending trusted host
+configuration and integration into durable history and both store adapters.
+Never derive the expectation from the target or its project. A single
+replacement with identical mount metadata remains indistinguishable.
+The offline controls in `test/strict-storage-filesystem.test.mjs` use
+synthetic mount tables and disposable directories. They create no mounts.
+
 ## Out of scope
 
 - Real power-loss durability on any filesystem, including whether the VHDX
