@@ -2190,6 +2190,87 @@ test("S1: plain approve under the read-only default checks the version the page 
   assert.match(other.run("approve"), /no review page was ever rendered for this project\. Approving on the human's word alone/);
 });
 
+test("snapshot comparison discovers only additional tracked names and keeps deterministic reads", (t) => {
+  const root = mkTemp("skel-discovery-");
+  const names = ["tracked.txt", "scanned.ts", "extra.txt"];
+  for (const name of names) fs.writeFileSync(path.join(root, name), "original\n");
+  fs.mkdirSync(path.join(root, "directory"));
+  const snap = recordSkeleton(root, { files: ["tracked.txt"] }, []);
+  const state = { files: [...names, ...names, "directory", "absent.txt"] };
+  const stat = t.mock.method(fs, "statSync");
+  const reads = [];
+  const result = compareWith(snap, root, state, ["scanned.ts"], (rel) => {
+    reads.push(rel);
+    return fs.readFileSync(path.join(root, rel), "utf8");
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(reads, ["extra.txt", "scanned.ts", "tracked.txt"]);
+  const probes = stat.mock.calls.map(({ arguments: [file] }) => file);
+  for (const name of ["scanned.ts", "tracked.txt"]) {
+    assert.ok(!probes.includes(path.join(root, name)), "already included: " + name);
+  }
+  assert.equal(probes.filter(file => file === path.join(root, "extra.txt")).length, 1);
+
+  stat.mock.resetCalls();
+  const recorded = recordSkeleton(root, state, ["scanned.ts"]);
+  assert.deepEqual(Object.keys(recorded.files), reads);
+  assert.deepEqual(recorded.fenced, ["scanned.ts"]);
+  // Alias detection still stats each member. Adding a tracked reference to
+  // the scanned file must not add another discovery stat.
+  const count = () => stat.mock.calls.filter(call => call.arguments[0] === path.join(root, "scanned.ts")).length;
+  const overlapping = count();
+  stat.mock.resetCalls();
+  const unique = recordSkeleton(root, { files: ["tracked.txt", "extra.txt"] }, ["scanned.ts"]);
+  assert.deepEqual(recorded, unique);
+  assert.equal(overlapping, count());
+});
+
+test("snapshot comparison still checks required names for deletion and redirection before reading", {
+  skip: process.platform === "win32" && "requires unprivileged symlinks",
+}, () => {
+  const root = mkTemp("skel-required-");
+  const outside = mkTemp("skel-outside-");
+  const state = { files: ["a.txt", "b.txt", "c.txt"] };
+  for (const name of state.files) fs.writeFileSync(path.join(root, name), "original\n");
+  const snap = recordSkeleton(root, state, []);
+  fs.unlinkSync(path.join(root, "b.txt"));
+  const redirected = path.join(root, "c.txt");
+  const target = path.join(outside, "other.txt");
+  fs.writeFileSync(target, "original\n");
+  const result = compareWith(snap, root, state, [], rel => {
+    if (rel === "a.txt") {
+      // Change the final member after discovery, while reading the first.
+      fs.unlinkSync(redirected);
+      fs.symlinkSync(target, redirected);
+    }
+    assert.notEqual(rel, "c.txt", "a redirected member must not be read");
+    return rel === "b.txt" ? null : fs.readFileSync(path.join(root, rel), "utf8");
+  });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.items.map(item => item.file), ["b.txt", "c.txt"]);
+  assert.match(result.items[0].note, /deleted/);
+  assert.match(result.items[1].note, /outside the project/);
+});
+
+test("snapshot comparison uses the host platform for every key, independent of its position", () => {
+  const root = mkTemp("skel-platform-");
+  const snap = recordSkeleton(root, { files: [] }, []);
+  const names = ["a.txt", "folder\\note.txt", "z:note.txt"];
+  // Exercise both spellings on Linux CI. Only the key policy is simulated,
+  // synchronously, with an empty directory and no file reads.
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  try {
+    for (const platform of ["win32", "linux"]) {
+      Object.defineProperty(process, "platform", { value: platform });
+      const read = [];
+      compareWith(snap, root, { files: [] }, names, rel => { read.push(rel); return null; });
+      assert.deepEqual(read, platform === "win32" ? ["a.txt"] : names, platform);
+    }
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+});
+
 test("S2: snapshot and rendered-store keys can't point outside the project", () => {
   for (const platform of ["linux", "win32"]) {
     for (const bad of ["../secret.txt", "src/../../secret.txt", "/etc/passwd", "", "a\u0000b"]) assert.equal(safeKey(bad, platform), false, `${platform} ${JSON.stringify(bad)}`);
