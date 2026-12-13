@@ -4,7 +4,9 @@
 // refused. Also sts-cqmf: a sign-extended 32-bit f_type is normalised.
 import { storeTest as test, storeRoot, isExt4 } from './ext4-store-root.mjs';
 // Parser, mock and injected-seam tests need no real ext4 store and run on every host (sts-ibcl).
-import { test as plainTest } from 'node:test';
+import { describe, test as plainTest } from 'node:test';
+import { createHash } from 'node:crypto';
+import { readOperatorMountPolicy, verifyOperatorStoreMount } from '../lib/strict-operator-mount.mjs';
 import os from 'node:os';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -367,4 +369,136 @@ test('store tests take an ext4 scratch root and never a tmpfs one', linux, () =>
   assert.equal(isExt4(storeRoot()), true);
   if (fs.statfsSync('/dev/shm').type === 0x01021994) assert.equal(isExt4('/dev/shm'), false);
   assert.equal(isExt4('/nonexistent-store-root'), false);
+});
+
+plainTest('F5 requires complete mount rows and retains high major and minor bits', () => {
+  const dev = Number((1n << 44n) | (1n << 20n) | (259n << 8n) | 1n);
+  const mountInfo = '7 1 4355:257 / / rw - ext4 /dev/test rw\n';
+  const observed = { directory: '/state/store', dev, fdInfo: 'mnt_id: 7\n', mountInfo };
+  const expected = { mountPoint: '/', type: 'ext4', source: '/dev/test' };
+  assert.equal(matchesStoreMount(observed, expected), true);
+  assert.equal(matchesStoreMount({ ...observed, mountInfo: mountInfo.replace('4355', '259') }, expected), false);
+  for (const tail of ['- ext4', '- ext4 /dev/test', '- ext4 /dev/test rw extra']) {
+    const incomplete = '8 7 8:32 / /other rw ' + tail + '\n';
+    assert.equal(matchesStoreMount({ ...observed, mountInfo: mountInfo + incomplete }, expected), false);
+  }
+});
+
+describe('F5 operator policy', () => {
+  const plan = { project: '/work', scratch: '/run/private', storeParent: '/state',
+    agentHome: '/run/private/home', writableBinds: ['/run/private/home', '/other'] };
+  const expected = { mountPoint: '/', type: 'ext4', source: '/dev/test' };
+  const canonical = JSON.stringify(expected) + '\n';
+  const location = '/etc/skeleton-skills/1234/store-mount.json';
+  const root = '7 1 8:32 / / rw - ext4 /dev/test rw\n';
+  const alias = '8 7 8:32 / /mnt/wslg/distro rw - ext4 /dev/test rw\n';
+
+  // Entirely synthetic. No files in /etc are read or provisioned.
+  function fixture(t) {
+    const paths = new Map(), opened = [];
+    const state = { bytes: canonical, mounts: root + alias, mode: 0o640n, change: {}, opened, reads: 0 };
+    t.mock.method(process, 'geteuid', () => 1234);
+    t.mock.method(process, 'getegid', () => 5678);
+    const stat = name => {
+      const file = name === location;
+      return { uid: 0n, gid: 5678n, dev: 0x820n, ino: 9n, nlink: 1n,
+        mode: file ? state.mode : 0o755n, size: BigInt(Buffer.byteLength(state.bytes)),
+        isDirectory: () => !file, isFile: () => file,
+        ...(file ? state.change : {}), ...(name === '/etc' ? state.ancestor : {}) };
+    };
+    t.mock.method(fs, 'realpathSync', name => name === state.symlink ? '/other' : name);
+    t.mock.method(fs, 'lstatSync', name => ({ ...stat(name), ...(name === location ? state.replaced : {}) }));
+    t.mock.method(fs, 'openSync', (name, flags) => {
+      const match = /^\/proc\/self\/fd\/(\d+)\/([^/]+)$/.exec(name);
+      if (match) name = paths.get(Number(match[1])).replace(/\/$/, '') + '/' + match[2];
+      opened.push({ name, flags });
+      if (name === state.missing) throw Error('missing');
+      const fd = opened.length + 100;
+      paths.set(fd, name);
+      return fd;
+    });
+    t.mock.method(fs, 'closeSync', fd => {
+      const name = paths.get(fd);
+      paths.delete(fd);
+      if (name === state.closeFailure) throw Error('close failed');
+    });
+    t.mock.method(fs, 'fstatSync', fd => ['/state/store', '/state-other/store'].includes(paths.get(fd)) ?
+      { dev: 0x820, ino: 10 } : stat(paths.get(fd)));
+    t.mock.method(fs, 'statfsSync', () => ({ type: 0xef53 }));
+    t.mock.method(fs, 'readlinkSync', name => paths.get(Number(name.split('/').pop())));
+    t.mock.method(fs, 'readFileSync', name => name === '/proc/self/mountinfo' ? state.mounts : 'mnt_id: 7\n');
+    t.mock.method(fs, 'readSync', (fd, buffer) => {
+      if (paths.get(fd) !== location) throw Error('wrong descriptor');
+      state.reads++;
+      return Buffer.from(state.bytes).copy(buffer);
+    });
+    t.after(() => assert.equal(paths.size, 0, 'no descriptors retained'));
+    return state;
+  }
+
+  plainTest('F5 reads only the fixed, root-owned operator snapshot and requires its recorded digest', linux, t => {
+    const state = fixture(t);
+    const policy = readOperatorMountPolicy(plan);
+    const digest = createHash('sha256').update(canonical).digest('hex');
+    assert.deepEqual(policy, { expected, sha256: digest });
+    assert.ok(Object.isFrozen(policy) && Object.isFrozen(policy.expected));
+    assert.deepEqual(state.opened.map(x => x.name), ['/', '/etc', '/etc/skeleton-skills', '/etc/skeleton-skills/1234', location]);
+    for (const { flags } of state.opened) {
+      assert.ok(flags & fs.constants.O_NOFOLLOW);
+      assert.equal(flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT), 0);
+    }
+    const verify = hash => verifyOperatorStoreMount(plan, hash, '/state/store', { dev: 0x820, ino: 10 });
+    assert.equal(verify(digest), true);
+    assert.equal(verify(undefined), false);
+    assert.equal(verify('0'.repeat(64)), false);
+    assert.equal(verifyOperatorStoreMount(plan, digest, '/state/other', { dev: 0x820, ino: 10 }), false);
+    assert.equal(verifyOperatorStoreMount(plan, digest, '/state-other/store', { dev: 0x820, ino: 10 }), false);
+    state.bytes = canonical.replace('test', 'new');
+    state.mounts = root.replace('test', 'new');
+    assert.equal(verify(digest), false, 'changing both the host file and mount must not self-approve');
+  });
+
+  plainTest('F5 accepts exactly 4096 bytes and refuses an oversized policy before reading it', linux, t => {
+    const state = fixture(t);
+    state.mode = 0o440n;
+    state.bytes = canonical.replace('test', 'test' + 'a'.repeat(4096 - Buffer.byteLength(canonical)));
+    assert.ok(readOperatorMountPolicy(plan));
+    assert.equal(state.reads, 1);
+    state.bytes = state.bytes.replace('/dev/', '/dev/x');
+    assert.equal(readOperatorMountPolicy(plan), null);
+    assert.equal(state.reads, 1);
+  });
+
+  plainTest('F5 refuses ambiguous bytes, aliases, writable ancestors and changed evidence', linux, t => {
+    const state = fixture(t);
+    for (const bytes of [canonical.replace('test', '\\ud800'), canonical.replace('"/"', '"/\\udfff"'), '',
+      Buffer.from([255]), canonical + '\n',
+      canonical.replace('{', '{"type":"ext4",'), canonical.replace('{', '{"extra":null,'),
+      canonical.replace('"type":"ext4",', ''), canonical.replace('ext4', 'ext3')]) {
+      state.bytes = bytes;
+      assert.equal(readOperatorMountPolicy(plan), null);
+    }
+    state.bytes = canonical;
+    for (const [key, values] of Object.entries({
+      mode: [0o644n, 0o660n, 0o4640n], change: [{ size: 1n }, { nlink: 2n }, { uid: 1234n }, { gid: 1n }, { isFile: () => false }],
+      ancestor: [{ uid: 1234n }, { mode: 0o775n }], replaced: [{ ino: 8n }, { ctimeNs: 10n }],
+      closeFailure: [location, '/etc'], missing: [location, '/etc/skeleton-skills'], symlink: [plan.agentHome, plan.project],
+      mounts: ['', root + root, root.replace('7 1', '9 1'), root.replace('8:32', '8:33'),
+        root.replace(' / / ', ' /other / '), root + root.replace('7 1', '9 1'), root + alias.replace('/mnt/wslg/distro', '/other/nested'),
+        root + alias.replace('/mnt/wslg/distro', '/etc'), root + alias.replace('/mnt/wslg/distro', '/run')],
+    })) {
+      const previous = state[key];
+      for (const bad of values) {
+        state[key] = bad;
+        assert.equal(readOperatorMountPolicy(plan), null, key);
+      }
+      state[key] = previous;
+    }
+    for (const change of [{ project: '/etc' }, { scratch: '/etc/skeleton-skills' },
+      { storeParent: '/' }, { project: '/work\uFFFD' }, { scratch: '/run/\ud800' },
+      { writableBinds: [] }, { writableBinds: [plan.agentHome, '/etc'] }]) {
+      assert.equal(readOperatorMountPolicy({ ...plan, ...change }), null);
+    }
+    assert.ok(readOperatorMountPolicy(plan));
+  });
 });

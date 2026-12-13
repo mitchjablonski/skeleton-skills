@@ -275,6 +275,34 @@ replacement with identical mount metadata remains indistinguishable.
 The offline controls in `test/strict-storage-filesystem.test.mjs` use
 synthetic mount tables and disposable directories. They create no mounts.
 
+### F5 operator policy reader (sts-fujl)
+
+The proposed Linux host location is `/etc/skeleton-skills/<effective uid>/store-mount.json`.
+Only the operator provisions it. The reader never creates or changes it.
+It requires root-owned directories without group or other write access, a
+single-link root-owned regular file in the launcher's effective group with
+mode 0440 or 0640, and nonzero launcher UID and GID. All components must
+be on the unique root mount. The file contains at most 4096 UTF-8 bytes
+in this exact compact key order with one final LF. This example is synthetic.
+
+```json
+{"mountPoint":"/","type":"ext4","source":"/dev/example"}
+```
+
+`readOperatorMountPolicy(plan)` in `lib/strict-operator-mount.mjs` returns
+a candidate and its SHA-256 digest. The trusted host must supply the existing
+canonical project, store parent, scratch, agent home and **every** writable
+bind source. The reader excludes those trees and common temporary directories.
+It refuses aliases of the root device intersecting those trees, even benign ones.
+
+`verifyOperatorStoreMount` rereads the file and requires the previously
+confirmed digest and the store preflight. A caller-supplied hash alone cannot
+prove consent. Before launch the operator must see and confirm the initial
+policy and any change, with the digest recorded in durable history. That
+confirmation, history binding and store integration remain open. These
+helpers do not enforce policy in production. Offline tests simulate the host
+and never provision a real file.
+
 ## Out of scope
 
 - Real power-loss durability on any filesystem, including whether the VHDX
