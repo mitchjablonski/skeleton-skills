@@ -396,7 +396,7 @@ describe('F5 operator policy', () => {
   // Entirely synthetic. No files in /etc are read or provisioned.
   function fixture(t) {
     const paths = new Map(), opened = [];
-    const state = { bytes: canonical, mounts: root + alias, mode: 0o640n, change: {}, opened };
+    const state = { bytes: canonical, mounts: root + alias, mode: 0o640n, change: {}, opened, reads: 0 };
     t.mock.method(process, 'geteuid', () => 1234);
     t.mock.method(process, 'getegid', () => 5678);
     const stat = name => {
@@ -417,7 +417,11 @@ describe('F5 operator policy', () => {
       paths.set(fd, name);
       return fd;
     });
-    t.mock.method(fs, 'closeSync', fd => { paths.delete(fd); });
+    t.mock.method(fs, 'closeSync', fd => {
+      const name = paths.get(fd);
+      paths.delete(fd);
+      if (name === state.closeFailure) throw Error('close failed');
+    });
     t.mock.method(fs, 'fstatSync', fd => ['/state/store', '/state-other/store'].includes(paths.get(fd)) ?
       { dev: 0x820, ino: 10 } : stat(paths.get(fd)));
     t.mock.method(fs, 'statfsSync', () => ({ type: 0xef53 }));
@@ -425,6 +429,7 @@ describe('F5 operator policy', () => {
     t.mock.method(fs, 'readFileSync', name => name === '/proc/self/mountinfo' ? state.mounts : 'mnt_id: 7\n');
     t.mock.method(fs, 'readSync', (fd, buffer) => {
       if (paths.get(fd) !== location) throw Error('wrong descriptor');
+      state.reads++;
       return Buffer.from(state.bytes).copy(buffer);
     });
     t.after(() => assert.equal(paths.size, 0, 'no descriptors retained'));
@@ -453,9 +458,21 @@ describe('F5 operator policy', () => {
     assert.equal(verify(digest), false, 'changing both the host file and mount must not self-approve');
   });
 
+  plainTest('F5 accepts exactly 4096 bytes and refuses an oversized policy before reading it', linux, t => {
+    const state = fixture(t);
+    state.mode = 0o440n;
+    state.bytes = canonical.replace('test', 'test' + 'a'.repeat(4096 - Buffer.byteLength(canonical)));
+    assert.ok(readOperatorMountPolicy(plan));
+    assert.equal(state.reads, 1);
+    state.bytes = state.bytes.replace('/dev/', '/dev/x');
+    assert.equal(readOperatorMountPolicy(plan), null);
+    assert.equal(state.reads, 1);
+  });
+
   plainTest('F5 refuses ambiguous bytes, aliases, writable ancestors and changed evidence', linux, t => {
     const state = fixture(t);
-    for (const bytes of [canonical.replace('test', '\\ud800'), canonical.replace('"/"', '"/\\udfff"'), '', ' '.repeat(4097), Buffer.from([255]), canonical + '\n',
+    for (const bytes of [canonical.replace('test', '\\ud800'), canonical.replace('"/"', '"/\\udfff"'), '',
+      Buffer.from([255]), canonical + '\n',
       canonical.replace('{', '{"type":"ext4",'), canonical.replace('{', '{"extra":null,'),
       canonical.replace('"type":"ext4",', ''), canonical.replace('ext4', 'ext3')]) {
       state.bytes = bytes;
@@ -463,10 +480,11 @@ describe('F5 operator policy', () => {
     }
     state.bytes = canonical;
     for (const [key, values] of Object.entries({
-      mode: [0o644n, 0o660n, 0o4640n], change: [{ nlink: 2n }, { uid: 1234n }, { gid: 1n }, { isFile: () => false }],
+      mode: [0o644n, 0o660n, 0o4640n], change: [{ size: 1n }, { nlink: 2n }, { uid: 1234n }, { gid: 1n }, { isFile: () => false }],
       ancestor: [{ uid: 1234n }, { mode: 0o775n }], replaced: [{ ino: 8n }, { ctimeNs: 10n }],
-      missing: [location, '/etc/skeleton-skills'], symlink: [plan.agentHome, plan.project],
-      mounts: ['', root + root, root + alias.replace('/mnt/wslg/distro', '/other/nested'),
+      closeFailure: [location, '/etc'], missing: [location, '/etc/skeleton-skills'], symlink: [plan.agentHome, plan.project],
+      mounts: ['', root + root, root.replace('7 1', '9 1'), root.replace('8:32', '8:33'),
+        root.replace(' / / ', ' /other / '), root + root.replace('7 1', '9 1'), root + alias.replace('/mnt/wslg/distro', '/other/nested'),
         root + alias.replace('/mnt/wslg/distro', '/etc'), root + alias.replace('/mnt/wslg/distro', '/run')],
     })) {
       const previous = state[key];
@@ -477,7 +495,8 @@ describe('F5 operator policy', () => {
       state[key] = previous;
     }
     for (const change of [{ project: '/etc' }, { scratch: '/etc/skeleton-skills' },
-      { storeParent: '/' }, { project: '/work\uFFFD' }, { scratch: '/run/\ud800' }, { writableBinds: [] }, { writableBinds: [plan.agentHome, '/etc'] }]) {
+      { storeParent: '/' }, { project: '/work\uFFFD' }, { scratch: '/run/\ud800' },
+      { writableBinds: [] }, { writableBinds: [plan.agentHome, '/etc'] }]) {
       assert.equal(readOperatorMountPolicy({ ...plan, ...change }), null);
     }
     assert.ok(readOperatorMountPolicy(plan));
