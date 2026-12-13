@@ -62,6 +62,26 @@ plainTest('F5 handles escaped fields, high device numbers and a dedicated store 
   assert.equal(matchesStoreMount(observed, { ...expected, source: '/dev/vg ' }), false);
 });
 
+plainTest('F5 refuses missing evidence and invalid host inputs without opening a path', t => {
+  const open = t.mock.method(fs, 'openSync', () => assert.fail('unexpected store lookup'));
+  const expected = { mountPoint: '/owned', type: 'ext4', source: '/dev/test' };
+  const identity = { dev: 1, ino: 2 };
+  for (const observed of [null, undefined, {}, false]) {
+    assert.equal(matchesStoreMount(observed, expected), false);
+  }
+  for (const config of [null, undefined, {}, { ...expected, source: '' },
+    { ...expected, type: 'ext3' }, { ...expected, mountPoint: '/wrong' }]) {
+    assert.equal(verifyExpectedStoreMount('/owned/store', identity, config), false);
+  }
+  for (const dir of [undefined, '', 'relative', '/owned/../store', '/owned2/store']) {
+    assert.equal(verifyExpectedStoreMount(dir, identity, expected), false);
+  }
+  for (const seen of [null, {}, { dev: -1, ino: 2 }, { dev: 1 }, { dev: 1, ino: NaN }]) {
+    assert.equal(verifyExpectedStoreMount('/owned/store', seen, expected), false);
+  }
+  assert.equal(open.mock.callCount(), 0);
+});
+
 plainTest('F5 checks one pinned directory and closes it even on refusal', linux, t => {
   const dir = fs.realpathSync(anyScratch(t));
   const identity = fs.lstatSync(dir);
