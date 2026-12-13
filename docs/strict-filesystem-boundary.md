@@ -177,7 +177,7 @@ Each row is decided (agent-aligned, Mitch-approved 2026-12-11), as agreed on the
 | F4 | drvfs is admitted as an import source only after its import probes (below) pass. Until then, the checkout must be on ext4. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented, probes not written |
 | F5 | Refuse bind mounts and nested mounts under a store root (through mountinfo, [proc_pid_mountinfo(5)](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)) until a probe covers them. A non-`/` `root` field (field 4) refuses as a subtree mount (a subdirectory bind or a btrfs subvolume). Because a whole-filesystem bind also shows `/`, admission needs **positive evidence for the expected mount**, scoped to **the mount containing the store root** (longest mount-point prefix, with field 3 `major:minor` equal to the root's `st_dev`): it must have the expected mount point (field 5), filesystem type and source, as named in host-owned configuration, and be the only entry at that mount point. The rule says nothing about other mounts of the same device elsewhere: stock WSLg binds the whole distribution root at `/mnt/wslg/distro` with the same `major:minor`, and that alias is expected. Several entries stacked at the expected mount point are detected and refuse. **Stated limit:** a lone replacement bind of the same filesystem at the expected mount point looks identical to the original in mountinfo, so this rule can't detect it. No mount beneath the store root is allowed. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented |
 | F6 | The Tier A anchor lives on the Windows side, reached through drvfs, as D2 decides ([strict-anti-rollback.md](strict-anti-rollback.md)). Windows-side durability stays a named limit, not a claim. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented (the anchor is mock-only) |
-| F7 | Process-crash and `wsl --shutdown` tests run now. A `wsl --shutdown` test runs only on an **isolated, independently approved test host**, because it stops every running distribution on that host, not only the one under test. A disposable, independently approved distribution is enough only for `wsl --terminate <distro>` and process-crash tests. Power loss stays outside this qualification. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented, no approved host or distribution yet |
+| F7 | Process-crash and `wsl --shutdown` tests run now. A `wsl --shutdown` test runs only on an **isolated, independently approved test host**, because it stops every running distribution on that host, not only the one under test. A disposable, independently approved distribution is enough only for `wsl --terminate <distro>` and process-crash tests. Power loss stays outside this qualification. | decided (agent-aligned, Mitch-approved 2026-12-11); cooperative trace and opt-in process runner available (see [F7 process checkpoints](#f7-process-checkpoints-sts-8ar6)). No approved test distribution or host recorded |
 
 ## Probes behind each proposed "supported"
 
@@ -209,6 +209,35 @@ fails it.
   `rename` over an existing name keeps the inode of the source. `O_NOFOLLOW`
   on a symlink fails with `ELOOP`. Timestamps have nanosecond resolution.
 
+### F7 process checkpoints (sts-8ar6)
+
+Run `node test/live/strict-store-crash.mjs --trace` on Linux with an ext4
+test root. The default suite runs this cooperative check. A fresh child
+writes each fixture, reports completed operations in order and checks the
+visible names, bytes and lock refusals while paused. Successful retries
+that could sync data wait until the child exits. The parent reopens each
+completed store. This trace supplies no crash or power-loss evidence.
+
+The separate process test requires an independently approved disposable
+WSL distribution. Inside that distribution, use
+`node test/live/strict-store-crash.mjs --approved-disposable-distro NAME`
+with its exact name. Matching the name is an accidental-use check. It
+cannot establish approval or isolation. Use only a disposable ext4 test
+root there. Each point gets a fresh writer and store. The writer sends
+itself SIGKILL after the named operation. The parent requires the exact
+trace prefix and signal, checks the store before cleanup and removes only
+that trial's scratch tree. It never terminates a distribution or VM.
+
+| Adapter | Required observation |
+| --- | --- |
+| Capture | Before link, no public blob. Between link and unlink, the two names share one inode and reads refuse. After unlink, the exact capture is readable. |
+| Authority | Exact old or committed record according to rename. A retained lock refuses reads of instance identity and submit. After unlock, the same request replays its committed result. |
+| Version | One flat file and its stage directory. No visible version before install. Access refuses while the version lock remains, including just after rename. After release, the installed manifest verifies. |
+| Current | The raw pointer adapter reads the old pointer before rename and the new one afterward. This excludes the coordinator's publication lock and journal. |
+
+The process run, VM stop and full qualification remain open. The trace
+and process modes both report `strictState: unverified`.
+
 **ext4 and tmpfs, scratch**
 - `createScratch` and `remove` on each type, including a nested mount
   refused at removal and a symlink inside scratch unlinked, not followed
@@ -226,6 +255,53 @@ fails it.
 - The ext4 crash and VM-stop rows, repeated for the anchor file under the
   chosen Windows path, plus a Windows-side restore of the anchor alone (it
   must only make the anchor older, which the X11 design accepts).
+
+### F5 preflight (sts-pob6)
+
+`verifyExpectedStoreMount(directory, identity, expected)` in
+`lib/strict-store-mount.mjs` checks an existing directory. Give it
+the earlier ownership check's device and inode, plus an independent host
+expectation with `mountPoint`, `type` (ext4) and `source`. The path must be
+absolute and canonical. One open descriptor supplies the directory identity,
+path, filesystem magic and mount ID. The matcher checks the mount's device
+and rejects a subtree, a second entry at the expected mountpoint, a closer
+covering mount or any mount below the store. An unrelated WSLg alias of
+the same filesystem is allowed.
+
+This is a preflight only. F5 enforcement remains open pending trusted host
+configuration and integration into durable history and both store adapters.
+Never derive the expectation from the target or its project. A single
+replacement with identical mount metadata remains indistinguishable.
+The offline controls in `test/strict-storage-filesystem.test.mjs` use
+synthetic mount tables and disposable directories. They create no mounts.
+
+### F5 operator policy reader (sts-fujl)
+
+The proposed Linux host location is `/etc/skeleton-skills/<effective uid>/store-mount.json`.
+Only the operator provisions it. The reader never creates or changes it.
+It requires root-owned directories without group or other write access, a
+single-link root-owned regular file in the launcher's effective group with
+mode 0440 or 0640, and nonzero launcher UID and GID. All components must
+be on the unique root mount. The file contains at most 4096 UTF-8 bytes
+in this exact compact key order with one final LF. This example is synthetic.
+
+```json
+{"mountPoint":"/","type":"ext4","source":"/dev/example"}
+```
+
+`readOperatorMountPolicy(plan)` in `lib/strict-operator-mount.mjs` returns
+a candidate and its SHA-256 digest. The trusted host must supply the existing
+canonical project, store parent, scratch, agent home and **every** writable
+bind source. The reader excludes those trees and common temporary directories.
+It refuses aliases of the root device intersecting those trees, even benign ones.
+
+`verifyOperatorStoreMount` rereads the file and requires the previously
+confirmed digest and the store preflight. A caller-supplied hash alone cannot
+prove consent. Before launch the operator must see and confirm the initial
+policy and any change, with the digest recorded in durable history. That
+confirmation, history binding and store integration remain open. These
+helpers do not enforce policy in production. Offline tests simulate the host
+and never provision a real file.
 
 ## Out of scope
 

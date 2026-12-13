@@ -63,9 +63,23 @@ function fakeDocument() {
   };
 }
 
-// WebCrypto finishes on the thread pool, not in a fixed number of turns, so
-// let timers run as well as immediates.
-const settle = async () => {
+// Startup and Re-read finish after WebCrypto and, for listener tests, HTTP.
+// Wait for the page to leave its initial/loading state, including error states.
+// Each test still checks the specific outcome it expects.
+async function waitForView({ ids, calls }) {
+  const deadline = performance.now() + 5000;
+  while (!ids.status.textContent || ids.status.textContent === "Loading the stored capture…") {
+    if (performance.now() >= deadline) {
+      assert.fail("View did not finish. Status " + JSON.stringify(ids.status.textContent) +
+        ", view requests " + calls.filter(c => c.url === "/api/view").length);
+    }
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+}
+
+// A held button should send nothing. Keep the observation window for those
+// negative assertions because no subsequent status change is expected.
+const flushHeldClick = async () => {
   for (let i = 0; i < 10; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2));
     for (let j = 0; j < 5; j += 1) await new Promise((resolve) => setImmediate(resolve));
@@ -123,7 +137,7 @@ async function openPage(t, viewReplies, { hash = `#n=${NONCE}`, transport = null
     return asResponse(await reply(), init.headers?.["x-skel-tab"], init.headers?.["x-skel-req"]);
   });
   await import(`${APP.href}?run=${run += 1}`);
-  await settle();
+  await waitForView({ ids: doc.ids, calls });
   return { doc, ids: doc.ids, calls, views: () => calls.filter((c) => c.url === "/api/view").length };
 }
 
@@ -139,7 +153,7 @@ test("R7: a network failure shows the reopen copy, clears the page and holds Re-
   assert.equal(page.ids.decide.children.length, 0);
   assert.equal(page.ids["window-phrase"].hidden, true);
   page.ids.reread.click();
-  await settle();
+  await flushHeldClick();
   assert.equal(page.views(), 1, "a held Re-read sends nothing");
 });
 
@@ -154,11 +168,11 @@ test("R7: the listener stopping after an earlier load still gives the reopen cop
   assert.equal(page.ids.status.textContent, UNAVAILABLE);
   assert.equal(page.ids.reread.disabled, false);
   page.ids.reread.click();
-  await settle();
+  await waitForView(page);
   assert.equal(page.ids.status.textContent, CONNECTION_FAILED);
   assert.equal(page.ids.reread.disabled, true);
   page.ids.reread.click();
-  await settle();
+  await flushHeldClick();
   assert.equal(page.views(), 2, "nothing is sent after the connection failed");
 });
 
@@ -194,7 +208,7 @@ test("R7: a connection failure after a rendered capture removes the capture, cod
     assert.equal(page.ids["window-phrase"].hidden, false);
     assert.equal(page.ids.reread.disabled, false);
     page.ids.reread.click();
-    await settle();
+    await waitForView(page);
     assert.equal(page.ids.status.textContent, CONNECTION_FAILED);
     assert.equal(page.ids.view.children.length, 0);
     assert.equal(page.ids.decide.children.length, 0);
@@ -222,8 +236,12 @@ test("Re-read shows only a loading status while the next capture is pending",
     assert.equal(page.ids.reread.disabled, true);
     assert.equal(page.ids.status.textContent, "Loading the stored capture…");
 
+    let finished = false;
+    const ready = waitForView(page).then(() => { finished = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finished, false, "a pending view is not ready");
     sendReply(json(200, body));
-    await settle();
+    await ready;
     assert.ok(page.ids.view.children.length > 0);
     assert.ok(page.ids.decide.children.length > 0);
     assert.equal(page.ids["window-phrase"].hidden, false);
@@ -241,7 +259,7 @@ test("a malformed body or capture still offers Re-read", async (t) => {
     assert.equal(page.ids.reread.disabled, false);
     assert.equal(page.ids.view.children.length, 0);
     page.ids.reread.click();
-    await settle();
+    await waitForView(page);
     assert.equal(page.views(), 2, "Re-read asks again");
     assert.equal(page.ids.status.textContent, UNAVAILABLE);
   }
@@ -348,7 +366,7 @@ test("C3: the count rechecks geometry on scroll, so a line uncovered from under 
     assert.equal(viewedText(page.ids), COUNT(2, "2 files"), "scrolling away keeps a file counted");
 
     page.ids.reread.click();
-    await settle();
+    await waitForView(page);
     assert.equal(win.resizers[0].connected, false, "Re-read stops the old count");
     assert.equal(win.listeners.length, 2, "only the new count's scroll and resize listeners remain");
     const [a2, b2] = lastLines(page.ids);
@@ -370,7 +388,7 @@ test("C3: a failed Re-read after a render stops the file count",
     win.fire("scroll");
     assert.equal(win.listeners.length, 2);
     page.ids.reread.click();
-    await settle();
+    await waitForView(page);
     assert.equal(page.ids.status.textContent, UNAVAILABLE);
     assert.equal(win.listeners.length, 0);
     assert.equal(win.frames.size, 0, "a pending check is cancelled");
@@ -453,7 +471,7 @@ test("C14: a view without a valid MAC is a connection failure, whatever it says"
     assert.equal(page.ids.view.children.length, 0, name);
     assert.equal(page.ids.decide.children.length, 0, name);
     page.ids.reread.click();
-    await settle();
+    await flushHeldClick();
     assert.equal(page.views(), 1, `${name}: a held Re-read sends nothing`);
   }
 });
@@ -509,7 +527,7 @@ test("C14: after the listener stops, a fake server on the old port answering the
     t.after(() => new Promise((resolve) => { fake.closeAllConnections?.(); fake.close(() => resolve()); }));
 
     page.ids.reread.click();
-    await settle();
+    await waitForView(page);
     assert.equal(seen.length, 1, "the fake server answered the page's request");
     assert.match(seen[0].tab, /^[A-Za-z0-9_-]{43}$/);
     assert.equal(page.ids.status.textContent, CONNECTION_FAILED);
@@ -517,7 +535,7 @@ test("C14: after the listener stops, a fake server on the old port answering the
     assert.equal(page.ids.view.children.length, 0);
     assert.equal(page.ids.decide.children.length, 0);
     page.ids.reread.click();
-    await settle();
+    await flushHeldClick();
     assert.equal(seen.length, 1, "a held Re-read sends nothing");
   });
 
@@ -598,7 +616,7 @@ test("C14: each load sends a fresh request nonce, and an authenticated view repl
     const page = await openPage(t, [() => json(200, servedBody()), replayLast]);
     assert.match(page.ids.status.textContent, /^Showing stored capture /, "the first load's authenticated view renders");
     page.ids.reread.click();
-    await settle();
+    await waitForView(page);
     const requests = page.calls.filter((c) => c.url === "/api/view").map((c) => c.request);
     assert.equal(requests.length, 2);
     for (const request of requests) assert.match(request, /^[A-Za-z0-9_-]{43}$/);
@@ -659,7 +677,7 @@ test("sts-p09u: through the real listener, each lost-outcome reason shows the un
     assert.ok(tab.ids.decide.children.length > 0);
     outcome = { state: "unknown", reason: "outcome-unknown" };
     tab.ids.reread.click();
-    await settle();
+    await waitForView(tab);
     assertLostOutcome(tab, "outcome-unknown");
   });
 
