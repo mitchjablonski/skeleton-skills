@@ -3,9 +3,8 @@
 // primitives. No authority activation, external service, model or network.
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { observeFilesystem } from "./strict-benchmark-root.mjs";
+import { allocateTemp, cleanupOwned, observeFilesystem } from "./strict-benchmark-root.mjs";
 
 const WARMUP = 5;
 const SAMPLES = 20;
@@ -65,29 +64,6 @@ function fixtureText(token) {
   for (let index = 0; index < 54; index += 1) lines.push(`export const padding${index} = "${"x".repeat(44)}";`);
   lines.push("// /SKEL[1]");
   return `${lines.join("\n")}\n`;
-}
-function allocateTemp(parent, label) {
-  const realParent = fs.realpathSync(parent);
-  if (!fs.statSync(realParent).isDirectory()) throw Error("fixture parent is not a directory");
-  const marker = randomUUID();
-  const root = fs.mkdtempSync(path.join(realParent, `.strict-perf-${label}-`));
-  return { root, realParent, marker, marked: false };
-}
-function cleanupOwned(temp) {
-  // A marker write can fail after creating a partial file. Never recurse
-  // without a completed marker, even if the partial contents happen to match.
-  if (!temp.marked) {
-    fs.rmdirSync(temp.root);
-    return !fs.existsSync(temp.root);
-  }
-  const root = fs.realpathSync(temp.root);
-  if (!root.startsWith(`${temp.realParent}${path.sep}`)
-    || !path.basename(root).startsWith(".strict-perf-")
-    || fs.readFileSync(path.join(root, ".strict-perf-owner"), "utf8") !== temp.marker) {
-    throw Error("refusing to clean unexpected benchmark path");
-  }
-  fs.rmSync(root, { recursive: true, force: false });
-  return !fs.existsSync(root);
 }
 function openDirectory(directory) {
   return fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
