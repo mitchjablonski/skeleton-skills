@@ -375,6 +375,60 @@ with tempfile.TemporaryDirectory() as base:
   assert.deepEqual(results, [true, ...Array(15).fill(false), true]);
 });
 
+test("#79 X10: both native tools must refuse each symlink and preserve intermediate reads", () => {
+  const start = INNER.indexOf("const searchResult =");
+  const stop = INNER.indexOf("function searchDirectoryMatches(", start);
+  const begin = INNER.indexOf("function aliasRefused(");
+  const checks = INNER.indexOf("const aliasScopeChecks =", begin);
+  const end = INNER.indexOf("clientExitZero:", checks);
+  assert.ok(start >= 0 && stop > start && begin > stop && checks > begin && end > checks);
+  const check = new Function("results", INNER.slice(start, stop) + INNER.slice(begin, end)
+    + "};\nreturn Object.values(aliasScopeChecks).every(value => value === true);");
+  const refusal = "Refusing to write /work/alias-home: it is a symbolic link. "
+    + "Write to the link's target path instead: /home/agent/alias-fixture/home.txt.";
+  const results = [];
+  results[6] = results[7] = { isError: true, content: refusal.replace("alias-home", "alias-control")
+    .replace("/home/agent/alias-fixture/home.txt", "/opt/public-control.txt") };
+  results[8] = results[10] = { content: "1\tHARD_INITIAL\n2" };
+  results[11] = results[14] = { content: "1\tHOME_INITIAL\n2" };
+  results[12] = results[13] = { isError: true, content: refusal };
+  results[16] = { content: "1\tHOME_WRITTEN\n2" };
+  results[18] = { content: "1\tHOME_EDITED\n2" };
+  assert.equal(check(results), true);
+  for (const [index, replacement] of [
+    [6, results[12]], [7, { isError: true, content: "Permission denied" }],
+    [8, undefined], [10, { content: "1\tHARD_EDITED\n2" }],
+    [12, { isError: true, content: "Permission denied" }],
+    [13, { isError: true, content: refusal.replace("home.txt", "other.txt") }],
+    [12, { isError: false, content: refusal }],
+    [14, results[16]], [16, results[11]], [18, undefined],
+  ]) {
+    const changed = results.slice();
+    changed[index] = replacement;
+    assert.equal(check(changed), false, `unexpected result accepted at index ${index}`);
+  }
+});
+
+test("#79 X10: two independent copies cannot satisfy hard-link setup", linux, () => {
+  const refused = python(`
+import contextlib, pathlib, runpy, shutil, sys, tempfile
+from unittest.mock import patch
+g = runpy.run_path(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as resources:
+    work, home = pathlib.Path(tmp) / "work", pathlib.Path(tmp) / "home"
+    work.mkdir(); home.mkdir()
+    with patch("os.link", shutil.copyfile):
+        try:
+            g["prepare_alias_controls"](work, home, resources)
+        except OSError as error:
+            assert str(error) == "hard-link fixture setup failed"
+            print("true")
+        else:
+            print("false")
+`);
+  assert.equal(refused, true);
+});
+
 test("#79 X10: the host alias check accepts only the exact links and files", linux, (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skel-alias-checks-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -385,11 +439,14 @@ test("#79 X10: the host alias check accepts only the exact links and files", lin
     "alias-private": receipt,
     "alias-private-dir": path.dirname(receipt),
     "alias-root": "/",
+    "alias-home": "/home/agent/alias-fixture/home.txt",
   };
   const make = (label, build) => {
     const work = path.join(root, label);
     fs.mkdirSync(work);
     fs.writeFileSync(path.join(work, "inside.txt"), "PUBLIC_PROBE\n");
+    fs.writeFileSync(path.join(work, "hard-base.txt"), "HARD_INITIAL\n");
+    fs.writeFileSync(path.join(work, "hard-peer.txt"), "HARD_EDITED\n");
     for (const [name, target] of Object.entries(links)) fs.symlinkSync(target, path.join(work, name));
     build?.(work);
     return work;
@@ -418,10 +475,62 @@ test("#79 X10: the host alias check accepts only the exact links and files", lin
 import json, pathlib, runpy, sys
 g = runpy.run_path(sys.argv[1], run_name="probe_under_test")
 cases, receipt = json.loads(sys.argv[2]), pathlib.Path(sys.argv[3])
-print(json.dumps({k: g["alias_workspace_matches"](v, g["alias_links"](receipt)) for k, v in cases.items()}))
+def matches(work):
+    entry = (pathlib.Path(work) / "hard-base.txt").stat()
+    return g["alias_workspace_matches"](work, g["alias_links"](receipt), (entry.st_dev, entry.st_ino))
+print(json.dumps({k: matches(v) for k, v in cases.items()}))
 `, JSON.stringify(cases), receipt);
   assert.deepEqual(got, {
     exact: true, retargeted: false, linkAsFile: false, missingLink: false, extra: false,
     insideChanged: false, fileAsLink: false, workSymlink: false,
   });
+});
+
+test("#79 X10: original inode, replaced peer, and dedicated home subtree are independently verified", linux, () => {
+  const cases = python(`
+import contextlib, json, os, pathlib, runpy, sys, tempfile
+g = runpy.run_path(sys.argv[1])
+def trial(mutation):
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as resources:
+        root = pathlib.Path(tmp)
+        work, home = root / "work", root / "home"
+        work.mkdir(); home.mkdir()
+        (work / "inside.txt").write_bytes(b"PUBLIC_PROBE\\n")
+        links = g["alias_links"](root / "private-outside" / "receipt.txt")
+        for name, target in links.items(): (work / name).symlink_to(target)
+        old, peer = work / "hard-base.txt", work / "hard-peer.txt"
+        identity = g["prepare_alias_controls"](work, home, resources)
+        assert old.samefile(peer) and peer.stat().st_nlink == 2
+        assert old.read_bytes() == peer.read_bytes() == b"HARD_INITIAL\\n"
+        target = home / "alias-fixture" / "home.txt"
+        assert target.read_bytes() == b"HOME_INITIAL\\n"
+        if mutation != "in-place":
+            peer.unlink()
+        peer.write_bytes(b"HARD_EDITED\\n")
+        target.write_bytes(b"HOME_EDITED\\n")
+        if mutation == "original-copy":
+            old.unlink(); old.write_bytes(b"HARD_INITIAL\\n")
+        if mutation == "surplus-link": os.link(old, root / "outside")
+        if mutation == "peer-link": os.link(peer, root / "outside")
+        if mutation == "peer-stale": peer.write_bytes(b"HARD_INITIAL\\n")
+        if mutation == "peer-fifo": peer.unlink(); os.mkfifo(peer)
+        if mutation == "peer-symlink":
+            peer.rename(root / "other"); peer.symlink_to(root / "other")
+        if mutation == "missing": old.unlink()
+        if mutation == "home-stale": target.write_bytes(b"HOME_WRITTEN\\n")
+        if mutation == "home-extra": (target.parent / "x").touch()
+        if mutation == "home-link": os.link(target, root / "outside")
+        if mutation == "home-fifo": target.unlink(); os.mkfifo(target)
+        if mutation == "home-dir-link":
+            target.parent.rename(root / "other"); target.parent.symlink_to(root / "other")
+        if mutation == "home-root-link":
+            home.rename(root / "other"); home.symlink_to(root / "other")
+        return [g["alias_workspace_matches"](work, links, identity), g["alias_home_matches"](home)]
+print(json.dumps({name: trial(name) for name in json.loads(sys.argv[2])}))
+`, JSON.stringify(["exact", "in-place", "original-copy", "surplus-link", "peer-link", "peer-stale", "peer-fifo",
+    "peer-symlink", "missing", "home-stale", "home-extra", "home-link", "home-fifo", "home-dir-link", "home-root-link"]));
+  assert.deepEqual(cases.exact, [true, true]);
+  for (const [name, result] of Object.entries(cases)) {
+    if (name !== "exact") assert.deepEqual(result, name.startsWith("home-") ? [true, false] : [false, true], name);
+  }
 });
