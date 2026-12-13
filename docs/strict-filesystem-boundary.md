@@ -157,7 +157,7 @@ Each row is decided (agent-aligned, Mitch-approved 2026-12-11), as agreed on the
 | F4 | drvfs is admitted as an import source only after its import probes (below) pass. Until then, the checkout must be on ext4. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented, probes not written |
 | F5 | Refuse bind mounts and nested mounts under a store root (through mountinfo, [proc_pid_mountinfo(5)](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)) until a probe covers them. A non-`/` `root` field (field 4) refuses as a subtree mount (a subdirectory bind or a btrfs subvolume). Because a whole-filesystem bind also shows `/`, admission needs **positive evidence for the expected mount**, scoped to **the mount containing the store root** (longest mount-point prefix, with field 3 `major:minor` equal to the root's `st_dev`): it must have the expected mount point (field 5), filesystem type and source, as named in host-owned configuration, and be the only entry at that mount point. The rule says nothing about other mounts of the same device elsewhere: stock WSLg binds the whole distribution root at `/mnt/wslg/distro` with the same `major:minor`, and that alias is expected. Several entries stacked at the expected mount point are detected and refuse. **Stated limit:** a lone replacement bind of the same filesystem at the expected mount point looks identical to the original in mountinfo, so this rule can't detect it. No mount beneath the store root is allowed. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented |
 | F6 | The Tier A anchor lives on the Windows side, reached through drvfs, as D2 decides ([strict-anti-rollback.md](strict-anti-rollback.md)). Windows-side durability stays a named limit, not a claim. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented (the anchor is mock-only) |
-| F7 | Process-crash and `wsl --shutdown` tests run now. A `wsl --shutdown` test runs only on an **isolated, independently approved test host**, because it stops every running distribution on that host, not only the one under test. A disposable, independently approved distribution is enough only for `wsl --terminate <distro>` and process-crash tests. Power loss stays outside this qualification. | decided (agent-aligned, Mitch-approved 2026-12-11); not implemented, no approved host or distribution yet |
+| F7 | Process-crash and `wsl --shutdown` tests run now. A `wsl --shutdown` test runs only on an **isolated, independently approved test host**, because it stops every running distribution on that host, not only the one under test. A disposable, independently approved distribution is enough only for `wsl --terminate <distro>` and process-crash tests. Power loss stays outside this qualification. | decided (agent-aligned, Mitch-approved 2026-12-11); cooperative trace and opt-in process runner available (see [F7 process checkpoints](#f7-process-checkpoints-sts-8ar6)). No approved test distribution or host recorded |
 
 ## Probes behind each proposed "supported"
 
@@ -188,6 +188,35 @@ fails it.
 - Semantics check: `link` raises `nlink` to 2 and `unlink` brings it back to 1.
   `rename` over an existing name keeps the inode of the source. `O_NOFOLLOW`
   on a symlink fails with `ELOOP`. Timestamps have nanosecond resolution.
+
+### F7 process checkpoints (sts-8ar6)
+
+Run `node test/live/strict-store-crash.mjs --trace` on Linux with an ext4
+test root. The default suite runs this cooperative check. A fresh child
+writes each fixture, reports completed operations in order and checks the
+visible names, bytes and lock refusals while paused. Successful retries
+that could sync data wait until the child exits. The parent reopens each
+completed store. This trace supplies no crash or power-loss evidence.
+
+The separate process test requires an independently approved disposable
+WSL distribution. Inside that distribution, use
+`node test/live/strict-store-crash.mjs --approved-disposable-distro NAME`
+with its exact name. Matching the name is an accidental-use check. It
+cannot establish approval or isolation. Use only a disposable ext4 test
+root there. Each point gets a fresh writer and store. The writer sends
+itself SIGKILL after the named operation. The parent requires the exact
+trace prefix and signal, checks the store before cleanup and removes only
+that trial's scratch tree. It never terminates a distribution or VM.
+
+| Adapter | Required observation |
+| --- | --- |
+| Capture | Before link, no public blob. Between link and unlink, the two names share one inode and reads refuse. After unlink, the exact capture is readable. |
+| Authority | Exact old or committed record according to rename. A retained lock refuses reads of instance identity and submit. After unlock, the same request replays its committed result. |
+| Version | One flat file and its stage directory. No visible version before install. Access refuses while the version lock remains, including just after rename. After release, the installed manifest verifies. |
+| Current | The raw pointer adapter reads the old pointer before rename and the new one afterward. This excludes the coordinator's publication lock and journal. |
+
+The process run, VM stop and full qualification remain open. The trace
+and process modes both report `strictState: unverified`.
 
 **ext4 and tmpfs, scratch**
 - `createScratch` and `remove` on each type, including a nested mount
