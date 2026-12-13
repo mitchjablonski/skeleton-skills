@@ -273,6 +273,18 @@ def check_workspace_stage():
         owned.mkdir(mode=0o700)
         alias = root / 'alias'
         alias.symlink_to(owned, target_is_directory=True)
+        argv = admission['lifecycle']['bwrap_argv']
+        assert str(owned) in argv(owned)
+        for bad in (Path('/mnt'), Path('/mnt/c/project'), Path('relative'), alias):
+            try:
+                argv(bad)
+            except RuntimeError as exc:
+                assert str(exc) == 'workspace stage refused'
+            else:
+                raise AssertionError('invalid workspace bound')
+        leaf = capture['CaptureLauncher']('/unused/node', root)
+        with patch.object(os, 'pipe', side_effect=AssertionError('allocated fill pipes')):
+            assert leaf.start_fill(None, stage_type(root, owned)) is None
         for bad in (root.parent / 'stage-first', alias / 'stage-first', root / '..' / 'stage-first'):
             guard = stage_type(root, bad)
             try:
