@@ -408,7 +408,8 @@ class NamespaceLauncher(CaptureLauncher):
         lifecycle['prove_stopped'](namespace, deadline, extra=[('wrapper', namespace['outerFd'])])
         return True
 
-    def start_owned_namespace(self, generation, label, *, stage=None):
+    def start_owned_namespace(self, generation, label, *, workspace=None):
+        stage = workspace.path if workspace is not None else None
         if self.check_runtime is not None:
             self.check_runtime()
         if not self.peers_live(generation) or not self.listener_ready(generation):
@@ -431,7 +432,10 @@ class NamespaceLauncher(CaptureLauncher):
                 self.check_runtime()
             if not self.peers_live(generation) or not self.listener_ready(generation):
                 return None
+        if workspace is not None and not workspace.ready():
+            return None
         namespace = lifecycle['start_namespace'](self.run, label, stage=stage,
+                                                 stage_check=workspace.ready if workspace is not None else None,
                                                  stop_mode=self.stop_mode if stage is not None else None,
                                                  desktop_policy=self.desktop_policy,
                                                  interactive=self.interactive_client(stage))
@@ -441,13 +445,16 @@ class NamespaceLauncher(CaptureLauncher):
     def interactive_client(self, stage):
         return None
 
-    def start_fill(self, generation, stage):
+    def start_fill(self, generation, workspace):
+        if not workspace.ready():
+            return None
+        stage = workspace.path
         with ExitStack() as pending:
             stage_fd = None
             if self.finalization_enabled:
                 stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 pending.callback(os.close, stage_fd)
-            namespace = self.start_owned_namespace(generation, stage.name, stage=stage)
+            namespace = self.start_owned_namespace(generation, stage.name, workspace=workspace)
             if namespace is None:
                 return None
             lifecycle['alive_at_fault'](namespace)
@@ -661,10 +668,10 @@ class StartupFaultLauncher(NamespaceLauncher):
         super().__init__(*args, **kwargs)
         self.fault = fault
 
-    def start_owned_namespace(self, generation, label, *, stage=None):
+    def start_owned_namespace(self, generation, label, *, workspace=None):
         if self.fault == 'listener-loss-before-namespace':
             stop_listener(self)
-        namespace = super().start_owned_namespace(generation, label, stage=stage)
+        namespace = super().start_owned_namespace(generation, label, workspace=workspace)
         if namespace is not None:
             if self.fault == 'peer-loss-during-start':
                 generation.console.kill()

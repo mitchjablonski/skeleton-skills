@@ -96,6 +96,9 @@ def bwrap_argv(stage=None, *, stop_mode=None, silent_child=False, desktop_filter
     argv += ["--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
              "--ro-bind", str(HELPER), "/helper.py"]
     if stage is not None:
+        if (stage.anchor != "/" or stage.parts[:2] == ("/", "mnt")
+                or stage.resolve(strict=True) != stage):
+            raise RuntimeError("workspace stage refused")
         argv += ["--ro-bind", str(stage), "/fixture-stage"]
     mode = "agent-capture" if stage is not None else "agent"
     if stop_mode is not None:
@@ -346,8 +349,14 @@ class PinnedNamespace(NamedTuple):
 
 
 def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, silent_child=False,
-                    desktop_policy=False, interactive=None):
+                    desktop_policy=False, interactive=None, stage_check=None):
     """Start the agent namespace, directly or under a launcher stand-in."""
+    def launch(argv, **kwargs):
+        # The managed launcher keeps its stage pins until this call returns.
+        if stage_check is not None and stage_check() is not True:
+            raise RuntimeError("workspace stage changed")
+        return run.launch(argv, label, **kwargs)
+
     boot_id = host_boot_id()
     read_end, write_end = os.pipe()
     run.fd(read_end)
@@ -364,14 +373,14 @@ def start_namespace(run, label, launcher=False, *, stage=None, stop_mode=None, s
                 fd = compiled.fileno()
                 argv = bwrap_argv(stage, stop_mode=stop_mode, silent_child=silent_child, desktop_filter=fd,
                                  interactive=interactive)
-                process = run.launch(argv, label, pass_fds=(fd,), stdout=write_end,
-                                     stdin=interactive["channel"] if interactive is not None else subprocess.DEVNULL)
+                process = launch(argv, pass_fds=(fd,), stdout=write_end,
+                                 stdin=interactive["channel"] if interactive is not None else subprocess.DEVNULL)
         else:
             assert interactive is None
             argv = bwrap_argv(stage, stop_mode=stop_mode, silent_child=silent_child)
             if launcher:
                 argv = ["/usr/bin/python3", "-I", str(HELPER), "launcher", "--"] + argv
-            process = run.launch(argv, label, stdout=write_end)
+            process = launch(argv, stdout=write_end)
     finally:
         os.close(write_end)
     record = read_record(read_end, time.monotonic() + 5)

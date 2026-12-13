@@ -251,7 +251,140 @@ def check_presequence_and_invalid_expected():
     assert events == []
 
 
+def check_workspace_stage():
+    # Exercise the actual admission callback path without a client or namespace.
+    capture = admission['capture']
+    stage_type = capture['WorkspaceStage']
+    policy = stage_type.prepare.__globals__
+    mount = policy['_scratch_mount']
+    row = b'81 70 8:1 / / rw - ext4 /dev/root rw\n'
+    for fs in (b'ext4', b'tmpfs', b'xfs', b'btrfs'):
+        assert mount(b'81', row.replace(b'ext4', fs))
+    for bad in (b'', row + row, row.replace(b'81 ', b'811 '), row.replace(b'ext4', b'9p')):
+        assert not mount(b'81', bad)
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        for first in (Path('/mnt'), Path('/mnt/c/project')):
+            guard = stage_type(first, first / 'stage-first')
+            with patch.object(guard, '_pin', side_effect=AssertionError('opened mounted workspace')):
+                assert not guard.prepare()
+        owned = root / 'mnt-notes'
+        owned.mkdir(mode=0o700)
+        alias = root / 'alias'
+        alias.symlink_to(owned, target_is_directory=True)
+        argv = admission['lifecycle']['bwrap_argv']
+        assert str(owned) in argv(owned)
+        for bad in (Path('/mnt'), Path('/mnt/c/project'), Path('relative'), alias):
+            try:
+                argv(bad)
+            except RuntimeError as exc:
+                assert str(exc) == 'workspace stage refused'
+            else:
+                raise AssertionError('invalid workspace bound')
+        leaf = capture['CaptureLauncher']('/unused/node', root)
+        with patch.object(os, 'pipe', side_effect=AssertionError('allocated fill pipes')):
+            assert leaf.start_fill(None, stage_type(root, owned)) is None
+        for bad in (root.parent / 'stage-first', alias / 'stage-first', root / '..' / 'stage-first'):
+            guard = stage_type(root, bad)
+            try:
+                with patch.dict(policy, _scratch_mount=lambda *_: True):
+                    assert not guard.prepare()
+            finally:
+                guard.close()
+
+        # Pin the parent and new stage mount checks independently, without mounts.
+        with patch.dict(policy, _scratch_mount=lambda *_: True):
+            stage = owned / 'changed-mount'
+            guard = stage_type(root, stage)
+            with patch.object(guard, '_mount', side_effect=[b'1', b'2']):
+                assert not guard.prepare(), 'different parent mount accepted'
+            with patch.object(guard, '_mount', side_effect=[b'1', b'1', b'2']):
+                assert guard.prepare()
+                stage.mkdir(mode=0o700)
+                assert not guard.materialized(), 'different stage mount accepted'
+                assert not guard.ready()
+
+        # A private immediate parent must not hide an unsafe intermediate.
+        nested = owned / 'nested'
+        nested.mkdir(mode=0o700)
+        stage = nested / 'stage'
+        guard = stage_type(root, stage)
+        with patch.dict(policy, _scratch_mount=lambda *_: True):
+            owned.chmod(0o755)
+            before = set(os.listdir('/proc/self/fd'))
+            assert not guard.prepare()
+            assert set(os.listdir('/proc/self/fd')) == before
+            assert not guard.materialized()
+            owned.chmod(0o700)
+            assert guard.prepare()
+            assert not guard.materialized()  # stage has not been created
+            assert set(os.listdir('/proc/self/fd')) == before
+            assert guard.prepare()
+            stage.mkdir(mode=0o700)
+            assert guard.materialized()
+            owned.chmod(0o755)
+            assert not guard.ready()
+            guard.close()
+            assert set(os.listdir('/proc/self/fd')) == before
+            owned.chmod(0o700)
+
+        for fault in ('unavailable', 'outside', 'changed', 'ok'):
+            stage = owned / ('stage-' + fault)
+            selected = SimpleNamespace(directory=owned / 'history', expected=state, identity='selected')
+            generation = SimpleNamespace(enrollment=selected)
+            report = SimpleNamespace(origin=generation, state=state, sequence=0)
+            launcher = NamespaceLauncher('/unused/node', root, None)
+            launcher.current = generation
+            launcher.peers_live = lambda _: True
+            launcher.listener_ready = lambda _: True
+            launcher.admission = LaunchAdmission(generation, state, launcher.peers_live)
+
+            def seed(command):
+                assert command[2] == 'materialize-approved' and command[5] == stage
+                stage.mkdir(mode=0o700)
+                return SimpleNamespace(wait=lambda timeout: 0)
+
+            def verify_runtime():
+                if fault == 'changed':
+                    stage.rename(stage.with_suffix('.old'))
+                    stage.mkdir(mode=0o700)
+
+            launcher.spawn = Mock(side_effect=seed)
+            launcher.check_runtime = verify_runtime
+            launch = Mock(return_value={'process': object(), 'digests': 'started'})
+            launcher.supervisor = Mock()
+            destination = root.parent / stage.name if fault == 'outside' else stage
+            with patch.dict(policy, _scratch_mount=lambda *_: fault != 'unavailable'), \
+                    patch.dict(admission['lifecycle'], start_namespace=launch, alive_at_fault=Mock()):
+                result = launcher.admit_capture(selected, report, destination)
+            assert launcher.spawn.call_count == int(fault in ('changed', 'ok')), fault
+            assert launch.call_count == int(fault == 'ok'), fault
+            assert result == ('started' if fault == 'ok' else None), fault
+            if fault == 'ok':
+                assert not launch.call_args.kwargs['stage_check'](), 'stage pins survived admission'
+            # Even a rejected destination consumes this generation's report.
+            forbidden = Mock(side_effect=AssertionError('report reused'))
+            assert launcher.admission.admit(selected, report, 0, forbidden, forbidden) is None
+
+        # The last check must run after the argument list is assembled.
+        start_ns = admission['lifecycle']['start_namespace']
+        runner = SimpleNamespace(fd=os.close, launch=Mock(side_effect=AssertionError('launched')))
+        arguments = Mock(return_value=['unused'])
+        with patch.dict(start_ns.__globals__, boot_ticks=lambda: 123, host_boot_id=lambda: 'boot',
+                        bwrap_argv=arguments):
+            try:
+                start_ns(runner, 'fixture', stage=stage, stage_check=lambda: not arguments.called)
+            except RuntimeError as exc:
+                assert str(exc) == 'workspace stage changed'
+            else:
+                raise AssertionError('missing final workspace check')
+        arguments.assert_called_once()
+        runner.launch.assert_not_called()
+
+
 def check():
+    check_workspace_stage()
     check_report_deadline()
     expected = state.copy()
     gate = LaunchAdmission(generation, expected, lambda _: True)

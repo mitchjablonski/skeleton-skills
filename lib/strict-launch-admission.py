@@ -1,5 +1,113 @@
 """Host-side admission for a single launcher-owned authority/console generation."""
 
+from contextlib import ExitStack
+import os
+from pathlib import Path
+
+
+def _scratch_mount(mount_id, mountinfo):
+    # Match the directory manager's scratch policy, separate from durable history.
+    rows = [line for line in mountinfo.splitlines() if line.startswith(mount_id + b" ")]
+    if len(rows) != 1 or rows[0].count(b" - ") != 1:
+        return False
+    fields, details = rows[0].split(b" - ")
+    fs = details.split()
+    return (len(fields.split()) >= 6 and len(fs) == 3
+            and fs[0] in (b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"tmpfs"))
+
+
+class WorkspaceStage:
+    """F3. Hold every identity from scratch through the new stage at launch.
+
+    Only stage destinations are subject to this rule. The approved source
+    can be elsewhere. This does not qualify the durable history mount (F5).
+    """
+
+    def __init__(self, scratch, stage):
+        self.scratch = Path(scratch)
+        self.path = Path(stage)
+        self._pins = ExitStack()
+        self._identities = {}
+
+    @staticmethod
+    def _mount(fd):
+        info = Path(f"/proc/self/fdinfo/{fd}").read_bytes().splitlines()
+        ids = [line.split()[1:] for line in info if line.startswith(b"mnt_id:")]
+        if len(ids) != 1 or len(ids[0]) != 1 or not ids[0][0].isdigit():
+            raise ValueError("unknown scratch mount")
+        return ids[0][0]
+
+    def _pin(self, directory):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self._pins.callback(os.close, fd)
+        self._identities[directory] = fd
+        return self._mount(fd)
+
+    def _current(self):
+        for directory, fd in self._identities.items():
+            info = os.fstat(fd)
+            if (info.st_uid != os.geteuid() or info.st_mode & 0o077
+                    or os.readlink(f"/proc/self/fd/{fd}") != str(directory)
+                    or directory.resolve(strict=True) != directory
+                    or not os.path.samestat(info, directory.lstat())):
+                return False
+        return True
+
+    def prepare(self):
+        prepared = False
+        try:
+            if self._identities:
+                return False
+            root, stage = self.scratch, self.path
+            if (root.anchor != "/" or stage.anchor != "/" or root == Path("/")
+                    or Path("/mnt") in stage.parents or stage == Path("/mnt")
+                    or ".." in stage.parts or root not in stage.parents):
+                return False
+            self._mount_id = self._pin(root)
+            parent = root
+            for component in stage.parent.relative_to(root).parts:
+                parent = parent / component
+                if self._pin(parent) != self._mount_id:
+                    return False
+            if not _scratch_mount(self._mount_id, Path("/proc/self/mountinfo").read_bytes()):
+                return False
+            if not self._current():
+                return False
+            try:
+                stage.lstat()
+            except FileNotFoundError:
+                prepared = True
+            return prepared
+        except (OSError, ValueError, RuntimeError):
+            return False
+        finally:
+            if not prepared:
+                self.close()
+
+    def materialized(self):
+        accepted = False
+        try:
+            if self.scratch not in self._identities or self.path in self._identities:
+                return False
+            accepted = self._pin(self.path) == self._mount_id and self.ready()
+            return accepted
+        except (OSError, ValueError, RuntimeError):
+            return False
+        finally:
+            if not accepted:
+                self.close()
+
+    def ready(self):
+        try:
+            return self.path in self._identities and self._current()
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def close(self):
+        self._identities.clear()
+        self._pins.close()
+
+
 _STATE_FIELDS = ('phase', 'revision', 'reviewVersion', 'captureVersion', 'admissions')
 
 
