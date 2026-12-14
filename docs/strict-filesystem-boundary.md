@@ -308,9 +308,9 @@ Repeat verification at use and after publication.
 `verifyOperatorStoreMount` rereads the file and requires the previously
 confirmed digest and the store preflight. A caller-supplied hash alone cannot
 prove consent. Before launch the operator must see and confirm the initial
-policy and any change, with the digest recorded in durable history. That
-confirmation, history binding and store integration remain open. These
-helpers do not enforce policy in production. Offline tests simulate the host
+policy and any change, with the digest recorded in durable history. The
+host transaction below models that decision. Production launcher and
+store adapter integration remain open. Offline tests simulate the host
 and never provision a real file.
 
 ### Protected history V1 storage (sts-0e6d)
@@ -330,6 +330,30 @@ Reopen under lock, verify the complete record and finish the file, directory
 and parent barriers before using it. Never expire a leftover lock or infer
 approval from an absent record. This storage primitive does not collect
 operator consent, verify the live mount or activate the launcher.
+
+### Host transaction (sts-0e6d)
+
+`withProtectedHistory` operates on `history-v1` under the selected parent.
+The trusted outside host supplies the final plan, synchronous private prompt
+and one synchronous store operation. Never accept these from an agent or
+project. Never show the prompt in the agent terminal.
+
+Enrollment displays escaped values and the full digest before creating
+history. Rotation also displays the prior record while holding the lock.
+The operator compares independently verified values and types the displayed
+confirmation. The short code is a transcription check. All policy comparisons
+use the complete digest. Reopen never prompts or changes the approval.
+
+The store operation must complete synchronously and return exactly `true`.
+It owns creation of the two absent stores on enrollment. Check the layout,
+mount and receipt again after publication. A refusal can follow a completed
+write. Reconcile through the host before retrying. Even `history-checked`
+describes only this operation. It grants no later access, admission or
+permission to start an agent. Compare the result with `=== "history-checked"`.
+Every refusal is also a nonempty string. The approval receipt is not
+anchored. Host restoration of an older valid receipt in the same history
+is outside this check. A real launcher still needs trusted seat and
+terminal binding, store enrollment validation and checks at each use.
 
 #### Operator preparation for a future F5 launch
 

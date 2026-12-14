@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
+import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
 import { lockMountPolicyFile } from "../lib/strict-authority-file.mjs";
 import { parseMountPolicyBytes } from "../lib/strict-operator-mount.mjs";
 import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
@@ -249,6 +250,243 @@ linux("V1 initial publication and reopen must finish the parent barrier", t => {
   fs.mkdirSync(other.policy, { mode: 0o700 });
   fs.copyFileSync(file, path.join(other.policy, "approval.json"));
   assert.throws(() => lockMountApproval(other), /invalid mount approval/);
+});
+
+// Private real files and descriptors. Only operator metadata and the
+// mount table are synthetic. No policy file on the machine is accessed.
+function operatorFixture(t) {
+  if (!process.geteuid() || !process.getegid()) { t.skip("non-root operator required"); return; }
+  const storeParent = base(t), scratch = base(t);
+  const plan = { storeParent, project: base(t), scratch, agentHome: scratch, writableBinds: [scratch] };
+  const root = path.join(storeParent, "history-v1");
+  const file = path.join(root, "mount-policy-v1", "approval.json");
+  const location = "/etc/skeleton-skills/" + process.geteuid() + "/store-mount.json";
+  const state = { source: "/dev/test", observed: "/dev/test", uses: 0 };
+  const bytes = () => Buffer.from(JSON.stringify({ mountPoint: "/", type: "ext4", source: state.source }) + "\n");
+  const dev = fs.statSync(storeParent).dev;
+  const fd = fs.openSync(storeParent, fs.constants.O_DIRECTORY);
+  let id;
+  try { id = /^mnt_id:\s*(\d+)$/m.exec(fs.readFileSync("/proc/self/fdinfo/" + fd, "utf8"))[1]; }
+  finally { fs.closeSync(fd); }
+  const device = fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n").find(line => line.startsWith(id + " ")).split(" ")[2];
+  const real = { ...fs }, pins = new Map();
+  const info = name => ({
+    uid: 0n, gid: BigInt(process.getegid()), dev: BigInt(dev), ino: 11n, nlink: 1n,
+    mode: name === location ? 0o440n : 0o755n, size: BigInt(bytes().length),
+    isDirectory: () => name !== location, isFile: () => name === location,
+  });
+  t.mock.method(fs, "openSync", (name, ...args) => {
+    const m = /^\/proc\/self\/fd\/(\d+)\/([^/]+)$/.exec(name);
+    if (name !== "/" && !(m && pins.has(+m[1]))) return real.openSync(name, ...args);
+    const pin = 100000 + pins.size;
+    pins.set(pin, m ? path.join(pins.get(+m[1]), m[2]) : "/");
+    return pin;
+  });
+  t.mock.method(fs, "closeSync", fd => { if (!pins.delete(fd)) real.closeSync(fd); });
+  t.mock.method(fs, "readSync", (fd, ...args) =>
+    pins.get(fd) === location ? bytes().copy(args[0]) : real.readSync(fd, ...args));
+  t.mock.method(fs, "fstatSync", (fd, ...args) => pins.has(fd) ? info(pins.get(fd)) : real.fstatSync(fd, ...args));
+  t.mock.method(fs, "lstatSync", (name, ...args) =>
+    args[0]?.bigint && [...pins.values()].includes(name) ? info(name) : real.lstatSync(name, ...args));
+  t.mock.method(fs, "readlinkSync", (name, ...args) =>
+    pins.get(Number(name.split("/").pop())) ?? real.readlinkSync(name, ...args));
+  t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === "/proc/self/mountinfo") return id + " 1 " + device + " / / rw - ext4 " + state.observed + " rw\n";
+    if (String(name).startsWith("/proc/self/fdinfo/") && pins.has(Number(name.split("/").pop()))) return "mnt_id: " + id + "\n";
+    return real.readFileSync(name, ...args);
+  });
+  t.after(() => assert.equal(pins.size, 0));
+  function use(layout) {
+    if (!state.uses++) for (const dir of [layout.authority, layout.captures]) fs.mkdirSync(dir, { mode: 0o700 });
+    return true;
+  }
+  const run = (operation, prompt, handler = use) => withProtectedHistory(plan, { operation, prompt, use: handler });
+  return { state, run, root, file, plan };
+}
+const approve = text => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1];
+
+linux("F5 enroll checks the displayed candidate before creation and on every reopen", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, root, file, plan } = f;
+  for (const prompt of [undefined, () => true, () => "approve", () => Promise.resolve(true)]) {
+    assert.equal(run("enroll", prompt), "approval-declined");
+  }
+  assert.equal(run("enroll", text => {
+    state.source = state.observed = "/dev/new";
+    return approve(text);
+  }), "history-refused");
+  assert.equal(fs.existsSync(root), false);
+  const binds = plan.writableBinds;
+  plan.writableBinds = [];
+  assert.equal(run("enroll", approve), "history-refused");
+  plan.writableBinds = binds;
+  assert.equal(run("enroll", approve), "history-checked");
+  assert.equal(run("enroll", approve), "history-refused");
+  assert.equal(run("reopen"), "history-checked");
+  state.source = state.observed = "/dev/changed";
+  assert.equal(run("reopen", approve), "approval-change-required");
+  assert.equal(run("rotate", () => "no"), "approval-declined");
+  const authority = path.join(root, "authority-v1");
+  assert.equal(run("rotate", text => {
+    fs.chmodSync(authority, 0o755);
+    return approve(text);
+  }), "history-refused");
+  assert.equal(state.uses, 2, "changed private layout must refuse before store use");
+  assert.equal(JSON.parse(fs.readFileSync(file)).revision, 1);
+  fs.chmodSync(authority, 0o700);
+  let message;
+  assert.equal(run("rotate", text => { message = text; return approve(text); }), "history-checked");
+  assert.ok(message.includes("/dev/new") && message.includes("/dev/changed"));
+  assert.equal(JSON.parse(fs.readFileSync(file)).revision, 2);
+  assert.equal(run("reopen"), "history-checked");
+  assert.equal(state.uses, 4);
+  fs.unlinkSync(file);
+  assert.equal(run("reopen"), "history-refused");
+  assert.equal(run("rotate", approve), "history-refused");
+  assert.equal(run("enroll", approve), "history-refused");
+  assert.equal(state.uses, 4);
+});
+
+linux("F5 rotation pins both stores and displays both complete digests", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, root, file } = f;
+  const initial = candidate(state.source);
+  let first;
+  assert.equal(run("enroll", text => { first = text; return approve(text); }), "history-checked");
+  assert.ok(first.includes("SHA-256 " + initial.sha256 + "\n"));
+  assert.equal(run("rotate", approve), "history-refused");
+  state.source = state.observed = "/dev/different";
+  for (const leaf of ["authority-v1", "captures-v1"]) {
+    const dir = path.join(root, leaf), saved = path.join(path.dirname(root), leaf);
+    let message;
+    assert.equal(run("rotate", text => {
+      message = text;
+      // Keep the replacement private and the root layout exact. Only
+      // identity distinguishes the replacement from the original store.
+      fs.renameSync(dir, saved);
+      fs.mkdirSync(dir, { mode: 0o700 });
+      return approve(text);
+    }), "history-refused");
+    assert.ok(message.includes("SHA-256 " + initial.sha256 + "\n"));
+    assert.ok(message.includes("SHA-256 " + candidate(state.source).sha256 + "\n"));
+    assert.equal(JSON.parse(fs.readFileSync(file)).revision, 1);
+    assert.equal(state.uses, 1);
+    fs.rmdirSync(dir);
+    fs.renameSync(saved, dir);
+    state.source = state.observed = "/dev/test";
+    assert.equal(run("reopen", undefined, () => {
+      fs.renameSync(dir, saved);
+      fs.mkdirSync(dir, { mode: 0o700 });
+      return true;
+    }), "history-reconciliation-required");
+    fs.rmdirSync(dir);
+    fs.renameSync(saved, dir);
+    state.source = state.observed = "/dev/different";
+  }
+});
+
+linux("F5 rejects stale but well-formed approvals during consent and after use", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, file } = f;
+  assert.equal(run("enroll", approve), "history-checked");
+  const original = fs.readFileSync(file);
+  const change = fields => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(original), ...fields }) + "\n");
+  state.source = state.observed = "/dev/new";
+  for (const fields of [{ revision: 2 }, candidate("/dev/other")]) {
+    assert.equal(run("rotate", text => {
+      change(fields);
+      return approve(text);
+    }), "history-refused");
+    assert.equal(state.uses, 1);
+    fs.writeFileSync(file, original);
+  }
+  state.source = state.observed = "/dev/test";
+  for (const fields of [{ revision: 2 }, candidate("/dev/other")]) {
+    assert.equal(run("reopen", undefined, () => {
+      change(fields);
+      return true;
+    }), "history-reconciliation-required");
+    fs.writeFileSync(file, original);
+  }
+  assert.equal(run("reopen", undefined, () => "ok"), "history-reconciliation-required");
+});
+
+linux("F5 rechecks the mount between receipt publication and store use", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, file } = f;
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    rename(from, to);
+    if (to === file) state.observed = "/dev/replaced";
+  });
+  assert.equal(run("enroll", approve), "history-reconciliation-required");
+  assert.equal(JSON.parse(fs.readFileSync(file)).revision, 1);
+  assert.equal(state.uses, 0);
+});
+
+linux("F5 refuses before prompting on a mismatch and reports failed lock release", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run } = f;
+  state.observed = "/dev/unexpected";
+  let prompts = 0;
+  assert.equal(run("enroll", text => { prompts++; return approve(text); }), "history-refused");
+  assert.equal(prompts, 0);
+  state.observed = state.source;
+  assert.equal(run("enroll", approve), "history-checked");
+  state.source = state.observed = "/dev/new";
+  const mkdir = fs.mkdirSync;
+  const change = t.mock.method(fs, "mkdirSync", (dir, ...args) => {
+    const result = mkdir(dir, ...args);
+    if (dir === path.join(f.root, "mount-policy-v1", ".approval-lock")) state.observed = "/dev/replaced";
+    return result;
+  });
+  try {
+    assert.equal(run("rotate", text => { prompts++; return approve(text); }), "history-refused");
+    assert.equal(prompts, 0, "check again after acquiring the lock and before prompting");
+  } finally { change.mock.restore(); }
+  state.source = state.observed = "/dev/test";
+  const remove = fs.rmdirSync;
+  const failure = t.mock.method(fs, "rmdirSync", (dir, ...args) => {
+    if (dir === path.join(f.root, "mount-policy-v1", ".approval-lock")) throw Error("private failure");
+    return remove(dir, ...args);
+  });
+  try { assert.equal(run("reopen"), "history-reconciliation-required"); }
+  finally { failure.mock.restore(); }
+});
+
+linux("F5 trusted prompt escapes controls and changed evidence stops the operation", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, file } = f;
+  state.source = state.observed = "/dev/disk\x1b[2J\u202e";
+  let shown;
+  assert.equal(run("enroll", text => { shown = text; return approve(text); }), "history-checked");
+  assert.match(shown, /disk\\u001b\[2J\\u202e/);
+  assert.doesNotMatch(shown, /[^\n -~]/);
+  state.source = state.observed = "/dev/b";
+  assert.equal(run("rotate", text => {
+    state.source = state.observed = "/dev/c";
+    return approve(text);
+  }), "history-refused");
+  assert.equal(JSON.parse(fs.readFileSync(file)).revision, 1);
+  assert.equal(run("rotate", approve, () => {
+    state.observed = "/dev/unexpected";
+    return true;
+  }), "history-reconciliation-required");
+  assert.equal(run("reopen"), "history-refused");
+  state.observed = state.source;
+  assert.equal(run("reopen"), "history-checked");
+  assert.equal(run("reopen", undefined, () => {
+    fs.writeFileSync(file, "{}");
+    return true;
+  }), "history-reconciliation-required");
+  assert.equal(run("reopen"), "history-refused");
+  assert.equal(state.uses, 2);
 });
 
 function layout(root) {
