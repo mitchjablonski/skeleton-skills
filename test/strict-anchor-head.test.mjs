@@ -1,8 +1,13 @@
 // #99/X11: tier-independent anchor core (lib/strict-anchor-head.mjs, MOCK-ONLY).
 // Vector numbers refer to docs/strict-anti-rollback.md "Acceptance vectors";
-// these cover the ordering logic only, not anchor storage or durability.
+// Includes offline entry bytes and descriptor reads. No Windows anchor or durability claims.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { decideAnchorRead } from "../lib/strict-anchor-verify.mjs";
+import { MAX_ANCHOR_ENTRY_BYTES, parseAnchorEntry, readAnchorEntry, serializeAnchorEntry } from "../lib/strict-anchor-entry.mjs";
 import { createHumanAuthorityRecord, HUMAN_AUTHORITY_POLICY, parseHumanAuthorityRecord } from "../lib/strict-human-authority.mjs";
 import {
   ANCHOR_HEAD_FORMAT, anchorHeadOf, authorityInstanceId, canonicalAnchorJson, compareAnchorHead,
@@ -183,4 +188,134 @@ test("comparison is pure: frozen inputs are read, never written", () => {
   const before = JSON.stringify(anchored);
   assert.deepEqual(compareAnchorHead(anchored, journal(3)), LATER);
   assert.equal(JSON.stringify(anchored), before);
+});
+
+const binding = { contextKey: "project/α", instanceId: "c".repeat(64), kind: "authority" };
+const anchored = { status: "live", instanceId: binding.instanceId, head: anchorHeadOf("authority", authority(2)) };
+
+test("X11 entry bytes round-trip every live and retired head into the verification table", () => {
+  for (const [kind, record] of Object.entries({
+    human: human(1, { version: 1 }), authority: authority(2),
+    stop: stop({ receipts: [1], retired: [2], highest: 2 }), journal: journal(3, intent(3)),
+  })) for (const status of ["live", "retired"]) {
+    const { contextKey, instanceId } = binding;
+    const head = anchorHeadOf(kind, record);
+    const bytes = serializeAnchorEntry(contextKey, { status, instanceId, head });
+    assert.deepEqual(serializeAnchorEntry(contextKey, { instanceId, head: serializeAnchorHead(head), status }), bytes);
+    const entry = parseAnchorEntry(bytes, { ...binding, kind });
+    assert.deepEqual(entry, { status, instanceId, head });
+    assert.ok(Object.isFrozen(entry) && Object.isFrozen(entry.head));
+    const outcome = decideAnchorRead({ kind, instanceId, store: { state: "valid", record }, entry, locked: true });
+    assert.equal(status === "live" ? outcome.action : outcome.code, status === "live" ? "accept" : "instance-retired");
+  }
+});
+
+test("X11 vector 18 binds instance, kind and opaque context independently", () => {
+  const entries = ["a/1", "a/2", "b/1"].map((contextKey, i) => {
+    const instanceId = String(i).repeat(64);
+    const expected = { ...binding, instanceId, contextKey };
+    return { expected, bytes: serializeAnchorEntry(contextKey, { ...anchored, instanceId }) };
+  });
+  for (const { expected, bytes } of entries) {
+    assert.throws(() => parseAnchorEntry(bytes, { ...expected, kind: "human" }));
+    for (const other of entries) if (expected !== other.expected) {
+      for (const field of ["instanceId", "contextKey"]) {
+        assert.throws(() => parseAnchorEntry(bytes, { ...expected, [field]: other.expected[field] }));
+      }
+    }
+  }
+  entries[0].bytes.fill(0);
+  for (const { expected, bytes } of entries.slice(1)) assert.equal(parseAnchorEntry(bytes, expected).instanceId, expected.instanceId);
+});
+
+test("X11 vector 20 rejects ambiguous bytes and corrupt retired heads", () => {
+  const bytes = serializeAnchorEntry(binding.contextKey, anchored);
+  const text = bytes.toString(), raw = JSON.parse(text);
+  const change = delta => Buffer.from(canonicalAnchorJson({ ...raw, ...delta }));
+  for (const bad of [
+    Buffer.alloc(0), Buffer.from([0xff]), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bytes]),
+    bytes.subarray(1), Buffer.from(text + "\n"), Buffer.from('{"status":"live",' + text.slice(1)),
+    Buffer.from(JSON.stringify(raw, null, 2)), Buffer.from(text.replace("α", "\\u03b1")),
+    change({ format: "v2" }), change({ extra: true }), change({ status: "pending" }),
+    change({ head: JSON.parse(raw.head) }), change({ head: raw.head + " " }),
+    change({ status: "retired", head: "{}" }), change({ status: "retired", head: " " + raw.head }),
+  ]) assert.throws(() => parseAnchorEntry(bad, binding), /^Error: invalid anchor entry$/);
+  for (const instanceId of ["x", "F".repeat(64), "z".repeat(64), 1]) {
+    assert.throws(() => serializeAnchorEntry(binding.contextKey, { ...anchored, instanceId }));
+    assert.throws(() => parseAnchorEntry(change({ instanceId }), { ...binding, instanceId }));
+  }
+  for (const key of ["", null, "a\0b", "\ud800"]) assert.throws(() => serializeAnchorEntry(key, anchored));
+  assert.throws(() => serializeAnchorEntry(binding.contextKey, { ...anchored, extra: true }));
+  let reads = 0;
+  for (const bad of [Object.assign([], anchored), Object.assign(new class Entry {}(), anchored),
+    { ...anchored, [Symbol()]: true }, { ...anchored, get status() { reads++; return "live"; } }]) {
+    assert.throws(() => serializeAnchorEntry(binding.contextKey, bad), /invalid anchor entry/);
+  }
+  assert.equal(reads, 0);
+  const key = binding.contextKey + "a".repeat(MAX_ANCHOR_ENTRY_BYTES - bytes.length);
+  const full = serializeAnchorEntry(key, anchored);
+  assert.equal(full.length, MAX_ANCHOR_ENTRY_BYTES);
+  assert.deepEqual(parseAnchorEntry(full, { ...binding, contextKey: key }), anchored);
+  assert.throws(() => serializeAnchorEntry(key + "a", anchored));
+  assert.throws(() => parseAnchorEntry(change({ contextKey: key + "a" }), { ...binding, contextKey: key + "a" }));
+});
+
+test("X11 vector 20 reads a pinned file without advancing, closing or repairing it", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anchor-read-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "entry");
+  const good = serializeAnchorEntry(binding.contextKey, anchored);
+  for (const bytes of [good, Buffer.from("{"), Buffer.alloc(MAX_ANCHOR_ENTRY_BYTES + 1)]) {
+    fs.writeFileSync(file, bytes);
+    const fd = fs.openSync(file, "r");
+    try {
+      const byte = Buffer.alloc(1);
+      fs.readSync(fd, byte, 0, 1, null);
+      if (bytes === good) {
+        assert.deepEqual(readAnchorEntry(fd, binding), anchored);
+        fs.readSync(fd, byte, 0, 1, null);
+        assert.equal(byte[0], good[1]);
+      } else assert.throws(() => readAnchorEntry(fd, binding), /invalid anchor entry/);
+      assert.deepEqual(fs.readFileSync(file), bytes);
+    } finally { fs.closeSync(fd); }
+  }
+  fs.writeFileSync(file, good);
+  const fd = fs.openSync(file, "r");
+  try {
+    const alias = path.join(dir, "alias");
+    fs.linkSync(file, alias);
+    assert.throws(() => readAnchorEntry(fd, binding), /invalid anchor entry/);
+    fs.unlinkSync(alias);
+    assert.deepEqual(readAnchorEntry(fd, binding), anchored);
+    const read = fs.readSync;
+    let eof = false;
+    const chunks = t.mock.method(fs, "readSync", (file, buffer, offset, size, position) =>
+      eof ? 0 : read(file, buffer, offset, Math.min(size, 13), position));
+    assert.deepEqual(readAnchorEntry(fd, binding), anchored);
+    eof = true;
+    assert.throws(() => readAnchorEntry(fd, binding), /invalid anchor entry/);
+    chunks.mock.restore();
+    const real = fs.fstatSync;
+    let calls = 0;
+    t.mock.method(fs, "fstatSync", (...args) => {
+      const stat = real(...args);
+      if (++calls === 2) stat.ctimeNs++;
+      return stat;
+    });
+    assert.throws(() => readAnchorEntry(fd, binding), /invalid anchor entry/);
+    assert.equal(calls, 2);
+  } finally { fs.closeSync(fd); }
+});
+
+test("X11 oversized files refuse before a data read", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anchor-limit-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "entry");
+  fs.writeFileSync(file, Buffer.alloc(MAX_ANCHOR_ENTRY_BYTES + 1));
+  const fd = fs.openSync(file, "r");
+  try {
+    const read = t.mock.method(fs, "readSync", () => 0);
+    assert.throws(() => readAnchorEntry(fd, binding), /invalid anchor entry/);
+    assert.equal(read.mock.callCount(), 0);
+  } finally { fs.closeSync(fd); }
 });
