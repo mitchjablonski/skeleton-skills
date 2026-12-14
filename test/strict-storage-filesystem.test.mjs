@@ -396,9 +396,9 @@ describe('F5 operator policy', () => {
   // Entirely synthetic. No files in /etc are read or provisioned.
   function fixture(t) {
     const paths = new Map(), opened = [];
-    const state = { bytes: canonical, mounts: root + alias, mode: 0o640n, change: {}, opened, reads: 0 };
-    t.mock.method(process, 'geteuid', () => 1234);
-    t.mock.method(process, 'getegid', () => 5678);
+    const state = { bytes: canonical, mounts: root + alias, mode: 0o640n, change: {}, opened, reads: 0, uid: 1234, gid: 5678 };
+    t.mock.method(process, 'geteuid', () => state.uid);
+    t.mock.method(process, 'getegid', () => state.gid);
     const stat = name => {
       const file = name === location;
       return { uid: 0n, gid: 5678n, dev: 0x820n, ino: 9n, nlink: 1n,
@@ -409,9 +409,10 @@ describe('F5 operator policy', () => {
     t.mock.method(fs, 'realpathSync', name => name === state.symlink ? '/other' : name);
     t.mock.method(fs, 'lstatSync', name => ({ ...stat(name), ...(name === location ? state.replaced : {}) }));
     t.mock.method(fs, 'openSync', (name, flags) => {
+      const requested = name;
       const match = /^\/proc\/self\/fd\/(\d+)\/([^/]+)$/.exec(name);
       if (match) name = paths.get(Number(match[1])).replace(/\/$/, '') + '/' + match[2];
-      opened.push({ name, flags });
+      opened.push({ name, flags, requested });
       if (name === state.missing) throw Error('missing');
       const fd = opened.length + 100;
       paths.set(fd, name);
@@ -422,10 +423,18 @@ describe('F5 operator policy', () => {
       paths.delete(fd);
       if (name === state.closeFailure) throw Error('close failed');
     });
-    t.mock.method(fs, 'fstatSync', fd => ['/state/store', '/state-other/store'].includes(paths.get(fd)) ?
-      { dev: 0x820, ino: 10 } : stat(paths.get(fd)));
+    t.mock.method(fs, 'fstatSync', fd => {
+      const name = paths.get(fd);
+      if (['/state/store', '/state-other/store'].includes(name)) return { dev: 0x820, ino: 10 };
+      // Isolate the descriptor check. The path still reports the original stat.
+      if (state.reads && name === state.changedAfterRead) return { ...stat(name), ctimeNs: 11n };
+      return stat(name);
+    });
     t.mock.method(fs, 'statfsSync', () => ({ type: 0xef53 }));
-    t.mock.method(fs, 'readlinkSync', name => paths.get(Number(name.split('/').pop())));
+    t.mock.method(fs, 'readlinkSync', link => {
+      const name = paths.get(Number(link.split('/').pop()));
+      return name === state.moved ? name + '.moved' : name;
+    });
     t.mock.method(fs, 'readFileSync', name => name === '/proc/self/mountinfo' ? state.mounts : 'mnt_id: 7\n');
     t.mock.method(fs, 'readSync', (fd, buffer) => {
       if (paths.get(fd) !== location) throw Error('wrong descriptor');
@@ -443,6 +452,10 @@ describe('F5 operator policy', () => {
     assert.deepEqual(policy, { expected, sha256: digest });
     assert.ok(Object.isFrozen(policy) && Object.isFrozen(policy.expected));
     assert.deepEqual(state.opened.map(x => x.name), ['/', '/etc', '/etc/skeleton-skills', '/etc/skeleton-skills/1234', location]);
+    assert.deepEqual(state.opened.map(x => x.requested), [
+      '/', '/proc/self/fd/101/etc', '/proc/self/fd/102/skeleton-skills',
+      '/proc/self/fd/103/1234', '/proc/self/fd/104/store-mount.json',
+    ]);
     for (const { flags } of state.opened) {
       assert.ok(flags & fs.constants.O_NOFOLLOW);
       assert.equal(flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT), 0);
@@ -456,6 +469,18 @@ describe('F5 operator policy', () => {
     state.bytes = canonical.replace('test', 'new');
     state.mounts = root.replace('test', 'new');
     assert.equal(verify(digest), false, 'changing both the host file and mount must not self-approve');
+  });
+
+  plainTest('F5 refuses privileged launcher identities before any policy open', linux, t => {
+    const state = fixture(t);
+    for (const key of ['uid', 'gid']) {
+      const saved = state[key];
+      state[key] = 0;
+      assert.equal(readOperatorMountPolicy(plan), null, key);
+      assert.equal(state.opened.length, 0, key);
+      state[key] = saved;
+    }
+    assert.ok(readOperatorMountPolicy(plan));
   });
 
   plainTest('F5 accepts exactly 4096 bytes and refuses an oversized policy before reading it', linux, t => {
@@ -482,6 +507,7 @@ describe('F5 operator policy', () => {
     for (const [key, values] of Object.entries({
       mode: [0o644n, 0o660n, 0o4640n], change: [{ size: 1n }, { nlink: 2n }, { uid: 1234n }, { gid: 1n }, { isFile: () => false }],
       ancestor: [{ uid: 1234n }, { mode: 0o775n }], replaced: [{ ino: 8n }, { ctimeNs: 10n }],
+      changedAfterRead: [location, '/etc'], moved: [location, '/etc'],
       closeFailure: [location, '/etc'], missing: [location, '/etc/skeleton-skills'], symlink: [plan.agentHome, plan.project],
       mounts: ['', root + root, root.replace('7 1', '9 1'), root.replace('8:32', '8:33'),
         root.replace(' / / ', ' /other / '), root + root.replace('7 1', '9 1'), root + alias.replace('/mnt/wslg/distro', '/other/nested'),
@@ -490,6 +516,7 @@ describe('F5 operator policy', () => {
       const previous = state[key];
       for (const bad of values) {
         state[key] = bad;
+        state.reads = 0;
         assert.equal(readOperatorMountPolicy(plan), null, key);
       }
       state[key] = previous;
