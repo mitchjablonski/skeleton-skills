@@ -136,6 +136,19 @@ test("F5: matchesStoreMount refuses non-canonical paths, invalid escapes, binds,
   ]) {
     assert.equal(matchesStoreMount({ ...observed, mountInfo: badMi }, expected), false);
   }
+
+  // Trailing extra field (M11), empty field from double space (R6), high major/minor bits (M18/M18b), and matching-text invalid octal escape (D1)
+  assert.equal(matchesStoreMount({ ...observed, mountInfo: "75 60 8:48 / / rw - ext4 /dev/sdd rw extra\n" }, expected), false);
+  assert.equal(matchesStoreMount({ ...observed, mountInfo: "75 60 8:48 / / rw  - ext4 /dev/sdd rw\n" }, expected), false);
+  assert.equal(matchesStoreMount({ ...observed, dev: Number((0x1000n << 32n) | 0x30n), mountInfo: "75 60 4096:48 / / rw - ext4 /dev/sdd rw\n" }, expected), true);
+  assert.equal(matchesStoreMount({ ...observed, dev: Number((0x100n << 12n) | (8n << 8n)), mountInfo: "75 60 8:256 / / rw - ext4 /dev/sdd rw\n" }, expected), true);
+  assert.equal(
+    matchesStoreMount(
+      { directory: "/owned!/store", dev: 0x830, fdInfo: "mnt_id: 20\n", mountInfo: "20 1 8:48 / /owned\\041 rw - ext4 /dev/sdd rw\n" },
+      { mountPoint: "/owned!", type: "ext4", source: "/dev/sdd" },
+    ),
+    false,
+  );
 });
 
 test("F5: verifyExpectedStoreMount rejects symlinks, wrong inodes/types, moved readlink, and closes descriptor on refusal", linux, (t) => {
@@ -186,4 +199,14 @@ test("F5: verifyExpectedStoreMount rejects symlinks, wrong inodes/types, moved r
   // Mismatched dev/ino rejected, descriptor still closed
   assert.equal(verifyExpectedStoreMount(storeDir, { dev: 0x820, ino: storeStat.ino + 1 }, expected), false);
   assert.throws(() => origFstat(lastFd), { code: "EBADF" });
+
+  // Isolate O_NOFOLLOW (V3) with readlinkSync returning symDir, and statfsSync non-ext4 magic (V4)
+  const symReadlinkMock = t.mock.method(fs, "readlinkSync", () => symDir);
+  assert.equal(verifyExpectedStoreMount(symDir, identity, expected), false);
+  symReadlinkMock.mock.restore();
+
+  const nonExt4Mock = t.mock.method(fs, "statfsSync", () => ({ type: 0x01021994 }));
+  assert.equal(verifyExpectedStoreMount(storeDir, identity, expected), false);
+  assert.throws(() => origFstat(lastFd), { code: "EBADF" });
+  nonExt4Mock.mock.restore();
 });
