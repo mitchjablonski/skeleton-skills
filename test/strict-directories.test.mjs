@@ -271,6 +271,14 @@ linux("F5 enroll checks the displayed candidate before creation and on every reo
   state.source = state.observed = "/dev/changed";
   assert.equal(run("reopen", approve), "approval-change-required");
   assert.equal(run("rotate", () => "no"), "approval-declined");
+  const authority = path.join(root, "authority-v1");
+  assert.equal(run("rotate", text => {
+    fs.chmodSync(authority, 0o755);
+    return approve(text);
+  }), "history-refused");
+  assert.equal(state.uses, 2, "changed private layout must refuse before store use");
+  assert.equal(JSON.parse(fs.readFileSync(file)).revision, 1);
+  fs.chmodSync(authority, 0o700);
   let message;
   assert.equal(run("rotate", text => { message = text; return approve(text); }), "history-checked");
   assert.ok(message.includes("/dev/new") && message.includes("/dev/changed"));
