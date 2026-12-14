@@ -465,14 +465,49 @@ and strict stays `unverified`.
   Status: decided (agent-aligned, Mitch-approved 2026-12-11).
   Per-commit anchoring applies **only if the measured tail latency of the
   synced drvfs anchor write meets the X8 threshold on the supported target.**
-  That threshold must be written down explicitly. X8 has no agreed threshold
-  yet, so this condition is not yet met. The bead sts-d40r timings (one box:
+  The [accepted limits](https://github.com/mitchjablonski/skeleton-skills/issues/79#issuecomment-7683996515)
+  are **100 ms p99 added per protected operation** and **250 ms p95 from
+  trusted submit to durable acknowledgment**, both inclusive. X8 remains
+  unverified. The bead sts-d40r timings (one box:
   p50 7.4-17.3 ms, p99 36-70 ms, max 18-145 ms) are input, not the qualifying
   measurement.
 - **D4, re-anchor confirmation: a typed code plus the control window.**
   Status: decided (agent-aligned, Mitch-approved 2026-12-11). The control window alone isn't enough. Re-anchoring also needs a
   typed code, as in the human command protocol
   ([strict-human-authority.md](strict-human-authority.md)).
+
+## X8 timing protocol
+
+Freeze the code, host, runtime, client, filesystem and dataset before collection.
+Report every batch and rerun separately. Split approve, reshape, recapture and
+end by workload (1 or 32 files) and load (idle or one competing CPU worker).
+Every declared combination needs at least 1,000 complete pairs. Alternate the
+order and rank the signed protected-minus-baseline differences. Measure absolute
+submit latency on the submitter's monotonic clock through the correlated reply
+after all durable barriers. Exclude human dwell and rendering. Compare unrounded
+nearest-rank point estimates (ranks 990 and 950 at 1,000), without a confidence
+bound. Report control replies separately. Each reply over 1 s is a timeout.
+Both limits must hold in every stratum. A refusal, timeout, failed operation,
+missing or mismatched data or uncertain cleanup makes a batch inconclusive.
+
+The Linux fixture measures the cost of an **extra local pointer commit** on
+disposable ext4. Both arms use identical records and the store lock, replacement,
+file and directory syncs. Only the second arm repeats that transaction in another
+private directory. It cannot qualify X8. The real Windows anchor, supported
+target, trusted submit path and control measurements are still required.
+
+From a clean checkout, supply a private ext4 scratch parent and an external
+deadline because a synchronous filesystem operation can stall. For example,
+
+```sh
+timeout -k 5s 120s node test/live/strict-anchor-cost.mjs \
+  --parent "$scratch" --revision "$(git rev-parse HEAD)" --pairs 2
+```
+
+The revision is caller-declared. Retain the JSON and exit status. On timeout
+or missing output, record an incomplete batch with unknown cleanup and retain
+the scratch parent for inspection. A successful exit only means data collection
+and cleanup finished. No latency threshold runs in CI.
 
 ## Out of scope
 
