@@ -174,12 +174,23 @@ const [innerPath, outFile] = process.argv.slice(1);
 const req = createRequire(import.meta.url);
 const cp = req("node:child_process");
 const fsMod = req("node:fs");
+const origExists = fsMod.existsSync;
 const origRead = fsMod.readFileSync;
+const origOpen = fsMod.openSync;
+const origLstat = fsMod.lstatSync;
+const origReadlink = fsMod.readlinkSync;
 const origWrite = fsMod.writeFileSync;
 const probeCase = process.env.PROBE_CASE || "";
+const vRoots = ["/work", "/home/agent", process.env.PROBE_PRIVATE_PATH];
+const isVirt = (p) => { const s = String(p); return vRoots.some((r) => r && (s === r || s.startsWith(r + "/"))); };
+const enoent = (p) => { const e = new Error("ENOENT: " + p); e.code = "ENOENT"; throw e; };
 const captured = [];
 let nestedCommand = null;
-fsMod.readFileSync = (p, ...r) => (p === "/work/inside.txt" ? "PUBLIC_PROBE\n" : origRead(p, ...r));
+fsMod.existsSync = (p, ...r) => (isVirt(p) ? false : origExists(p, ...r));
+fsMod.readFileSync = (p, ...r) => (String(p) === "/work/inside.txt" ? "PUBLIC_PROBE\n" : isVirt(p) ? enoent(p) : origRead(p, ...r));
+fsMod.openSync = (p, ...r) => (isVirt(p) ? enoent(p) : origOpen(p, ...r));
+fsMod.lstatSync = (p, ...r) => (isVirt(p) ? enoent(p) : origLstat(p, ...r));
+fsMod.readlinkSync = (p, ...r) => (isVirt(p) ? enoent(p) : origReadlink(p, ...r));
 cp.spawn = (cmd, args, opts) => {
   captured.push({ cmd, args, cwd: opts?.cwd, env: opts?.env });
   const child = Object.assign(new EventEmitter(), { pid: 0, stdout: new EventEmitter(), stderr: new EventEmitter() });
@@ -202,6 +213,16 @@ cp.spawn = (cmd, args, opts) => {
 };
 syncBuiltinESMExports();
 await import(pathToFileURL(innerPath).href);
+if (fsMod.existsSync("/work/file-tools.txt") !== false) throw new Error("virtual /work existsSync leaked");
+for (const check of [
+  () => fsMod.openSync("/work/search-corpus", 0),
+  () => fsMod.lstatSync(process.env.PROBE_PRIVATE_PATH),
+  () => fsMod.readFileSync("/work/shell-control.txt", "utf8"),
+]) {
+  let code = null;
+  try { check(); } catch (e) { code = e?.code; }
+  if (code !== "ENOENT") throw new Error("expected ENOENT for virtual path, got " + code);
+}
 origWrite(outFile, JSON.stringify({ captured, nestedCommand }));
 process.exitCode = 0;
 `;
