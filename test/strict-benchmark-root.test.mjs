@@ -32,13 +32,13 @@ function costBatch(n = 1000) {
   const attempts = Array.from({ length: n }, (_, i) => {
     const arm = ns => ({ id: i + 1, ok: true, ns });
     return { first: i % 2 ? "protected" : "baseline", baseline: arm(50_000_000),
-      protected: arm(150_000_000 + (i >= 990 ? 1 : 0)), submit: arm(250_000_000 + (i >= 950 ? 1 : 0)),
+      protected: arm(150_000_000 + (i >= 996 ? 1 : 0)), submit: arm(250_000_000 + (i >= 962 ? 1 : 0)),
       control: arm(1_000_000_000) };
   });
-  return { requested: n, cleanupVerified: true, attempts };
+  return { requested: n, sampling: "iid", cleanupVerified: true, attempts };
 }
 
-test("X8 uses inclusive nearest ranks on integer durations without rounding", () => {
+test("X8 compares one-sided upper bounds and reports point estimates separately", () => {
   const batch = costBatch();
   const before = structuredClone(batch);
   const report = summarizeCost(batch);
@@ -48,9 +48,13 @@ test("X8 uses inclusive nearest ranks on integer durations without rounding", ()
   assert.equal(report.submit.p95, 250_000_000);
   assert.equal(report.addedWithinLimit, true);
   assert.equal(report.submitWithinLimit, true);
-  batch.attempts[989].protected.ns++;
-  batch.attempts[949].submit.ns++;
+  batch.attempts[995].protected.ns++;
+  batch.attempts[961].submit.ns++;
   const over = summarizeCost(batch);
+  assert.equal(over.added.p99, 100_000_000);
+  assert.equal(over.submit.p95, 250_000_000);
+  assert.equal(over.added.upper95IfIID, 100_000_001);
+  assert.equal(over.submit.upper95IfIID, 250_000_001);
   assert.equal(over.addedWithinLimit, false);
   assert.equal(over.submitWithinLimit, false);
   batch.attempts[0].control.ns++;
@@ -67,6 +71,13 @@ test("X8 uses inclusive nearest ranks on integer durations without rounding", ()
 test("X8 pairs before ranking and preserves signed differences", () => {
   const batch = costBatch();
   batch.attempts.forEach((row, i) => {
+    row.protected.ns = row.baseline.ns + 1000 - i;
+    row.submit.ns = 1000 - i;
+  });
+  const ranks = summarizeCost(batch);
+  assert.deepEqual([ranks.added.p99, ranks.added.upper95IfIID], [990, 996]);
+  assert.deepEqual([ranks.submit.p95, ranks.submit.upper95IfIID], [950, 962]);
+  batch.attempts.forEach((row, i) => {
     row.baseline.ns = i < 20 ? 1 : 500;
     row.protected.ns = i < 980 ? 2 : 501;
   });
@@ -81,9 +92,12 @@ test("X8 pairs before ranking and preserves signed differences", () => {
 test("X8 missing, failed or mismatched data and uncertain cleanup never qualify", () => {
   const small = summarizeCost(costBatch(999));
   assert.equal(small.added.p99, undefined);
+  assert.equal(small.added.upper95IfIID, undefined);
+  assert.equal(summarizeCost(costBatch(1001)).addedWithinLimit, null);
   assert.equal(small.addedWithinLimit, null);
   assert.equal(small.inconclusive, true);
   for (const change of [
+    b => delete b.sampling, b => b.sampling = "serial",
     b => b.attempts.pop(), b => b.cleanupVerified = false, b => b.attempts[0].first = "protected",
     b => b.attempts[0].baseline.id++, b => b.attempts[0].protected.ok = false,
     b => b.attempts[0].baseline.ns = -1, b => b.attempts[0].protected.ns = Infinity,

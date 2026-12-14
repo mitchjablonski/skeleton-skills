@@ -484,9 +484,18 @@ end by workload (1 or 32 files) and load (idle or one competing CPU worker).
 Every declared combination needs at least 1,000 complete pairs. Alternate the
 order and rank the signed protected-minus-baseline differences. Measure absolute
 submit latency on the submitter's monotonic clock through the correlated reply
-after all durable barriers. Exclude human dwell and rendering. Compare unrounded
-nearest-rank point estimates (ranks 990 and 950 at 1,000), without a confidence
-bound. Report control replies separately. Each reply over 1 s is a timeout.
+after all durable barriers. Exclude human dwell and rendering.
+
+Use the [one-sided 95% upper bounds](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7684191615)
+for the two comparisons, without rounding. For this fixed design of 1,000
+independent, identically distributed trials per stratum, use the 996th added
+duration and 962nd submit duration. These are the smallest ranks k for which
+P(Binomial(1000, p) < k) reaches 0.95 at p = 0.99 and 0.95 respectively.
+Show nearest-rank estimates (990 and 950) alongside. Coverage is per metric,
+not simultaneous. Other sample sizes require their own ranks. Document the
+sampling justification before collection. Adjacent operations on a shared
+host can be correlated. The diagnostic never declares independent sampling.
+Report control replies separately. Each reply over 1 s is a timeout.
 Both limits must hold in every stratum. A refusal, timeout, failed operation,
 missing or mismatched data or uncertain cleanup makes a batch inconclusive.
 
