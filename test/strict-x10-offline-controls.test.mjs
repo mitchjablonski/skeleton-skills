@@ -56,7 +56,7 @@ print(json.dumps(True))
 
 test("#79/X10: display/interop probe fails closed on env, /run/WSL interop, socket, or seccomp bypasses and unsupported hosts", linux, () => {
   assert.equal(py(INTEROP, String.raw`
-import contextlib, io, json, os, pathlib, runpy, shutil, socket, stat, subprocess, sys
+import contextlib, io, json, os, pathlib, runpy, socket, stat, subprocess, sys, tempfile
 from unittest.mock import patch
 g = runpy.run_path(sys.argv[1], run_name="offline_x10_interop_main")["main"].__globals__
 orig_stat, orig_read_text, orig_realpath = os.stat, pathlib.Path.read_text, os.path.realpath
@@ -107,18 +107,22 @@ def run_case(fault=None):
             elif fault == "seccomp-iouring": res["ioUringSetup"] = "ok"
         return res
     out = io.StringIO()
-    with patch.object(sys, "argv", ["probe"]), patch("platform.machine", return_value="x86_64"), \
-         patch.dict(os.environ, host_env, clear=True), patch("os.stat", fake_stat), \
-         patch.object(pathlib.Path, "stat", lambda self, *a, **kw: fake_stat(self, *a, **kw)), \
-         patch("os.path.realpath", lambda p, *a, **kw: str(p) if str(p) in SOCKS else orig_realpath(p, *a, **kw)), \
-         patch.object(pathlib.Path, "read_text", fake_read_text), patch("socket.socket", FakeSock), \
-         patch.dict(g, {"actual_abstract_listeners": lambda: 3, "run_sandbox": fake_sandbox}), \
-         patch("subprocess.run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, b"ok\n", b"")), \
-         contextlib.redirect_stdout(out):
-        rc = g["main"]()
-    data = json.loads(out.getvalue())
-    if "retainedScratch" in data and pathlib.Path(data["retainedScratch"]).exists():
-        shutil.rmtree(data["retainedScratch"])
+    with tempfile.TemporaryDirectory(prefix="x10-interop-owned-") as raw_tmp:
+        owned_tmp = str(pathlib.Path(raw_tmp).resolve())
+        with patch.object(sys, "argv", ["probe"]), patch("platform.machine", return_value="x86_64"), \
+             patch.dict(os.environ, host_env, clear=True), patch("os.stat", fake_stat), \
+             patch.object(pathlib.Path, "stat", lambda self, *a, **kw: fake_stat(self, *a, **kw)), \
+             patch("os.path.realpath", lambda p, *a, **kw: str(p) if str(p) in SOCKS else orig_realpath(p, *a, **kw)), \
+             patch.object(pathlib.Path, "read_text", fake_read_text), patch("socket.socket", FakeSock), \
+             patch.dict(g, {"actual_abstract_listeners": lambda: 3, "run_sandbox": fake_sandbox}), \
+             patch("subprocess.run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, b"ok\n", b"")), \
+             patch("tempfile.tempdir", owned_tmp), contextlib.redirect_stdout(out):
+            rc = g["main"]()
+        data = json.loads(out.getvalue())
+        if rc == 1:
+            assert "retainedScratch" in data and pathlib.Path(data["retainedScratch"]).parent == pathlib.Path(owned_tmp)
+        else:
+            assert "retainedScratch" not in data and list(pathlib.Path(owned_tmp).iterdir()) == []
     return rc, data, calls
 rc0, d0, calls = run_case(None)
 assert rc0 == 0 and d0["ok"] is True and d0["strictState"] == "unverified" and d0["code"] == "display-interop-fixture-passed", (rc0, d0)
@@ -145,43 +149,67 @@ test("#79/X10: client probe enforces MCP/plugin/slash-command lockdown flags and
   ]) assert.ok(inner.includes(needle), `missing lockdown flag: ${needle}`);
 
   assert.equal(py(CLIENT, String.raw`
-import contextlib, io, json, pathlib, runpy, sys
+import contextlib, io, json, pathlib, runpy, shutil, sys, tempfile
 from unittest.mock import patch
-g = runpy.run_path(sys.argv[1], run_name="offline_x10_bwrap")["main"].__globals__
-for case in ("child-scope", "hook-scope", "alias-scope"):
-    cmds, envs, out_buf = [], [], io.StringIO()
-    inner_res = {"ok": True, "strictState": "unverified", "insideNamespaces": {"pid": "pid:[9]", "net": "net:[9]"},
-                 "checks": {k: True for k in (g["ALIAS_SCOPE_CHECKS"] if case == "alias-scope" else g["CHILD_CHECKS"])}}
-    class FakeProc:
-        returncode = 0
-        def __init__(self, cmd, **kw): cmds.append(cmd); envs.append(kw.get("env"))
-        def communicate(self, timeout): return json.dumps(inner_res).encode(), b""
-    argv = ["probe", "--client", "/u/claude", "--client-sha256", "0"*64, "--node", "/u/node", "--node-sha256", "0"*64, "--case", case]
-    with patch.object(sys, "argv", argv), \
-         patch.dict(g, {"validate_pin": lambda r, d, l: (pathlib.Path("/u") / l, "a"*64, None),
-                        "read_namespace": lambda n: "pid:[1]" if n.endswith("pid") else "net:[2]"}), \
-         patch("shutil.which", return_value="/usr/bin/bwrap"), patch("subprocess.Popen", FakeProc), \
-         contextlib.redirect_stdout(out_buf):
-        rc = g["main"]()
-    assert len(cmds) == 1, (case, rc, out_buf.getvalue())
-    cmd = cmds[0]
-    assert envs[0] == {}
-    for req in ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv"): assert req in cmd, (case, req)
-    binds, setenvs = [], {}
-    i = 0
-    while i < len(cmd):
-        if cmd[i] in ("--bind", "--ro-bind"): binds.append((cmd[i], cmd[i+1], cmd[i+2])); i += 3
-        elif cmd[i] == "--setenv": setenvs[cmd[i+1]] = cmd[i+2]; i += 3
-        else: i += 1
+def under(p, root): return p == root or p.startswith(root + "/")
+def check_binds(binds, inner_path, witness_path):
+    allowed = {("--ro-bind", str(inner_path), "/opt/strict-tools-inner.mjs"),
+               ("--ro-bind", str(witness_path), "/opt/hook-witness.py")}
     for op, src, dst in binds:
-        for bad in ("/run/WSL", "/mnt", "/etc/claude-code"): assert bad not in src and bad not in dst, (op, src, dst)
-        assert not (src != str(pathlib.Path(src).parent) and src.endswith("/.claude")), (op, src, dst)
-    for k in ("WSL_INTEROP", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER"):
-        assert k not in setenvs, (case, k)
-    assert all(not k.startswith("MCP_") for k in setenvs), setenvs
-    witness = [b for b in binds if b[2] == "/opt/hook-witness.py"]
-    if case in ("child-scope", "hook-scope"): assert len(witness) == 1 and witness[0][0] == "--ro-bind" and setenvs["PROBE_CASE"] == case
-    else: assert witness == [] and setenvs["PROBE_CASE"] == case
+        if (op, src, dst) in allowed:
+            assert not any(under(dst, bad) for bad in ("/run/WSL", "/mnt", "/etc/claude-code")), (op, src, dst)
+            continue
+        for bad in ("/run/WSL", "/mnt", "/etc/claude-code"):
+            assert not under(src, bad) and not under(dst, bad), (op, src, dst)
+        assert not (src == "/.claude" or src.endswith("/.claude")) and not (dst == "/.claude" or dst.endswith("/.claude")), (op, src, dst)
+def run_probe(mod_g, cases):
+    for case in cases:
+        cmds, envs, out_buf = [], [], io.StringIO()
+        inner_res = {"ok": True, "strictState": "unverified", "insideNamespaces": {"pid": "pid:[9]", "net": "net:[9]"},
+                     "checks": {k: True for k in (mod_g["ALIAS_SCOPE_CHECKS"] if case == "alias-scope" else mod_g["CHILD_CHECKS"])}}
+        class FakeProc:
+            returncode = 0
+            def __init__(self, cmd, **kw): cmds.append(cmd); envs.append(kw.get("env"))
+            def communicate(self, timeout): return json.dumps(inner_res).encode(), b""
+        argv = ["probe", "--client", "/u/claude", "--client-sha256", "0"*64, "--node", "/u/node", "--node-sha256", "0"*64, "--case", case]
+        with patch.object(sys, "argv", argv), \
+             patch.dict(mod_g, {"validate_pin": lambda r, d, l: (pathlib.Path("/u") / l, "a"*64, None),
+                                "read_namespace": lambda n: "pid:[1]" if n.endswith("pid") else "net:[2]"}), \
+             patch("shutil.which", return_value="/usr/bin/bwrap"), patch("subprocess.Popen", FakeProc), \
+             contextlib.redirect_stdout(out_buf):
+            rc = mod_g["main"]()
+        assert len(cmds) == 1, (case, rc, out_buf.getvalue())
+        cmd = cmds[0]; assert envs[0] == {}
+        for req in ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv"): assert req in cmd, (case, req)
+        binds, setenvs, i = [], {}, 0
+        while i < len(cmd):
+            if cmd[i] in ("--bind", "--ro-bind"): binds.append((cmd[i], cmd[i+1], cmd[i+2])); i += 3
+            elif cmd[i] == "--setenv": setenvs[cmd[i+1]] = cmd[i+2]; i += 3
+            else: i += 1
+        check_binds(binds, mod_g["INNER"], mod_g["HOOK_WITNESS"])
+        for k in ("WSL_INTEROP", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER"):
+            assert k not in setenvs, (case, k)
+        assert all(not k.startswith("MCP_") for k in setenvs), setenvs
+        witness = [b for b in binds if b[2] == "/opt/hook-witness.py"]
+        if case in ("child-scope", "hook-scope"): assert len(witness) == 1 and witness[0][0] == "--ro-bind" and setenvs["PROBE_CASE"] == case
+        else: assert witness == [] and setenvs["PROBE_CASE"] == case
+g = runpy.run_path(sys.argv[1], run_name="offline_x10_bwrap")["main"].__globals__
+run_probe(g, ("child-scope", "hook-scope", "alias-scope"))
+with tempfile.TemporaryDirectory(prefix="x10-mnt-") as mnt_tmp:
+    live = pathlib.Path(mnt_tmp) / "mnt" / "c" / "repo" / "test" / "live"
+    live.mkdir(parents=True)
+    for name in ("strict-client-probe.py", "strict-tools-inner.mjs", "strict-client-hook-witness.py"):
+        shutil.copyfile(pathlib.Path(sys.argv[1]).with_name(name), live / name)
+    mnt_g = runpy.run_path(str(live / "strict-client-probe.py"), run_name="offline_x10_mnt")["main"].__globals__
+    assert under(str(mnt_g["INNER"]), str(pathlib.Path(mnt_tmp) / "mnt"))
+    run_probe(mnt_g, ("child-scope", "hook-scope"))
+syn_i, syn_w = "/mnt/c/repo/test/live/strict-tools-inner.mjs", "/mnt/c/repo/test/live/strict-client-hook-witness.py"
+check_binds([("--ro-bind", syn_i, "/opt/strict-tools-inner.mjs"), ("--ro-bind", syn_w, "/opt/hook-witness.py")], syn_i, syn_w)
+for bad_bind in (("--bind", syn_i, "/opt/strict-tools-inner.mjs"), ("--ro-bind", "/mnt/c/repo", "/opt/repo"),
+                 ("--ro-bind", "/mnt", "/mnt"), ("--ro-bind", "/run/WSL", "/run/WSL")):
+    try: check_binds([bad_bind], syn_i, syn_w)
+    except AssertionError: pass
+    else: raise AssertionError(("accepted bad bind", bad_bind))
 print(json.dumps(True))
 `), true);
 });
