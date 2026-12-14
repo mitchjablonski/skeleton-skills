@@ -37,6 +37,66 @@ test('runtime selection refuses changed or unavailable observations', { skip: pr
   assert.match(run.stdout, /strict-runtime-selection self-test passed/);
 });
 
+test('runtime admission rejects ambiguous receipts and binds the worker role before observation', {
+  skip: process.platform !== 'linux',
+}, () => {
+  const probe = fileURLToPath(new URL('./live/strict-namespace-admission-probe.py', import.meta.url));
+  const script = String.raw`
+import hashlib, json, runpy, sys, tempfile
+from pathlib import Path
+
+admission = runpy.run_path(sys.argv[1])
+policy = admission['runtime_policy']
+descriptor = dict.fromkeys(policy['FIELDS'], 'fixture')
+descriptor.update(platform='Linux', uid='1000', gid='1000', client_role='node-channel-control',
+                  namespace_types='ipc,mnt,net,pid,user,uts', userns_max='100', unprivileged_userns_clone='1')
+for key in descriptor:
+    if key.endswith('_sha256'):
+        descriptor[key] = hashlib.sha256(key.encode()).hexdigest()
+selected = policy['receipt_from_observations'](descriptor)
+# Fixed v1 fingerprint from the original fixture collector.
+assert selected['fingerprint_sha256'] == '7745ce1d8539a74c23edd4b6ff8e234e938846b182f00cc93dd597cdc688aab7'
+cli = policy['receipt_from_observations']({**descriptor, 'client_role': 'pinned-cli'})
+wire = json.dumps(selected).encode()
+limit = policy['MAX_RECEIPT_BYTES']
+with tempfile.TemporaryDirectory() as scratch:
+    path = Path(scratch) / 'receipt'
+    path.write_bytes(wire.ljust(limit))
+    assert admission['read_runtime_selection'](path) == selected
+    for invalid in (
+        b'{"schema":"strict-runtime-receipt/v1",' + wire[1:],
+        wire.replace(b'"uid":', b'"uid":"1000","uid":'),
+        wire.replace(b'"uid":', br'"\u0075id":"0","uid":'),
+        wire.replace(b'"fixture"', br'"\ud800"', 1),
+        wire + b'\xff', wire.ljust(limit + 1),
+        json.dumps({**selected, 'fingerprint_sha256': '0' * 64}).encode(),
+        json.dumps(cli).encode(),
+    ):
+        path.write_bytes(invalid)
+        try:
+            admission['read_runtime_selection'](path)
+        except admission['RuntimeRefused'] as exc:
+            assert str(exc) == 'runtime-selection-invalid'
+        else:
+            raise AssertionError('invalid runtime selection accepted')
+
+calls = []
+def observe(pins):
+    calls.append(pins)
+    return selected
+
+select = policy['select_runtime']
+role = 'node-channel-control'
+for invalid in (None, cli, {**selected, 'fingerprint_sha256': '0' * 64}):
+    assert select(invalid, observe, required_role=role)['code'] == 'runtime-selection-invalid'
+assert not calls
+for _ in range(2):
+    assert select(selected, observe, required_role=role)['kind'] == 'runtime-selected'
+assert calls == [{key: descriptor[key] for key in policy['PIN_FIELDS']}] * 2
+`;
+  runPythonCheck('runtime selection wire and role checks', ['-c', script, probe]);
+});
+
 test('host launch admission binds and consumes ready state before spawning', { skip: process.platform !== 'linux' }, () => {
   const run = runPythonCheck(
     'strict-launch-admission-check',

@@ -32,7 +32,9 @@ ReportTimeout = capture['binding']['ReportTimeout']
 handoff = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-supervisor-handoff.py'))
 x11_slot = runpy.run_path(str(HERE / 'strict-x11-slot.py'))
 StopHandoff, StopUnproven = handoff['StopHandoff'], handoff['StopUnproven']
-MAX_RECEIPT_BYTES = 512 * 1024
+runtime_policy = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-runtime-policy.py'))
+MAX_RECEIPT_BYTES = runtime_policy['MAX_RECEIPT_BYTES']
+RUNTIME_ROLE = 'node-channel-control'
 LISTENER_SCOPE = HERE / 'strict-owned-listener-scope.py'
 LISTENER_SCOPE_TIMEOUT = 12  # Allow the scope's bounded descendant reaping to finish.
 WINDOW_READY_TIMEOUT = 18
@@ -69,16 +71,17 @@ def read_runtime_selection(path):
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise RuntimeRefused('runtime-selection-invalid')
             data = source.read(MAX_RECEIPT_BYTES + 1)
-        if len(data) > MAX_RECEIPT_BYTES:
+        selected = runtime_policy['parse_runtime_selection'](data, required_role=RUNTIME_ROLE)
+        if selected is None:
             raise RuntimeRefused('runtime-selection-invalid')
-        return json.loads(data.decode('utf-8'))
+        return selected
     except (OSError, ValueError, RecursionError) as exc:
         raise RuntimeRefused('runtime-selection-invalid') from exc
 
 
 def runtime_check(selection, node, scratch, *, terminal_pin=None):
     receipt = runpy.run_path(str(HERE / 'strict-runtime-receipt.py'))
-    select = runpy.run_path(str(HERE / 'strict-runtime-selection.py'))['select_runtime']
+    select = runtime_policy['select_runtime']
 
     def check():
         if terminal_pin is not None:
@@ -92,10 +95,10 @@ def runtime_check(selection, node, scratch, *, terminal_pin=None):
                 raise RuntimeRefused('terminal-entrypoint-mismatch')
 
         def observe(pins):
-            return receipt['observe_pinned_runtime'](node, node, scratch, pins, client_role='node-channel-control',
+            return receipt['observe_pinned_runtime'](node, node, scratch, pins, client_role=RUNTIME_ROLE,
                                                     client_entrypoint=capture['WORKER'])
 
-        result = select(selection, observe)
+        result = select(selection, observe, required_role=RUNTIME_ROLE)
         if result['kind'] != 'runtime-selected':
             raise RuntimeRefused(result['code'])
 
