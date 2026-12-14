@@ -303,6 +303,35 @@ confirmation, history binding and store integration remain open. These
 helpers do not enforce policy in production. Offline tests simulate the host
 and never provision a real file.
 
+#### Operator preparation for a future F5 launch
+
+Only the host operator can provision this file. These steps describe the
+reader contract. Keep launch disabled until the confirmation and storage
+checks above are integrated.
+
+1. Identify the regular launcher account and its numeric effective UID and
+   GID. Both must be nonzero. Check that the project, store parent, scratch,
+   agent home, writable bind sources, `/tmp`, `/var/tmp` and `/dev/shm` exist
+   as canonical directories. A symlink, even for `/var/tmp`, refuses.
+2. Independently verify the intended ext4 volume against the host storage
+   plan. In the launcher's mount namespace check the mount point, filesystem
+   type and source against the operator's records. Use the decoded names.
+   Stop on any discrepancy. Never generate policy from the observed store
+   or copy the example above.
+3. As host administrator, verify the root-owned ancestors of the fixed
+   location, including the numeric UID directory. Keep them readable and
+   traversable by the launcher, free of symlinks and writable only by root.
+   Keep the policy and its ancestors outside every writable sandbox bind.
+4. Prepare the exact three-field file above using the verified values.
+   Check its bytes and digest separately. Install a new regular file owned
+   by root with the launcher's effective group and mode 0440 or 0640.
+   For replacement, prepare the file privately on the same filesystem and
+   atomically replace it while the launcher is stopped. Do not edit in place.
+5. A changed source, mount point or digest requires fresh operator review.
+   A missing or refused policy is a stop condition. Never copy a candidate
+   hash directly into the approval record or relax ownership to get past
+   a refusal.
+
 ## Out of scope
 
 - Real power-loss durability on any filesystem, including whether the VHDX
