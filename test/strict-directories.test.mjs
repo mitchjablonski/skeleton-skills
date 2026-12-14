@@ -198,7 +198,7 @@ linux("V1 initial publication and reopen must finish the parent barrier", t => {
 
 // Private real files and descriptors. Only operator metadata and the
 // mount table are synthetic. No policy file on the machine is accessed.
-function operatorFixture(t) {
+function operatorFixture(t, privateFile) {
   if (!process.geteuid() || !process.getegid()) { t.skip("non-root operator required"); return; }
   const storeParent = base(t), scratch = base(t);
   const plan = { storeParent, project: base(t), scratch, agentHome: scratch, writableBinds: [scratch] };
@@ -214,22 +214,32 @@ function operatorFixture(t) {
   finally { fs.closeSync(fd); }
   const device = fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n").find(line => line.startsWith(id + " ")).split(" ")[2];
   const real = { ...fs }, pins = new Map();
-  const info = name => ({
+  const operatorOwned = stat => ({ ...stat, uid: 0n, gid: BigInt(process.getegid()), isFile: () => stat.isFile() });
+  const info = name => privateFile && name === location
+    ? operatorOwned(real.lstatSync(privateFile, { bigint: true })) : ({
     uid: 0n, gid: BigInt(process.getegid()), dev: BigInt(dev), ino: 11n, nlink: 1n,
     mode: name === location ? 0o440n : 0o755n, size: BigInt(bytes().length),
     isDirectory: () => name !== location, isFile: () => name === location,
   });
   t.mock.method(fs, "openSync", (name, ...args) => {
+    if (String(name).startsWith("/etc/")) throw Error("unexpected host open");
     const m = /^\/proc\/self\/fd\/(\d+)\/([^/]+)$/.exec(name);
     if (name !== "/" && !(m && pins.has(+m[1]))) return real.openSync(name, ...args);
-    const pin = 100000 + pins.size;
-    pins.set(pin, m ? path.join(pins.get(+m[1]), m[2]) : "/");
+    const target = m ? path.join(pins.get(+m[1]), m[2]) : "/";
+    const pin = privateFile && target === location ? real.openSync(privateFile, ...args) : 100000 + pins.size;
+    pins.set(pin, target);
     return pin;
   });
-  t.mock.method(fs, "closeSync", fd => { if (!pins.delete(fd)) real.closeSync(fd); });
+  t.mock.method(fs, "closeSync", fd => {
+    const file = privateFile && pins.get(fd) === location;
+    if (!pins.delete(fd) || file) real.closeSync(fd);
+  });
   t.mock.method(fs, "readSync", (fd, ...args) =>
-    pins.get(fd) === location ? bytes().copy(args[0]) : real.readSync(fd, ...args));
-  t.mock.method(fs, "fstatSync", (fd, ...args) => pins.has(fd) ? info(pins.get(fd)) : real.fstatSync(fd, ...args));
+    !privateFile && pins.get(fd) === location ? bytes().copy(args[0]) : real.readSync(fd, ...args));
+  t.mock.method(fs, "fstatSync", (fd, ...args) => {
+    if (privateFile && pins.get(fd) === location) return operatorOwned(real.fstatSync(fd, ...args));
+    return pins.has(fd) ? info(pins.get(fd)) : real.fstatSync(fd, ...args);
+  });
   t.mock.method(fs, "lstatSync", (name, ...args) =>
     args[0]?.bigint && [...pins.values()].includes(name) ? info(name) : real.lstatSync(name, ...args));
   t.mock.method(fs, "readlinkSync", (name, ...args) =>
@@ -320,6 +330,60 @@ linux("F5 trusted prompt escapes controls and changed evidence stops the operati
   }), "history-reconciliation-required");
   assert.equal(run("reopen"), "history-refused");
   assert.equal(state.uses, 2);
+});
+
+linux("F5 offline provisioning rehearsal preserves approval across failed replacement and rollback", t => {
+  const directory = base(t), policy = path.join(directory, "store-mount.json");
+  const f = operatorFixture(t, policy);
+  if (!f) return;
+  const { state, root, file, run } = f;
+  const old = "/dev/test", next = "/dev/replacement";
+  const revision = () => JSON.parse(fs.readFileSync(file)).revision;
+  const install = (source, { mode = 0o440, interrupt = false } = {}) => {
+    const staged = path.join(directory, "new-policy");
+    const bytes = JSON.stringify({ mountPoint: "/", type: "ext4", source }) + "\n";
+    const fd = fs.openSync(staged, "wx", mode);
+    try {
+      fs.fchmodSync(fd, mode); // Test the requested mode even under a private umask.
+      fs.writeFileSync(fd, bytes);
+      fs.fsyncSync(fd);
+    }
+    finally { fs.closeSync(fd); }
+    if (interrupt) return;
+    fs.renameSync(staged, policy);
+    const parent = fs.openSync(directory, fs.constants.O_DIRECTORY);
+    try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+  };
+  assert.equal(run("enroll", approve), "history-refused");
+  install(old, { mode: 0o644 });
+  assert.equal(run("enroll", approve), "history-refused");
+  assert.equal(fs.existsSync(root), false);
+  install(old);
+  assert.equal(run("enroll", approve), "history-checked");
+  assert.equal(revision(), 1);
+  install(next, { interrupt: true });
+  assert.equal(run("reopen"), "history-checked");
+  fs.unlinkSync(path.join(directory, "new-policy"));
+  install(next);
+  assert.equal(run("rotate", approve), "history-refused", "operator file and mount disagree");
+  state.observed = next;
+  assert.equal(run("reopen"), "approval-change-required");
+  assert.equal(run("rotate", () => "cancel"), "approval-declined");
+  assert.equal(revision(), 1);
+  install(old);
+  state.observed = old;
+  assert.equal(run("reopen"), "history-checked", "old approval was never replaced");
+  install(next);
+  state.observed = next;
+  assert.equal(run("rotate", approve), "history-checked");
+  assert.equal(revision(), 2);
+  install(old);
+  state.observed = old;
+  assert.equal(run("reopen"), "approval-change-required", "old bytes are not a rollback grant");
+  assert.equal(run("rotate", approve), "history-checked");
+  assert.equal(revision(), 3);
+  assert.equal(run("reopen"), "history-checked");
+  assert.equal(state.uses, 6);
 });
 
 function layout(root) {
