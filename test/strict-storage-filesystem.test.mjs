@@ -447,6 +447,10 @@ describe('F5 operator policy', () => {
     assert.equal(read('/state', '/state/bind'), null);
     assert.equal(read('/state', '/state'), null);
     assert.equal(readOperatorMountPolicy({ ...plan, scratch: '/state/work' }), null);
+    // The project is deliberately absent from writableBinds.
+    assert.equal(read('/work'), null);
+    assert.equal(read('/work/history'), null);
+    assert.equal(readOperatorMountPolicy({ ...plan, project: '/state/project' }), null);
     assert.equal(state.reads, 0, 'reject overlap before reading the candidate');
     assert.ok(read('/state', '/state-other'));
     const mount = (id, point) => id + ' 7 8:48 / ' + point + ' rw - ext4 /dev/second rw\n';
@@ -466,8 +470,13 @@ describe('F5 operator policy', () => {
     state.mounts = root + mount(9, '/data') + mount(10, '/bind').replace('8:48', '8:64');
     assert.ok(read('/data/state', '/bind/work'));
     // A shared ancestor mount must not hide a second mount of the device.
-    state.mounts = root + mount(10, '/data/state/child') + mount(9, '/data');
-    assert.equal(read('/data/state', '/data/work'), null);
+    const parent = mount(9, '/data'), child = mount(10, '/data/state/child');
+    for (const rows of [parent + child, child + parent]) {
+      state.mounts = root + rows;
+      assert.equal(read('/data/state', '/data/work'), null);
+    }
+    state.mounts = root + parent + mount(10, '/work');
+    assert.equal(read('/data/state'), null, 'project exposed through a separate mount of the same device');
   });
 
   plainTest('F5 reads only the fixed, root-owned operator snapshot and requires its recorded digest', linux, t => {

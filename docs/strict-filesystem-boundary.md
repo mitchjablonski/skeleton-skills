@@ -295,12 +295,14 @@ canonical project, store parent, scratch, agent home and **every** writable
 bind source. The reader excludes those trees and common temporary directories.
 It refuses aliases of the root device intersecting those trees, even benign ones.
 
-The store parent must also be disjoint from scratch and every writable bind
-source. Include the project in that inventory if it is writable. A source
+The store parent must also be disjoint from the project (even read-only),
+scratch and every writable bind source. A source
 above or below the parent refuses. Disjoint siblings on one mount are
 allowed. Separate mounts of the same device intersecting both trees refuse,
 even if the specific subtrees might be safe. This checks one host plan
 and mount snapshot. It cannot detect an omitted bind or later mount change.
+Inventory overlay upper and work directories explicitly. An overlay device
+alone does not identify the directories that back it.
 Repeat verification at use and after publication.
 
 `verifyOperatorStoreMount` rereads the file and requires the previously
