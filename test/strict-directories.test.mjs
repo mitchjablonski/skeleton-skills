@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
+import { lockMountPolicyFile } from "../lib/strict-authority-file.mjs";
 import { parseMountPolicyBytes } from "../lib/strict-operator-mount.mjs";
 import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -129,6 +130,61 @@ linux("V1 approval is exclusive, canonical, private, and bound to the history", 
     assert.throws(() => lockMountApproval(paths));
     assert.deepEqual(fs.readdirSync(paths.policy), ["approval.json"]);
   }
+});
+
+linux("V1 checks the root and fixed policy location before creating a store", t => {
+  const paths = protectedLayout(t);
+  const create = layout => lockMountApproval(layout, { create: true });
+  const elsewhere = path.join(base(t), "other");
+  assert.throws(() => create({ ...paths, policy: elsewhere }), /invalid approval layout/);
+  assert.equal(fs.existsSync(elsewhere), false);
+
+  fs.chmodSync(paths.root, 0o755);
+  assert.throws(() => create(paths), /unsafe approval root/);
+  fs.chmodSync(paths.root, 0o700);
+
+  // Only the root's bigint stat changes. Keep all later store checks real.
+  const stat = fs.lstatSync;
+  const foreign = t.mock.method(fs, "lstatSync", (name, options) => {
+    const result = stat(name, options);
+    if (name === paths.root && options?.bigint) result.uid += 1n;
+    return result;
+  });
+  assert.throws(() => create(paths), /unsafe approval root/);
+  foreign.mock.restore();
+  assert.equal(fs.existsSync(paths.policy), false);
+});
+
+linux("V1 never publishes a recomputed digest in place of the confirmed one", t => {
+  const paths = protectedLayout(t);
+  const lock = lockMountApproval(paths, { create: true });
+  try {
+    const mismatch = { ...candidate("new"), sha256: candidate("confirmed").sha256 };
+    assert.throws(() => lock.publish(mismatch), /invalid mount approval/);
+    assert.equal(fs.existsSync(path.join(paths.policy, "approval.json")), false);
+  } finally { lock.release(); }
+});
+
+linux("V1 file backend refuses oversized bytes before installing any record", t => {
+  const paths = protectedLayout(t);
+  const file = lockMountPolicyFile(paths.policy, { create: true });
+  try {
+    assert.throws(() => file.replace(Buffer.alloc(32 * 1024 + 1)), /invalid mount approval/);
+    assert.equal(fs.existsSync(path.join(paths.policy, "approval.json")), false);
+  } finally { file.release(); }
+});
+
+linux("V1 readback must equal the published receipt, even when the replacement is valid", t => {
+  const paths = protectedLayout(t);
+  const lock = lockMountApproval(paths, { create: true }, {
+    renameSync(from, to) {
+      fs.renameSync(from, to);
+      const receipt = JSON.parse(fs.readFileSync(to));
+      fs.writeFileSync(to, JSON.stringify({ ...receipt, revision: 2 }) + "\n");
+    },
+  });
+  try { assert.throws(() => lock.publish(candidate("disk")), /approval changed/); }
+  finally { lock.release(); }
 });
 
 linux("V1 interrupted publication preserves the old receipt or reconciles a complete rename", t => {
