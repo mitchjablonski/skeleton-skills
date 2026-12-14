@@ -384,6 +384,41 @@ checks above are integrated.
    hash directly into the approval record or relax ownership to get past
    a refusal.
 
+#### Offline provisioning and rollback rehearsal (sts-atcj)
+
+Run as a regular Linux user on an admitted ext4 test root.
+
+```sh
+node --test --test-name-pattern="F5 offline provisioning" test/strict-directories.test.mjs
+```
+
+Require a passing case. A skip gives no evidence. This test uses disposable
+policy files, real descriptors, file and directory sync, rename and a private
+receipt. It substitutes the operator path, owner, group, mount table and
+confirmation input. It never provisions a host or authenticates a person.
+
+On the actual host, **Mitch** supplies the independently verified mount
+point, ext4 type and source and provisions the root-owned policy described
+above. Keep the launcher stopped during installation or replacement. Keep a
+verified copy of the previous policy outside the project, agent and store.
+Do not copy a receipt or edit a revision to roll back.
+
+| Rehearsal event | Expected operator outcome |
+| --- | --- |
+| Missing policy or mode 0644 | Refuse before creating history. Correct the host setup. |
+| Valid policy and first confirmation | Record revision 1. |
+| Replacement interrupted before rename | The original policy still opens. Check what was installed before retrying. |
+| New policy disagrees with the observed mount | Stop. Reconcile the actual mount and host plan before any approval. |
+| Proposed change cancelled | Revision 1 remains. Restoring the original verified policy and matching mount permits reopen. |
+| New policy confirmed | Record revision 2. Reinstalling the previous policy alone cannot restore its approval. |
+| Intentional return to the previous mount | Independently verify that mount and its history. Explicitly approve the change again, yielding revision 3 in this rehearsal. |
+
+The test keeps the same history while changing synthetic mount evidence.
+It does not demonstrate a volume migration, rollback protection against a
+restored snapshot, or recovery from an unknown write outcome. For an
+uncertain rename, sync failure or leftover lock, stop and reconcile the
+private store before making another change. Never auto-remove a lock.
+
 ## Out of scope
 
 - Real power-loss durability on any filesystem, including whether the VHDX
