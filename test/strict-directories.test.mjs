@@ -348,6 +348,117 @@ linux("F5 enroll checks the displayed candidate before creation and on every reo
   assert.equal(state.uses, 4);
 });
 
+linux("F5 rotation pins both stores and displays both complete digests", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, root, file } = f;
+  const initial = candidate(state.source);
+  let first;
+  assert.equal(run("enroll", text => { first = text; return approve(text); }), "history-checked");
+  assert.ok(first.includes("SHA-256 " + initial.sha256 + "\n"));
+  assert.equal(run("rotate", approve), "history-refused");
+  state.source = state.observed = "/dev/different";
+  for (const leaf of ["authority-v1", "captures-v1"]) {
+    const dir = path.join(root, leaf), saved = path.join(path.dirname(root), leaf);
+    let message;
+    assert.equal(run("rotate", text => {
+      message = text;
+      // Keep the replacement private and the root layout exact. Only
+      // identity distinguishes the replacement from the original store.
+      fs.renameSync(dir, saved);
+      fs.mkdirSync(dir, { mode: 0o700 });
+      return approve(text);
+    }), "history-refused");
+    assert.ok(message.includes("SHA-256 " + initial.sha256 + "\n"));
+    assert.ok(message.includes("SHA-256 " + candidate(state.source).sha256 + "\n"));
+    assert.equal(JSON.parse(fs.readFileSync(file)).revision, 1);
+    assert.equal(state.uses, 1);
+    fs.rmdirSync(dir);
+    fs.renameSync(saved, dir);
+    state.source = state.observed = "/dev/test";
+    assert.equal(run("reopen", undefined, () => {
+      fs.renameSync(dir, saved);
+      fs.mkdirSync(dir, { mode: 0o700 });
+      return true;
+    }), "history-reconciliation-required");
+    fs.rmdirSync(dir);
+    fs.renameSync(saved, dir);
+    state.source = state.observed = "/dev/different";
+  }
+});
+
+linux("F5 rejects stale but well-formed approvals during consent and after use", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, file } = f;
+  assert.equal(run("enroll", approve), "history-checked");
+  const original = fs.readFileSync(file);
+  const change = fields => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(original), ...fields }) + "\n");
+  state.source = state.observed = "/dev/new";
+  for (const fields of [{ revision: 2 }, candidate("/dev/other")]) {
+    assert.equal(run("rotate", text => {
+      change(fields);
+      return approve(text);
+    }), "history-refused");
+    assert.equal(state.uses, 1);
+    fs.writeFileSync(file, original);
+  }
+  state.source = state.observed = "/dev/test";
+  for (const fields of [{ revision: 2 }, candidate("/dev/other")]) {
+    assert.equal(run("reopen", undefined, () => {
+      change(fields);
+      return true;
+    }), "history-reconciliation-required");
+    fs.writeFileSync(file, original);
+  }
+  assert.equal(run("reopen", undefined, () => "ok"), "history-reconciliation-required");
+});
+
+linux("F5 rechecks the mount between receipt publication and store use", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run, file } = f;
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    rename(from, to);
+    if (to === file) state.observed = "/dev/replaced";
+  });
+  assert.equal(run("enroll", approve), "history-reconciliation-required");
+  assert.equal(JSON.parse(fs.readFileSync(file)).revision, 1);
+  assert.equal(state.uses, 0);
+});
+
+linux("F5 refuses before prompting on a mismatch and reports failed lock release", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { state, run } = f;
+  state.observed = "/dev/unexpected";
+  let prompts = 0;
+  assert.equal(run("enroll", text => { prompts++; return approve(text); }), "history-refused");
+  assert.equal(prompts, 0);
+  state.observed = state.source;
+  assert.equal(run("enroll", approve), "history-checked");
+  state.source = state.observed = "/dev/new";
+  const mkdir = fs.mkdirSync;
+  const change = t.mock.method(fs, "mkdirSync", (dir, ...args) => {
+    const result = mkdir(dir, ...args);
+    if (dir === path.join(f.root, "mount-policy-v1", ".approval-lock")) state.observed = "/dev/replaced";
+    return result;
+  });
+  try {
+    assert.equal(run("rotate", text => { prompts++; return approve(text); }), "history-refused");
+    assert.equal(prompts, 0, "check again after acquiring the lock and before prompting");
+  } finally { change.mock.restore(); }
+  state.source = state.observed = "/dev/test";
+  const remove = fs.rmdirSync;
+  const failure = t.mock.method(fs, "rmdirSync", (dir, ...args) => {
+    if (dir === path.join(f.root, "mount-policy-v1", ".approval-lock")) throw Error("private failure");
+    return remove(dir, ...args);
+  });
+  try { assert.equal(run("reopen"), "history-reconciliation-required"); }
+  finally { failure.mock.restore(); }
+});
+
 linux("F5 trusted prompt escapes controls and changed evidence stops the operation", t => {
   const f = operatorFixture(t);
   if (!f) return;

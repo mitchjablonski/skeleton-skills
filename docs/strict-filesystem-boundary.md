@@ -349,7 +349,10 @@ It owns creation of the two absent stores on enrollment. Check the layout,
 mount and receipt again after publication. A refusal can follow a completed
 write. Reconcile through the host before retrying. Even `history-checked`
 describes only this operation. It grants no later access, admission or
-permission to start an agent. A real launcher still needs trusted seat and
+permission to start an agent. Compare the result with `=== "history-checked"`.
+Every refusal is also a nonempty string. The approval receipt is not
+anchored. Host restoration of an older valid receipt in the same history
+is outside this check. A real launcher still needs trusted seat and
 terminal binding, store enrollment validation and checks at each use.
 
 #### Operator preparation for a future F5 launch
