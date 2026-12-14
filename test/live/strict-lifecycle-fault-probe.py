@@ -113,15 +113,14 @@ def bwrap_argv(stage=None, *, stop_mode=None, silent_child=False, desktop_filter
         mode += "-desktop-policy"
     if interactive is not None:
         assert stage is not None and desktop_filter is not None and stop_mode == "cooperative"
-        home = stage.with_name(stage.name + "-home")
-        home.mkdir(mode=0o700)
         for source, target in (
             (interactive["client"], "/opt/claude"), (interactive["node"], "/opt/node"),
             (HERE / "strict-interactive-claude-inner.mjs", "/opt/interactive-claude.mjs"),
             (HERE / "strict-interactive-claude-pty.py", "/opt/interactive-pty.py"),
         ):
             argv += ["--ro-bind", str(source), target]
-        argv += ["--bind", str(home), "/home/agent", "--ro-bind", str(stage), "/work",
+        argv += ["--dir", "/home", "--perms", "0700", "--tmpfs", "/home/agent",
+                 "--ro-bind", str(stage), "/work",
                  "--tmpfs", "/tmp", "--chdir", "/work"]
         mode += "-interactive"
     return argv + ["--", "/usr/bin/python3", "-I", "/helper.py", mode]
