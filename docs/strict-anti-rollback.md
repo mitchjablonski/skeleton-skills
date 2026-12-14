@@ -255,6 +255,23 @@ directory, rather than one file for the host. That limits the blast radius of a
 torn write and the lock contention between projects. Retired entries are kept,
 bounded, until an outside-host cleanup.
 
+**Offline entry format (sts-8qeh).** The proposed v1 envelope is canonical
+UTF-8 JSON, at most 8192 bytes, without a BOM or trailing newline. Its exact
+fields are `contextKey`, `format` (`skel/strict-anti-rollback/entry/v1`),
+`head` (the existing canonical head text, still limited to 4096 bytes),
+`instanceId` (64 lowercase hex characters), and `status` (`live` or
+`retired`). The context key is opaque, nonempty Unicode text without NUL.
+Do not construct a path from it. The outside host must supply the expected
+context, kind and instance independently. Pending enrollment has no entry
+status in this format.
+
+`readAnchorEntry` reads a caller-owned, pinned regular file descriptor
+under the caller's lock. It leaves the descriptor open. Malformed, oversized
+and mismatched entries throw, including retired entries. The reader never
+repairs a record or converts an error to a missing entry. This offline code
+does not establish the file's identity or implement Windows directory
+protection, locks, writes or rollback enforcement.
+
 **Enrollment.** An initial-shaped store is not proof of an interrupted
 enrollment: the human record and the journal keep their existing initial
 formats, so a legacy store, or an unknown instance, can look exactly like one.
