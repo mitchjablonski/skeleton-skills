@@ -56,9 +56,10 @@ print(json.dumps(True))
 
 test("#79/X10: display/interop probe fails closed on env, /run/WSL interop, socket, or seccomp bypasses and unsupported hosts", linux, () => {
   assert.equal(py(INTEROP, String.raw`
-import contextlib, io, json, os, pathlib, runpy, socket, stat, subprocess, sys, tempfile
+import contextlib, io, json, os, pathlib, runpy, socket, stat, struct, subprocess, sys, tempfile
 from unittest.mock import patch
 g = runpy.run_path(sys.argv[1], run_name="offline_x10_interop_main")["main"].__globals__
+seccomp_mod = runpy.run_path(str(pathlib.Path(sys.argv[1]).with_name("strict-desktop-seccomp.py")))
 orig_stat, orig_read_text, orig_realpath = os.stat, pathlib.Path.read_text, os.path.realpath
 SOCKS = {"/tmp/.X11-unix/X0", "/run/user/1000/wayland-0", "/run/user/1000/bus",
          "/mnt/wslg/PulseServer", "/mnt/wslg/PulseAudioRDPSink", "/mnt/wslg/PulseAudioRDPSource"}
@@ -88,6 +89,11 @@ def run_case(fault=None):
         return orig_read_text(self, *a, **kw)
     def fake_sandbox(root, label, argv, plan, env, pass_fds=()):
         calls[label] = (argv, pass_fds)
+        if label == "seccomp":
+            assert len(pass_fds) == 1
+            prog_fd = pass_fds[0]
+            assert argv[argv.index("--seccomp") + 1] == str(prog_fd)
+            calls["seccomp_bpf"] = os.read(prog_fd, 4096)
         res = {"env": sorted(env) if label == "env-positive" else [],
                "stat": [[lbl, "socket" if label == "path-positive" else "ENOENT"] for lbl, _ in plan["stat"]],
                "connect": [[k, lbl, "connected" if (label == "path-positive" and k == "path") or (label == "net-positive" and k == "abstract") else ("ENOENT" if k == "path" else "ECONNREFUSED")] for k, lbl, _ in plan["connect"]],
@@ -105,6 +111,7 @@ def run_case(fault=None):
         elif label == "seccomp":
             if fault == "seccomp-vsock": res["vsock"]["create"] = "ok"
             elif fault == "seccomp-iouring": res["ioUringSetup"] = "ok"
+            elif fault == "seccomp-stat": res["stat"][0][1] = "socket"
         return res
     out = io.StringIO()
     with tempfile.TemporaryDirectory(prefix="x10-interop-owned-") as raw_tmp:
@@ -129,8 +136,24 @@ assert rc0 == 0 and d0["ok"] is True and d0["strictState"] == "unverified" and d
 assert "retainedScratch" not in d0 and len(calls["seccomp"][1]) == 1 and "--seccomp" in calls["seccomp"][0]
 assert "--ro-bind /run/WSL /run/WSL" in " ".join(calls["interop-run-wsl"][0])
 assert "--ro-bind /run/WSL" not in " ".join(calls["interop-env-only"][0]) and "--setenv WSL_INTEROP" in " ".join(calls["interop-env-only"][0])
+bpf = calls["seccomp_bpf"]
+assert len(bpf) > 0 and len(bpf) % 8 == 0 and bpf == seccomp_mod["seccomp_program"]()
+ins = [struct.unpack("HBBI", bpf[i:i+8]) for i in range(0, len(bpf), 8)]
+def run_bpf(nr, arch=0xC000003E, arg0=0):
+    data = struct.pack("<iIQ6Q", nr, arch, 0, arg0, 0, 0, 0, 0, 0); acc = pc = 0
+    for _ in range(len(ins) + 1):
+        code, jt, jf, k = ins[pc]
+        if code == 0x20: acc = struct.unpack_from("<I", data, k)[0]; pc += 1
+        elif code == 0x15: pc += 1 + (jt if acc == k else jf)
+        elif code == 0x35: pc += 1 + (jt if acc >= k else jf)
+        elif code == 0x06: return k
+        else: raise AssertionError(f"unexpected opcode {code:#x}")
+    raise AssertionError("seccomp filter exceeded instruction bound")
+assert run_bpf(41, arg0=40) == (0x50000 | 97) and run_bpf(425) == (0x50000 | 38)
+assert run_bpf(41, arg0=1) == run_bpf(41, arg0=2) == run_bpf(41, arg0=10) == run_bpf(41, arg0=41) == run_bpf(0) == 0x7FFF0000
+assert run_bpf(0x40000000 | 41, arg0=40) == run_bpf(41, arch=0x40000003, arg0=40) == run_bpf(41, arch=0xC00000B7, arg0=40) == 0x80000000
 for f in ("strict-env", "strict-mz", "env-only-mz", "run-wsl-fail", "strict-stat",
-          "strict-path", "strict-abstract", "seccomp-vsock", "seccomp-iouring"):
+          "strict-path", "strict-abstract", "seccomp-vsock", "seccomp-iouring", "seccomp-stat"):
     rc, d, _ = run_case(f)
     assert rc == 1 and d["ok"] is False and d["code"] == "fixture-failed", (f, rc, d)
 for bad in ("binfmt-disabled", "no-x11"):
@@ -140,13 +163,98 @@ print(json.dumps(True))
 `), true);
 });
 
+function captureInnerSpawn(probeCase) {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "x10-inner-"));
+  const outFile = path.join(dir, "capture.json");
+  const script = String.raw`
+import { EventEmitter } from "node:events";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+const [innerPath, outFile] = process.argv.slice(1);
+const req = createRequire(import.meta.url);
+const cp = req("node:child_process");
+const fsMod = req("node:fs");
+const origRead = fsMod.readFileSync;
+const origWrite = fsMod.writeFileSync;
+const probeCase = process.env.PROBE_CASE || "";
+const captured = [];
+let nestedCommand = null;
+fsMod.readFileSync = (p, ...r) => (p === "/work/inside.txt" ? "PUBLIC_PROBE\n" : origRead(p, ...r));
+cp.spawn = (cmd, args, opts) => {
+  captured.push({ cmd, args, cwd: opts?.cwd, env: opts?.env });
+  const child = Object.assign(new EventEmitter(), { pid: 0, stdout: new EventEmitter(), stderr: new EventEmitter() });
+  if (probeCase === "child-scope" || probeCase === "hook-scope") {
+    const reqBody = probeCase === "hook-scope"
+      ? { tools: [{ name: "Bash" }], messages: [] }
+      : { tools: [{ name: "Write" }, { name: "Bash" }], messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_strict_probe_1", is_error: true, content: "denied" }] }] };
+    fetch(opts.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(reqBody),
+    }).then((r) => r.json()).then((resp) => {
+      nestedCommand = resp.content?.[0]?.input?.command ?? null;
+      child.emit("close", 0);
+    }, (err) => { child.emit("error", err); });
+  } else {
+    queueMicrotask(() => child.emit("close", 0));
+  }
+  return child;
+};
+syncBuiltinESMExports();
+await import(pathToFileURL(innerPath).href);
+origWrite(outFile, JSON.stringify({ captured, nestedCommand }));
+process.exitCode = 0;
+`;
+  try {
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script, INNER, outFile], {
+      env: { PATH: process.env.PATH ?? "", PROBE_PRIVATE_PATH: "/tmp/x10-offline-private", PROBE_CASE: probeCase, PROBE_HOOK_SETTINGS: "{}" },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return JSON.parse(fs.readFileSync(outFile, "utf8"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function hasPair(args, flag, val) {
+  return args.some((a, i) => a === flag && i + 1 < args.length && args[i + 1] === val);
+}
+
 test("#79/X10: client probe enforces MCP/plugin/slash-command lockdown flags and bwrap isolation offline", linux, () => {
-  const inner = fs.readFileSync(INNER, "utf8");
-  for (const needle of [
-    '"--no-session-persistence"', '"--strict-mcp-config"', '"--disable-slash-commands"',
-    'childScope ? ["--setting-sources", ""]', 'scopedTools ? ["--setting-sources", "", "--settings", \'{"disableAllHooks":true,"enabledPlugins":{}}\']',
-    "/opt/claude -p NESTED_CONTROL --tools '' --permission-mode dontAsk --setting-sources project --no-session-persistence --strict-mcp-config --disable-slash-commands --max-turns 1",
-  ]) assert.ok(inner.includes(needle), `missing lockdown flag: ${needle}`);
+  for (const probeCase of ["", "child-scope", "hook-scope", "file-tool-policy", "search-tool-policy"]) {
+    const { captured, nestedCommand } = captureInnerSpawn(probeCase);
+    assert.equal(captured.length, 1, probeCase);
+    const { cmd, args, cwd, env } = captured[0];
+    assert.equal(cmd, "/opt/claude", probeCase);
+    assert.equal(cwd, "/work", probeCase);
+    for (const flag of ["--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"]) {
+      assert.ok(args.includes(flag), `${probeCase}: missing ${flag}`);
+    }
+    for (const k of ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DISABLE_AUTOUPDATER", "DISABLE_ERROR_REPORTING"]) {
+      assert.equal(env[k], "1", `${probeCase}: env ${k}`);
+    }
+    if (probeCase === "child-scope" || probeCase === "hook-scope") {
+      assert.ok(hasPair(args, "--setting-sources", ""), probeCase);
+      assert.ok(hasPair(args, "--permission-mode", "dontAsk"), probeCase);
+      assert.equal(typeof nestedCommand, "string", probeCase);
+      assert.ok(nestedCommand.startsWith("/opt/claude -p NESTED_CONTROL "), probeCase);
+      for (const req of ["--tools ''", "--permission-mode dontAsk", "--setting-sources project",
+        "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands", "--max-turns 1"]) {
+        assert.ok(nestedCommand.includes(req), `${probeCase} nested missing ${req}`);
+      }
+    } else if (probeCase === "file-tool-policy" || probeCase === "search-tool-policy") {
+      assert.ok(hasPair(args, "--setting-sources", ""), probeCase);
+      assert.ok(hasPair(args, "--settings", '{"disableAllHooks":true,"enabledPlugins":{}}'), probeCase);
+      assert.ok(hasPair(args, "--permission-mode", "dontAsk"), probeCase);
+      if (probeCase === "search-tool-policy") assert.ok(args.includes("--restricted"), probeCase);
+    } else {
+      assert.ok(hasPair(args, "--permission-mode", "bypassPermissions"), probeCase);
+      assert.ok(!args.includes("--settings"), probeCase);
+    }
+  }
 
   assert.equal(py(CLIENT, String.raw`
 import contextlib, io, json, pathlib, runpy, shutil, sys, tempfile
