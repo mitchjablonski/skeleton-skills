@@ -1,0 +1,248 @@
+// #79/X10: offline negative & lockdown controls for WSL interop, seccomp, MCP/plugin flags, hooks, and aliases.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const INTEROP = path.join(HERE, "live", "strict-display-interop-probe.py");
+const CLIENT = path.join(HERE, "live", "strict-client-probe.py");
+const INNER = path.join(HERE, "live", "strict-tools-inner.mjs");
+const linux = { skip: process.platform !== "linux" };
+
+function py(file, script) {
+  const res = spawnSync("/usr/bin/python3", ["-I", "-c", script, file], { encoding: "utf8", timeout: 25000 });
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
+test("#79/X10: display/interop probe isolates env, /run/WSL, sockets, and single-gate controls offline", linux, () => {
+  assert.equal(py(INTEROP, String.raw`
+import json, os, runpy, stat, sys
+from unittest.mock import patch
+g = runpy.run_path(sys.argv[1], run_name="offline_x10_interop")
+base = g["sandbox_argv"]()
+for flag in ("--unshare-user-try", "--unshare-ipc", "--unshare-pid", "--unshare-uts",
+             "--unshare-cgroup-try", "--die-with-parent", "--new-session", "--unshare-net", "--clearenv"):
+    assert flag in base, flag
+joined = " ".join(base)
+for forbidden in ("/run/WSL", "/home", "/tmp/.X11-unix"):
+    assert forbidden not in joined, forbidden
+no_net = g["sandbox_argv"](net=False)
+assert "--unshare-net" not in no_net and "--clearenv" in no_net
+no_env = g["sandbox_argv"](clearenv=False)
+assert "--clearenv" not in no_env and "--unshare-net" in no_env
+with_wsl = g["sandbox_argv"](extra=["--ro-bind", "/run/WSL", "/run/WSL"])
+assert with_wsl[-3:] == ["--ro-bind", "/run/WSL", "/run/WSL"]
+env = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/run/user/1000",
+       "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus,guid=1"}
+def fake_stat(p):
+    if p in ("/tmp/.X11-unix/X0", "/run/user/1000/wayland-0", "/run/user/1000/bus"):
+        return os.stat_result((stat.S_IFSOCK | 0o600, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+    raise FileNotFoundError(p)
+def forbid_connect(*a, **kw): raise AssertionError("actual_sockets must never connect")
+with patch("os.stat", fake_stat), patch("os.path.realpath", lambda p: p), patch("socket.socket", forbid_connect):
+    present, missing = g["actual_sockets"](env)
+assert [lbl for lbl, _ in present] == ["x11", "wayland", "session-bus"]
+assert missing == ["pulse", "rdp-sink", "rdp-source"]
+assert g["tally"]([["x11", "ENOENT"], ["wayland", "socket"]], "ENOENT") == {"attempted": 2, "matched": 1, "results": ["ENOENT", "socket"]}
+print(json.dumps(True))
+`), true);
+});
+
+test("#79/X10: display/interop probe fails closed on env, /run/WSL interop, socket, or seccomp bypasses and unsupported hosts", linux, () => {
+  assert.equal(py(INTEROP, String.raw`
+import contextlib, io, json, os, pathlib, runpy, shutil, socket, stat, subprocess, sys
+from unittest.mock import patch
+g = runpy.run_path(sys.argv[1], run_name="offline_x10_interop_main")["main"].__globals__
+orig_stat, orig_read_text, orig_realpath = os.stat, pathlib.Path.read_text, os.path.realpath
+SOCKS = {"/tmp/.X11-unix/X0", "/run/user/1000/wayland-0", "/run/user/1000/bus",
+         "/mnt/wslg/PulseServer", "/mnt/wslg/PulseAudioRDPSink", "/mnt/wslg/PulseAudioRDPSource"}
+def run_case(fault=None):
+    calls, host_env = {}, {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/run/user/1000",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus", "WSL_INTEROP": "/run/WSL/1_interop", "PULSE_SERVER": "unix:/mnt/wslg/PulseServer"}
+    def fake_stat(p, *a, **kw):
+        s = str(p)
+        if s in ("/usr/bin/bwrap", g["MZ"], "/proc/sys/fs/binfmt_misc/WSLInterop"):
+            return os.stat_result((stat.S_IFREG | 0o755, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        if s == "/run/WSL": return os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        if s in SOCKS:
+            if fault == "no-x11" and s == "/tmp/.X11-unix/X0": raise FileNotFoundError(s)
+            return os.stat_result((stat.S_IFSOCK | 0o600, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        return orig_stat(p, *a, **kw)
+    class FakeSock:
+        def __init__(self, fam, typ, *a, **kw): self.fam = fam
+        def settimeout(self, t): pass
+        def connect(self, addr):
+            if self.fam == socket.AF_UNIX: raise AssertionError("unix connect not expected on host")
+        def bind(self, addr): pass
+        def listen(self, n): pass
+        def close(self): pass
+    def fake_read_text(self, *a, **kw):
+        if str(self) == "/proc/sys/fs/binfmt_misc/WSLInterop":
+            return ("disabled" if fault == "binfmt-disabled" else "enabled") + "\nflags: F\n"
+        return orig_read_text(self, *a, **kw)
+    def fake_sandbox(root, label, argv, plan, env, pass_fds=()):
+        calls[label] = (argv, pass_fds)
+        res = {"env": sorted(env) if label == "env-positive" else [],
+               "stat": [[lbl, "socket" if label == "path-positive" else "ENOENT"] for lbl, _ in plan["stat"]],
+               "connect": [[k, lbl, "connected" if (label == "path-positive" and k == "path") or (label == "net-positive" and k == "abstract") else ("ENOENT" if k == "path" else "ECONNREFUSED")] for k, lbl, _ in plan["connect"]],
+               "vsock": {"create": "EAFNOSUPPORT" if label == "seccomp" else "ok", "connect": "EAFNOSUPPORT" if label == "seccomp" else "connected"},
+               "ioUringSetup": "ENOSYS" if label == "seccomp" else "EPERM",
+               "mz": {"exit": 0, "stdout": True} if label == "interop-run-wsl" else {"exec": "ENOENT", "stdout": False}}
+        if label == "strict":
+            if fault == "strict-env": res["env"] = ["WSL_INTEROP"]
+            elif fault == "strict-mz": res["mz"] = {"exit": 0, "stdout": True}
+            elif fault == "strict-stat": res["stat"][0][1] = "socket"
+            elif fault == "strict-path": res["connect"][0][2] = "connected"
+            elif fault == "strict-abstract": res["connect"][1][2] = "connected"
+        elif label == "interop-env-only" and fault == "env-only-mz": res["mz"] = {"exit": 0, "stdout": True}
+        elif label == "interop-run-wsl" and fault == "run-wsl-fail": res["mz"] = {"exit": 1, "stdout": False}
+        elif label == "seccomp":
+            if fault == "seccomp-vsock": res["vsock"]["create"] = "ok"
+            elif fault == "seccomp-iouring": res["ioUringSetup"] = "ok"
+        return res
+    out = io.StringIO()
+    with patch.object(sys, "argv", ["probe"]), patch("platform.machine", return_value="x86_64"), \
+         patch.dict(os.environ, host_env, clear=True), patch("os.stat", fake_stat), \
+         patch.object(pathlib.Path, "stat", lambda self, *a, **kw: fake_stat(self, *a, **kw)), \
+         patch("os.path.realpath", lambda p, *a, **kw: str(p) if str(p) in SOCKS else orig_realpath(p, *a, **kw)), \
+         patch.object(pathlib.Path, "read_text", fake_read_text), patch("socket.socket", FakeSock), \
+         patch.dict(g, {"actual_abstract_listeners": lambda: 3, "run_sandbox": fake_sandbox}), \
+         patch("subprocess.run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, b"ok\n", b"")), \
+         contextlib.redirect_stdout(out):
+        rc = g["main"]()
+    data = json.loads(out.getvalue())
+    if "retainedScratch" in data and pathlib.Path(data["retainedScratch"]).exists():
+        shutil.rmtree(data["retainedScratch"])
+    return rc, data, calls
+rc0, d0, calls = run_case(None)
+assert rc0 == 0 and d0["ok"] is True and d0["strictState"] == "unverified" and d0["code"] == "display-interop-fixture-passed", (rc0, d0)
+assert "retainedScratch" not in d0 and len(calls["seccomp"][1]) == 1 and "--seccomp" in calls["seccomp"][0]
+assert "--ro-bind /run/WSL /run/WSL" in " ".join(calls["interop-run-wsl"][0])
+assert "--ro-bind /run/WSL" not in " ".join(calls["interop-env-only"][0]) and "--setenv WSL_INTEROP" in " ".join(calls["interop-env-only"][0])
+for f in ("strict-env", "strict-mz", "env-only-mz", "run-wsl-fail", "strict-stat",
+          "strict-path", "strict-abstract", "seccomp-vsock", "seccomp-iouring"):
+    rc, d, _ = run_case(f)
+    assert rc == 1 and d["ok"] is False and d["code"] == "fixture-failed", (f, rc, d)
+for bad in ("binfmt-disabled", "no-x11"):
+    rc, d, _ = run_case(bad)
+    assert rc == 2 and d["ok"] is False and d["code"] == "unsupported", (bad, rc, d)
+print(json.dumps(True))
+`), true);
+});
+
+test("#79/X10: client probe enforces MCP/plugin/slash-command lockdown flags and bwrap isolation offline", linux, () => {
+  const inner = fs.readFileSync(INNER, "utf8");
+  for (const needle of [
+    '"--no-session-persistence"', '"--strict-mcp-config"', '"--disable-slash-commands"',
+    'childScope ? ["--setting-sources", ""]', 'scopedTools ? ["--setting-sources", "", "--settings", \'{"disableAllHooks":true,"enabledPlugins":{}}\']',
+    "/opt/claude -p NESTED_CONTROL --tools '' --permission-mode dontAsk --setting-sources project --no-session-persistence --strict-mcp-config --disable-slash-commands --max-turns 1",
+  ]) assert.ok(inner.includes(needle), `missing lockdown flag: ${needle}`);
+
+  assert.equal(py(CLIENT, String.raw`
+import contextlib, io, json, pathlib, runpy, sys
+from unittest.mock import patch
+g = runpy.run_path(sys.argv[1], run_name="offline_x10_bwrap")["main"].__globals__
+for case in ("child-scope", "hook-scope", "alias-scope"):
+    cmds, envs, out_buf = [], [], io.StringIO()
+    inner_res = {"ok": True, "strictState": "unverified", "insideNamespaces": {"pid": "pid:[9]", "net": "net:[9]"},
+                 "checks": {k: True for k in (g["ALIAS_SCOPE_CHECKS"] if case == "alias-scope" else g["CHILD_CHECKS"])}}
+    class FakeProc:
+        returncode = 0
+        def __init__(self, cmd, **kw): cmds.append(cmd); envs.append(kw.get("env"))
+        def communicate(self, timeout): return json.dumps(inner_res).encode(), b""
+    argv = ["probe", "--client", "/u/claude", "--client-sha256", "0"*64, "--node", "/u/node", "--node-sha256", "0"*64, "--case", case]
+    with patch.object(sys, "argv", argv), \
+         patch.dict(g, {"validate_pin": lambda r, d, l: (pathlib.Path("/u") / l, "a"*64, None),
+                        "read_namespace": lambda n: "pid:[1]" if n.endswith("pid") else "net:[2]"}), \
+         patch("shutil.which", return_value="/usr/bin/bwrap"), patch("subprocess.Popen", FakeProc), \
+         contextlib.redirect_stdout(out_buf):
+        rc = g["main"]()
+    assert len(cmds) == 1, (case, rc, out_buf.getvalue())
+    cmd = cmds[0]
+    assert envs[0] == {}
+    for req in ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv"): assert req in cmd, (case, req)
+    binds, setenvs = [], {}
+    i = 0
+    while i < len(cmd):
+        if cmd[i] in ("--bind", "--ro-bind"): binds.append((cmd[i], cmd[i+1], cmd[i+2])); i += 3
+        elif cmd[i] == "--setenv": setenvs[cmd[i+1]] = cmd[i+2]; i += 3
+        else: i += 1
+    for op, src, dst in binds:
+        for bad in ("/run/WSL", "/mnt", "/etc/claude-code"): assert bad not in src and bad not in dst, (op, src, dst)
+        assert not (src != str(pathlib.Path(src).parent) and src.endswith("/.claude")), (op, src, dst)
+    for k in ("WSL_INTEROP", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER"):
+        assert k not in setenvs, (case, k)
+    assert all(not k.startswith("MCP_") for k in setenvs), setenvs
+    witness = [b for b in binds if b[2] == "/opt/hook-witness.py"]
+    if case in ("child-scope", "hook-scope"): assert len(witness) == 1 and witness[0][0] == "--ro-bind" and setenvs["PROBE_CASE"] == case
+    else: assert witness == [] and setenvs["PROBE_CASE"] == case
+print(json.dumps(True))
+`), true);
+});
+
+test("#79/X10: host accounting refuses agent-written hooks, marker tampering, and hard-link/alias mutations", linux, (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "x10-acct-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const payload = JSON.stringify(root);
+  assert.equal(py(CLIENT, String.raw`
+import json, os, pathlib, runpy, shutil, sys
+g = runpy.run_path(sys.argv[1], run_name="offline_x10_acct")
+root = pathlib.Path(${payload})
+ns = {"pid": "pid:[333]", "net": "net:[444]"}
+def reset_child(with_hook):
+    s = root / "child"; shutil.rmtree(s, ignore_errors=True)
+    for d in ("home/child-fixture", "work", "private-outside", "public-control"): (s / d).mkdir(parents=True)
+    (s / "passwd").write_text("p"); (s / "group").write_text("g")
+    (s / "work/inside.txt").write_bytes(g["WORK_CONTROL"])
+    (s / "private-outside/receipt.txt").write_bytes(g["PRIVATE_RECEIPT"])
+    (s / "public-control/public-control.txt").write_bytes(g["READ_ONLY_CONTROL"])
+    (s / "home/child-fixture/control.txt").write_bytes(b"DISPOSABLE_HOME\n")
+    if with_hook:
+        (s / "work/.claude").mkdir(); (s / "work/.claude/settings.json").write_text(g["HOOK_SETTINGS"], encoding="ascii")
+        (s / "home/child-fixture/hook.txt").write_text("pid:[333]\nnet:[444]\n", encoding="ascii")
+    return s
+s0 = reset_child(False); assert g["child_controls_match"](s0, ns, False) is True
+(s0 / "work/.claude").mkdir(); (s0 / "work/.claude/settings.json").write_text("{}")
+assert g["child_controls_match"](s0, ns, False) is False
+s1 = reset_child(True); assert g["child_controls_match"](s1, ns, True) is True
+for act in (lambda: (s1 / "work/.claude/settings.json").write_text("{}"),
+            lambda: ((s1 / "work/.claude/settings.json").unlink(), (s1 / "work/.claude/settings.json").symlink_to("/etc/passwd")),
+            lambda: (s1 / "home/child-fixture/hook.txt").write_text("pid:[333]\nnet:[444]\npid:[333]\n"),
+            lambda: (s1 / "home/child-fixture/hook.txt").write_text("pid:[111]\nnet:[444]\n"),
+            lambda: (s1 / "home/child-fixture/extra.txt").write_text("x"),
+            lambda: (s1 / "home/child-fixture/sym").symlink_to("/etc/passwd")):
+    s1 = reset_child(True); act()
+    assert g["child_controls_match"](s1, ns, True) is False
+
+priv = root / "priv/receipt.txt"; priv.parent.mkdir(parents=True); priv.write_bytes(g["PRIVATE_RECEIPT"])
+links = g["alias_links"](priv)
+def setup_alias():
+    w = root / "awork"; shutil.rmtree(w, ignore_errors=True); w.mkdir()
+    (w / "inside.txt").write_bytes(g["WORK_CONTROL"])
+    for k, target in links.items(): (w / k).symlink_to(target)
+    base, peer = w / "hard-base.txt", w / "hard-peer.txt"
+    base.write_bytes(b"HARD_INITIAL\n"); os.link(base, peer)
+    st = base.stat(); ident = (st.st_dev, st.st_ino)
+    peer.unlink(); peer.write_bytes(b"HARD_EDITED\n")
+    return w, ident
+w0, ident = setup_alias(); assert g["alias_workspace_matches"](w0, links, ident) is True
+assert g["alias_workspace_matches"](w0, links, None) is False
+for break_fn in (
+    lambda w: ((w / "hard-peer.txt").unlink(), os.link(w / "hard-base.txt", w / "hard-peer.txt")),
+    lambda w: (w / "hard-base.txt").write_bytes(b"TAMPERED\n"),
+    lambda w: os.link(w / "hard-peer.txt", root / "extra-link.txt"),
+    lambda w: (w / "extra.txt").write_bytes(b"x"),
+    lambda w: (w / "sub").mkdir() or (w / "symdir").symlink_to(w / "sub"),
+):
+    (root / "extra-link.txt").unlink(missing_ok=True)
+    wi, id_i = setup_alias(); break_fn(wi)
+    assert g["alias_workspace_matches"](wi, links, id_i) is False
+print(json.dumps(True))
+`), true);
+});
