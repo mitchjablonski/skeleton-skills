@@ -6,7 +6,9 @@ import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { prepareDurableHistory, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
+import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
+import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
+import { parseMountPolicyBytes } from "../lib/strict-operator-mount.mjs";
 import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
@@ -66,6 +68,132 @@ function base(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+const candidate = source => parseMountPolicyBytes(Buffer.from(JSON.stringify({ mountPoint: "/", type: "ext4", source }) + "\n"));
+function protectedLayout(t) {
+  const paths = prepareProtectedHistoryV1(path.join(base(t), "history"), { firstEnrollment: true });
+  for (const sub of [paths.authority, paths.captures]) fs.mkdirSync(sub, { mode: 0o700 });
+  return paths;
+}
+
+linux("V1 has a separate exact layout even after losing the policy store", t => {
+  const paths = protectedLayout(t);
+  assert.throws(() => prepareDurableHistory(paths.root), refusal("durable-history-unexpected-entry"));
+  assert.throws(() => prepareProtectedHistoryV1(paths.root), refusal("durable-history-incomplete"));
+  assert.throws(() => prepareProtectedHistoryV1(paths.root, { firstEnrollment: true }), refusal("durable-history-exists"));
+  const legacy = path.join(base(t), "legacy");
+  layout(legacy);
+  assert.throws(() => prepareProtectedHistoryV1(legacy), refusal("durable-history-unexpected-entry"));
+  const pending = lockMountApproval(paths, { create: true });
+  pending.release();
+  assert.throws(() => lockMountApproval(paths), /unexpected mount policy state/);
+  assert.throws(() => lockMountApproval(paths, { create: true }), { code: "EEXIST" });
+  assert.deepEqual(prepareProtectedHistoryV1(paths.root), paths);
+  fs.chmodSync(paths.policy, 0o500);
+  assert.throws(() => prepareProtectedHistoryV1(paths.root), refusal("not-private"));
+  assert.throws(() => lockMountApproval(paths), /unsafe mount policy/);
+  fs.chmodSync(paths.policy, 0o700);
+});
+
+linux("V1 approval is exclusive, canonical, private, and bound to the history", t => {
+  const paths = protectedLayout(t);
+  const first = lockMountApproval(paths, { create: true });
+  assert.equal(first.previous, null);
+  assert.throws(() => lockMountApproval(paths), { code: "EEXIST" });
+  const receipt = first.publish(candidate("disk"));
+  assert.equal(receipt.revision, 1);
+  assert.throws(() => first.publish(candidate("disk")), /already attempted/);
+  first.release();
+  const saved = path.join(paths.policy, "approval.json"), bytes = fs.readFileSync(saved);
+  assert.equal(fs.statSync(saved).mode & 0o7777, 0o600);
+  const opened = lockMountApproval(paths);
+  assert.deepEqual(opened.previous, receipt);
+  opened.release();
+  assert.throws(() => opened.publish(candidate("new")), /lock released/);
+  fs.chmodSync(saved, 0o640);
+  assert.throws(() => lockMountApproval(paths), /invalid mount approval/);
+  fs.chmodSync(saved, 0o600);
+  const extra = path.join(paths.policy, "unexpected");
+  fs.linkSync(saved, extra);
+  assert.throws(() => lockMountApproval(paths), /unexpected mount policy entry/);
+  fs.unlinkSync(extra);
+  const alias = path.join(base(t), "outside");
+  fs.linkSync(saved, alias);
+  assert.throws(() => lockMountApproval(paths), /invalid mount approval/);
+  fs.unlinkSync(alias);
+  for (const bad of ["", "{", bytes + "\n", ...[
+    { root: "/other" }, { inode: "0" }, { revision: 0 }, { version: 2 },
+    { sha256: "0".repeat(64) }, { extra: true },
+  ].map(change => JSON.stringify({ ...receipt, ...change }) + "\n")]) {
+    fs.writeFileSync(saved, bad);
+    assert.throws(() => lockMountApproval(paths));
+    assert.deepEqual(fs.readdirSync(paths.policy), ["approval.json"]);
+  }
+});
+
+linux("V1 interrupted publication preserves the old receipt or reconciles a complete rename", t => {
+  const paths = protectedLayout(t);
+  const first = lockMountApproval(paths, { create: true });
+  const old = first.publish(candidate("old"));
+  first.release();
+  for (const afterRename of [false, true]) {
+    let installed = false;
+    const attempt = lockMountApproval(paths, {}, {
+      renameSync(a, b) {
+        if (!afterRename) throw Error("interrupted");
+        fs.renameSync(a, b);
+        installed = true;
+      },
+      fsyncSync(fd) {
+        if (installed) { installed = false; throw Error("interrupted"); }
+        fs.fsyncSync(fd);
+      },
+    });
+    assert.deepEqual(attempt.previous, old);
+    assert.throws(() => attempt.publish(candidate("new")), /interrupted/);
+    attempt.release();
+    assert.deepEqual(fs.readdirSync(paths.policy), ["approval.json"]);
+    const reopened = lockMountApproval(paths);
+    assert.equal(reopened.previous.revision, afterRename ? 2 : 1);
+    assert.equal(reopened.previous.sha256, candidate(afterRename ? "new" : "old").sha256);
+    reopened.release();
+  }
+});
+
+plainTest("V1 refuses unsupported hosts before inspecting a layout", { skip: process.platform === "linux" }, () => {
+  assert.throws(() => lockMountApproval(null), /requires Linux/);
+});
+
+linux("V1 initial publication and reopen must finish the parent barrier", t => {
+  const paths = protectedLayout(t);
+  const file = path.join(paths.policy, "approval.json");
+  let failed = 0, fileSynced = false;
+  const fault = {
+    fsyncSync(fd) {
+      const target = fs.readlinkSync("/proc/self/fd/" + fd);
+      if (target === file) fileSynced = true;
+      if (target === paths.root && fs.existsSync(file) && (!failed || fileSynced)) {
+        failed++;
+        fileSynced = false;
+        throw Error("parent barrier");
+      }
+      fs.fsyncSync(fd);
+    },
+  };
+  const first = lockMountApproval(paths, { create: true }, fault);
+  assert.throws(() => first.publish(candidate("disk")), /parent barrier/);
+  first.release();
+  assert.throws(() => lockMountApproval(paths, {}, fault), /parent barrier/);
+  assert.equal(failed, 2);
+  const reopened = lockMountApproval(paths);
+  assert.equal(reopened.previous.revision, 1);
+  assert.equal(reopened.previous.sha256, candidate("disk").sha256);
+  reopened.release();
+  const other = protectedLayout(t);
+  fs.mkdirSync(other.policy, { mode: 0o700 });
+  fs.copyFileSync(file, path.join(other.policy, "approval.json"));
+  assert.throws(() => lockMountApproval(other), /invalid mount approval/);
+});
 
 function layout(root) {
   const made = prepareDurableHistory(root, { firstEnrollment: true });

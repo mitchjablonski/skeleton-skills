@@ -303,6 +303,24 @@ confirmation, history binding and store integration remain open. These
 helpers do not enforce policy in production. Offline tests simulate the host
 and never provision a real file.
 
+### Protected history V1 storage (sts-0e6d)
+
+The outside host selects the layout explicitly. V1 requires exactly
+`authority-v1/`, `captures-v1/` and `mount-policy-v1/` under a private
+0700 history root. The legacy manager still admits exactly `authority/`
+and `captures/`. Neither converts the other. A layout check alone grants
+no access. First enrollment creates the root exclusively. Each store
+owns its absent leaf. Retain incomplete setups for manual reconciliation.
+
+The policy store holds one 0600 `approval.json`. It binds the canonical
+policy and digest to a version, revision, history path and inode. Treat
+the latter two as consistency checks only. Readers and writers use the
+same exclusive lock. A failed sync after rename leaves an unknown outcome.
+Reopen under lock, verify the complete record and finish the file, directory
+and parent barriers before using it. Never expire a leftover lock or infer
+approval from an absent record. This storage primitive does not collect
+operator consent, verify the live mount or activate the launcher.
+
 ## Out of scope
 
 - Real power-loss durability on any filesystem, including whether the VHDX
