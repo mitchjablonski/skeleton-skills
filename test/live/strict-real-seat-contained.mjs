@@ -28,16 +28,45 @@ const RELAY_REFUSALS = new Map([
   [43, "interactive-agent-channel-refused"],
   [44, "interactive-agent-turn-missing"],
 ]);
-const WITHHELD_REPORT_LIMIT = 64;
+export const WITHHELD_REPORT_LIMIT = 128;
+export const STEP_DEADLINE_MS = Object.freeze({ "1": 130_000, "2": 250_000 });
+export const REASK_MARGIN_MS = 10_000;
+export const REASK_MIN_TIMEOUT_MS = 5_000;
+
+export function renderIdleWithheldNotice(generation, kind, count) {
+  return `The agent pane may be hiding output for worker ${generation}: the filter has been inside ${kind.toUpperCase()} for ${count} withheld bytes with no new output. Check the pane, then answer again.\n`;
+}
+
+export function parseWithheldLines(lines) {
+  const idleByGen = new Map();
+  const endReports = [];
+  let lastEndGen = 0;
+  for (const line of lines) {
+    const idleMatch = /^idle ([12]) (osc|dcs|apc|pm|sos|csi|escape) (0|[1-9][0-9]{0,15})$/.exec(line);
+    if (idleMatch) {
+      const generation = idleMatch[1];
+      const count = Number(idleMatch[3]);
+      if (!Number.isSafeInteger(count) || idleByGen.has(generation)) return null;
+      idleByGen.set(generation, { generation, kind: idleMatch[2], count });
+      continue;
+    }
+    const endMatch = /^([12]) (osc|dcs|apc|pm|sos|csi|escape) (0|[1-9][0-9]{0,15})$/.exec(line);
+    if (!endMatch) return null;
+    const genNum = Number(endMatch[1]);
+    const count = Number(endMatch[3]);
+    if (!Number.isSafeInteger(count) || genNum <= lastEndGen || endReports.length >= 2) return null;
+    lastEndGen = genNum;
+    endReports.push([endMatch[1], endMatch[2], endMatch[3]]);
+  }
+  return { idleByGen, endReports };
+}
 
 export function renderWithheldReports(buffer, output) {
   const lines = buffer.toString("latin1").split("\n");
-  if (lines.pop() !== "" || lines.length > 2) return;
-  const reports = lines.map((line) =>
-    /^([12]) (osc|dcs|apc|pm|sos|csi|escape) (0|[1-9][0-9]{0,15})$/.exec(line));
-  if (reports.some((entry, index) => !entry || !Number.isSafeInteger(Number(entry[3]))
-    || (index === 1 && entry[1] <= reports[0]?.[1]))) return;
-  for (const [, generation, kind, count] of reports) {
+  if (lines.pop() !== "") return;
+  const parsed = parseWithheldLines(lines);
+  if (!parsed) return;
+  for (const [generation, kind, count] of parsed.endReports) {
     output.write(`Agent pane output may be incomplete for worker ${generation}. The filter ended inside ${kind.toUpperCase()} with ${count} withheld bytes.\n`);
   }
 }
@@ -93,7 +122,7 @@ async function waitForExit(exited, ms) {
   }
 }
 
-export async function runNamespace({ scratch, receipt, terminalPin, review, output, control, client, terminal, confirmAgent }, spawnDriver = spawn) {
+export async function runNamespace({ scratch, receipt, terminalPin, review, output, control, client, terminal, confirmAgent, now = () => performance.now() }, spawnDriver = spawn) {
   const { signal, windowCurrent, confirmRestart, confirmRetained } = control;
   const { reviewVersion, captureVersion } = review.binding;
   const clientArgs = client ? [client.path, client.pin, terminal] : [];
@@ -104,17 +133,32 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
   // Status is advisory and travels on a host-only pipe, separate from prompt steps and pane text.
   const withheldReports = Buffer.alloc(WITHHELD_REPORT_LIMIT);
   let reportLength = 0;
+  let idleByGen = new Map();
+  let idleValid = true;
   const reportPipe = child.stdio?.[3];
   reportPipe?.on("data", (bytes) => {
     if (reportLength === null) return;
     if (bytes.length > withheldReports.length - reportLength) {
       reportLength = null;
+      idleValid = false;
+      idleByGen.clear();
       return;
     }
     bytes.copy(withheldReports, reportLength);
     reportLength += bytes.length;
+    const completed = withheldReports.subarray(0, reportLength).toString("latin1");
+    const lastNl = completed.lastIndexOf("\n");
+    if (lastNl !== -1) {
+      const parsed = parseWithheldLines(completed.slice(0, lastNl).split("\n"));
+      if (!parsed) {
+        idleValid = false;
+        idleByGen.clear();
+      } else if (idleValid) {
+        idleByGen = parsed.idleByGen;
+      }
+    }
   });
-  reportPipe?.once("error", () => { reportLength = null; });
+  reportPipe?.once("error", () => { reportLength = null; idleValid = false; idleByGen.clear(); });
   const exited = new Promise((resolve) => {
     child.once("error", () => resolve({ code: 1 }));
     child.once("close", (code) => resolve({ code }));
@@ -143,6 +187,7 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
       }
       if (step !== steps[phase] || phase >= steps.length) throw new Fail("contained-restart-protocol-refused");
       phase++;
+      const stepArrivedAt = step === "1" || step === "2" ? now() : 0;
       if (step === "1") output.write("First contained worker is running from the approved capture.\n");
       if (step === "R") {
         // X8: the driver reports "R" once the stop is proven; restart runs from
@@ -169,6 +214,18 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
         driverEnded.signal.throwIfAborted();
         if (!confirmed)
           throw new Fail("interactive-agent-witness-refused");
+        const idle = idleValid ? idleByGen.get(step) : null;
+        if (idle) {
+          output.write(renderIdleWithheldNotice(idle.generation, idle.kind, idle.count));
+          const remainingMs = STEP_DEADLINE_MS[step] - (now() - stepArrivedAt) - REASK_MARGIN_MS;
+          if (!Number.isFinite(remainingMs) || remainingMs < REASK_MIN_TIMEOUT_MS)
+            throw new Fail("interactive-agent-witness-refused");
+          const reconfirmed = await confirmAgent("Did the separate agent pane show its expected reply?",
+            promptSignal, Math.min(120_000, Math.floor(remainingMs)));
+          driverEnded.signal.throwIfAborted();
+          if (!reconfirmed)
+            throw new Fail("interactive-agent-witness-refused");
+        }
       }
       if (signal.aborted || !windowCurrent()) throw new Fail("wslg-owned-window-lost");
       // X8: the host's answer to "1" releases the driver's graceful stop of the

@@ -301,7 +301,7 @@ test('the launcher wires launch, cleanup and prompt markers, and observes the li
   assert.match(source, /requireCode\(seat\.code, "real-seat-preflight-passed"\);\s*phaseStart\("launch"\);/);
   assert.match(source, /phaseAbortOpen\(!failed \? "failed" : signal\.aborted \? "cancelled" : abortReason\(failure\?\.label\)\);\s*phaseMark\("cleanup", "start"\);\s*try \{\s*await listener\.close\(\);/);
   assert.match(source, /confirm: \(prompt, signal = cancelled\.signal\) =>\s*markedPrompt\(\(note\) => confirmAtTerminal\(input, output, prompt, 120_000, signal, note\)\)/);
-  assert.match(source, /confirmAgent: \(prompt, signal\) =>\s*markedPrompt\(\(note\) => confirmAtTerminal\(input, output, prompt, 120_000, signal, note\)\)/);
+  assert.match(source, /confirmAgent: \(prompt, signal, timeoutMs = 120_000\) =>\s*markedPrompt\(\(note\) => confirmAtTerminal\(input, output, prompt, timeoutMs, signal, note\)\)/);
   assert.match(source, /code = "real-seat-evidence-unavailable";\s*\}\s*\/\/[^\n]*\n\s*phaseAbortOpen\(abortReason\(code\)\);/);
   assert.match(source, /configurePhaseLog\(openPhaseLogFromEnvironment\(\)\)/);
 });

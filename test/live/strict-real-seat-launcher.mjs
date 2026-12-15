@@ -243,8 +243,8 @@ async function run(scratch, input, output, contained) {
     requireCode(seat.code, "real-seat-preflight-passed");
     phaseStart("launch");
     const options = contained ? contained.prepare({ input, output, interactive,
-      confirmAgent: (prompt, signal) =>
-        markedPrompt((note) => confirmAtTerminal(input, output, prompt, 120_000, signal, note)) }) : {};
+      confirmAgent: (prompt, signal, timeoutMs = 120_000) =>
+        markedPrompt((note) => confirmAtTerminal(input, output, prompt, timeoutMs, signal, note)) }) : {};
     await launchWindowCheckpoint({ seat, scratch, signal: cancelled.signal, environment: WSLG_ENV, ...options });
     return cancelled.signal.aborted ? "real-seat-interrupted" : contained?.success ?? SUCCESS;
   } catch (error) {

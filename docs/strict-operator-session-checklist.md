@@ -348,12 +348,11 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
   be incomplete for worker N. The filter ended inside KIND with N withheld
   bytes." Record the witness as incomplete. The expected reply and the final
   result decide it. A missing notice leaves completeness unverified.
-  Decided, not implemented: [option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309) of the
-  [idle-output notice](strict-idle-output-notice.md). If an idle notice fired
-  while the reply question was open, the launcher would show it after the
-  operator's yes, with the exact withheld byte count, and ask again within
-  the time each step has left. With too little time left it would refuse the
-  witness.
+  Implemented in the relay/launcher fixture path per [option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309) of the
+  [idle-output notice](strict-idle-output-notice.md) (manual check in real terminal emulators stays open under N6; strict remains `unverified`). If an idle notice fired
+  while the reply question was open, the control tab prints "The agent pane may be hiding output for worker N: the filter has been inside KIND for N withheld bytes with no new output. Check the pane, then answer again." after the
+  operator's yes, and asks again within the time each step has left (130 s for step 1, 250 s for step 2, less a 10 s safety margin, capped at 120 s). With under 5 s left it prints the notice and refuses the
+  witness without re-asking.
 - **Decision page connection lost.** The page shows the R7 copy ("The
   connection to the decision page failed, so nothing is shown and Re-read is
   held. …"). Reopen only from the terminal tab showing the SKELETON STRICT
