@@ -227,6 +227,30 @@ test("#78 copy: without a request, active and authority-refusing copy claims no 
   assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /, so new decisions are refused across sessions\.$/);
 });
 
+test("#78 copy: inherited unrequested copy, values or throwing getters, can't replace the default strings", () => {
+  const expected = (evidence, requested) => {
+    const st = classifyEvidence(evidence, { ...CONTEXT, requested });
+    return { summary: st.summary, next: st.next };
+  };
+  const cases = [[{ kind: "unsupported" }, false], [{ kind: "unsupported" }, true], [ACTIVE, false], [{ kind: "unverified", reason: "authority-refusing" }, false], [{ kind: "ended" }, false]];
+  const before = cases.map(([e, r]) => expected(e, r));
+  assert.equal(before[0].next, "Nothing to do: default mode is unchanged. Strict is in development (issue #19).");
+  const keys = ["unrequestedSummary", "unrequestedNext"];
+  const saved = keys.map((k) => Object.getOwnPropertyDescriptor(Object.prototype, k));
+  const restore = () => keys.forEach((k, i) => (saved[i] ? Object.defineProperty(Object.prototype, k, saved[i]) : delete Object.prototype[k]));
+  try {
+    // Each key on its own, so a fix to only one of them still fails.
+    for (const k of keys) {
+      Object.defineProperty(Object.prototype, k, { value: `inherited-${k}`, configurable: true, writable: true });
+      cases.forEach(([e, r], i) => assert.deepEqual(expected(e, r), before[i], `inherited ${k} value, case ${i}`));
+      Object.defineProperty(Object.prototype, k, { get() { throw new Error("inherited getter"); }, configurable: true });
+      cases.forEach(([e, r], i) => assert.deepEqual(expected(e, r), before[i], `inherited ${k} getter, case ${i}`));
+      restore();
+    }
+  } finally { restore(); }
+  for (const k of keys) assert.equal(Object.hasOwn(Object.prototype, k), false, k);
+});
+
 test("#78 copy: every agent-facing strict string names the control terminal one way, CONTROL_TAB", () => {
   const repo = path.join(HERE, "..");
   // Allow-list: any phrase that refers to a control surface (control/launcher/
