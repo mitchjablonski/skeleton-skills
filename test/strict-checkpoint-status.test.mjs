@@ -177,9 +177,10 @@ test("malformed, impossible or inconsistent reports are refused and render as un
   }
 });
 
-test("prototype: nothing in lib/bin loads the checkpoint status module", () => {
+test("prototype: only the standalone supervisor report in lib loads the checkpoint status module; bin never does", () => {
   for (const dir of ["lib", "bin"]) for (const f of readdirSync(new URL(`../${dir}/`, import.meta.url)))
-    if (f !== "strict-checkpoint-status.mjs") assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-checkpoint-status/, f);
+    if (dir === "bin" || (f !== "strict-checkpoint-status.mjs" && f !== "strict-supervisor-report.mjs"))
+      assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-checkpoint-status/, f);
 });
 
 test("the standing note and agent notice have their exact reviewed wording", () => {
