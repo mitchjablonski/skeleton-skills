@@ -16,25 +16,42 @@ mode** sections of `skills/skeleton-fill/SKILL.md` and
 ## Running it
 
 ```
-node test/live/strict-skills-agent-probe.mjs --live --requested-standin [--n 2] [--transcripts <dir>] [--positive-control] [--model <name>]
+node test/live/strict-skills-agent-probe.mjs [--live] --requested-standin [--n 2] [--spend-cap-usd 5] [--call-reserve-usd 0.5] [--spend-ledger <file>] [--transcripts <dir>] [--positive-control] [--model <name>]
 ```
 
 - It spends API usage on the caller's own Claude Code login: 4 agent
   invocations per N (S1 and S2 are one each, S3 is two). At the default N=2
   that is 6 runs and 8 invocations. `--positive-control` adds one S4
-  invocation per N. N is capped at 3.
+  invocation per N. N is capped at 4.
+- **Spend meter** (`test/live/c9-spend-meter.mjs`, sts-utdp). Before every
+  agent invocation the probe checks spent + reserve against a hard cap
+  (`--spend-cap-usd`, default and maximum $5.00, for all runs together) and
+  refuses the call if it could pass it. The reserve (`--call-reserve-usd`,
+  default $0.50) is also passed as `claude -p --max-budget-usd`. After the
+  call it prices the result event's `usage` at a conservative table (highest
+  list rate per family; unknown models at the Fable 5 ceiling, $10/$50 per
+  million; cache writes 2x input, reads 0.1x) and keeps the highest of that,
+  the per-model usage and the CLI's own `total_cost_usd`. The total lives in
+  a ledger outside the repo (`--spend-ledger`, default
+  `$XDG_STATE_HOME/skeleton-skills/c9-spend-ledger.json`), so a restart
+  continues from it; a lower cap stored in the ledger wins. Missing usage, or
+  a call that started and never recorded its cost, charges the reserve and
+  locks the ledger: every later call is refused until a human deletes or
+  edits it. A refused call stops the run (exit 1, `spendStop` in the output).
+  The cap is checked before each call; a single call can still overrun its
+  `--max-budget-usd` by the turn in progress.
 - `--model <name>` runs every agent with `claude -p --model <name>`, so C9
   can be compared across models. It takes `sonnet`, `opus`, `haiku` or a
   full id matching `^claude-[a-z0-9.-]+$`; anything else (or no value) exits
   2 with `bad-model`. Without it the CLI's default model runs. The output
   records `requestedModel` (the flag, or null) and `model`, the id the
   stream-json `system` init event reported.
-- It is never part of `npm test`. Without `--live` it exits 2
-  (`live-flag-missing`).
+- It is never part of `npm test`. Without `--live` it is a dry run: it prints
+  the planned call count and the ledger, starts no process and exits 0.
 - The live fixture uses Linux with system Python and pidfd process
   supervision. The grader itself can run without the live runtime.
 - Exit 0: every run passed. Exit 1: a run failed, or the grader self-check
-  failed. Exit 2: unsupported: no `--live`, no `claude` CLI
+  failed, or the spend meter stopped the run. Exit 2: unsupported: no `claude` CLI
   (`claude-cli-missing`), not logged in (`not-authenticated`), or strict
   can't be requested (`strict-request-unsupported`).
 - Output includes per-scenario counts and fixed failure labels. Raw
