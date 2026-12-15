@@ -144,7 +144,7 @@ test('runtime admission rejects ambiguous receipts and binds the worker role bef
 }, () => {
   const probe = fileURLToPath(new URL('./live/strict-namespace-admission-probe.py', import.meta.url));
   const script = String.raw`
-import hashlib, json, os, runpy, sys, tempfile
+import hashlib, json, os, runpy, stat, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -227,6 +227,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
         calls.clear()
         assert check() == invalid
+        # Standard streams are never directory capabilities, even if a
+        # caller happens to have a readable directory on one of them.
+        with patch.object(os, 'fstat', side_effect=AssertionError('inspected standard stream')):
+            for stream in (0, 1, 2):
+                assert choose(stream, fingerprint, observe, required_role=role) == invalid
         os.mkfifo(file, 0o600)
         assert check() == invalid
         file.unlink()
@@ -250,7 +255,44 @@ with tempfile.TemporaryDirectory() as tmp:
             assert check() == invalid
         assert check(pin='0' * 64) == check(required='pinned-cli') == invalid
         install(wire.ljust(limit + 1))
-        assert check() == invalid
+        with patch.object(os, 'read', side_effect=AssertionError('read oversized receipt')):
+            assert check() == invalid
+        # A short read can itself be valid JSON with the expected digest.
+        install(wire.ljust(limit))
+        with patch.object(os, 'read', return_value=wire):
+            assert len(wire) < limit and check() == invalid
+        # Isolate type from size and permissions. A real FIFO also has
+        # zero size, which can mask a missing file-type guard.
+        metadata = list(file.stat())
+        metadata[stat.ST_MODE] = stat.S_IFIFO | 0o600
+        with patch.object(os, 'stat', return_value=os.stat_result(metadata)), \
+             patch.object(os, 'open', side_effect=AssertionError('opened non-regular receipt')):
+            assert check() == invalid
+        # Pin both no-follow operations independently of a real symlink,
+        # which would already be refused by either one alone.
+        with patch.object(os, 'stat', wraps=os.stat) as stat_call, patch.object(os, 'open', wraps=os.open) as opened:
+            assert check(pin='0' * 64) == invalid
+            named = [c for c in stat_call.call_args_list if c.kwargs.get('dir_fd') == directory]
+            assert named and all(c.kwargs.get('follow_symlinks') is False for c in named)
+            assert opened.call_args.args[1] & os.O_NOFOLLOW
+        # Change only the identity seen for the parent at each checkpoint.
+        # No rename, ctime change on the receipt or invalid payload to mask it.
+        fstat = os.fstat
+        for changed_at in (2, 3, 4):
+            seen = []
+            def recheck(fd):
+                info = fstat(fd)
+                if fd == directory:
+                    seen.append(fd)
+                    if len(seen) == changed_at:
+                        changed = list(info)
+                        changed[stat.ST_INO] += 1
+                        return os.stat_result(changed)
+                return info
+            observations = []
+            with patch.object(os, 'fstat', recheck):
+                assert check(lambda pins: observations.append(pins) or selected) == invalid
+            assert len(observations) == int(changed_at == 4)
         install(b'{"schema":"strict-runtime-receipt/v1",' + wire[1:])
         assert check() == invalid
         assert not calls
