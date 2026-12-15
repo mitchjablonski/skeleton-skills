@@ -154,7 +154,9 @@ class StopHandoff:
         settle all writers, listener descendants and the terminal, preserving
         unknown store outcomes. stage must recheck preflight and directories,
         reopen existing protected history and return fresh peers before any
-        admission. The supervisor owns partial startup cleanup on all exits.
+        admission. The supervisor must retain handles for partial startup
+        cleanup on all exits and check the new listener and admission
+        against the returned generation before launching.
         """
         owned = self._owned.get(id(namespace))
         if (owned is None or owned.restart is None or owned.restart.generation is not generation):
@@ -173,8 +175,13 @@ class StopHandoff:
             if type(path) is not str or path not in ('graceful', 'forced'):
                 raise StopUnproven('stop-disposition-unproven')
         except BaseException:
-            if not owned.stopped:
-                self._stop_fault(owned, time.monotonic() + self._stop_seconds)
+            # A reentrant stop can find admission mid-materialization.
+            # Its normal close refuses, but that launch must not resume.
+            try:
+                old.admission.invalidate()
+            finally:
+                if not owned.stopped:
+                    self._stop_fault(owned, time.monotonic() + self._stop_seconds)
             raise
         generation.close_reports()
         if (retire(generation) is not True
