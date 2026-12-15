@@ -440,6 +440,8 @@ def check_challenge_pipes():
                     assert fault == 'ok' and observed.origin is owner
                     assert observed.state == state and observed.sequence == 0
                 assert requests[0].read() == first
+                assert owner.launch.reader.closed and owner.launch.request.closed
+                assert not owner.restart.reader.closed and not owner.restart.request.closed
                 try:
                     owner.launch_report()
                 except ValueError:
@@ -450,13 +452,15 @@ def check_challenge_pipes():
                 assert next_report.origin is owner and next_report.sequence == 1
                 assert next_report.state == state and next_report.requested_at is not None
                 assert requests[1].read() == second
+                assert owner.restart.reader.closed and owner.restart.request.closed
                 assert random.call_args_list == [call(32), call(32)]
 
 
 def check_protected_launch_observation():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for fault in ('wrong-state', 'stale', 'peer-loss', 'timeout', 'wrong-initial', 'ok'):
+        early = ('wrong-initial', 'peer-before', 'unexpected-stop')
+        for fault in (*early, 'wrong-state', 'stale', 'peer-loss', 'timeout', 'prepare-refused', 'prepare-error'):
             launcher = NamespaceLauncher('node', root, None, protected=True)
             selected = SimpleNamespace(expected=state, identity='selected', directory=root / 'history')
             owner = launcher.current = SimpleNamespace(enrollment=selected)
@@ -473,23 +477,43 @@ def check_protected_launch_observation():
 
             owner.launch_report = observe
             launcher.listener_ready = lambda _: trace.append('listener') is None
-            launcher.peers_live = lambda _: fault != 'peer-loss' or 'challenge' not in trace
+            launcher.peers_live = lambda _: fault != 'peer-before' and (fault != 'peer-loss' or 'challenge' not in trace)
             launcher.admission = LaunchAdmission(owner, state, launcher.peers_live)
             launcher.spawn = Mock(side_effect=AssertionError('unexpected worker'))
             supplied = launcher.initial_report(owner)
             if fault == 'wrong-initial':
                 supplied = SimpleNamespace(**vars(initial))
             stage = admission['capture']['WorkspaceStage']
-            with patch.object(stage, 'prepare', lambda _: trace.append('prepare')):
-                assert launcher.admit_capture(selected, supplied, root / 'stage') is None
+            def prepare(_):
+                trace.append('prepare')
+                if fault == 'prepare-error':
+                    raise RuntimeError('prepare failed')
+                return False
+
+            stop = object() if fault == 'unexpected-stop' else None
+            with patch.object(stage, 'prepare', prepare):
+                try:
+                    assert launcher.admit_capture(selected, supplied, root / 'stage', stop) is None
+                except RuntimeError as exc:
+                    assert fault == 'prepare-error' and str(exc) == 'prepare failed'
+                else:
+                    assert fault != 'prepare-error'
                 expected = ['listener']
-                if fault != 'wrong-initial':
+                if fault not in early:
                     expected.append('challenge')
-                if fault == 'ok':
+                if fault.startswith('prepare-'):
                     expected.append('prepare')
                 assert trace == expected, (fault, trace)
+                # A retry through the wrapper is already blocked by the
+                # consumed initial report. Exercise the underlying gate before
+                # that retry can invalidate it, with both peers live again.
+                forbidden = Mock(side_effect=AssertionError('failed launch retained admission'))
+                with patch.object(launcher.admission, '_peers_live', return_value=True):
+                    for sequence in (0, 1):
+                        fresh = SimpleNamespace(origin=owner, sequence=sequence, state=state.copy())
+                        assert launcher.admission.admit(selected, fresh, sequence, forbidden, forbidden) is None
                 assert launcher.admit_capture(selected, initial, root / 'retry') is None
-                assert trace.count('challenge') <= 1 and trace.count('prepare') == int(fault == 'ok')
+                assert trace.count('challenge') <= 1 and trace.count('prepare') == int(fault.startswith('prepare-'))
 
 
 def check():

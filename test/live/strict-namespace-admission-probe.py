@@ -422,6 +422,15 @@ class NamespaceLauncher(CaptureLauncher):
             except (OSError, RuntimeError, ValueError, RecursionError):
                 self.admission.invalidate()
                 return None
+            # A failed first launch cannot leave the admission gate usable
+            # via a direct call or a later report on the restart pipe.
+            result = None
+            try:
+                result = super().admit_capture(selected, report, stage, stop)
+                return result
+            finally:
+                if result is None:
+                    self.admission.invalidate()
         return super().admit_capture(selected, report, stage, stop)
 
     @staticmethod
