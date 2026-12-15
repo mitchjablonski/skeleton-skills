@@ -329,37 +329,60 @@ def check_workspace_stage():
             assert set(os.listdir('/proc/self/fd')) == before
             owned.chmod(0o700)
 
-        for fault in ('unavailable', 'outside', 'changed', 'ok'):
+        # Node captureStrictManifest v1 for the exact two files below.
+        staged = dict(state, captureVersion='1e5d3f46661cbe5b0212de75c28803760219622897f1b231b5e81a5bfeeaa7b2')
+        for fault in ('unavailable', 'outside', 'changed', 'bad-copy', 'late-write', 'argv-write', 'ok'):
             stage = owned / ('stage-' + fault)
-            selected = SimpleNamespace(directory=owned / 'history', expected=state, identity='selected')
+            selected = SimpleNamespace(directory=owned / 'history', expected=staged, identity='selected')
             generation = SimpleNamespace(enrollment=selected)
-            report = SimpleNamespace(origin=generation, state=state, sequence=0)
+            report = SimpleNamespace(origin=generation, state=staged, sequence=0)
             launcher = NamespaceLauncher('/unused/node', root, None)
             launcher.current = generation
             launcher.peers_live = lambda _: True
             launcher.listener_ready = lambda _: True
-            launcher.admission = LaunchAdmission(generation, state, launcher.peers_live)
+            launcher.admission = LaunchAdmission(generation, staged, launcher.peers_live)
 
             def seed(command):
                 assert command[2] == 'materialize-approved' and command[5] == stage
                 stage.mkdir(mode=0o700)
+                for name, data in [('context.txt', b'abc'), ('plan.js', b'// SKEL[1] fixture\ninitial\n// /SKEL[1]\n')]:
+                    (stage / name).write_bytes(data)
+                    (stage / name).chmod(0o600)
+                if fault == 'bad-copy':
+                    (stage / 'context.txt').write_bytes(b'xyz')
                 return SimpleNamespace(wait=lambda timeout: 0)
 
             def verify_runtime():
+                assert fault != 'bad-copy', 'unverified stage reached runtime checks'
+                if fault == 'late-write':
+                    (stage / 'context.txt').write_bytes(b'xyz')
                 if fault == 'changed':
                     stage.rename(stage.with_suffix('.old'))
                     stage.mkdir(mode=0o700)
 
             launcher.spawn = Mock(side_effect=seed)
             launcher.check_runtime = verify_runtime
-            launch = Mock(return_value={'process': object(), 'digests': 'started'})
+            def last_check(*args, stage_check, **kwargs):
+                if fault == 'argv-write':
+                    (stage / 'context.txt').write_bytes(b'xyz')
+                if not stage_check():
+                    raise RuntimeError('workspace stage changed')
+                return {'process': object(), 'digests': 'started'}
+
+            launch = Mock(side_effect=last_check)
             launcher.supervisor = Mock()
             destination = root.parent / stage.name if fault == 'outside' else stage
             with patch.dict(policy, _scratch_mount=lambda *_: fault != 'unavailable'), \
                     patch.dict(admission['lifecycle'], start_namespace=launch, alive_at_fault=Mock()):
-                result = launcher.admit_capture(selected, report, destination)
-            assert launcher.spawn.call_count == int(fault in ('changed', 'ok')), fault
-            assert launch.call_count == int(fault == 'ok'), fault
+                if fault == 'argv-write':
+                    expect_runtime_error(lambda: launcher.admit_capture(selected, report, destination),
+                                         'workspace stage changed')
+                    launcher.supervisor.own.assert_not_called()
+                    result = None
+                else:
+                    result = launcher.admit_capture(selected, report, destination)
+            assert launcher.spawn.call_count == int(fault not in ('outside', 'unavailable')), fault
+            assert launch.call_count == int(fault in ('ok', 'argv-write')), fault
             assert result == ('started' if fault == 'ok' else None), fault
             if fault == 'ok':
                 assert not launch.call_args.kwargs['stage_check'](), 'stage pins survived admission'

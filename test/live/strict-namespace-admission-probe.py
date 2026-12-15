@@ -432,10 +432,10 @@ class NamespaceLauncher(CaptureLauncher):
                 self.check_runtime()
             if not self.peers_live(generation) or not self.listener_ready(generation):
                 return None
-        if workspace is not None and not workspace.ready():
+        if workspace is not None and not workspace.capture_ready():
             return None
         namespace = lifecycle['start_namespace'](self.run, label, stage=stage,
-                                                 stage_check=workspace.ready if workspace is not None else None,
+                                                 stage_check=workspace.capture_ready if workspace is not None else None,
                                                  stop_mode=self.stop_mode if stage is not None else None,
                                                  desktop_policy=self.desktop_policy,
                                                  interactive=self.interactive_client(stage))

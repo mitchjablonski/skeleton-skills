@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createScratch, DirectoryRefusal, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
 
 const linux = { skip: process.platform !== "linux" };
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -13,9 +14,9 @@ function refusal(code) {
   return (err) => err instanceof DirectoryRefusal && err.code === code;
 }
 
-function runPythonF3(label, script) {
+function runPythonF3(label, script, ...args) {
   const env = process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {};
-  const run = spawnSync("/usr/bin/python3", ["-I", "-c", script, repoRoot], {
+  const run = spawnSync("/usr/bin/python3", ["-I", "-c", script, repoRoot, ...args], {
     encoding: "utf8",
     timeout: 60_000,
     env,
@@ -24,6 +25,111 @@ function runPythonF3(label, script) {
   const detail = run.error?.message ?? (run.signal ? `signal ${run.signal}` : `${run.stdout}\n${run.stderr}`);
   assert.equal(run.status, 0, `${label}: ${detail}`);
 }
+
+test("staged capture matches Node v1 bytes and metadata at both admission checks", linux, (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "stage-v1-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "source");
+  fs.mkdirSync(source, { mode: 0o700 });
+  // JS sorts supplementary characters before U+E000, unlike code-point order.
+  const entries = [
+    ["\uE000", "whole", "", 0o600],
+    ["\u{10000}", "whole", "unicode \u03bb\n", 0o640],
+    ["dir/a.js", "fenced", "// SKEL[1] fixture\r\nbody\r\n// /SKEL[1]\r\n", 0o700],
+    ["dir.b", "whole", "raw\r\n", 0o600],
+  ];
+  fs.mkdirSync(path.join(source, "dir"), { mode: 0o700 });
+  for (const [name, , data, mode] of entries) {
+    fs.writeFileSync(path.join(source, name), data);
+    fs.chmodSync(path.join(source, name), mode);
+  }
+  const fd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  let version;
+  try {
+    version = captureStrictManifest(fd, entries.map(([path, mode]) => ({ path, mode }))).captureVersion;
+  } finally { fs.closeSync(fd); }
+  runPythonF3("independent v1 capture check", String.raw`
+import json, os, runpy, shutil, sys
+from pathlib import Path
+from unittest.mock import patch
+Stage = runpy.run_path(str(Path(sys.argv[1]) / 'lib/strict-launch-admission.py'))['WorkspaceStage']
+root, version = Path(sys.argv[2]), sys.argv[3]
+manifest = tuple(map(tuple, json.loads(sys.argv[4])))
+before = set(os.listdir('/proc/self/fd'))
+for fault in ('bytes', 'chmod', 'missing', 'extra-dir', 'extra-file', 'replace', 'link', 'alias', 'fifo', 'oversize', 'mount', 'dir-mode', 'bad-name'):
+    dest = root / fault
+    stage = Stage(root, dest)
+    try:
+        with patch.dict(Stage.prepare.__globals__, _scratch_mount=lambda *_: True):
+            assert stage.prepare()
+        shutil.copytree(root / 'source', dest)
+        assert stage.materialized() and not stage.capture_ready()
+        for bad in ((), manifest + manifest, manifest[:-1], (('../x', 'whole'),),
+                    (('dir', 'whole'), *manifest), (*manifest, ('dir', 'whole')),
+                    (*manifest[:2], ('dir/a.js', 'whole'), manifest[3])):
+            assert not stage.bind_capture(bad, version)
+        assert not stage.bind_capture(manifest, '0' * 64)
+        assert stage.bind_capture(manifest, version) and stage.capture_ready()
+        assert not stage.bind_capture(manifest, version)
+        file = dest / 'dir/a.js'
+        if fault == 'bytes':
+            file.write_bytes(file.read_bytes().replace(b'body', b'edit'))
+        elif fault == 'chmod':
+            file.chmod(0o600)
+        elif fault == 'missing':
+            file.unlink()
+        elif fault == 'dir-mode':
+            file.parent.chmod(0o755)
+        elif fault == 'bad-name':
+            os.close(os.open(os.fsencode(dest) + b'/\xff', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        elif fault == 'extra-dir':
+            (dest / 'empty').mkdir(mode=0o700)
+        elif fault == 'extra-file':
+            (file.parent / 'extra').touch()
+        elif fault == 'replace':
+            shutil.copy2(file, dest / 'new')
+            (dest / 'new').replace(file)
+        elif fault == 'link':
+            file.unlink()
+            file.symlink_to(root / 'source/dir/a.js')
+        elif fault == 'alias':
+            os.link(file, root / 'alias-copy')
+        elif fault == 'fifo':
+            file.unlink()
+            os.mkfifo(file)
+        elif fault == 'oversize':
+            with file.open('wb') as stream:
+                stream.truncate(1024 * 1024 + 1)
+        elif fault == 'mount':
+            with patch.object(stage, '_mount', return_value=b'different'):
+                assert not stage.capture_ready()
+            assert stage.capture_ready()
+            continue
+        assert stage.ready() and not stage.capture_ready(), fault
+    finally:
+        stage.close()
+    assert not stage.capture_ready()
+dest = root / 'total'
+guard = Stage(root, dest)
+with patch.dict(Stage.prepare.__globals__, _scratch_mount=lambda *_: True):
+    assert guard.prepare()
+dest.mkdir(mode=0o700)
+for i in range(9):
+    with (dest / str(i)).open('wb') as stream:
+        stream.truncate(1024 * 1024)
+try:
+    assert guard.materialized()
+    try:
+        guard._measure({str(i): 'whole' for i in range(9)})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('total capture limit ignored')
+finally:
+    guard.close()
+assert set(os.listdir('/proc/self/fd')) == before
+`, root, version, JSON.stringify(entries.map(([name, mode]) => [name, mode])));
+});
 
 test("F3: createScratch refuses /mnt paths before stat, symlinked ancestors, and allows non-/mnt dirs named mnt", linux, (t) => {
   const lookup = t.mock.method(fs, "lstatSync", () => assert.fail("unexpected lstatSync on refused /mnt path"));
@@ -143,12 +249,20 @@ with tempfile.TemporaryDirectory() as d:
             assert ready_guard.prepare()
             stage_ok.mkdir(mode=0o700)
             assert ready_guard.materialized()
+            assert launcher.start_fill(SimpleNamespace(), ready_guard) is None
+            for name, data in [('context.txt', b'abc'), ('plan.js', b'// SKEL[1] fixture\ninitial\n// /SKEL[1]\n')]:
+                (stage_ok / name).write_bytes(data)
+                (stage_ok / name).chmod(0o600)
+            assert ready_guard.bind_capture(probe_mod['MANIFEST'], '1e5d3f46661cbe5b0212de75c28803760219622897f1b231b5e81a5bfeeaa7b2')
             def fake_spawn(argv, pass_fds):
                 os.write(pass_fds[0], b'{"context.txt":"ok"}')
                 return SimpleNamespace(poll=lambda: None)
             launcher.spawn = Mock(side_effect=fake_spawn)
             res = launcher.start_fill(SimpleNamespace(), ready_guard)
             assert res == {'context.txt': 'ok'}
+            assert launcher.spawn.call_count == 1
+            (stage_ok / 'context.txt').write_bytes(b'xyz')
+            assert launcher.start_fill(SimpleNamespace(), ready_guard) is None
             assert launcher.spawn.call_count == 1
     finally:
         for fill in launcher.fills:
@@ -307,6 +421,7 @@ with tempfile.TemporaryDirectory() as d:
             launcher.spawn.assert_not_called()
 
     good_stage = parent / 'stage-good'
+    state['captureVersion'] = '1e5d3f46661cbe5b0212de75c28803760219622897f1b231b5e81a5bfeeaa7b2'
     launcher = CaptureLauncher('/unused/node', root)
     launcher.current = generation
     launcher.admission = LaunchAdmission(generation, state, lambda _: True)
@@ -315,6 +430,9 @@ with tempfile.TemporaryDirectory() as d:
         if len(argv) >= 3 and argv[2] == 'materialize-approved':
             assert argv[3] == outside / 'history'
             argv[5].mkdir(mode=0o700)
+            for name, data in [('context.txt', b'abc'), ('plan.js', b'// SKEL[1] fixture\ninitial\n// /SKEL[1]\n')]:
+                (argv[5] / name).write_bytes(data)
+                (argv[5] / name).chmod(0o600)
             return SimpleNamespace(wait=lambda timeout: 0)
         os.write(pass_fds[0], b'{"context.txt":"ok"}')
         return SimpleNamespace(poll=lambda: None)
