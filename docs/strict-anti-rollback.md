@@ -498,8 +498,8 @@ and strict stays `unverified`.
 Freeze the code, host, runtime, client, filesystem and dataset before collection.
 Report every batch and rerun separately. Split approve, reshape, recapture and
 end by workload (1 or 32 files) and load (idle or one competing CPU worker).
-Every declared combination needs at least 1,000 complete pairs. Alternate the
-order and rank the signed protected-minus-baseline differences. Measure absolute
+The fixed design requires exactly 1,000 complete pairs per declared combination.
+Alternate the order and rank the signed protected-minus-baseline differences. Measure absolute
 submit latency on the submitter's monotonic clock through the correlated reply
 after all durable barriers. Exclude human dwell and rendering.
 
@@ -519,7 +519,9 @@ missing or mismatched data or uncertain cleanup makes a batch inconclusive.
 The Linux fixture measures the cost of an **extra local pointer commit** on
 disposable ext4. Both arms use identical records and the store lock, replacement,
 file and directory syncs. Only the second arm repeats that transaction in another
-private directory. It cannot qualify X8. The real Windows anchor, supported
+private directory. Both directories share a parent, so the repeated parent
+sync can cost less than syncing an independent anchor. This diagnostic
+cannot qualify X8. The real Windows anchor, supported
 target, trusted submit path and control measurements are still required.
 
 From a clean checkout, supply a private ext4 scratch parent and an external
@@ -532,7 +534,9 @@ timeout -k 5s 120s node test/live/strict-anchor-cost.mjs \
 
 The revision is caller-declared. Retain the JSON and exit status. On timeout
 or missing output, record an incomplete batch with unknown cleanup and retain
-the scratch parent for inspection. A successful exit only means data collection
+the scratch parent for inspection. After a store error the fixture still tries
+to remove its owned scratch. Check the failure and cleanup fields in the JSON
+even when that scratch is gone. A successful exit only means data collection
 and cleanup finished. No latency threshold runs in CI.
 
 ## Out of scope

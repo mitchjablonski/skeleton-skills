@@ -98,7 +98,8 @@ test("X8 missing, failed or mismatched data and uncertain cleanup never qualify"
   assert.equal(small.inconclusive, true);
   for (const change of [
     b => delete b.sampling, b => b.sampling = "serial",
-    b => b.attempts.pop(), b => b.cleanupVerified = false, b => b.attempts[0].first = "protected",
+    b => b.attempts.pop(), b => b.attempts.push({}), b => b.cleanupVerified = false,
+    b => b.attempts[0].first = "protected",
     b => b.attempts[0].baseline.id++, b => b.attempts[0].protected.ok = false,
     b => b.attempts[0].baseline.ns = -1, b => b.attempts[0].protected.ns = Infinity,
     b => delete b.attempts[0].submit, b => delete b.attempts[0].control,
@@ -130,7 +131,42 @@ test("X8 CLI requires explicit bounded options and reports only diagnostic data"
       return report;
     }
     for (const n of ["0", "1001"]) assert.equal(invoke(n).stage, "options");
-    const run = invoke("2");
+    // Observe each installed pointer and both directory barriers while locked.
+    // Lock release also syncs both directories, so it cannot stand in for either.
+    const run = invoke("2", ["--input-type=module", "--eval", `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      const mkdir = fs.mkdirSync, sync = fs.fsyncSync;
+      const events = [];
+      let store, pending = [];
+      fs.mkdirSync = (name, ...args) => {
+        const result = mkdir(name, ...args);
+        if (path.basename(name) === ".publication-lock") events.push("lock:" + path.basename(path.dirname(name)));
+        return result;
+      };
+      fs.fsyncSync = fd => {
+        const name = fs.readlinkSync("/proc/self/fd/" + fd);
+        if (path.basename(name) === "current.json") {
+          assert.equal(pending.length, 0);
+          store = path.dirname(name);
+          pending = [name, store, path.dirname(store)];
+          events.push("sync:" + path.basename(store));
+        }
+        if (pending.length) {
+          assert.equal(name, pending.shift());
+          assert.ok(fs.existsSync(path.join(store, ".publication-lock", "holder.json")));
+        }
+        return sync(fd);
+      };
+      await import(pathToFileURL(process.argv[1]));
+      if (!process.exitCode) {
+        const order = ["baseline", "protected", "extra", "protected", "extra", "baseline"];
+        assert.equal(pending.length, 0);
+        assert.deepEqual(events, order.flatMap(name => ["lock:" + name, "sync:" + name]));
+      }
+    `]);
     assert.equal(run.cleanupVerified, true);
     if (run.filesystem.mountType !== "ext4" || run.filesystem.statfsMagic !== "0xef53") {
       assert.equal(run.status, "failed");
@@ -162,12 +198,14 @@ test("X8 CLI requires explicit bounded options and reports only diagnostic data"
       import { pathToFileURL } from "node:url";
       const rename = fs.renameSync;
       fs.renameSync = (src, dest) => {
-        if (dest.endsWith("/extra/current.json")) throw Object.assign(Error(), { code: "EIO" });
+        if (dest.endsWith("/extra/current.json")) throw Object.assign(Error("private failure " + dest), { code: "EIO" });
         return rename(src, dest);
       };
       await import(pathToFileURL(process.argv[1]));
     `]);
+    assert.equal(partial.status, "failed"); // invoke also checks exit 1 for a failed report.
     assert.equal(partial.failure, "EIO");
+    assert.ok(!JSON.stringify(partial).includes("private failure"));
     assert.equal(partial.cleanupVerified, true);
     assert.equal(partial.attempts.length, 1);
     assert.equal(partial.attempts[0].baseline.ok, true);
