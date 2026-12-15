@@ -131,6 +131,95 @@ assert set(os.listdir('/proc/self/fd')) == before
 `, root, version, JSON.stringify(entries.map(([name, mode]) => [name, mode])));
 });
 
+test("staged capture refuses unsafe materialization at the first bind", linux, () => {
+  runPythonF3("pre-bind controls", String.raw`
+from contextlib import ExitStack
+import hashlib, io, os, runpy, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+Stage = runpy.run_path(str(Path(sys.argv[1]) / 'lib/strict-launch-admission.py'))['WorkspaceStage']
+
+# Match even an over-limit file's exact digest. A digest mismatch or a later
+# comparison with recorded identities must never mask a missing bind guard.
+def version(data):
+    digest = hashlib.sha256()
+    for atom in (b'skel-strict-capture-v1', b'1', b'dir/file', b'whole', b'384', data):
+        digest.update(len(atom).to_bytes(8, 'big') + atom)
+    return digest.hexdigest()
+
+def exercise(root, fault):
+    dest = root / fault
+    stage = Stage(root, dest)
+    with ExitStack() as resources:
+        resources.callback(stage.close)
+        with patch.dict(Stage.prepare.__globals__, _scratch_mount=lambda *_: True):
+            assert stage.prepare()
+        directory = dest / 'dir'
+        dest.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700)
+        file = directory / 'file'
+        data = bytes(1024 * 1024 + int(fault == 'oversize')) if fault in ('limit', 'oversize') else b''
+        if fault == 'fifo':
+            os.mkfifo(file, 0o600)
+        elif fault == 'alias':
+            os.link(root / 'external', file)
+        else:
+            file.write_bytes(data)
+        file.chmod(0o600)
+        if fault == 'public-dir':
+            directory.chmod(0o755)
+        assert stage.materialized()
+        measure = stage._measure
+
+        # Change only the observation under test, inside the walk. Keep the
+        # parent pin checks, file bytes and all other observations unchanged.
+        def observe(tree):
+            root_fd = stage._identities[dest]
+            other = root.stat()
+            fstat, stat, encode = os.fstat, os.stat, os.fsencode
+            seen = 0
+            def fd_info(fd):
+                nonlocal seen
+                result = fstat(fd)
+                if (fd == root_fd if fault == 'root-after' else result.st_ino == inode):
+                    seen += 1
+                    if seen == (1 if fault == 'file-before' else 2):
+                        return other
+                return result
+            def named_info(name, *args, **kwargs):
+                if name == 'file' and kwargs.get('dir_fd') is not None:
+                    return other
+                return stat(name, *args, **kwargs)
+            inode = file.stat().st_ino
+            with ExitStack() as patches:
+                if fault == 'owner':
+                    patches.enter_context(patch.object(os, 'geteuid', return_value=os.geteuid() + 1))
+                elif fault == 'encoding':
+                    patches.enter_context(patch.object(os, 'fsencode', lambda n: b'other' if n == 'file' else encode(n)))
+                elif fault == 'growth':
+                    patches.enter_context(patch.object(os, 'fdopen', return_value=io.BytesIO(b'x')))
+                elif fault == 'named-after':
+                    patches.enter_context(patch.object(os, 'stat', named_info))
+                elif fault in ('root-after', 'file-before', 'file-after'):
+                    patches.enter_context(patch.object(os, 'fstat', fd_info))
+                return measure(tree)
+
+        with patch.object(stage, '_measure', observe):
+            ok = fault in ('clean', 'limit')
+            assert stage.bind_capture((('dir/file', 'whole'),), version(data)) is ok, fault
+        assert stage.capture_ready() is ok, fault
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp).resolve()
+    (root / 'external').write_bytes(b'')
+    before = set(os.listdir('/proc/self/fd'))
+    for fault in ('clean', 'limit', 'alias', 'fifo', 'public-dir', 'owner', 'oversize', 'encoding',
+                  'growth', 'file-before', 'file-after', 'named-after', 'root-after'):
+        exercise(root, fault)
+        assert set(os.listdir('/proc/self/fd')) == before, fault
+`);
+});
+
 test("F3: createScratch refuses /mnt paths before stat, symlinked ancestors, and allows non-/mnt dirs named mnt", linux, (t) => {
   const lookup = t.mock.method(fs, "lstatSync", () => assert.fail("unexpected lstatSync on refused /mnt path"));
   for (const target of ["/mnt", "/mnt/", "/mnt/c", "/mnt/c/stage", "/mnt/wslg/distro/stage"]) {
