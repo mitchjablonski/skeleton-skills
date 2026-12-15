@@ -7,27 +7,31 @@ import {createControlConsole} from '../../lib/strict-control-console.mjs';
 import {createHumanCommandClient} from '../../lib/strict-human-channel.mjs';
 
 const [mode, ...fdArgs] = process.argv.slice(2);
-if (!['standalone', 'decision', 'restart', 'operator-restart', 'refresh-lost', 'refresh-malformed'].includes(mode)) process.exit(2);
+if (!['standalone', 'decision', 'restart', 'operator-restart', 'launch-stale',
+  'refresh-lost', 'refresh-malformed'].includes(mode)) process.exit(2);
 const fds = fdArgs.map(Number);
-if (fds.length !== 5 || new Set(fds).size !== 5 || !fds.every((fd) => Number.isSafeInteger(fd) && fd > 2)) process.exit(2);
-const [socketFd, reportFd, refreshSignalFd, refreshReportFd, terminalFd] = fds;
-if (!tty.isatty(terminalFd)) process.exit(2);
-let refresh;
-let refreshReportOpen = true;
-function closeRefreshReport() {
-  if (refreshReportOpen) {
-    refreshReportOpen = false;
-    fs.closeSync(refreshReportFd);
-  }
-}
 const refreshEnabled = mode !== 'standalone' && mode !== 'decision';
+if (fds.length !== (refreshEnabled ? 7 : 5) || new Set(fds).size !== fds.length
+    || !fds.every((fd) => Number.isSafeInteger(fd) && fd > 2)) process.exit(2);
+const terminalFd = fds.pop();
+const [socketFd, reportFd, refreshSignalFd, refreshReportFd, launchSignalFd, launchReportFd] = fds;
+if (!tty.isatty(terminalFd)) process.exit(2);
+const signals = new Set();
+const outputs = new Set(refreshEnabled ? [launchReportFd, refreshReportFd] : [refreshReportFd]);
+function closeOutput(fd) {
+  if (outputs.delete(fd)) fs.closeSync(fd);
+}
+function closeReports() {
+  for (const socket of signals) socket.destroy();
+  for (const fd of outputs) closeOutput(fd);
+}
 if (!refreshEnabled) {
   fs.closeSync(refreshSignalFd);
-  closeRefreshReport();
+  closeReports();
 }
 // Match the operator authority lifetime so the console survives the complete restart.
 setTimeout(() => {
-  closeRefreshReport();
+  closeReports();
   process.exit(3);
 }, mode === 'operator-restart' ? 720_000 : 15_000);
 
@@ -52,8 +56,7 @@ let finishing = false;
 function finish(status = 0) {
   if (finishing) return;
   finishing = true;
-  refresh?.destroy();
-  closeRefreshReport();
+  closeReports();
   pending.then(() => {
     const tail = input.end();
     const clean = mode !== 'standalone' || (
@@ -74,7 +77,7 @@ function queue(operation) {
 try {
   fs.writeFileSync(reportFd, JSON.stringify(await client.state()));
 } catch (error) {
-  closeRefreshReport();
+  closeReports();
   throw error;
 } finally {
   fs.closeSync(reportFd);
@@ -95,35 +98,41 @@ terminal.on('data', (chunk) => {
 terminal.on('end', finish);
 terminal.on('error', () => finish());
 
-if (refreshEnabled) {
-  let requested = false;
+function observe(signalFd, outputFd, restart) {
+  let request = Buffer.alloc(0);
   // A pollable stream lets a terminal hangup cancel a pending refresh without
   // waiting for the launcher to write to or close the refresh pipe first.
-  refresh = new net.Socket({fd: refreshSignalFd, readable: true, writable: false, readableHighWaterMark: 2});
+  const refresh = new net.Socket({fd: signalFd, readable: true, writable: false, readableHighWaterMark: 33});
+  signals.add(refresh);
   refresh.on('error', () => finish(4));
   refresh.on('data', (bytes) => {
-    if (requested || bytes.length !== 1 || bytes[0] !== 0x52) {
+    if (request.length + bytes.length > 32) {
       finish(4);
       return;
     }
-    requested = true;
+    request = Buffer.concat([request, bytes]);
   });
   refresh.on('end', () => {
-    if (!requested) {
+    if (request.length !== 32) {
       finish(4);
       return;
     }
     queue(async () => {
       try {
-        if (mode === 'restart' || mode === 'operator-restart') {
+        if (!restart || mode === 'restart' || mode === 'operator-restart') {
           const state = await client.state();
-          if (!finishing) fs.writeFileSync(refreshReportFd, JSON.stringify(state));
+          if (!restart && mode === 'launch-stale') request[0] ^= 1;
+          if (!finishing) fs.writeFileSync(outputFd, JSON.stringify({challenge: request.toString('hex'), state}));
         } else if (mode === 'refresh-malformed') {
-          fs.writeFileSync(refreshReportFd, '[]');
+          fs.writeFileSync(outputFd, '[]');
         }
       } finally {
-        closeRefreshReport();
+        closeOutput(outputFd);
       }
     });
   });
+}
+if (refreshEnabled) {
+  observe(launchSignalFd, launchReportFd, false);
+  observe(refreshSignalFd, refreshReportFd, true);
 }
