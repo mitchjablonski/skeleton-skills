@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import os
+import secrets
 import select
 import socket
 from subprocess import Popen
@@ -55,6 +56,32 @@ def read_json(reader, *, timeout=TIMEOUT):
             raise RuntimeError('oversize report')
 
 
+@dataclass
+class _Challenge:
+    request: BinaryIO
+    reader: BinaryIO
+
+    def observe(self, generation, sequence):
+        # Each pair is private to one console, generation and step. Even a
+        # failed exchange consumes both ends. A buffered old state cannot
+        # answer a challenge generated only after the host's prerequisites.
+        with self.reader:
+            with self.request:
+                nonce = secrets.token_bytes(32)
+                requested_at = time.monotonic_ns()
+                if self.request.write(nonce) != len(nonce):
+                    raise RuntimeError('incomplete readiness request')
+            reply = read_json(self.reader)
+            if (set(reply) != {'challenge', 'state'} or reply['challenge'] != nonce.hex()
+                    or type(reply['state']) is not dict):
+                raise ValueError('invalid readiness reply')
+            return Report(generation, reply['state'], sequence=sequence, requested_at=requested_at)
+
+    def close(self):
+        self.request.close()
+        self.reader.close()
+
+
 @dataclass(eq=False)
 class Generation:
     enrollment: object
@@ -63,25 +90,25 @@ class Generation:
     reader: BinaryIO
     descriptors: frozenset
     consumed: bool = False
-    refresh_reader: BinaryIO | None = None
-    refresh_request: BinaryIO | None = None
+    launch: _Challenge | None = None
+    restart: _Challenge | None = None
 
     def report(self):
         with self.reader:
             return Report(self, read_json(self.reader))
 
+    def launch_report(self):
+        if self.launch is None:
+            raise RuntimeError('generation has no launch pipe')
+        return self.launch.observe(self, 0)
+
     def fresh_report(self):
-        if self.refresh_reader is None or self.refresh_request is None:
+        if self.restart is None:
             raise RuntimeError('generation has no refresh pipe')
-        # The same console owns a distinct pipe for its second observation.
-        requested_at = time.monotonic_ns()
-        with self.refresh_reader:
-            with self.refresh_request:
-                self.refresh_request.write(b'R')
-            return Report(self, read_json(self.refresh_reader), sequence=1, requested_at=requested_at)
+        return self.restart.observe(self, 1)
 
     def close_reports(self):
-        for pipe in (self.reader, self.refresh_reader, self.refresh_request):
+        for pipe in (self.reader, self.launch, self.restart):
             if pipe is not None:
                 pipe.close()
 
@@ -106,7 +133,7 @@ def _pipe(peers, reports, *, parent_reads):
     return reports.enter_context(parent), child_fd
 
 
-def stage_generation(enrollment, launch_authority, launch_console, *, refresh=False):
+def stage_generation(enrollment, launch_authority, launch_console, *, refresh=False, launch_check=False):
     """Stage a pair through trusted launch callbacks that track their child processes."""
     with ExitStack() as peers, ExitStack() as reports:
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -118,16 +145,21 @@ def stage_generation(enrollment, launch_authority, launch_console, *, refresh=Fa
 
         reader, write = _pipe(peers, reports, parent_reads=True)
         console_fds = (right.fileno(), write)
-        refresh_reader = refresh_request = None
-        if refresh:
-            refresh_request, signal_read = _pipe(peers, reports, parent_reads=False)
-            refresh_reader, refresh_write = _pipe(peers, reports, parent_reads=True)
-            console_fds += (signal_read, refresh_write)
+
+        def challenge():
+            nonlocal console_fds
+            request, signal_read = _pipe(peers, reports, parent_reads=False)
+            response, response_write = _pipe(peers, reports, parent_reads=True)
+            console_fds += (signal_read, response_write)
+            return _Challenge(request, response)
+
+        restart = challenge() if refresh else None
+        launch = challenge() if launch_check else None
 
         descriptors.update(os.readlink(f'/proc/self/fd/{fd}') for fd in console_fds)
         console = launch_console(console_fds)
         generation = Generation(enrollment, authority, console, reader, frozenset(descriptors),
-                                refresh_reader=refresh_reader, refresh_request=refresh_request)
+                                launch=launch, restart=restart)
         peers.close()
         reports.pop_all()  # Generation owns the readiness pipes after setup succeeds.
         return generation
