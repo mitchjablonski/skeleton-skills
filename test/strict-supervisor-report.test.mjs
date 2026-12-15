@@ -49,6 +49,8 @@ test("C8 checkpoint mode delegates copy, preserves NO_CLAIM, and stays strictly 
 });
 
 test("C8 bootstrap refusal mode covers closed enums, #517 invariants, and cleanup boundary doubt", () => {
+  const EXPECTED_STORE_MUTATION_PHASES = ["history", "authority", "stop", "restart"];
+  assert.deepEqual([...STORE_MUTATION_PHASES], EXPECTED_STORE_MUTATION_PHASES);
   for (const phase of BOOTSTRAP_PHASES) {
     for (const code of BOOTSTRAP_CODES) {
       for (const cleanup of BOOTSTRAP_CLEANUP) {
@@ -56,7 +58,7 @@ test("C8 bootstrap refusal mode covers closed enums, #517 invariants, and cleanu
         const allowed =
           (phase !== "preflight" || cleanup === "not-started" || cleanup === "unproven") &&
           (cleanup !== "not-started" || phase === "preflight" || phase === "directories") &&
-          (code !== "store-outcome-unknown" || STORE_MUTATION_PHASES.includes(phase)) &&
+          (code !== "store-outcome-unknown" || EXPECTED_STORE_MUTATION_PHASES.includes(phase)) &&
           (phase !== "stop" || cleanup === "unproven" || (code === "store-outcome-unknown" && cleanup === "retained"));
         assert.equal(Boolean(parseBootstrapRefusal(input)), allowed, `${phase}/${code}/${cleanup}`);
         const out = buildSupervisorReport({ bootstrap: input });
@@ -79,6 +81,8 @@ test("C8 bootstrap refusal mode covers closed enums, #517 invariants, and cleanu
       }
     }
   }
+  assert.ok(parseBootstrapRefusal(bs({ phase: "restart", code: "store-outcome-unknown", cleanup: "stopped" })));
+  assert.equal(parseBootstrapRefusal(bs({ phase: "browser", code: "store-outcome-unknown", cleanup: "stopped" })), null);
   let touched = false;
   const trap = () => { touched = true; throw new Error("proxy trap"); };
   const revObj = () => { const r = Proxy.revocable({ strictState: "unverified" }, {}); r.revoke(); return r.proxy; };
@@ -126,6 +130,26 @@ test("C8 collapses missing, conflicting, extra-key, or prototype-tampered observ
     assert.equal(out.source, "unreadable");
     assert.equal(out.boundaryInDoubt, true);
     assert.deepEqual([...out.status.actions], ["launcher-stop"]);
+  }
+  try {
+    Object.defineProperty(Object.prototype, "stateInspect", {
+      value: { strictState: "unverified", tool: "strict-state-inspect", refused: STATE_INSPECT_REFUSALS[0] },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(Object.prototype, "bootstrap", {
+      value: bs(),
+      configurable: true,
+      writable: true,
+    });
+    const cleanProtoOut = buildSupervisorReport({ checkpoint: ck({ phase: "awaiting-review", stage: "scaffold" }) });
+    assertCleanReport(cleanProtoOut);
+    assert.equal(cleanProtoOut.source, "checkpoint");
+    assert.equal(cleanProtoOut.recovery.status, "not-provided");
+    assert.equal(cleanProtoOut.boundaryInDoubt, false);
+  } finally {
+    delete Object.prototype.stateInspect;
+    delete Object.prototype.bootstrap;
   }
 });
 
@@ -186,25 +210,46 @@ test("C8 integrates read-only stateInspect snapshots, enforces boundary doubt, a
   noRestartCopy(absentRec);
   assert.equal(absentRec.recovery.needsOutsideRecovery, true);
 
+  for (const refused of STATE_INSPECT_REFUSALS) {
+    const snap = { strictState: "unverified", tool: "strict-state-inspect", refused };
+    const parsed = parseStateInspect(snap);
+    assert.equal(parsed.status, "refused", refused);
+    assert.equal(parsed.refused, refused);
+    assert.equal(parsed.boundaryInDoubt, true);
+    assert.equal(parsed.needsOutsideRecovery, true);
+    const out = buildSupervisorReport({ checkpoint: driftCk, stateInspect: snap });
+    noRestartCopy(out);
+    assert.equal(out.boundaryInDoubt, true);
+  }
+
   for (const badSnap of [
-    { strictState: "unverified", tool: "strict-state-inspect", refused: STATE_INSPECT_REFUSALS[7] },
     { strictState: "unverified", tool: "strict-state-inspect", refused: "invented-refusal" },
     insp({ record: { status: "readable", phase: "skeleton", revision: 0, admissions: "open" } }),
     insp({ record: { status: "readable", phase: "skeleton", revision: 0, admissions: "closed" } }),
     insp({ record: { status: "readable", phase: "invented", revision: 0, admissions: "live" } }),
     insp({ lock: "absent", holderPid: 42 }),
     insp({ lock: "held", holderLive: false }),
-    insp({ record: { status: "unreadable" } }),
     insp({ secretCode: "1234-5678" }),
     { strictState: "active", tool: "strict-state-inspect", store: "absent" },
   ]) {
     const parsed = parseStateInspect(badSnap);
+    assert.equal(parsed.status, "unreadable");
     assert.equal(parsed.boundaryInDoubt, true);
     assert.equal(parsed.needsOutsideRecovery, true);
     const out = buildSupervisorReport({ checkpoint: driftCk, stateInspect: badSnap });
     noRestartCopy(out);
     assert.equal(out.boundaryInDoubt, true);
   }
+
+  const unreadableRecSnap = insp({ record: { status: "unreadable" } });
+  const parsedUnreadableRec = parseStateInspect(unreadableRecSnap);
+  assert.equal(parsedUnreadableRec.status, "present");
+  assert.equal(parsedUnreadableRec.record.status, "unreadable");
+  assert.equal(parsedUnreadableRec.boundaryInDoubt, true);
+  assert.equal(parsedUnreadableRec.needsOutsideRecovery, true);
+  const outUnreadableRec = buildSupervisorReport({ checkpoint: driftCk, stateInspect: unreadableRecSnap });
+  noRestartCopy(outUnreadableRec);
+  assert.equal(outUnreadableRec.boundaryInDoubt, true);
 });
 
 test("C8 consumes real inspectStateDirectory() outputs from live ext4 stores", linuxExt4, (t) => {
