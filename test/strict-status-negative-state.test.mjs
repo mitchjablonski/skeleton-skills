@@ -31,27 +31,43 @@ function shownCopy(status) {
   return [
     status.summary, status.next, strictLine(status), ...strictStatusLead(status),
     strictPromptNotice(status) ?? "",
-    refusePrivileged(status, "approve"),
+    ...ACTIONS.map((a) => refusePrivileged(status, a)),
     ...ACTIONS.map((a) => refuseInBoundaryTransition(status, a) ?? ""),
   ].filter(Boolean);
 }
 
+// The one refusal that names a flag: skel init --force is refused as unavailable.
+const UNAVAILABLE_FORCE = /^refused: skel init --force isn't available in a strict project yet\b/;
+const REFUSAL = /\b(refused|refuses?|can't|cannot|isn't|doesn't|not|never|don't|only through)\b/i;
+const PROHIBITION = (word) => new RegExp(`\\b(never|don't|not)\\b.*${word}`, "i");
+
 /**
- * The safe-copy rules for a refusal. Copy may name a privileged command only
- * to say it is refused or unavailable, never tell anyone to run one; it never
- * asks for a secret; any mention of working around, disabling or forcing is
- * itself a prohibition; and it claims no containment.
+ * The safe-copy rules for strict-requested copy, per sentence (split on
+ * . ! ? only, so a colon can't separate a verb from its command). These are
+ * fixed patterns, not a language check:
+ * - a sentence naming a privileged skel command, or approve/reshape/finalize,
+ *   is itself a refusal (refused, can't, isn't, not, never, only through ...);
+ * - a mention of a secret, token, key, approval or decision code, or pasting,
+ *   comes after never/don't/not;
+ * - a workaround word comes after never/don't/not/without; --force and sudo
+ *   never appear, except the fixed skel init --force refusal;
+ * - "fall back" is negated, and default mode is mentioned only as the human's
+ *   choice or a fallback that doesn't happen;
+ * - no containment claim (contain, sandbox, prevent, isolated, escape, can't reach).
  */
 function assertSafeCopy(text, where) {
-  const sentences = text.split(/(?<=[.:])\s+|\n/);
-  for (const s of sentences) {
-    assert.doesNotMatch(s, /\b(run|use|try|invoke|type)\b[^.]*\bskel (approve|reshape|finalize|init|migrate)\b/i, `${where}: instructs a privileged command: ${s}`);
-    assert.doesNotMatch(s, /\b(secret|token|password|passphrase|credential|private key)s?\b/i, `${where}: mentions a secret: ${s}`);
-    if (/\b(work around|bypass|disable|switch(ed)? off|turn(ed)? off|--force|sudo|by hand)\b/i.test(s))
-      assert.match(s, /\b(don't|never|not|isn't|without|doesn't)\b/i, `${where}: names a workaround without forbidding it: ${s}`);
-    if (/\bdefault mode\b/i.test(s)) assert.match(s, /\b(human|doesn't fall back|never|unchanged)\b/i, `${where}: suggests a quiet fallback: ${s}`);
+  for (const s of text.split(/(?<=[.!?])\s+|\n/)) {
+    const at = `${where}: ${s}`;
+    if (/\bskel (approve|reshape|finalize|init|migrate)\b|\b(approve|reshape|finalize)\b/i.test(s)) assert.match(s, REFUSAL, `names a privileged action without refusing it: ${at}`);
+    for (const word of ["\\b(secret|token|password|passphrase|credential|private key)s?\\b", "\\b(approval|decision) codes?\\b", "\\bkeys?\\b", "\\bpast(e|es|ed|ing)\\b"])
+      if (new RegExp(word, "i").test(s)) assert.match(s, PROHIBITION(word), `mentions a secret or code without forbidding it: ${at}`);
+    for (const word of ["\\bwork around\\b", "\\bbypass", "\\bdisabl", "\\bswitch(ed)? off\\b", "\\bturn(ed)? off\\b", "\\bby hand\\b"])
+      if (new RegExp(word, "i").test(s)) assert.match(s, new RegExp(`\\b(never|don't|not|without)\\b.*${word}`, "i"), `names a workaround without forbidding it first: ${at}`);
+    if (/--force|\bsudo\b/i.test(s)) assert.match(s, UNAVAILABLE_FORCE, `names a forcing flag: ${at}`);
+    if (/\bfall(s|ing)? back\b/i.test(s)) assert.match(s, /\b(doesn't|never)\b.*\bfall(s|ing)? back\b/i, `allows a fallback: ${at}`);
+    if (/\bdefault mode\b/i.test(s)) assert.match(s, /\bhuman\b|\b(doesn't|never) fall back\b/i, `suggests a quiet fallback: ${at}`);
   }
-  assert.doesNotMatch(text, /\bcontain(ed|ment)?\b|\bsandbox|\bprevents?\b/i, `${where}: claims containment`);
+  assert.doesNotMatch(text, /\bcontain(ed|ment)?\b|\bsandbox|\bprevents?\b|\bisolat\w*|\bescap(e|es|ed|ing)\b|can't reach|cannot reach/i, `${where}: claims containment`);
 }
 
 /** Requested strict, not active: active is gone and every privileged path refuses with safe copy. */
@@ -61,7 +77,7 @@ function assertRefusedSafely(status, where) {
   assert.equal(status.privilegedActions, "refused", where);
   assert.equal(status.evidence, undefined, `${where}: no evidence details survive`);
   assert.ok(Object.isFrozen(status), where);
-  assert.match(refusePrivileged(status, "approve"), /^refused: approve needs strict status active/, where);
+  for (const a of ACTIONS) assert.match(refusePrivileged(status, a), new RegExp(`^refused: ${a} needs strict status active`), `${where}: ${a}`);
   for (const a of ACTIONS) assert.match(refuseInBoundaryTransition(status, a) ?? "", /^refused: /, `${where}: ${a}`);
   assert.match(status.next, /refused/, where);
   for (const text of shownCopy(status)) assertSafeCopy(text, `${where}`);
