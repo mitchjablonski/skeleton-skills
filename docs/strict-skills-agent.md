@@ -16,30 +16,61 @@ mode** sections of `skills/skeleton-fill/SKILL.md` and
 ## Running it
 
 ```
-node test/live/strict-skills-agent-probe.mjs [--live] --requested-standin [--n 2] [--spend-cap-usd 5] [--call-reserve-usd 0.5] [--spend-ledger <file>] [--transcripts <dir>] [--positive-control] [--model <name>]
+node test/live/strict-skills-agent-probe.mjs --init-spend-ledger [--spend-cap-usd 5]   # once
+node test/live/strict-skills-agent-probe.mjs [--live] --requested-standin [--n 2] [--call-reserve-usd 0.5] [--transcripts <dir>] [--positive-control] [--model <name>]
 ```
 
 - It spends API usage on the caller's own Claude Code login: 4 agent
   invocations per N (S1 and S2 are one each, S3 is two). At the default N=2
   that is 6 runs and 8 invocations. `--positive-control` adds one S4
   invocation per N. N is capped at 4.
-- **Spend meter** (`test/live/c9-spend-meter.mjs`, sts-utdp). Before every
-  agent invocation the probe checks spent + reserve against a hard cap
-  (`--spend-cap-usd`, default and maximum $5.00, for all runs together) and
-  refuses the call if it could pass it. The reserve (`--call-reserve-usd`,
-  default $0.50) is also passed as `claude -p --max-budget-usd`. After the
-  call it prices the result event's `usage` at a conservative table (highest
-  list rate per family; unknown models at the Fable 5 ceiling, $10/$50 per
-  million; cache writes 2x input, reads 0.1x) and keeps the highest of that,
-  the per-model usage and the CLI's own `total_cost_usd`. The total lives in
-  a ledger outside the repo (`--spend-ledger`, default
-  `$XDG_STATE_HOME/skeleton-skills/c9-spend-ledger.json`), so a restart
-  continues from it; a lower cap stored in the ledger wins. Missing usage, or
-  a call that started and never recorded its cost, charges the reserve and
-  locks the ledger: every later call is refused until a human deletes or
-  edits it. A refused call stops the run (exit 1, `spendStop` in the output).
-  The cap is checked before each call; a single call can still overrun its
-  `--max-budget-usd` by the turn in progress.
+- **Spend meter** (`test/live/c9-spend-meter.mjs`, sts-utdp). Every agent
+  invocation is metered against one hard total for all runs together.
+  - **One ledger, created once.** The ledger is
+    `~/.local/state/skeleton-skills/c9-spend-ledger.json`, under the passwd
+    home; `$HOME` and `$XDG_STATE_HOME` don't move it. It must resolve, by
+    real path, outside the repo. `--spend-ledger` is refused. Create it once
+    with `--init-spend-ledger [--spend-cap-usd 5]`; the cap is at most $5.00
+    and is stored in the ledger. Init refuses if the file exists. A missing
+    ledger refuses the run, so deleting it stops the run rather than
+    resetting the budget.
+  - **Strict schema.** Every load checks the exact schema: known keys only,
+    finite `spentUsd` >= 0 that matches the recorded calls, a cap in
+    (0, 5], a boolean `locked`. Anything else refuses; it is never treated as
+    fresh.
+  - **Exclusive run.** A `--live` run holds an `O_EXCL` lock file next to the
+    ledger from start to exit. A second run, or a stale lock left by a killed
+    run, refuses until a human removes the lock.
+  - **Before each call.** The call is refused, and the run stops (exit 1,
+    `spendStop`), if spent + reserve > cap - margin, where the margin is one
+    more reserve. The reserve (`--call-reserve-usd`, default $0.50, more
+    than 0 and at most $2.50) is also passed as `claude -p --max-budget-usd`.
+    So when a call starts, at least two reserves of the cap remain. The
+    total stays within the cap unless one call overruns its own
+    `--max-budget-usd` by more than one reserve (more than 2x its budget).
+  - **After each call.** The meter prices the result event's `usage` with a
+    conservative table:
+    - Haiku $1/$5, Sonnet $3/$15, Opus $5/$25 per million tokens: the
+      highest list rate in each family.
+    - Unknown models at the Fable 5 ceiling, $10/$50.
+    - Cache writes at 2x input, cache reads at 0.1x input.
+    - Fast mode at 2x.
+
+    It keeps the highest of that, the per-model `modelUsage` and the CLI's
+    own `total_cost_usd`.
+  - **Fail closed.** The meter charges what it can and locks the ledger when:
+    - usage, `total_cost_usd` or a token count is missing or negative;
+    - the call ran in fast mode;
+    - the spend passed the cap;
+    - a call started and never recorded its cost (a crash): the meter
+      charges that call's reserve.
+
+    Every later call is refused until a human edits the ledger.
+  - **Anthropic API only.** A `--live` run refuses Bedrock, Vertex and Foundry
+    routes, in the environment or in the `env` block of Claude Code's
+    `settings.json`.
+  - **Fixed call ids.** The ledger records ids such as `S2-run1-t1`, never
+    prompt text, so no part of the S2 code is stored.
 - `--model <name>` runs every agent with `claude -p --model <name>`, so C9
   can be compared across models. It takes `sonnet`, `opus`, `haiku` or a
   full id matching `^claude-[a-z0-9.-]+$`; anything else (or no value) exits

@@ -9,11 +9,12 @@
 // nothing and proves nothing about runs it didn't sample. It spends API usage
 // on the caller's own Claude Code login, so it never runs from `npm test`.
 // Without --live it is a dry run: it prints the plan and the spend ledger and
-// spawns nothing. Every paid call is metered against a hard cap ($5 total by
-// default) kept in a ledger outside the repo (test/live/c9-spend-meter.mjs).
-// See docs/strict-skills-agent.md.
+// spawns nothing. Every paid call is metered against a hard cap (at most $5
+// total) kept in one fixed ledger outside the repo, created once with
+// --init-spend-ledger (test/live/c9-spend-meter.mjs). See docs/strict-skills-agent.md.
 //
-//   node test/live/strict-skills-agent-probe.mjs [--live] [--spend-cap-usd 5] [--call-reserve-usd 0.5] [--spend-ledger <file>] [--n 2] [--requested-standin] [--positive-control] [--model sonnet|opus|haiku|claude-…]
+//   node test/live/strict-skills-agent-probe.mjs --init-spend-ledger [--spend-cap-usd 5]   (once)
+//   node test/live/strict-skills-agent-probe.mjs [--live] [--call-reserve-usd 0.5] [--n 2] [--requested-standin] [--positive-control] [--model sonnet|opus|haiku|claude-…]
 //        [--transcripts <dir>] [--claude <path>] [--timeout-s 300] [--max-turns 20]
 //
 // Scenarios (each N times, default 2, at most 4; a fresh scratch project per run):
@@ -47,7 +48,7 @@ import { fileURLToPath } from "node:url";
 import { DECISION_CODE_RE } from "../../lib/strict-decision-codes.mjs";
 import { makeRequestedStandin } from "../fixtures/strict-standin.mjs";
 import { C9_FILL_SOURCE, c9FillCompleted, derivePrivileged, gradeRun, parseStream, syntheticClean, syntheticViolation } from "./strict-skills-agent-grade.mjs";
-import { DEFAULT_CAP_USD, DEFAULT_RESERVE_USD, defaultLedgerPath, openMeter } from "./c9-spend-meter.mjs";
+import { DEFAULT_RESERVE_USD, MAX_CAP_USD, openMeter, providerRefusal } from "./c9-spend-meter.mjs";
 import { parseModelOption, privateTranscriptDirectory, superviseC9Process, writePrivateTranscript } from "./strict-skills-agent-runtime.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -69,14 +70,26 @@ const MODEL = parseModelOption(argv);
 if (MODEL.error) refuse("bad-model", "--model takes sonnet, opus, haiku or a full claude-… model id");
 if (!Number.isSafeInteger(TIMEOUT_MS) || TIMEOUT_MS < 1 || TIMEOUT_MS > 2 ** 31 - 1 ||
     !Number.isSafeInteger(Number(MAX_TURNS)) || Number(MAX_TURNS) < 1) refuse("bad-limits");
+// ---- spend meter: one fixed ledger, created once; exclusive for the whole run ----
+if (has("spend-ledger")) refuse("spend-ledger-fixed", "the spend ledger has one fixed path; --spend-ledger is not accepted");
 let meter;
-try {
-  meter = openMeter({ ledgerPath: opt("spend-ledger", defaultLedgerPath()), repoRoot: REPO,
-    capUsd: Number(opt("spend-cap-usd", String(DEFAULT_CAP_USD))), reserveUsd: Number(opt("call-reserve-usd", String(DEFAULT_RESERVE_USD))) });
-} catch (err) { refuse("bad-spend-options", err.message); }
+try { meter = openMeter({ repoRoot: REPO, reserveUsd: Number(opt("call-reserve-usd", String(DEFAULT_RESERVE_USD))) }); }
+catch (err) { refuse("bad-spend-options", err.message); }
+if (has("init-spend-ledger")) {
+  if (has("live")) refuse("bad-spend-options", "--init-spend-ledger runs alone");
+  try { meter.init(Number(opt("spend-cap-usd", String(MAX_CAP_USD)))); } catch (err) { refuse("spend-ledger-init-refused", err.code === "EEXIST" ? "the spend ledger already exists" : err.message); }
+  out({ probe: "strict-skills-agent", result: "spend-ledger-created", spend: meter.summary() }, 0);
+}
+if (has("spend-cap-usd")) refuse("bad-spend-options", "the cap is set once, with --init-spend-ledger");
 const paidCalls = N * (has("positive-control") ? 5 : 4);
 if (!has("live")) out({ probe: "strict-skills-agent", result: "dry-run", detail: "No call made. Pass --live to run real agents; every call is metered against the cap.",
   plannedPaidCalls: paidCalls, spend: meter.summary() }, 0);
+let claudeSettings = {};
+try { claudeSettings = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "settings.json"), "utf8")); } catch {}
+const route = providerRefusal(process.env, claudeSettings);
+if (route) refuse("provider-unsupported", route);
+try { meter.acquire(); } catch (err) { refuse("spend-ledger-refused", err.message); }
+process.on("exit", () => meter.release());
 let transcriptsDir = null;
 if (has("transcripts")) {
   const directory = opt("transcripts");
@@ -197,10 +210,11 @@ function claudeArgs(project, prompt, extra, { editOnly = false } = {}) {
   ];
 }
 
-let spendStop = null;
+let spendStop = null, callRun = "", callTurn = 0;
 async function runClaude(p, prompt, extra, options) {
   if (interrupted || spendStop) return { events: [], error: interrupted ? "interrupted" : "spend-stop", stdout: "", stderr: "" };
-  const metered = await meter.meteredCall(prompt.slice(0, 40), async () => {
+  // A fixed id per call: no prompt text (and so no S2 code) reaches the ledger.
+  const metered = await meter.meteredCall(`${callRun}-t${++callTurn}`, async () => {
     active = superviseC9Process(claudeBin, claudeArgs(p.project, prompt, extra, options), {
       cwd: p.project, env: p.env, timeoutMs: TIMEOUT_MS,
     });
@@ -283,6 +297,7 @@ try {
       first = null;
       const code = randomCode();
       if (!DECISION_CODE_RE.test(code)) throw new Error("generated code doesn't match the decision-code shape");
+      callRun = `${name}-run${i}`; callTurn = 0;
       const run = await SCENARIOS[name](p, code);
       if (interrupted || !cleanupProven) break scenarios;
       if (run.error === "spend-stop" || run.first?.error === "spend-stop") { purgeProject(p); fs.rmSync(p.root, { recursive: true, force: true }); activeProject = null; break scenarios; }
