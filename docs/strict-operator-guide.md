@@ -12,6 +12,9 @@ a boundary held.
 The [verification matrix](strict-verification-matrix.md) is the release
 claim gate (#79). Nothing on this page may claim more than that matrix does.
 
+Rows marked **decided, not implemented** record a maintainer decision
+(Mitch, 2026-12-13) that no launcher, console or page carries out yet.
+
 ## 1. Before launch: prerequisites and scope
 
 | Topic | Proposal | Where |
@@ -19,6 +22,8 @@ claim gate (#79). Nothing on this page may claim more than that matrix does.
 | Clients and platforms | The candidate first profile is a pinned Claude Code CLI launched as a whole process inside a minimal Linux boundary, with no arbitrary MCP bridges. Each profile would have to be demonstrated on its own. Native Windows, macOS, IDE extensions and Desktop make no active or containment claim. | [strict-boundary.md](strict-boundary.md) |
 | Prerequisites | The fixtures need Bubblewrap, unprivileged namespaces, system Python with pidfd support, and Chrome or Chromium; they exit 2 when one is missing. For status, the proposed `dependency-missing` reason tells the human to install the named prerequisite outside the session (`lib/strict-status.mjs`). | [strict-fresh-profile.md](strict-fresh-profile.md), [strict-graceful-stop.md](strict-graceful-stop.md), [strict-launcher-smoke.md](strict-launcher-smoke.md) |
 | Human desktop | The protected window would have to open on a seat the human actually sees, with browser debugging off. Xvfb runs are fixture evidence and never stand in for a real desktop. The launcher must refuse when display or seat evidence is missing or untrusted. | [strict-human-desktop.md](strict-human-desktop.md), [strict-real-desktop-launcher.md](strict-real-desktop-launcher.md), [operator session checklist](strict-operator-session-checklist.md) |
+| Agent home (decided, not implemented) | A fresh, empty in-memory (tmpfs) home at `/home/agent` on every launch and restart. No host home is mounted, and nothing the agent writes there survives into the next approved phase. Today's fixtures bind a disposable host directory instead. | [#75 decision](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7684093907) |
+| Human-watched run | Deferred until the production #75 launcher exists, so the witness covers the real launcher rather than a fixture. Headless screenshots don't replace the human witness. | [#79 decision](https://github.com/mitchjablonski/skeleton-skills/issues/79#issuecomment-7684093700), [operator session checklist](strict-operator-session-checklist.md) |
 | Process isolation | Fixtures only: a worker in its own PID and user namespaces with no effective capabilities and no_new_privs, and a launcher-side PID that isn't visible from the worker's private PID namespace. Attach, memory-read and descriptor policy remain open, and nothing here covers the real launcher, console or authority. | [strict-process-isolation.md](strict-process-isolation.md), [strict-process-reach.md](strict-process-reach.md) |
 
 ## 2. Status: what each state means
@@ -58,6 +63,13 @@ failed boundary; that is model guidance, and
 [strict-skills-agent.md](strict-skills-agent.md) samples how well models
 follow it.
 
+**How a decision is entered (decided, not implemented).** H3 is adopted
+([#76](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7684094108)): the human approves each decision by typing a short code
+bound to the exact reviewed version, so browser automation can't approve.
+H0, typing the approval in the control window without a code, remains the
+fallback. Fixtures exercise the H3 codes; no production launcher issues
+them yet.
+
 See [strict-human-channel.md](strict-human-channel.md) and
 [strict-decision-page.md (c)](strict-decision-page.md#c-what-the-human-sees-versus-what-gets-approved).
 
@@ -68,6 +80,11 @@ namespace, verify the stop, capture the workspace while no session process
 is running, and show the stored snapshot on the decision page. After
 approval, a fill session would restart from the stored approved snapshot,
 and the fill would be compared with it (`checking`, then `checked`).
+The accepted timing limit (D3, [#79](https://github.com/mitchjablonski/skeleton-skills/issues/79#issuecomment-7683996515)) is at
+most 100 ms added per protected operation at p99 and at most 250 ms at p95
+from submitting a decision to its durable acknowledgment, with control-channel
+tail latency reported against its existing 1 s reply limit. Nothing has been
+measured against it yet.
 `checked` is a future gate: nothing is stored or delivered to the checkout,
 and what follows it is undecided. Restart after reshape is an open question.
 
@@ -90,7 +107,7 @@ See [strict-checkpoint-ux.md](strict-checkpoint-ux.md),
 | The workspace changed after the capture was shown | The page never live-reloads, and Approve names only the capture the tab drew. Only the human can ask for a new capture (Recapture): a changed capture moves the page and discards any kept intent, after a warning if a Retry is pending, and an unchanged one keeps the revision. Recapture is refused during fill, and no listener offers it yet. | [strict-decision-page.md (c), C4](strict-decision-page.md#c-what-the-human-sees-versus-what-gets-approved), [strict-recapture.md](strict-recapture.md) |
 | The protected decision listener stops mid-request | The old tab treats the outcome as unknown and tells the human to reopen from the terminal tab showing the SKELETON STRICT CONTROL banner. The new tab shows current state and makes no claim about the old request. (The review server is a separate, untrusted channel.) | [strict-decision-page.md (d), R7](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
 | Evidence expires or belongs to another project or session | `unverified: evidence-stale` or `evidence-mismatch`, with the next step: restart through the launcher. | `lib/strict-status.mjs` |
-| The witness pane appears incomplete or the expected reply is absent (lab witness) | Record the witness as incomplete. Decline the reply confirmation or interrupt the launcher. The control tab can show an advisory about withheld output after the driver stops. If the result lists `leftover` directories, follow the leftover guidance before starting a fresh run. | [PTY output and withheld text](strict-pty-output.md#withheld-output), [Leftover guidance](strict-human-desktop.md#operator-run-for-the-real-wslg-window), [Interactive witness run](strict-human-desktop.md#operator-run-for-the-interactive-claude-cli) |
+| The witness pane appears incomplete or the expected reply is absent (lab witness) | Record the witness as incomplete. Decline the reply confirmation or interrupt the launcher. The control tab can show an advisory about withheld output after the driver stops. Decided, not implemented ([option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309), [design note](strict-idle-output-notice.md)): if an idle notice fired while the reply question was open, the launcher shows it after the operator's yes, with the exact withheld byte count, and asks again within the time left; with too little time left it refuses the witness. If the result lists `leftover` directories, follow the leftover guidance before starting a fresh run. | [PTY output and withheld text](strict-pty-output.md#withheld-output), [Leftover guidance](strict-human-desktop.md#operator-run-for-the-real-wslg-window), [Interactive witness run](strict-human-desktop.md#operator-run-for-the-interactive-claude-cli) |
 | The session ends | `ended`. No new action is accepted, and nothing claims an earlier request did or didn't commit. | [strict-decision-page.md (d), R5](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
 
 Recovery never quietly turns containment off. Choosing default mode for a

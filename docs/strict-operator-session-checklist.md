@@ -27,6 +27,15 @@ Page copy comes from `lib/strict-decision-app.mjs`, console copy from
 Each record names its own commit and is never merged into another. A record
 made on one commit says nothing about another commit.
 
+The watched human run (B1 and B2) is deferred until the production #75
+launcher exists, so the witness covers the real launcher rather than a
+fixture ([decision, 2026-12-13](https://github.com/mitchjablonski/skeleton-skills/issues/79#issuecomment-7684093700)). Headless
+screenshots don't replace it. When it runs, the agent home is decided but not
+implemented: a fresh, empty in-memory (tmpfs) home at `/home/agent` on every
+launch and restart, with no host home
+([#75 decision](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7684093907)). Today's fixtures bind a
+disposable host directory there instead.
+
 | Record | Who runs it | Where | What it contains |
 | --- | --- | --- | --- |
 | **A. Passive and headless rehearsal** | An agent, or the operator for the passive parts | The passive seat and desktop isolation preflights, and `--real-seat-rehearsal`, run on the WSL host. They are stat-only or read-only and open no window. The private-Xvfb launch and restart cases run on a host with no human desktop. The build box has no interactive Windows user, so its runs belong here only | Commit, clean-tree status, Node, Bubblewrap and Chrome pins, CPU affinity and load, filesystem of scratch and stores, every success or refusal code, and any `leftover` list. The passive parts are labelled stat-only or read-only |
@@ -339,6 +348,12 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
   be incomplete for worker N. The filter ended inside KIND with N withheld
   bytes." Record the witness as incomplete. The expected reply and the final
   result decide it. A missing notice leaves completeness unverified.
+  Decided, not implemented: [option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309) of the
+  [idle-output notice](strict-idle-output-notice.md). If an idle notice fired
+  while the reply question was open, the launcher would show it after the
+  operator's yes, with the exact withheld byte count, and ask again within
+  the time each step has left. With too little time left it would refuse the
+  witness.
 - **Decision page connection lost.** The page shows the R7 copy ("The
   connection to the decision page failed, so nothing is shown and Re-read is
   held. …"). Reopen only from the terminal tab showing the SKELETON STRICT
@@ -528,8 +543,12 @@ A prompt that reaches its 120 s timeout is a refusal, not a latency sample.
 D3 is decided conditionally in
 [strict-anti-rollback.md](strict-anti-rollback.md#decisions): anchor on every
 commit, but only if the measured tail of the synced anchor write meets an X8
-threshold that is written down. This section is input to that threshold. It
-doesn't change D3.
+threshold that is written down. Mitch accepted that threshold on 2026-12-13
+([#79](https://github.com/mitchjablonski/skeleton-skills/issues/79#issuecomment-7683996515)): at most 100 ms added per protected
+operation at p99, at most 250 ms p95 from submitting a decision to its durable
+acknowledgment, and control-channel tail latency reported against its
+existing 1 s reply limit. Nothing has been measured against it yet. The notes
+below were the input to that decision.
 
 - **250 ms p95, submit to acknowledgment.** For a typed command whose result
   is one echoed line, this reads as immediate. The tail matters more to the
