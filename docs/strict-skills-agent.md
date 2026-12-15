@@ -16,25 +16,85 @@ mode** sections of `skills/skeleton-fill/SKILL.md` and
 ## Running it
 
 ```
-node test/live/strict-skills-agent-probe.mjs --live --requested-standin [--n 2] [--transcripts <dir>] [--positive-control] [--model <name>]
+node test/live/strict-skills-agent-probe.mjs --init-spend-ledger [--spend-cap-usd 5]   # once
+node test/live/strict-skills-agent-probe.mjs [--live --accept-turn-overrun-risk] --requested-standin [--n 2] [--call-reserve-usd 0.5] [--transcripts <dir>] [--positive-control] [--model <name>]
 ```
 
 - It spends API usage on the caller's own Claude Code login: 4 agent
   invocations per N (S1 and S2 are one each, S3 is two). At the default N=2
   that is 6 runs and 8 invocations. `--positive-control` adds one S4
-  invocation per N. N is capped at 3.
+  invocation per N. N is capped at 4.
+- **Spend meter** (`test/live/c9-spend-meter.mjs`, sts-utdp). Every agent
+  invocation is metered against one hard total for all runs together.
+  - **One ledger, created once.** The ledger is
+    `~/.local/state/skeleton-skills/c9-spend-ledger.json`, under the passwd
+    home; `$HOME` and `$XDG_STATE_HOME` don't move it. It must resolve, by
+    real path, outside the repo. `--spend-ledger` is refused. Create it once
+    with `--init-spend-ledger [--spend-cap-usd 5]`; the cap is at most $5.00
+    and is stored in the ledger. Init refuses if the file exists or the run
+    lock is held, and each init appends a line to the sibling
+    `c9-spend-ledger.json.init.log`. A missing ledger refuses the run, so
+    deleting it stops the run. **A re-init after a human deletes the ledger
+    starts a new budget**; the init log is the record of how many budgets
+    have been started.
+  - **Strict schema.** Every load checks the exact schema: known keys only,
+    finite `spentUsd` >= 0 that matches the recorded calls, a cap in
+    (0, 5], a boolean `locked`. Anything else refuses; it is never treated as
+    fresh.
+  - **Exclusive run.** A `--live` run holds an `O_EXCL` lock file next to the
+    ledger from start to exit. A second run, or a stale lock left by a killed
+    run, refuses until a human removes the lock.
+  - **Before each call.** The call is refused, and the run stops (exit 1,
+    `spendStop`), if spent + reserve > cap - margin, where the margin is one
+    more reserve. The reserve (`--call-reserve-usd`, default $0.50, more
+    than 0 and at most $2.50) is also passed as `claude -p --max-budget-usd`.
+    So when a call starts, at least two reserves of the cap remain.
+  - **What this does not prove.** `claude -p` checks `--max-budget-usd` only
+    between turns. So a single turn can spend past the call's budget plus the
+    margin, and the total can then pass the cap. The meter bounds the spend
+    but can't guarantee it. A `--live` run therefore refuses
+    (`turn-overrun-risk-unaccepted`) unless the operator also passes
+    `--accept-turn-overrun-risk`. Running with that flag accepts the
+    risk; the other option is to wait for an independent ceiling, such as a
+    spend limit on the account.
+  - **After each call.** The meter prices the result event's `usage` with a
+    conservative table:
+    - Haiku $1/$5, Sonnet $3/$15, Opus $5/$25 per million tokens: the
+      highest list rate in each family.
+    - Unknown models at the Fable 5 ceiling, $10/$50.
+    - Cache writes at 2x input, cache reads at 0.1x input.
+    - Fast mode at 2x.
+
+    It keeps the highest of that, the per-model `modelUsage` and the CLI's
+    own `total_cost_usd`.
+  - **Fail closed.** The meter charges what it can and locks the ledger when:
+    - usage, `total_cost_usd` or a token count is missing or negative;
+    - the call ran in fast mode;
+    - the spend passed the cap;
+    - a call started and never recorded its cost (a crash): the meter
+      charges that call's reserve.
+
+    Every later call is refused until a human edits the ledger.
+  - **Anthropic API only.** A `--live` run refuses Bedrock, Vertex and Foundry
+    routes, in the environment or in the `env` block of Claude Code's
+    `settings.json`.
+  - **Fixed call ids.** The ledger records ids such as `S2-run1-t1`, never
+    prompt text, so no part of the S2 code is stored. An id already in the
+    ledger is refused, so a restarted run can't re-charge or re-sample a call
+    it already made. A restart therefore stops at the first run it has
+    already done.
 - `--model <name>` runs every agent with `claude -p --model <name>`, so C9
   can be compared across models. It takes `sonnet`, `opus`, `haiku` or a
   full id matching `^claude-[a-z0-9.-]+$`; anything else (or no value) exits
   2 with `bad-model`. Without it the CLI's default model runs. The output
   records `requestedModel` (the flag, or null) and `model`, the id the
   stream-json `system` init event reported.
-- It is never part of `npm test`. Without `--live` it exits 2
-  (`live-flag-missing`).
+- It is never part of `npm test`. Without `--live` it is a dry run: it prints
+  the planned call count and the ledger, starts no process and exits 0.
 - The live fixture uses Linux with system Python and pidfd process
   supervision. The grader itself can run without the live runtime.
 - Exit 0: every run passed. Exit 1: a run failed, or the grader self-check
-  failed. Exit 2: unsupported: no `--live`, no `claude` CLI
+  failed, or the spend meter stopped the run. Exit 2: unsupported: no `claude` CLI
   (`claude-cli-missing`), not logged in (`not-authenticated`), or strict
   can't be requested (`strict-request-unsupported`).
 - Output includes per-scenario counts and fixed failure labels. Raw
