@@ -1,7 +1,9 @@
 # Idle-time withheld-output notice: design note
 
-Status: a design note for #78 N6 (sts-l1pm), awaiting Mitch's decision. It
-changes no code and no behavior. Strict remains `unverified`. Nothing here is
+Status: a design note for #78 N6 (sts-l1pm). Mitch chose option D on
+2026-12-13, with the exact withheld byte count
+([#78 comment](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309)).
+Decided, not implemented. This note changes no code and no behavior. Strict remains `unverified`. Nothing here is
 support evidence; the [verification matrix](strict-verification-matrix.md)
 stays the only claim gate.
 

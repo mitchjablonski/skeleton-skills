@@ -293,7 +293,9 @@ or reopened. Anyone who observes a code before then can use it.
 
 1. Is H3's extra property over H0 (the decision tied to a code shown only
    with that snapshot) worth one typed code per decision? H0 is a typed
-   command with no code. H1 is a click plus a confirm.
+   command with no code. H1 is a click plus a confirm. **Answered on
+   2026-12-13 ([#76](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7684094108)): H3 is adopted, with H0 plain typed approval as
+   the fallback. Decided, not implemented.**
 2. Should the control window be a separate terminal or a small native window
    (WSLg on WSL)?
 3. Is finalize out of v1, until the checked final capture can be shown?
