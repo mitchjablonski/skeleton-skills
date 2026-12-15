@@ -386,7 +386,7 @@ plainTest('F5 requires complete mount rows and retains high major and minor bits
 
 describe('F5 operator policy', () => {
   const plan = { project: '/work', scratch: '/run/private', storeParent: '/state',
-    agentHome: '/run/private/home', writableBinds: ['/run/private/home', '/other'] };
+    agentHome: 'fresh-tmpfs', writableBinds: ['/run/private/stage', '/other'] };
   const expected = { mountPoint: '/', type: 'ext4', source: '/dev/test' };
   const canonical = JSON.stringify(expected) + '\n';
   const location = '/etc/skeleton-skills/1234/store-mount.json';
@@ -445,10 +445,26 @@ describe('F5 operator policy', () => {
     return state;
   }
 
+  plainTest('F5 distinguishes the namespace home from real host bind sources', linux, t => {
+    const state = fixture(t);
+    for (const agentHome of [undefined, null, '/home/agent', '/run/private/stage', 'tmpfs', '']) {
+      assert.equal(readOperatorMountPolicy({ ...plan, agentHome }), null);
+    }
+    assert.equal(state.opened.length, 0);
+    assert.equal(readOperatorMountPolicy({ ...plan, writableBinds: new Set(plan.writableBinds) }), null);
+    state.symlink = '/home/agent';
+    assert.ok(readOperatorMountPolicy(plan), 'a host lookup for the namespace target would fail');
+    assert.ok(readOperatorMountPolicy({ ...plan, writableBinds: [] }));
+    assert.equal(readOperatorMountPolicy({ ...plan, writableBinds: ['/home/agent'] }), null,
+      'the same spelling explicitly listed as a host source must still be checked');
+    assert.equal(readOperatorMountPolicy({ ...plan, writableBinds: [], scratch: '/state/work' }), null);
+    assert.equal(readOperatorMountPolicy({ ...plan, writableBinds: [], project: '/state/project' }), null);
+  });
+
   plainTest('F5 keeps history outside scratch and every writable bind, including aliases', linux, t => {
     const state = fixture(t);
     const read = (storeParent, bind = '/other') => readOperatorMountPolicy({
-      ...plan, storeParent, writableBinds: [plan.agentHome, bind],
+      ...plan, storeParent, writableBinds: [bind],
     });
     for (const parent of ['/other', '/other/store', '/run', '/run/private/history']) {
       assert.equal(read(parent), null, parent);
@@ -551,7 +567,7 @@ describe('F5 operator policy', () => {
       mode: [0o644n, 0o660n, 0o4640n], change: [{ size: 1n }, { nlink: 2n }, { uid: 1234n }, { gid: 1n }, { isFile: () => false }],
       ancestor: [{ uid: 1234n }, { mode: 0o775n }], replaced: [{ ino: 8n }, { ctimeNs: 10n }],
       changedAfterRead: [location, '/etc'], moved: [location, '/etc'],
-      closeFailure: [location, '/etc'], missing: [location, '/etc/skeleton-skills'], symlink: [plan.agentHome, plan.project],
+      closeFailure: [location, '/etc'], missing: [location, '/etc/skeleton-skills'], symlink: [plan.writableBinds[0], plan.project],
       mounts: ['', root + root, root.replace('7 1', '9 1'), root.replace('8:32', '8:33'),
         root.replace(' / / ', ' /other / '), root + root.replace('7 1', '9 1'), root + alias.replace('/mnt/wslg/distro', '/other/nested'),
         root + alias.replace('/mnt/wslg/distro', '/etc'), root + alias.replace('/mnt/wslg/distro', '/run')],
@@ -566,7 +582,7 @@ describe('F5 operator policy', () => {
     }
     for (const change of [{ project: '/etc' }, { scratch: '/etc/skeleton-skills' },
       { storeParent: '/' }, { project: '/work\uFFFD' }, { scratch: '/run/\ud800' },
-      { writableBinds: [] }, { writableBinds: [plan.agentHome, '/etc'] }]) {
+      { writableBinds: undefined }, { writableBinds: '/other' }, { writableBinds: ['/other', '/etc'] }]) {
       assert.equal(readOperatorMountPolicy({ ...plan, ...change }), null);
     }
     assert.ok(readOperatorMountPolicy(plan));
