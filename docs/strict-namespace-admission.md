@@ -68,6 +68,37 @@ that no materialization worker or namespace starts and durable bytes stay
 unchanged. A separate case loses the console during namespace startup and
 requires full teardown and wrapper reaping before admission returns.
 
+### Fresh generation on reopen
+
+The protected suite also runs `fresh-generation-reopen`. This exercises
+the host `StopHandoff.reopen` path independently of the same-console
+restart cases. The supervisor binds the owned fill to its generation,
+admission gate and live peers when choosing restart. Finalization enrollment
+and this restart binding are mutually exclusive. A fault stop never grants
+a replacement.
+
+The supervisor closes admission before requesting a planned stop, verifies
+the namespace and reaps the wrapper. It closes the old report pipes and
+requires host retirement of the listener scope, terminal and writers.
+It checks the authority, console and listener process handles separately.
+Reply EOF alone cannot establish exit. An uncertain write requires outside
+reconciliation even when every process exited. The supervisor consumes its
+own one-use stop receipt before calling the replacement adapter. Failure at
+any point ends the attempt, including failure inside that adapter.
+
+The adapter must recheck prerequisites, open existing history with
+`operation='reopen'`, and return a fresh generation with new authority
+and console handles. Decision mode starts at H3. An earlier plain typed
+approval, report or stage cannot be reused. The trusted caller owns
+cleanup of partial startup, including any processes launched before an
+exception.
+
+The fixture reopens its fixed stored selection, replaces the PTY and
+listener, launches into a different namespace and checks the approved
+bytes despite changes to the old stage. It has no in-flight decisions or
+independent writers. Production F5 storage, writer reconciliation, a
+fresh desktop window and the witnessed run remain outstanding.
+
 ### Protected finalization
 
 Add `--protected-finalization` to the pinned `--protected-launcher` invocation

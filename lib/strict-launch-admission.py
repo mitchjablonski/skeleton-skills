@@ -145,12 +145,19 @@ class LaunchAdmission:
     def invalidate(self):
         self._generation = None
 
-    def close_for_finalization(self, generation):
+    def bound_to(self, generation):
+        return (generation is not None and self._generation is generation and not self._admitting
+                and self._enrollment is generation.enrollment and self._expected is not None)
+
+    def close_for_stop(self, generation):
         """Irrevocably close this admission gate for its exact idle generation."""
         if self._admitting or generation is None or self._generation is not generation:
             return False
         self.invalidate()
         return True
+
+    def close_for_finalization(self, generation):
+        return self.close_for_stop(generation)
 
     def _live_generation(self, generation):
         return (self._generation is generation and self._peers_live(generation) is True
