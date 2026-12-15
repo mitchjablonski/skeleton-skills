@@ -4,51 +4,24 @@ import hashlib
 import json
 import os
 import platform
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
 
-SCHEMA = 'strict-runtime-receipt/v1'
-class ReceiptUnavailable(RuntimeError):
-    pass
+policy = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' / 'strict-runtime-policy.py'))
+SCHEMA = policy['SCHEMA']
+FIELDS = policy['FIELDS']
+PIN_FIELDS = policy['PIN_FIELDS']
+ReceiptUnavailable = policy['ReceiptUnavailable']
+_is_digest = policy['_is_digest']
+receipt_from_observations = policy['receipt_from_observations']
+
+
 class ReceiptCleanupFailed(ReceiptUnavailable):
     pass
-
-FIELDS = ('platform', 'kernel_release', 'machine', 'uid', 'gid', 'client_role', 'client_entrypoint_sha256', 'client_sha256',
-          'client_version', 'node_sha256', 'node_version', 'bwrap_sha256', 'bwrap_version',
-          'filesystem_type', 'filesystem_source_sha256', 'mount_options_sha256',
-          'namespace_types', 'userns_max', 'unprivileged_userns_clone')
-PIN_FIELDS = ('client_sha256', 'client_entrypoint_sha256', 'node_sha256', 'bwrap_sha256')
-
-
-def _is_digest(value):
-    return type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
-
-def receipt_from_observations(observations):
-    if type(observations) is not dict or set(observations) != set(FIELDS):
-        raise ReceiptUnavailable('incomplete or unexpected descriptor fields')
-    d = dict(observations)
-    for key, value in d.items():
-        if type(value) is not str or not value or len(value.encode('utf-8')) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value):
-            raise ReceiptUnavailable('invalid descriptor field: ' + key)
-    if d['platform'] != 'Linux':
-        raise ReceiptUnavailable('Linux observations required')
-    if d['client_role'] not in ('pinned-cli', 'node-channel-control'):
-        raise ReceiptUnavailable('invalid client role')
-    for key in (*PIN_FIELDS, 'filesystem_source_sha256', 'mount_options_sha256'):
-        if not _is_digest(d[key]):
-            raise ReceiptUnavailable('invalid digest')
-    for key in ('uid', 'gid', 'userns_max'):
-        if not d[key].isascii() or not d[key].isdigit():
-            raise ReceiptUnavailable('invalid numeric prerequisite')
-    if d['unprivileged_userns_clone'] not in ('0', '1', 'not-exposed'):
-        raise ReceiptUnavailable('invalid userns flag')
-    if not {'user', 'mnt', 'pid', 'net', 'ipc', 'uts'}.issubset(set(d['namespace_types'].split(','))):
-        raise ReceiptUnavailable('required namespace metadata missing')
-    canonical = json.dumps({'schema': SCHEMA, 'descriptor': d}, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
-    return {'schema': SCHEMA, 'descriptor': d, 'fingerprint_sha256': hashlib.sha256(canonical).hexdigest()}
 
 def _limit_output():
     import resource

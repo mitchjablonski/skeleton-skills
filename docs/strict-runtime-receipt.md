@@ -17,8 +17,14 @@ A metadata helper that cannot be reaped after timeout raises ReceiptCleanupFaile
 
 ## Launcher selection policy (#193)
 
-The disabled `select_runtime(expected, observe)` helper in
-`test/live/strict-runtime-selection.py` compares a trusted, preselected full
+The host policy in `lib/strict-runtime-policy.py` has no file or process
+access. `parse_runtime_selection(data, *, required_role)` accepts up to
+512 KiB of UTF-8 JSON and rejects duplicate decoded keys at any depth.
+The namespace probe requires `node-channel-control` for its worker and
+pins the interactive CLI separately. A receipt cannot choose its own role.
+
+`select_runtime(expected, observe, *, required_role)` checks the role
+again before calling the observer and compares a trusted, preselected
 receipt with one current observation. It validates both receipts by
 recomputing their canonical fingerprints. The selector passes the four
 client, entrypoint, Node and Bubblewrap digests from the selected receipt to
