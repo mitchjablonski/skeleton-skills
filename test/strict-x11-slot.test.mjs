@@ -660,6 +660,103 @@ for script in sys.argv[3:]:
   assert.equal(child.status, 0, child.stderr);
 });
 
+test("#78: non-destructive filter withheld() queries active state across pushes without closing the child", { skip: process.platform !== "linux" }, () => {
+  const filter = fileURLToPath(new URL("./live/strict-agent-relay-filter.py", import.meta.url));
+  const worker = fileURLToPath(new URL("./live/strict-agent-relay-filter.mjs", import.meta.url));
+  const script = `
+import runpy, subprocess, sys
+Filter = runpy.run_path(sys.argv[1])["RelayTextFilter"]
+child = Filter(sys.argv[2], sys.argv[3])
+try:
+    assert child.withheld() is None
+    assert child._child.poll() is None
+    assert child.push(b"hello ") == b"hello "
+    assert child.withheld() is None
+    assert child.push(b"\\x1b") == b""
+    assert child.withheld() == ("escape", 0)
+    assert child.push(b"[31") == b""
+    assert child.withheld() == ("csi", 3)
+    assert child._child.poll() is None
+    assert child.push(b"mworld\\n") == b"world\\n"
+    assert child.withheld() is None
+    assert child.push(b"\\x1b]0;secret") == b""
+    assert child.withheld() == ("osc", 9)
+    assert child.withheld() == ("osc", 9)
+    assert child._child.poll() is None
+    assert child.finish() == ("osc", 9)
+    assert child._child.poll() is not None
+    assert child.withheld() is None
+finally:
+    child.close()
+
+# Raw worker framing: split 0xFFFF query stays open for subsequent pipelined frames; 0xFFFE refuses quietly.
+proc = subprocess.Popen([sys.argv[2], sys.argv[3]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    proc.stdin.write(b"\\xff")
+    proc.stdin.flush()
+    proc.stdin.write(b"\\xff")
+    proc.stdin.flush()
+    assert proc.stdout.read(9) == b"\\x00" * 9
+    assert proc.poll() is None
+    proc.stdin.write(b"\\x00\\x05hello\\xff\\xff\\x00\\x00")
+    proc.stdin.close()
+    rest = proc.stdout.read()
+    assert rest == b"\\x00\\x05hello" + (b"\\x00" * 18)
+    assert proc.wait(timeout=5) == 0
+    assert proc.stderr.read() == b""
+finally:
+    if proc.poll() is None:
+        proc.kill()
+
+bad = subprocess.run([sys.argv[2], sys.argv[3]], input=b"\\xff\\xfe", capture_output=True, timeout=5)
+assert bad.returncode == 1
+assert bad.stdout == b"" and bad.stderr == b""
+`;
+  const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, filter, process.execPath, worker],
+    { encoding: "utf8", timeout: 12000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+});
+
+test("#78: corrupt or stalled filter withheld() yields no diagnostic and reaps the child", { skip: process.platform !== "linux" }, (t) => {
+  const filter = fileURLToPath(new URL("./live/strict-agent-relay-filter.py", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skel-relay-withheld-fault-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const workers = [
+    "process.stdout.write(Buffer.from([255, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([1, 0, 32, 0, 0, 0, 0, 0, 0])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 1, 65])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([1, 0, 0]));",
+    "setInterval(() => {}, 1000);",
+  ].map((source, index) => {
+    const filename = path.join(dir, `child-${index}.mjs`);
+    fs.writeFileSync(filename, source);
+    return filename;
+  });
+  const script = `
+import runpy, sys
+Filter = runpy.run_path(sys.argv[1])["RelayTextFilter"]
+for script in sys.argv[3:]:
+    child = Filter(sys.argv[2], script)
+    try:
+        assert child.withheld() is None
+        assert child._child.poll() is not None
+        assert child.withheld() is None
+        try:
+            child.push(b"ok")
+            raise AssertionError("push succeeded after failed withheld()")
+        except RuntimeError as error:
+            assert str(error) == "relay-filter-closed"
+    finally:
+        child.close()
+`;
+  const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, filter, process.execPath, ...workers],
+    { encoding: "utf8", timeout: 12000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+});
+
 test("#270: the restart driver reports unproven cleanup whatever the exercise raised", { skip: process.platform !== "linux" }, () => {
   const entry = fileURLToPath(new URL("./live/strict-real-seat-restart.py", import.meta.url));
   // Load the driver without running main, stub the launcher and the runtime

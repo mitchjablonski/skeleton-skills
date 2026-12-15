@@ -8,6 +8,16 @@ import time
 
 WITHHELD_KINDS = (None, "osc", "dcs", "apc", "pm", "sos", "csi", "escape")
 MAX_SAFE_INTEGER = (1 << 53) - 1
+STATUS_QUERY = b"\xff\xff"
+
+
+def _decode_status(raw):
+    kind, count = struct.unpack(">BQ", raw)
+    if kind == 0 and count == 0:
+        return None
+    if 0 < kind < len(WITHHELD_KINDS) and count <= MAX_SAFE_INTEGER:
+        return WITHHELD_KINDS[kind], count
+    raise RuntimeError("relay-filter-corrupt")
 
 
 class RelayTextFilter:
@@ -95,6 +105,25 @@ class RelayTextFilter:
             # The relay receives a fixed error, never any child or pane bytes.
             raise RuntimeError("relay-filter-failed") from None
 
+    def withheld(self):
+        """Return a positive withheld observation without closing the filter."""
+        if self._closed or self._failed:
+            return None
+        deadline = time.monotonic() + 0.25
+        try:
+            self._write(STATUS_QUERY, deadline)
+            raw = self._read(9, deadline)
+            if time.monotonic() > deadline:
+                raise RuntimeError("relay-filter-deadline")
+            readable, _, _ = select.select([self._child.stdout], [], [], 0)
+            if readable:
+                raise RuntimeError("relay-filter-corrupt")
+            return _decode_status(raw)
+        except (OSError, RuntimeError):
+            self._failed = True
+            self.close()
+            return None
+
     def finish(self):
         """Return a positive withheld observation, then reap the filter child."""
         try:
@@ -103,20 +132,18 @@ class RelayTextFilter:
             deadline = time.monotonic() + 0.25
             self._write(b"\0\0", deadline)
             self._child.stdin.close()
-            kind, count = struct.unpack(">BQ", self._read(9, deadline))
+            raw = self._read(9, deadline)
             self._ready(self._child.stdout, False, deadline)
             if os.read(self._child.stdout.fileno(), 1):
                 return None
             if self._child.wait(timeout=max(0, deadline - time.monotonic())) != 0:
                 return None
-            if 0 < kind < len(WITHHELD_KINDS) and count <= MAX_SAFE_INTEGER:
-                return WITHHELD_KINDS[kind], count
+            return _decode_status(raw)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             return None
         finally:
             # A failed observation stays advisory. A failed reap still raises.
             self.close()
-        return None
 
     def close(self):
         if self._closed:

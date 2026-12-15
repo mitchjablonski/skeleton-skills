@@ -257,7 +257,7 @@ linux("V1 initial publication and reopen must finish the parent barrier", t => {
 function operatorFixture(t, privateFile) {
   if (!process.geteuid() || !process.getegid()) { t.skip("non-root operator required"); return; }
   const storeParent = base(t), scratch = base(t);
-  const plan = { storeParent, project: base(t), scratch, agentHome: scratch, writableBinds: [scratch] };
+  const plan = { storeParent, project: base(t), scratch, agentHome: "fresh-tmpfs", writableBinds: [scratch] };
   const root = path.join(storeParent, "history-v1");
   const file = path.join(root, "mount-policy-v1", "approval.json");
   const location = "/etc/skeleton-skills/" + process.geteuid() + "/store-mount.json";
@@ -327,11 +327,15 @@ linux("F5 enroll checks the displayed candidate before creation and on every reo
     return approve(text);
   }), "history-refused");
   assert.equal(fs.existsSync(root), false);
-  const binds = plan.writableBinds;
-  plan.writableBinds = [];
+  plan.agentHome = plan.scratch;
   assert.equal(run("enroll", approve), "history-refused");
-  plan.writableBinds = binds;
+  assert.equal(fs.existsSync(root), false);
+  plan.agentHome = "fresh-tmpfs";
   assert.equal(run("enroll", approve), "history-checked");
+  plan.agentHome = plan.scratch;
+  assert.equal(run("reopen"), "history-refused");
+  assert.equal(state.uses, 1);
+  plan.agentHome = "fresh-tmpfs";
   assert.equal(run("enroll", approve), "history-refused");
   assert.equal(run("reopen"), "history-checked");
   state.source = state.observed = "/dev/changed";
