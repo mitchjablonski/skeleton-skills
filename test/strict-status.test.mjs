@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
+import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, EXPIRED_COPY, strictLine, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
 import { CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import { makeRequestedStandin } from "./fixtures/strict-standin.mjs";
 import { ACTIVE, CONTEXT, MALFORMED, NEGATIVE, NOW, POSITIVE, PROFILE, PROJECT, SESSION, UNVERIFIED_REASONS, fixtureVerifier, throwingVerifier } from "./fixtures/strict-evidence.mjs";
@@ -39,7 +39,7 @@ test("each positive fixture maps to its state, and only active allows privileged
     assert.equal(status.reason, expect.reason, name);
     if (expect.state === "active") {
       assert.equal(status.privilegedActions, "allowed");
-      assert.equal(refusePrivileged(status, "approve"), null);
+      assert.equal(refusePrivileged(status, "approve", NOW), null);
       const { kind, ...bound } = ACTIVE;
       assert.deepEqual({ ...status.evidence }, bound);
     } else notActive(status, name);
@@ -212,6 +212,34 @@ test("unverified and ended copy says refused only when strict was requested", ()
   }
 });
 
+test("refusePrivileged: an active status held past its evidence's expiresAt is refused, failing closed at the boundary", () => {
+  const active = classifyEvidence(ACTIVE, CONTEXT);
+  const expires = Date.parse(ACTIVE.expiresAt);
+  const expired = (a) => `refused: ${a} needs strict status active; ${EXPIRED_COPY}`;
+  assert.equal(refusePrivileged(active, "approve", NOW), null, "fresh");
+  assert.equal(refusePrivileged(active, "approve", expires - 1), null, "1 ms before expiry");
+  for (const now of [expires, expires + 1, expires + 60_000])
+    for (const a of ["approve", "reshape", "finalize"]) assert.equal(refusePrivileged(active, a, now), expired(a), `${a} at ${now - expires} ms past`);
+  // The default clock is the real one: this fixture expired in 2026-11.
+  assert.equal(refusePrivileged(active, "approve"), expired("approve"), "default now");
+  for (const now of [NaN, Infinity, -Infinity, "1", String(NOW), null, {}, 1n])
+    assert.equal(refusePrivileged(active, "approve", now), expired("approve"), `now=${String(now)}`);
+  // Hand-built copies with missing, unreadable or inherited expiry fail closed, without throwing.
+  const evidence = { ...active.evidence };
+  const hand = [
+    { ...active, evidence: undefined },
+    { ...active, evidence: null },
+    { ...active, evidence: { ...evidence, expiresAt: "2999-01-01" } },
+    { ...active, evidence: { ...evidence, expiresAt: Date.parse("2999-01-01T00:00:00.000Z") } },
+    { ...active, evidence: (({ expiresAt, ...e }) => e)(evidence) },
+    { ...active, evidence: Object.create({ expiresAt: "2999-01-01T00:00:00.000Z" }) },
+    { ...active, evidence: { get expiresAt() { throw new Error("getter"); } } },
+  ];
+  for (const [i, st] of hand.entries()) assert.equal(refusePrivileged(st, "approve", NOW), expired("approve"), `hand-built ${i}`);
+  assert.equal(refusePrivileged({ ...active, evidence: { ...evidence } }, "approve", NOW), null, "a faithful copy is still allowed: this is copy, not a gate");
+  assert.doesNotMatch(EXPIRED_COPY, /\bskel (approve|reshape|finalize|init|migrate)\b|--force|by hand/);
+});
+
 test("the refusal names the action, the state and the next step", () => {
   const stale = classifyEvidence(NEGATIVE.expired.evidence, CONTEXT);
   const msg = refusePrivileged(stale, "approve");
@@ -267,7 +295,7 @@ test("in-boundary transitions: a strict-requested project ALWAYS refuses approve
   const active = classifyEvidence(ACTIVE, CONTEXT);
   assert.equal(active.state, "active");
   assert.equal(active.privilegedActions, "allowed");
-  assert.equal(refusePrivileged(active, "approve"), null);
+  assert.equal(refusePrivileged(active, "approve", NOW), null);
   assert.ok(refuseInBoundaryTransition(active, "approve"));
   // sts-sj8i: the in-boundary refusal names the control tab by its banner.
   assert.ok(refuseInBoundaryTransition(active, "approve").endsWith(
