@@ -44,8 +44,9 @@ negative state live in `lib/strict-status.mjs` and are tested in
 | `ended` | The strict session is over | Refused until a new launcher session starts |
 
 Status shown inside the boundary is advice. The agent can forge anything on
-its own terminal, so the proposal has the human rely on the launcher's
-control window and the protected decision page, not on the agent's terminal
+its own terminal, so the proposal has the human rely on
+the terminal tab showing the SKELETON STRICT CONTROL banner
+and the protected decision page, not on the agent's terminal
 or transcript. See
 [strict-decision-page.md (e)](strict-decision-page.md#e-status-and-skills-integration-78).
 
@@ -66,7 +67,8 @@ follow it.
 **How a decision is entered (decided, not implemented).** H3 is adopted
 ([#76](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7684094108)): the human approves each decision by typing a short code
 bound to the exact reviewed version, so browser automation can't approve.
-H0, typing the approval in the control window without a code, remains the
+H0, typing the approval in the terminal tab showing the SKELETON STRICT CONTROL banner
+without a code, remains the
 fallback. Fixtures exercise the H3 codes; no production launcher issues
 them yet.
 
@@ -101,7 +103,7 @@ See [strict-checkpoint-ux.md](strict-checkpoint-ux.md),
 
 | Situation | What the human would see | Where |
 | --- | --- | --- |
-| The stop is in doubt (`teardown-unproven`, `writer-survived`, `restart-unproven`, or `capture-refused` with `CAPTURE_CHANGED`, `ENUM_CHANGED`, `CAPTURE_MISSING`, `CAPTURE_LINK` or `ENUM_UNAVAILABLE`; other capture refusals have their own recovery) | The control window says a session process may still be running and refuses capture, checks and restart. The only actions are show details and launcher stop, and using the launcher's stop again doesn't prove every process is gone. The agent's terminal shows only "Stopped by the strict launcher. Wait for the human." | [strict-checkpoint-ux.md, refusals](strict-checkpoint-ux.md#refusals) |
+| The stop is in doubt (`teardown-unproven`, `writer-survived`, `restart-unproven`, or `capture-refused` with `CAPTURE_CHANGED`, `ENUM_CHANGED`, `CAPTURE_MISSING`, `CAPTURE_LINK` or `ENUM_UNAVAILABLE`; other capture refusals have their own recovery) | The terminal tab showing the SKELETON STRICT CONTROL banner says a session process may still be running and refuses capture, checks and restart. The only actions are show details and launcher stop, and using the launcher's stop again doesn't prove every process is gone. The agent's terminal shows only "Stopped by the strict launcher. Wait for the human." | [strict-checkpoint-ux.md, refusals](strict-checkpoint-ux.md#refusals) |
 | The authority stalls or exits during a stop | The physical stop doesn't depend on the authority, and the fixture shows the stop is still proven. | [strict-lifecycle-fault.md](strict-lifecycle-fault.md) |
 | The strict record is missing or corrupt | Every decision is refused, in this session and new ones, until the record is recovered outside the session. Deleting or editing `.skeleton/` changes nothing. | [strict-decision-page.md (d), R3](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
 | The workspace changed after the capture was shown | The page never live-reloads, and Approve names only the capture the tab drew. Only the human can ask for a new capture (Recapture): a changed capture moves the page and discards any kept intent, after a warning if a Retry is pending, and an unchanged one keeps the revision. Recapture is refused during fill, and no listener offers it yet. | [strict-decision-page.md (c), C4](strict-decision-page.md#c-what-the-human-sees-versus-what-gets-approved), [strict-recapture.md](strict-recapture.md) |

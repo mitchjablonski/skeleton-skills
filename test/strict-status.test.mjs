@@ -208,8 +208,43 @@ test("unverified and ended copy says refused only when strict was requested", ()
     assert.match(on.next, /Approve, reshape and finalize are refused in this session\. In strict mode they go only through the protected decision page, opened from the terminal tab showing the SKELETON STRICT CONTROL banner\.$/, label);
     assert.doesNotMatch(off.next, /refused/, label);
     assert.match(off.next, /Strict wasn't requested for this project, so default mode applies unchanged\.$/, label);
-    assert.equal(on.summary, off.summary, label);
+    // Only authority-refusing's summary carries a refusal clause, dropped without a request.
+    if (on.reason === "authority-refusing") assert.equal(off.summary, on.summary.replace(", so new decisions are refused across sessions.", "."), label);
+    else assert.equal(on.summary, off.summary, label);
+    assert.doesNotMatch(off.summary, /refused/, label);
   }
+});
+
+test("#78 copy: without a request, active and authority-refusing copy claims no refusal or routing", () => {
+  const off = { ...CONTEXT, requested: false };
+  const active = classifyEvidence(ACTIVE, off);
+  assert.equal(active.next, "Strict wasn't requested for this project, so default mode applies unchanged.");
+  assert.match(active.summary, /^Strict tier: active\. Enforcement reports profile /);
+  const record = classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, off);
+  assert.equal(record.summary, "Strict tier: not verified. The strict record for this project can't be read or is full.");
+  // Requested copy is unchanged, as pinned in docs/strict-decision-page.md.
+  assert.match(classifyEvidence(ACTIVE, CONTEXT).next, /^Enforcement reports that approve, reshape and finalize go only through the protected human flow\./);
+  assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /, so new decisions are refused across sessions\.$/);
+});
+
+test("#78 copy: every agent-facing strict string names the control terminal one way, CONTROL_TAB", () => {
+  const repo = path.join(HERE, "..");
+  const OTHER_NAMES = /control window|control terminal|STRICT CONTROL window|window titled|launcher's control/i;
+  const surfaces = Object.fromEntries(["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md", "docs/strict-operator-guide.md"]
+    .map((rel) => [rel, fs.readFileSync(path.join(repo, rel), "utf8")]));
+  for (const [rel, text] of Object.entries(surfaces)) assert.doesNotMatch(text.replace(/\s+/g, " "), OTHER_NAMES, rel);
+  // Where a skill sends a pasted code, it names the tab exactly.
+  for (const rel of ["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md"])
+    assert.match(surfaces[rel], new RegExp(`the code belongs in ${CONTROL_TAB}`), rel);
+  assert.ok(surfaces["docs/strict-operator-guide.md"].replace(/\s+/g, " ").includes(CONTROL_TAB), "operator guide");
+  // Status, refusal and notice copy for every state: the same name, or none.
+  for (const { name, evidence } of EVERY_STATUS) for (const requested of [true, false]) {
+    const st = classifyEvidence(evidence, { ...CONTEXT, requested });
+    const shown = [st.summary, st.next, strictLine(st), ...strictStatusLead(st), refusePrivileged(st, "approve"), ...IN_BOUNDARY_TRANSITIONS.map((a) => refuseInBoundaryTransition(st, a) ?? "")].join("\n");
+    assert.doesNotMatch(shown, OTHER_NAMES, `${name} requested=${requested}`);
+    for (const m of shown.matchAll(/SKELETON STRICT CONTROL/g)) assert.equal(shown.slice(m.index - 30, m.index + 30).includes("showing the SKELETON STRICT CONTROL banner"), true, name);
+  }
+  assert.ok(refuseInBoundaryTransition(classifyEvidence(ACTIVE, CONTEXT), "approve").includes(CONTROL_TAB));
 });
 
 test("the refusal names the action, the state and the next step", () => {
