@@ -391,3 +391,201 @@ print(json.dumps(out))
     secondWhileAttached: [true, false, true],
   });
 });
+
+test("#78/N6: AgentRelay idle timer emits one exact withheld notice per generation and clears when completed", linux, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skel-relay-idle-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pane = path.join(dir, "pane.mjs");
+  const badFilter = path.join(dir, "bad-filter.mjs");
+  fs.writeFileSync(pane, "// placeholder");
+  fs.writeFileSync(
+    badFilter,
+    'let buf = Buffer.alloc(0);\n' +
+      'process.stdin.on("data", (d) => {\n' +
+      '  buf = Buffer.concat([buf, d]);\n' +
+      '  while (buf.length >= 2) {\n' +
+      '    const h = buf.readUInt16BE(0);\n' +
+      '    if (h === 0xffff) { buf = buf.subarray(2); process.stdout.write(Buffer.from([99, 0, 0, 0, 0, 0, 0, 0, 0])); continue; }\n' +
+      '    if (buf.length < 2 + h) break;\n' +
+      '    buf = buf.subarray(2 + h);\n' +
+      '    process.stdout.write(Buffer.from([0, 0]));\n' +
+      '  }\n' +
+      '});\n',
+  );
+  const got = python(`
+import os, pathlib, signal
+from contextlib import ExitStack
+node, pane, bad_filter, root = sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5])
+identity = m["terminal_identity"]
+
+def idle_relay(now_ref, window=2.0, with_end=True):
+    idle_events, end_events = [], []
+    r = Relay(
+        root / f"run-{len(idle_events)}-{id(now_ref)}",
+        (1, 1, 1), node, pane,
+        (lambda gen, w: end_events.append([gen, list(w)])) if with_end else None,
+        report_idle=lambda gen, w: idle_events.append([gen, list(w)]),
+        idle_window=window,
+        clock=lambda: now_ref[0],
+    )
+    return r, idle_events, end_events
+
+# Invalid idle_window values fail fast.
+invalid = []
+for bad in (0, -1, float("nan"), float("inf"), True):
+    try:
+        Relay(root / "bad", (1, 1, 1), node, pane, idle_window=bad)
+        invalid.append("ok")
+    except ValueError as e:
+        invalid.append(str(e))
+
+# Redirect fd 0 to an idle pipe so poll() tests wait clamping instead of returning on /dev/null.
+stdin_r, stdin_w = os.pipe()
+saved_stdin = os.dup(0)
+os.dup2(stdin_r, 0)
+os.close(stdin_r)
+try:
+    # 1. Split CSI completed before idle_window emits plain text and zero idle notices.
+    split_root = root / "split"
+    split_root.mkdir()
+    now = [10.0]
+    r = Relay(split_root, (1, 1, 1), node, pane, report_idle=lambda g, w: split_events.append([g, list(w)]), idle_window=2.0, clock=lambda: now[0])
+    split_events = []
+    inner1 = r.prepare()
+    r.receive(frame(b"O", b"\\x1b[3"))
+    assert r.pending_withheld == ("csi", 2)
+    assert bytes(r.output) == b""
+    now[0] = 11.5
+    r.poll(0.01)
+    assert split_events == []
+    r.receive(frame(b"O", b"1mhi"))
+    assert r.pending_withheld is None and r.idle_since is None
+    assert bytes(r.output) == b"hi"
+    now[0] = 20.0
+    r.poll(0.01)
+    assert split_events == []
+    r.close()
+
+    # 2. Unfinished OSC resets countdown on new PTY bytes, fires once past idle_window, keeps end_generation report.
+    osc_root = root / "osc"
+    osc_root.mkdir()
+    now = [10.0]
+    idle_events, end_events = [], []
+    r = Relay(osc_root, (1, 1, 1), node, pane,
+              lambda g, w: end_events.append([g, list(w)]),
+              report_idle=lambda g, w: idle_events.append([g, list(w)]),
+              idle_window=2.0, clock=lambda: now[0])
+    inner_g1 = r.prepare()
+    r.receive(frame(b"O", b"\\x1b]0;abc"))  # 6 withheld bytes (], 0, ;, a, b, c)
+    assert r.pending_withheld == ("osc", 6)
+    now[0] = 11.9
+    r.poll(0.01)
+    assert idle_events == []
+    r.receive(frame(b"O", b"def"))  # status resets timer to 11.9, count -> 9
+    r.receive(frame(b"S", b'{"event":"ready"}'))  # status frames must not advance/reset timer
+    now[0] = 12.2  # past 10.0 + 2.0, but only 0.3s since last PTY chunk
+    r.poll(0.01)
+    assert idle_events == []
+    now[0] = 13.9
+    r.poll(0.01)
+    assert idle_events == [[1, ["osc", 9]]]
+    # Additional withheld bytes + another idle period must not emit a second gen-1 idle notice.
+    r.receive(frame(b"O", b"gh"))
+    now[0] = 25.0
+    r.poll(0.01)
+    assert idle_events == [[1, ["osc", 9]]]
+    # Gen 2 resets latch independently; end_generation reports gen 1 first and cancels gen 2 pending if unelapsed.
+    inner_g2 = r.prepare()
+    assert end_events == [[1, ["osc", 11]]]
+    assert r.idle_notified is False
+    r.receive(frame(b"O", b"\\x1bPxy"))  # DCS, 3 withheld bytes (P, x, y)
+    now[0] = 27.0
+    r.poll(0.01)
+    assert idle_events == [[1, ["osc", 9]], [2, ["dcs", 3]]]
+    r.close()
+    assert end_events == [[1, ["osc", 11]], [2, ["dcs", 3]]]
+
+    # 3. end_generation cancels any unfired pending idle notice.
+    cancel_root = root / "cancel"
+    cancel_root.mkdir()
+    now = [1.0]
+    cancel_idle, cancel_end = [], []
+    r = Relay(cancel_root, (1, 1, 1), node, pane,
+              lambda g, w: cancel_end.append([g, list(w)]),
+              report_idle=lambda g, w: cancel_idle.append([g, list(w)]),
+              idle_window=2.0, clock=lambda: now[0])
+    inner_c = r.prepare()
+    r.receive(frame(b"O", b"\\x1b[1"))
+    r.end_generation()
+    now[0] = 10.0
+    assert r.check_idle() is False
+    assert cancel_idle == [] and cancel_end == [[1, ["csi", 2]]]
+    r.close()
+
+    # 4. poll() clamps select wait to remaining idle_window on real monotonic clock.
+    clamp_root = root / "clamp"
+    clamp_root.mkdir()
+    clamp_idle = []
+    r = Relay(clamp_root, (1, 1, 1), node, pane,
+              report_idle=lambda g, w: clamp_idle.append([g, list(w)]),
+              idle_window=0.04)
+    inner_clamp = r.prepare()
+    r.receive(frame(b"O", b"\\x1b]2;a"))
+    import time as _t
+    t0 = _t.monotonic()
+    while not clamp_idle and _t.monotonic() - t0 < 0.5:
+        r.poll(5.0)
+    elapsed = _t.monotonic() - t0
+    r.close()
+
+    # 5. Corrupt filter reply during withheld() yields no idle notice, reaps child, and poisons future push().
+    corrupt_root = root / "corrupt"
+    corrupt_root.mkdir()
+    corrupt_idle = []
+    r = Relay(corrupt_root, (1, 1, 1), node, pane,
+              report_idle=lambda g, w: corrupt_idle.append([g, list(w)]),
+              idle_window=0.01)
+    r.generation = 1
+    r.pending, r.output, r.input, r.send = bytearray(), bytearray(), bytearray(), bytearray()
+    r.ready = r.prompted = r.turn = r.prompt_sent = r.reply_delivered = False
+    r.pre_prompt_output = 0; r.reply_tail = b""
+    r.text_filter = m["RelayTextFilter"](node, bad_filter)
+    # First chunk pushes fine (wait: bad_filter writes 11 bytes starting with 0x00 0x00, so push accepts empty text, then withheld() reads corrupt 99 status!).
+    r.receive(frame(b"O", b"hi"))
+    failed_after_corrupt = r.text_filter._failed
+    next_push_err = outcome(lambda: r.receive(frame(b"O", b"again")))
+    r.text_filter.close()
+    r.listener.close()
+finally:
+    os.dup2(saved_stdin, 0)
+    os.close(saved_stdin)
+    os.close(stdin_w)
+
+print(json.dumps({
+    "invalid": invalid,
+    "split_events": split_events,
+    "idle_events": idle_events,
+    "end_events": end_events,
+    "cancel_idle": cancel_idle,
+    "cancel_end": cancel_end,
+    "clamp_idle": clamp_idle,
+    "elapsed_lt_half_sec": elapsed < 0.5,
+    "corrupt_idle": corrupt_idle,
+    "failed_after_corrupt": failed_after_corrupt,
+    "next_push_err": next_push_err,
+}))
+`, process.execPath, pane, badFilter, dir);
+  assert.deepEqual(got, {
+    invalid: Array(5).fill("invalid-idle-window"),
+    split_events: [],
+    idle_events: [[1, ["osc", 9]], [2, ["dcs", 3]]],
+    end_events: [[1, ["osc", 11]], [2, ["dcs", 3]]],
+    cancel_idle: [],
+    cancel_end: [[1, ["csi", 2]]],
+    clamp_idle: [[1, ["osc", 4]]],
+    elapsed_lt_half_sec: true,
+    corrupt_idle: [],
+    failed_after_corrupt: true,
+    next_push_err: "relay-filter-closed",
+  });
+});
