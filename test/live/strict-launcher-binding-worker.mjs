@@ -446,14 +446,14 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
   boundRestartLifetime();
   const client = createHumanCommandClient(stream);
   writeReport(reportFd, await client.state());
-  let requested = false;
-  const refresh = fs.createReadStream(null, {fd: Number(extraFd), highWaterMark: 2});
+  const refresh = fs.createReadStream(null, {fd: Number(extraFd), highWaterMark: 33});
+  let request = Buffer.alloc(0);
   for await (const bytes of refresh) {
-    assert.ok(!requested && bytes.equals(Buffer.from('R')));
-    requested = true;
+    assert.ok(request.length + bytes.length <= 32);
+    request = Buffer.concat([request, bytes]);
   }
-  assert.ok(requested);
-  writeReport(refreshReportFd, await client.state());
+  assert.equal(request.length, 32);
+  writeReport(refreshReportFd, {challenge: request.toString('hex'), state: await client.state()});
 } else {
   throw Error('unknown worker role');
 }

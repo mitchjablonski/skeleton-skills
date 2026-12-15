@@ -107,7 +107,8 @@ class Launcher:
             return self.spawn([self.node, WORKER, console_role, enrollment.directory, enrollment.identity,
                                *map(str, fds)], fds)
 
-        self.current = stage_generation(enrollment, launch_authority, launch_console, refresh=approved)
+        self.current = stage_generation(enrollment, launch_authority, launch_console, refresh=approved,
+                                        launch_check=approved and require_authority_ready)
         return self.current
 
     def launch_ready_authority(self, command, endpoint_fd):

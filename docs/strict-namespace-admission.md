@@ -58,8 +58,8 @@ chosen `--terminal-worker-sha256` for `test/live/strict-terminal-host-worker.mjs
 The launcher checks the terminal entrypoint as well as the live receipt
 before starting fixture workers and before each namespace start. The packaged
 `lib/strict-protected-generation.py` adapter creates the authority/console
-socket pair and separate initial and refresh report pipes. Only the owned
-console inherits the report writers. The authority must open the selected
+socket pair and separate initial, launch and restart report pipes. Only the
+owned console inherits the report writers. The authority must open the selected
 durable enrollment, and the launcher checks the generation and owned peers
 before materializing the stored capture. The protected fixture checks a
 wrong-context store with equal public state, an old report from a replaced
@@ -96,10 +96,22 @@ open.
 The console uses its own foreground PTY in the protected mode. The launcher
 checks its session, terminal identity and inherited command socket before
 admission. The terminal parser serves a fixture `status` command while the
-separate readiness pipes carry initial and refresh observations. The same
-terminal, authority and listener persist through a healthy restart. After
-proving the stop and reaping the wrapper, the supervisor requires a new
-`state()` observation from that console on the refresh pipe. Lost or
+separate readiness pipes carry the state observations. The first report
+can establish console readiness only. After checking the listener and any
+required window, the supervisor sends a fresh 32-byte random challenge to
+that console on a one-use pipe. The console waits for the complete request
+and EOF, calls `state()`, and returns the challenge in lowercase hex with
+that state. The host checks the reply, generation, expected state and live
+peers before materialization. A mismatched challenge or early terminal
+hangup refuses even when the initial state matched. This depends on the
+trusted, pinned console actually querying the authority.
+
+In this fixture the same terminal, authority and listener persist through
+a healthy restart. After proving the stop and reaping the wrapper, the
+supervisor requires a new challenge and observation on the independent
+restart pipes. The production reopen and new generation remain separate
+work. Regenerate both worker pins and the fixture receipt when changing
+these workers. Lost or
 malformed refresh and a terminal hangup on either side of refresh refuse
 the replacement without staging bytes or changing durable history.
 

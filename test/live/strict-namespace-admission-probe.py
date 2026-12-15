@@ -240,6 +240,7 @@ class NamespaceLauncher(CaptureLauncher):
         self.stop_mode = stop_mode
         self.protected = protected
         self.terminal_mode = terminal_mode
+        self.initial = None
         self.chrome_pin = chrome_pin
         self.desktop_policy = desktop_policy
         self.terminal = None
@@ -254,6 +255,7 @@ class NamespaceLauncher(CaptureLauncher):
         self.supervisor = StopHandoff(lifecycle['stop_namespace'], self.prove_stopped, lifecycle['STOP_BOUND'])
 
     def stage(self, enrollment, directory=None, *, approved=False):
+        self.initial = None
         if self.finalization_closed or self.finalization_enrollment is not None:
             raise RuntimeError('finalization generation cannot be replaced')
         if self.peer_fault:
@@ -301,8 +303,9 @@ class NamespaceLauncher(CaptureLauncher):
             refuse('console-report-invalid')
         if report.state == capture['UNAVAILABLE']:
             refuse('console-state-unavailable')
-        if report.state != generation.enrollment.expected:
+        if report.state != generation.enrollment.expected or type(report.state.get('revision')) is not int:
             refuse('console-state-mismatch')
+        self.initial = report
         return report
 
     def refresh(self, generation):
@@ -401,6 +404,21 @@ class NamespaceLauncher(CaptureLauncher):
             return None
         if not self.listener_ready(self.current):
             return None
+        if self.protected and self.active is None:
+            # The console's first report preceded listener/window readiness.
+            # Consume it here, then require a new observation on its private
+            # launch pipe. The restart pipe belongs to a later stop handoff.
+            initial, self.initial = self.initial, None
+            generation = self.current
+            if (report is not initial or report.origin is not generation or stop is not None
+                    or not self.peers_live(generation)):
+                self.admission.invalidate()
+                return None
+            try:
+                report = generation.launch_report()
+            except (OSError, RuntimeError, ValueError, RecursionError):
+                self.admission.invalidate()
+                return None
         return super().admit_capture(selected, report, stage, stop)
 
     @staticmethod
@@ -657,6 +675,7 @@ WINDOW_REFUSALS = {'window-wrong-pin': 25, 'window-missing-view': 24,
                    'window-seat-unreadable-at-readiness': SEAT_REFUSED}
 SEAT_RESTART_LOSS = 'window-seat-changed-before-restart'
 STARTUP_FAULTS = ('peer-loss-during-start', 'listener-loss-before-namespace', 'listener-loss-after-namespace')
+LAUNCH_FAILURES = {'terminal-launch-stale': 'launch-stale', 'terminal-hangup-before-launch': 'restart'}
 REFRESH_FAILURES = {'terminal-refresh-lost': 'refresh-lost', 'terminal-refresh-malformed': 'refresh-malformed',
                     'terminal-hangup-before-refresh': 'restart'}
 ACTIVE_FAULTS = {'active-terminal-hangup': 'console', 'active-authority-loss': 'authority',
@@ -788,7 +807,7 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
         check_runtime()
     finalization = case in FINALIZATION_STOPS
     stop_mode = FINALIZATION_STOPS[case] if finalization else PLANNED_STOPS.get(case)
-    options = {'protected': protected, 'terminal_mode': REFRESH_FAILURES.get(case, 'restart'),
+    options = {'protected': protected, 'terminal_mode': LAUNCH_FAILURES.get(case, REFRESH_FAILURES.get(case, 'restart')),
                'chrome_pin': '0' * 64 if case == 'window-wrong-pin' else chrome_pin, 'finalization': finalization}
     if case in STARTUP_FAULTS:
         launcher = StartupFaultLauncher(node, scratch, check_runtime, stop_mode, fault=case, **options)
@@ -897,6 +916,17 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
             window_comparison = initial_listener.scope.window.comparison()
             assert window_comparison['captureVersion'] == selected.expected['captureVersion']
             assert len(window_comparison['phrase'].split()) == 5
+        if case in LAUNCH_FAILURES:
+            if case == 'terminal-hangup-before-launch':
+                hangup_terminal(launcher, generation)
+            children = len(launcher.children)
+            assert launcher.admit_capture(selected, initial, first_stage) is None
+            if case == 'terminal-launch-stale':
+                assert launcher.peers_live(generation) and launcher.listener_ready(generation)
+                assert generation.launch.reader.closed and generation.launch.request.closed
+            assert len(launcher.children) == children and not launcher.run.namespaces and not first_stage.exists()
+            assert capture['snapshot']((selected,)) == before
+            return
         admitted = launcher.admit_capture(selected, initial, first_stage)
         if case in STARTUP_FAULTS:
             assert admitted is None and not launcher.fills and launcher.active is None
@@ -1149,7 +1179,7 @@ def main():
     if args.protected_launcher:
         cases += ENROLLMENT_REFUSALS + STARTUP_FAULTS + tuple(PLANNED_STOPS)
         cases += LISTENER_REFUSALS + ('listener-exited-before-restart',)
-        cases += tuple(REFRESH_FAILURES) + ('terminal-hangup-after-refresh',)
+        cases += tuple(LAUNCH_FAILURES) + tuple(REFRESH_FAILURES) + ('terminal-hangup-after-refresh',)
         cases += tuple(ACTIVE_FAULTS)
     if chrome_pin is not None:
         cases = ('restart', 'window-replaced-generation', 'listener-store-mismatch',

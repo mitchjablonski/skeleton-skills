@@ -1,5 +1,6 @@
 """Deterministic checks for the launcher admission boundary."""
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
+import json
 from io import StringIO
 from pathlib import Path
 import os
@@ -383,7 +384,94 @@ def check_workspace_stage():
         runner.launch.assert_not_called()
 
 
+def check_challenge_pipes():
+    stage = binding['stage_generation']
+    first, second = bytes(range(32)), bytes(reversed(range(32)))
+    for fault in ('stale', 'extra', 'missing', 'bare', 'bad-state', 'ok'):
+        with ExitStack() as stack:
+            requests = []
+
+            def console(fds):
+                _, initial, restart, resumed, launch, ready = fds
+                os.write(initial, json.dumps(state).encode())
+                for fd in (launch, restart):
+                    os.set_blocking(fd, False)
+                    requests.append(stack.enter_context(os.fdopen(os.dup(fd), 'rb')))
+                reply = {'challenge': first.hex(), 'state': state}
+                invalid = {'stale': dict(reply, challenge=second.hex()), 'extra': dict(reply, ok=True),
+                           'missing': {'state': state}, 'bare': state, 'bad-state': dict(reply, state=1)}
+                os.write(ready, json.dumps(invalid.get(fault, reply)).encode())
+                os.write(resumed, json.dumps(dict(reply, challenge=second.hex())).encode())
+
+            owner = stage(enrollment, lambda _: None, console, refresh=True, launch_check=True)
+            stack.callback(owner.close_reports)
+            assert owner.report().state == state
+            # Predictable nonces only in this fixture let us preload replies
+            # and exercise both real pipe pairs without a concurrent reader.
+            with patch.object(stage.__globals__['secrets'], 'token_bytes', side_effect=[first, second]) as random:
+                try:
+                    observed = owner.launch_report()
+                except ValueError:
+                    assert fault != 'ok'
+                else:
+                    assert fault == 'ok' and observed.origin is owner
+                    assert observed.state == state and observed.sequence == 0
+                assert requests[0].read() == first
+                try:
+                    owner.launch_report()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('launch challenge reused')
+                next_report = owner.fresh_report()
+                assert next_report.origin is owner and next_report.sequence == 1
+                assert next_report.state == state and next_report.requested_at is not None
+                assert requests[1].read() == second
+                assert random.call_args_list == [call(32), call(32)]
+
+
+def check_protected_launch_observation():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for fault in ('wrong-state', 'stale', 'peer-loss', 'timeout', 'wrong-initial', 'ok'):
+            launcher = NamespaceLauncher('node', root, None, protected=True)
+            selected = SimpleNamespace(expected=state, identity='selected', directory=root / 'history')
+            owner = launcher.current = SimpleNamespace(enrollment=selected)
+            initial = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+            owner.report = lambda: initial
+            trace = []
+
+            def observe():
+                trace.append('challenge')
+                if fault == 'timeout':
+                    raise AdmissionReportTimeout('missing report EOF')
+                update = dict(state, revision=2) if fault == 'wrong-state' else state.copy()
+                return SimpleNamespace(origin=object() if fault == 'stale' else owner, sequence=0, state=update)
+
+            owner.launch_report = observe
+            launcher.listener_ready = lambda _: trace.append('listener') is None
+            launcher.peers_live = lambda _: fault != 'peer-loss' or 'challenge' not in trace
+            launcher.admission = LaunchAdmission(owner, state, launcher.peers_live)
+            launcher.spawn = Mock(side_effect=AssertionError('unexpected worker'))
+            supplied = launcher.initial_report(owner)
+            if fault == 'wrong-initial':
+                supplied = SimpleNamespace(**vars(initial))
+            stage = admission['capture']['WorkspaceStage']
+            with patch.object(stage, 'prepare', lambda _: trace.append('prepare')):
+                assert launcher.admit_capture(selected, supplied, root / 'stage') is None
+                expected = ['listener']
+                if fault != 'wrong-initial':
+                    expected.append('challenge')
+                if fault == 'ok':
+                    expected.append('prepare')
+                assert trace == expected, (fault, trace)
+                assert launcher.admit_capture(selected, initial, root / 'retry') is None
+                assert trace.count('challenge') <= 1 and trace.count('prepare') == int(fault == 'ok')
+
+
 def check():
+    check_challenge_pipes()
+    check_protected_launch_observation()
     check_workspace_stage()
     check_report_deadline()
     expected = state.copy()
@@ -522,6 +610,7 @@ def check_initial_console_report_refusals():
             (raise_error(ValueError('json')), 'console-report-invalid'),
             (raise_error(RecursionError('deep')), 'console-report-invalid'),
             (lambda: SimpleNamespace(state=UNAVAILABLE), 'console-state-unavailable'),
+            (lambda: SimpleNamespace(state={**state, 'revision': True}), 'console-state-mismatch'),
             (lambda: SimpleNamespace(state={**state, 'admissions': 'closed'}), 'console-state-mismatch'),
         ):
             expect_terminal_failure(
