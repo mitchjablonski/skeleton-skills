@@ -42,7 +42,57 @@ def acknowledge_term(signum, frame):
     raise SystemExit(0)
 
 
+def private_home_mount(info, mounts, device):
+    """Verify the visible mount, separately from the fixed --tmpfs creation."""
+    ids = [line.split() for line in info.splitlines() if line.startswith(b"mnt_id:")]
+    if len(ids) != 1 or len(ids[0]) != 2 or not ids[0][1].isdigit():
+        return False
+    rows = {}
+    root = home = None
+    for line in mounts.splitlines():
+        fields = line.split()
+        if (len(fields) < 10 or not fields[0].isdigit() or not fields[1].isdigit()
+                or fields[0] in rows or fields[-4] != b"-"):
+            return False
+        rows[fields[0]] = fields
+        target = fields[4]
+        if target == b"/":
+            if root is not None:
+                return False
+            root = fields[0]
+        elif target == b"/home/agent":
+            if home is not None:
+                return False
+            home = fields
+        elif target == b"/home" or target.startswith(b"/home/agent/"):
+            return False
+    return (home is not None and home[0] == ids[0][1] and home[1] == root
+            and home[2] == device and home[3] == b"/" and home[-3] == b"tmpfs"
+            and b"rw" in home[5].split(b",")
+            and sum(row[2] == device for row in rows.values()) == 1)
+
+
+def check_empty_home():
+    """Before the first fork or client writes. No provisioning on the host."""
+    fd = os.open("/home/agent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}".encode("ascii")
+        info = pathlib.Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+        mounts = pathlib.Path("/proc/self/mountinfo").read_bytes()
+        if (st.st_uid != os.geteuid() or st.st_mode & 0o7777 != 0o700
+                or not private_home_mount(info, mounts, device)):
+            raise SystemExit(7)
+        with os.scandir(fd) as entries:
+            if next(entries, None) is not None:
+                raise SystemExit(7)
+    finally:
+        os.close(fd)
+
+
 def agent(capture=False, stop_mode=None, silent_child=False, desktop_policy=False, interactive=False):
+    if interactive:
+        check_empty_home()
     if desktop_policy:
         # Creation and close only. No endpoint is contacted.
         try:

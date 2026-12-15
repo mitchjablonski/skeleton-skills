@@ -98,6 +98,109 @@ with tempfile.TemporaryDirectory() as d:
 `);
 });
 
+test("interactive launch and restart create a private tmpfs without touching a host home", linux, () => {
+  runPythonF3("interactive home plan", String.raw`
+import pathlib, runpy, sys, tempfile
+live = pathlib.Path(sys.argv[1]) / "test/live"
+build = runpy.run_path(str(live / "strict-lifecycle-fault-probe.py"))["bwrap_argv"]
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d).resolve()
+    stage = root / "work"
+    stage.mkdir()
+    for attempt in range(2):
+        if attempt:
+            old = root / "work-home"
+            old.mkdir()
+            (old / "sentinel").write_bytes(b"host")
+        args = build(stage, stop_mode="cooperative", desktop_filter=9,
+                     interactive={"client": "/fixture/client", "node": "/fixture/node"})
+        assert args.count("/home/agent") == 1
+        index = args.index("/home/agent")
+        assert args[index-5:index] == ["--dir", "/home", "--perms", "0700", "--tmpfs"]
+        assert "--bind" not in args and str(root / "work-home") not in args
+        assert not any(a.startswith("/home/agent/") for a in args)
+        assert args[-1] == "agent-capture-cooperative-desktop-policy-interactive"
+        if attempt:
+            assert (old / "sentinel").read_bytes() == b"host"
+        else:
+            assert list(root.iterdir()) == [stage]
+`);
+});
+
+test("interactive home requires a unique writable tmpfs matching the open directory", linux, () => {
+  runPythonF3("interactive home evidence", String.raw`
+import pathlib, runpy, sys
+helper = pathlib.Path(sys.argv[1]) / "test/live/strict-lifecycle-fault-helper.py"
+matches = runpy.run_path(str(helper))["private_home_mount"]
+info = b"pos:\t0\nmnt_id:\t42\n"
+root = b"30 1 0:2 /newroot / rw - tmpfs tmpfs rw\n"
+home = b"42 30 0:3 / /home/agent rw,nosuid,nodev shared:3 - tmpfs tmpfs rw,mode=700\n"
+other = b"44 30 0:4 / /tmp rw - tmpfs tmpfs rw\n"
+rows = root + home + other
+assert matches(info, rows, b"0:3")
+for invalid in (b"", b"mnt_id:\t420\n", info + info, b"mnt_id: 42 extra"):
+    assert not matches(invalid, rows, b"0:3")
+for bad in (b"", root, home, rows + b"invalid", rows + home, rows + other,
+            root + other.replace(b"/tmp ", b"/home ") + home,
+            root + other.replace(b"/tmp ", b"/home/agent ") + home,
+            root + home + other.replace(b"/tmp ", b"/home/agent/.cache "),
+            rows.replace(b"0:4", b"0:3"), rows.replace(b"42 30", b"42 44"),
+            rows.replace(b"0:3 / ", b"0:3 /host "),
+            rows.replace(b"agent rw,", b"agent ro,"),
+            rows.replace(b"- tmpfs", b"- ext4"), rows.replace(b" - ", b" + ")):
+    assert not matches(info, bad, b"0:3"), bad
+assert not matches(info, rows, b"0:4")
+`);
+});
+
+test("interactive helper checks the home before forking and closes the descriptor on refusal", linux, () => {
+  runPythonF3("early home check", String.raw`
+import os, pathlib, runpy, sys, tempfile
+from unittest.mock import patch
+helper = pathlib.Path(sys.argv[1]) / "test/live/strict-lifecycle-fault-helper.py"
+agent = runpy.run_path(str(helper))["agent"]
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d)
+    def exercise(refuse, *, mounted=True):
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        with patch("os.open", return_value=fd) as opened, patch("os.fork", side_effect=RuntimeError("fork")) as fork, \
+             patch.object(pathlib.Path, "read_bytes", autospec=True) as read:
+            st = os.fstat(fd)
+            device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            evidence = {
+                pathlib.Path(f"/proc/self/fdinfo/{fd}"): b"mnt_id: 42\n",
+                pathlib.Path("/proc/self/mountinfo"): (
+                    b"30 1 0:0 / / rw - tmpfs tmpfs rw\n" +
+                    f"42 30 {device} / /home/agent rw - tmpfs tmpfs rw\n".encode()
+                ) if mounted else b"",
+            }
+            read.side_effect = evidence.__getitem__
+            try:
+                agent(interactive=True)
+            except SystemExit as exc:
+                assert refuse and exc.code == 7
+            except RuntimeError as exc:
+                assert not refuse and str(exc) == "fork"
+            else:
+                raise AssertionError("unexpected continuation")
+            opened.assert_called_once_with("/home/agent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            assert fork.call_count == int(not refuse)
+            try: os.fstat(fd)
+            except OSError: pass
+            else: raise AssertionError("home descriptor leaked")
+    root.chmod(0o700)
+    exercise(False)
+    exercise(True, mounted=False)
+    root.chmod(0o755)
+    exercise(True)
+    root.chmod(0o700)
+    with patch("os.geteuid", return_value=os.geteuid() + 1):
+        exercise(True)
+    (root / ".prior-generation").write_bytes(b"prior")
+    exercise(True)
+`);
+});
+
 test("F3: CaptureLauncher.start_fill refuses an unready WorkspaceStage before spawning LEAF", linux, () => {
   runPythonF3("CaptureLauncher.start_fill F3 guard", String.raw`
 import os, pathlib, runpy, sys, tempfile
