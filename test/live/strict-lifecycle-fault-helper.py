@@ -66,9 +66,16 @@ def private_home_mount(info, mounts, device):
             home = fields
         elif target == b"/home" or target.startswith(b"/home/agent/"):
             return False
-    return (home is not None and home[0] == ids[0][1] and home[1] == root
+    if home is None:
+        return False
+    options = set(home[5].split(b","))
+    sizes = [item for item in home[-1].split(b",") if item.startswith(b"size=")]
+    return (home[0] == ids[0][1] and home[1] == root
             and home[2] == device and home[3] == b"/" and home[-3] == b"tmpfs"
-            and b"rw" in home[5].split(b",")
+            and {b"rw", b"nosuid", b"nodev"} <= options
+            and not options.intersection({b"ro", b"suid", b"dev"})
+            and not any(item.startswith(b"master:") for item in home[6:-4])
+            and sizes == [b"size=65536k"]
             and sum(row[2] == device for row in rows.values()) == 1)
 
 
