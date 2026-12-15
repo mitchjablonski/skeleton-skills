@@ -278,7 +278,8 @@ test("concurrent Stop processes claim one unchanged drift at most once", async t
     child.stdout.on("data", c => stdout += c);
     child.stderr.on("data", c => stderr += c);
     child.on("error", reject);
-    child.on("exit", code => {
+    // Exit can precede the last stdout chunk. Parse only after both pipes close.
+    child.on("close", code => {
       try { assert.equal(code, 0, stderr); resolve(JSON.parse(stdout)); } catch (e) { reject(e); }
     });
     child.stdin.end(JSON.stringify({ cwd: f.root, stop_hook_active: false }));
