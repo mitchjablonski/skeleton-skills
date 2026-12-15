@@ -121,11 +121,12 @@ def run_finalization(case):
         return probe['lifecycle']['NamespaceStopProof'](
             'boot-id', 'pid:[123]', 100, 40, 101, (('init', 41, 102), ('worker', 42, 103)))
 
-    def writer(enrollment, binding, request):
+    def writer(enrollment, binding, request, *, before_send):
         assert enrollment is enrolled and launcher.supervisor.stop_proved(namespace)
         assert binding['expectedFinalCaptureVersion'] == CAPTURE
         assert json.loads(request)['receipt']['finalCaptureVersion'] == CAPTURE
         events.append('writer')
+        before_send()
         return json.dumps(REPLY, separators=(',', ':'))
 
     expected_active = fill
