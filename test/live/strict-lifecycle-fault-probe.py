@@ -119,7 +119,8 @@ def bwrap_argv(stage=None, *, stop_mode=None, silent_child=False, desktop_filter
             (HERE / "strict-interactive-claude-pty.py", "/opt/interactive-pty.py"),
         ):
             argv += ["--ro-bind", str(source), target]
-        argv += ["--dir", "/home", "--perms", "0700", "--tmpfs", "/home/agent",
+        argv += ["--dir", "/home", "--perms", "0700", "--size", str(64 * 1024 * 1024),
+                 "--tmpfs", "/home/agent",
                  "--ro-bind", str(stage), "/work",
                  "--tmpfs", "/tmp", "--chdir", "/work"]
         mode += "-interactive"

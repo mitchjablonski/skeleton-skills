@@ -530,9 +530,12 @@ each admitted namespace. The host relay removes terminal controls before
 writing the ASCII transcript to the agent pane. Display endpoints, session-bus settings and
 WSL interop paths are absent from the worker's environment and filesystem.
 Both turns use the same predetermined prompt and local API fixture. Each
-interactive namespace gets a new private tmpfs at `/home/agent`. Before
-starting the client, the helper verifies the mount and checks that the
-directory is empty. Restart discards the previous home's settings and cache.
+interactive namespace gets a new private tmpfs at `/home/agent`. The fixture
+limits the home to 64 MiB, independent of host RAM. This is a provisional
+cache and settings budget for the fixture. It does not bound other mounts
+or total process memory. Before starting the client, the helper requires
+the exact size, `rw,nosuid,nodev`, no propagation master, and an empty
+private directory. Restart discards the previous home's settings and cache.
 The fixed Bubblewrap arguments create the mount. An empty directory or a
 filesystem type alone cannot establish its origin. Personal credentials,
 user settings, tools, plugins and arbitrary prompt input are outside this run.

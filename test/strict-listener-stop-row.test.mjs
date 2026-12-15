@@ -265,3 +265,21 @@ test("B22 exception evidence counts a real watcher connection when the row fails
   const text = JSON.stringify(result);
   for (const secret of [TOKEN, NONCE, "#n=", "/api/view", "x-skel-tab", `:${port}`, "no R7"]) assert.ok(!text.includes(secret), secret);
 });
+
+test("B22 stop-row timestamps use a monotonic clock immune to wall-clock jumps (sts-dtvh)", async () => {
+  const { result, status } = await inChild(
+    `const realNow = Date.now;\nDate.now = () => realNow() + 60000;\n${CONNECTION_CHILD}`,
+  );
+  assert.equal(status, 503);
+  assert.equal(result.ok, false);
+  const { evidence } = result;
+  assert.equal(evidence.connectionDetail.length, 1);
+  assert.ok(Number.isInteger(evidence.connectionDetail[0].atMs));
+  assert.ok(evidence.connectionDetail[0].atMs >= 0);
+  assert.ok(evidence.connectionDetail[0].atMs < 60000);
+});
+
+test("B22 listener stop-row source uses no Date.now() calls (sts-dtvh)", () => {
+  const source = fs.readFileSync(STOP_ROW, "utf8");
+  assert.doesNotMatch(source, /\bDate\.now\s*\(/);
+});

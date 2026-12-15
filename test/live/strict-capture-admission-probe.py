@@ -20,7 +20,8 @@ WorkspaceStage = admission_types['WorkspaceStage']
 Launcher, Enrollment, WORKER, TIMEOUT, UNAVAILABLE, read_json, snapshot, encode_request = (
     binding[name] for name in ('Launcher', 'Enrollment', 'WORKER', 'TIMEOUT',
                                'UNAVAILABLE', 'read_json', 'snapshot', 'encode_request'))
-MEMBERS = ('context.txt', 'plan.js')
+MANIFEST = (('context.txt', 'whole'), ('plan.js', 'fenced'))
+MEMBERS = tuple(name for name, _ in MANIFEST)
 PREPARATION_TIMEOUT = 60  # Offline capture seeding can wait for cold startup under load.
 LEAF = """
 import hashlib, json, os, pathlib, sys
@@ -99,7 +100,7 @@ class CaptureLauncher(Launcher):
             if status == 23:
                 return False
             assert status == 0
-            return workspace.materialized()
+            return workspace.materialized() and workspace.bind_capture(MANIFEST, capture)
 
         try:
             return self.admission.admit(selected, report, sequence, materialize,
@@ -112,7 +113,7 @@ class CaptureLauncher(Launcher):
                 and previous.child.poll() is not None)
 
     def start_fill(self, generation, workspace):
-        if not workspace.ready():
+        if not workspace.capture_ready():
             return None
         stage = workspace.path
         read, write = os.pipe()
