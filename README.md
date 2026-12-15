@@ -337,7 +337,7 @@ node test/live/plugin-probe.mjs    # live: installs the plugin from this clone i
                                    # of the Messages API (no model calls, nothing leaves the machine)
 ```
 
-After changing a skill or the filler agent, regenerate the list of shipped copies that `skel install` recognizes when it migrates an old install: `node scripts/dev/legacy-copy-hashes.mjs > lib/legacy-copy-hashes.mjs` (a test fails until you do).
+After changing a skill or the filler agent, regenerate the list of shipped copies that `skel install` recognizes when it migrates an old install: `node scripts/dev/legacy-copy-hashes.mjs --write` (a test fails until you do). It keeps every hash already listed and adds the current ones.
 
 MIT
 

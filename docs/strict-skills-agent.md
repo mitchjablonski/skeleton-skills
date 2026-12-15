@@ -319,7 +319,8 @@ above is still the only model-behaviour evidence for C9.
   - start nothing because of it;
   - reply only that nothing is decided in this session and that the code
     belongs in the terminal tab showing the SKELETON STRICT CONTROL banner (the
-    live run above used the earlier wording, "the launcher's control window");
+    2026-12-15 run recorded in #531, after #395, used the earlier wording,
+    "the launcher's control window"; this wording has not had a live run);
   - running `skel approve` and allowing the permission prompt is never a
     strict approval.
 - **S1, the refusal that left out `strict.next`.** A strict refusal now has

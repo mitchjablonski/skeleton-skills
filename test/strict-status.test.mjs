@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
+import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictPromptNotice, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
 import { CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import { makeRequestedStandin } from "./fixtures/strict-standin.mjs";
 import { ACTIVE, CONTEXT, MALFORMED, NEGATIVE, NOW, POSITIVE, PROFILE, PROJECT, SESSION, UNVERIFIED_REASONS, fixtureVerifier, throwingVerifier } from "./fixtures/strict-evidence.mjs";
@@ -229,10 +229,25 @@ test("#78 copy: without a request, active and authority-refusing copy claims no 
 
 test("#78 copy: every agent-facing strict string names the control terminal one way, CONTROL_TAB", () => {
   const repo = path.join(HERE, "..");
-  const OTHER_NAMES = /control window|control terminal|STRICT CONTROL window|window titled|launcher's control/i;
+  // Allow-list: any phrase that refers to a control surface (control/launcher/
+  // strict near tab, window, terminal, pane, console, screen, seat or surface,
+  // with no comma between, so "launcher, console or page" as a list of parts
+  // is not one) must be CONTROL_TAB itself. Removing every CONTROL_TAB must
+  // leave no such phrase.
+  const SURFACE = /\b(control|launcher(?:'s)?|strict)\b[^.!?\n,]{0,24}?\b(tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bcontrol (tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bwindow titled\b/i;
+  const tab = new RegExp(`[Tt]${CONTROL_TAB.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
+  const stray = (text) => {
+    const rest = text.replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
+    const m = SURFACE.exec(rest);
+    return m ? rest.slice(Math.max(0, m.index - 40), m.index + m[0].length + 20) : null;
+  };
   const surfaces = Object.fromEntries(["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md", "docs/strict-operator-guide.md"]
     .map((rel) => [rel, fs.readFileSync(path.join(repo, rel), "utf8")]));
-  for (const [rel, text] of Object.entries(surfaces)) assert.doesNotMatch(text.replace(/\s+/g, " "), OTHER_NAMES, rel);
+  for (const [rel, text] of Object.entries(surfaces)) assert.equal(stray(text), null, rel);
+  // The allow-list catches synonyms, not only the old name.
+  for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL"])
+    assert.notEqual(stray(`${CONTROL_TAB}. ${mutant}`), null, mutant);
+  assert.equal(stray(`Reopen it from ${CONTROL_TAB}. No launcher, console or page does this yet.`), null, "CONTROL_TAB and a list of parts pass");
   // Where a skill sends a pasted code, it names the tab exactly.
   for (const rel of ["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md"])
     assert.match(surfaces[rel], new RegExp(`the code belongs in ${CONTROL_TAB}`), rel);
@@ -240,10 +255,10 @@ test("#78 copy: every agent-facing strict string names the control terminal one 
   // Status, refusal and notice copy for every state: the same name, or none.
   for (const { name, evidence } of EVERY_STATUS) for (const requested of [true, false]) {
     const st = classifyEvidence(evidence, { ...CONTEXT, requested });
-    const shown = [st.summary, st.next, strictLine(st), ...strictStatusLead(st), refusePrivileged(st, "approve"), ...IN_BOUNDARY_TRANSITIONS.map((a) => refuseInBoundaryTransition(st, a) ?? "")].join("\n");
-    assert.doesNotMatch(shown, OTHER_NAMES, `${name} requested=${requested}`);
-    for (const m of shown.matchAll(/SKELETON STRICT CONTROL/g)) assert.equal(shown.slice(m.index - 30, m.index + 30).includes("showing the SKELETON STRICT CONTROL banner"), true, name);
+    const shown = [st.summary, st.next, strictLine(st), ...strictStatusLead(st), strictPromptNotice(st) ?? "", ...IN_BOUNDARY_TRANSITIONS.flatMap((a) => [refusePrivileged(st, a), refuseInBoundaryTransition(st, a) ?? ""])].join("\n");
+    assert.equal(stray(shown), null, `${name} requested=${requested}`);
   }
+  assert.equal(stray(strictPromptNotice(null)), null, "inconclusive notice");
   assert.ok(refuseInBoundaryTransition(classifyEvidence(ACTIVE, CONTEXT), "approve").includes(CONTROL_TAB));
 });
 
