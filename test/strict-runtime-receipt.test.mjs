@@ -64,6 +64,7 @@ with tempfile.TemporaryDirectory() as root:
         assert not spawn.called
         first = measure(paths)
         assert first == expected() and spawn.call_count == 1
+        assert spawn.call_args.args[0][1:4] == ['-I', '-S', '-B']
         a.write_bytes(b'other')
         second = measure(paths)
         assert second != first and second == expected() and spawn.call_count == 2
@@ -143,8 +144,9 @@ test('runtime admission rejects ambiguous receipts and binds the worker role bef
 }, () => {
   const probe = fileURLToPath(new URL('./live/strict-namespace-admission-probe.py', import.meta.url));
   const script = String.raw`
-import hashlib, json, runpy, sys, tempfile
+import hashlib, json, os, runpy, sys, tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 admission = runpy.run_path(sys.argv[1])
 policy = admission['runtime_policy']
@@ -164,6 +166,14 @@ with tempfile.TemporaryDirectory() as scratch:
     path = Path(scratch) / 'receipt'
     path.write_bytes(wire.ljust(limit))
     assert admission['read_runtime_selection'](path) == selected
+    link = path.with_name('link')
+    link.symlink_to(path)
+    try:
+        admission['read_runtime_selection'](link)
+    except admission['RuntimeRefused']:
+        pass
+    else:
+        raise AssertionError('followed symlink to selection')
     for invalid in (
         b'{"schema":"strict-runtime-receipt/v1",' + wire[1:],
         wire.replace(b'"uid":', b'"uid":"1000","uid":'),
@@ -188,12 +198,85 @@ def observe(pins):
 
 select = policy['select_runtime']
 role = 'node-channel-control'
+assert select(selected, observe, required_role=None)['code'] == 'runtime-selection-invalid'
 for invalid in (None, cli, {**selected, 'fingerprint_sha256': '0' * 64}):
     assert select(invalid, observe, required_role=role)['code'] == 'runtime-selection-invalid'
 assert not calls
 for _ in range(2):
     assert select(selected, observe, required_role=role)['kind'] == 'runtime-selected'
 assert calls == [{key: descriptor[key] for key in policy['PIN_FIELDS']}] * 2
+
+private = runpy.run_path(str(Path(sys.argv[1]).resolve().parents[2] / 'lib/strict-private-runtime.py'))
+choose = private['select_private_runtime']
+fingerprint = selected['fingerprint_sha256']
+invalid = {'kind': 'refused', 'code': 'runtime-selection-invalid'}
+with tempfile.TemporaryDirectory() as tmp:
+    parent = Path(tmp)
+    file = parent / 'runtime-receipt.json'
+    directory = os.open(parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        def check(observer=observe, pin=fingerprint, required=role):
+            before = set(os.listdir('/proc/self/fd'))
+            result = choose(directory, pin, observer, required_role=required)
+            assert set(os.listdir('/proc/self/fd')) == before
+            return result
+
+        def install(data=wire):
+            file.write_bytes(data)
+            file.chmod(0o600)
+
+        calls.clear()
+        assert check() == invalid
+        os.mkfifo(file, 0o600)
+        assert check() == invalid
+        file.unlink()
+        install()
+        alias = parent / 'alias'
+        os.link(file, alias)
+        assert check() == invalid
+        alias.unlink()
+        file.rename(alias)
+        file.symlink_to(alias)
+        assert check() == invalid
+        file.unlink()
+        alias.rename(file)
+        for target, unsafe, safe in [(file, 0o640, 0o600), (file, 0o700, 0o600), (parent, 0o750, 0o700)]:
+            target.chmod(unsafe)
+            assert check() == invalid
+            target.chmod(safe)
+        with patch.object(os, 'geteuid', return_value=os.geteuid() + 1):
+            assert check() == invalid
+        with patch.dict(choose.__globals__, _mount=lambda fd: fd):
+            assert check() == invalid
+        assert check(pin='0' * 64) == check(required='pinned-cli') == invalid
+        install(wire.ljust(limit + 1))
+        assert check() == invalid
+        install(b'{"schema":"strict-runtime-receipt/v1",' + wire[1:])
+        assert check() == invalid
+        assert not calls
+        install(wire.ljust(limit))
+        assert check()['kind'] == 'runtime-selected' and len(calls) == 1
+
+        def replace(result):
+            def observe_once(pins):
+                file.rename(alias)
+                install()
+                return result
+            return observe_once
+
+        assert check(replace(selected)) == invalid
+        assert check(replace({'kind': 'cleanup-unproven'}))['code'] == 'runtime-observation-cleanup-unproven'
+        assert check()['kind'] == 'runtime-selected' and len(calls) == 2
+        close = os.close
+        def uncertain_close(fd):
+            close(fd)
+            raise OSError('close status unavailable')
+        with patch.object(os, 'close', uncertain_close):
+            for result in (selected, {'kind': 'cleanup-unproven'}):
+                assert check(lambda _: result)['code'] == 'runtime-observation-cleanup-unproven'
+    finally:
+        os.close(directory)
+    assert choose(directory, fingerprint, observe, required_role=role) == invalid
 `;
   runPythonCheck('runtime selection wire and role checks', ['-c', script, probe]);
 });
