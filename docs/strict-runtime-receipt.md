@@ -19,6 +19,28 @@ The default client role is `pinned-cli`. An inherited-channel fixture can explic
 Observed on 2026-11-14: receipt self-tests and the pinned durable-fill fixture passed on the measured WSL2 Linux kernel/ext4 setup with Bubblewrap 0.9.0, Node 20.20.0 and CLI 2.1.323. This kernel's optional clone-policy file was not exposed and was recorded as such. Both fill cases still returned `strictState: unverified` and `completionVerified: false`.
 A metadata helper that cannot be reaped after timeout raises ReceiptCleanupFailed; the integrated fixture reports unproven cleanup and retains its scratch rather than claiming cleanup succeeded. These deadlines bound the direct helper; they do not establish descendant quiescence. The collector issues no network requests itself, but executes pinned binaries' version commands unsandboxed. These bounds apply to receipt collection, not to every earlier prerequisite check or later fixture action.
 
+## Private host selection (#75)
+
+`lib/strict-private-runtime.py` exposes `select_private_runtime` for the
+supervisor. Supply an already pinned, dedicated directory descriptor, an
+independently trusted fingerprint, a trusted observer and the required
+role. The launcher owns the descriptor and must keep the directory outside
+the project, agent mounts and scratch. Its provisioning and overall
+deadline remain supervisor responsibilities.
+
+On every call the reader opens only `runtime-receipt.json` relative to that
+descriptor. The directory and file must belong to the effective user with
+modes 0700 and 0600 respectively. The file must be regular, single-link,
+on the same mount and at most 512 KiB. The reader checks identity before
+and after reading, verifies the approved fingerprint and role before
+observation, and rechecks the selection before accepting success. Any
+uncertainty about helper cleanup or closing the owned file requires
+preserving scratch.
+
+Mode checks cannot authenticate an operator choice. Never take the pin
+from the receipt being checked. The diagnostic probe's path option remains
+fixture-only. No ordinary command selects or provisions a private receipt.
+
 ## Launcher selection policy (#193)
 
 The host policy in `lib/strict-runtime-policy.py` has no file or process
