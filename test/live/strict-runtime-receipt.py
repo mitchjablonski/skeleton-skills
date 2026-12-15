@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 policy = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' / 'strict-runtime-policy.py'))
+digests = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' / 'strict-runtime-digests.py'))
 SCHEMA = policy['SCHEMA']
 FIELDS = policy['FIELDS']
 PIN_FIELDS = policy['PIN_FIELDS']
@@ -83,31 +84,16 @@ def _clone_policy():
     except (OSError, UnicodeError) as exc:
         raise ReceiptUnavailable('clone policy metadata unreadable') from exc
 
-_DIGEST_HELPER = '''import hashlib,os,stat,sys
-limit=512*1024*1024
-fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
-try:
- before=os.fstat(fd)
- if not stat.S_ISREG(before.st_mode) or before.st_size>limit:raise ValueError('digest file bound')
- h=hashlib.sha256();size=0
- while True:
-  chunk=os.read(fd,1024*1024)
-  if not chunk:break
-  size+=len(chunk)
-  if size>limit:raise ValueError('digest file bound')
-  h.update(chunk)
- after=os.fstat(fd)
- if size!=before.st_size or any(getattr(before,k)!=getattr(after,k) for k in ('st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns')):raise ValueError('digest file changed')
- print(h.hexdigest())
-finally:os.close(fd)
-'''
+def _digests(paths):
+    try:
+        return digests['runtime_digests'](tuple(map(str, paths)))
+    except digests['DigestCleanupFailed']:
+        raise ReceiptCleanupFailed('runtime digest cleanup unproven') from None
+    except digests['DigestUnavailable']:
+        raise ReceiptUnavailable('runtime digest unavailable') from None
 
 def _digest(path):
-    # Hashing is also a bounded child operation, including open/read stalls.
-    digest = _run([sys.executable, '-I', '-c', _DIGEST_HELPER, str(path)])
-    if not _is_digest(digest):
-        raise ReceiptUnavailable('invalid executable digest')
-    return digest
+    return _digests((path,))[0]
 
 def _collect_runtime_receipt(client, node, root, *, client_role, client_entrypoint, expected_pins):
     if platform.system() != 'Linux':
@@ -122,7 +108,7 @@ def _collect_runtime_receipt(client, node, root, *, client_role, client_entrypoi
         entrypoint = str(Path(client_entrypoint).resolve(strict=True)) if client_entrypoint is not None else client
         executables = dict(zip(PIN_FIELDS, (client, entrypoint, node, bwrap)))
         # Complete all pin checks before any of the selected binaries is run.
-        hashes = {key: _digest(path) for key, path in executables.items()}
+        hashes = dict(zip(PIN_FIELDS, _digests(executables.values()), strict=True))
         if expected_pins is not None and hashes != expected_pins:
             raise ReceiptUnavailable('selected executable pin mismatch')
         mount = json.loads(_run([findmnt, '--json', '--target', root, '--output', 'FSTYPE,SOURCE,OPTIONS']))['filesystems']
@@ -187,8 +173,7 @@ def _test_pinned_observer():
                                           client_entrypoint=files['entrypoint'])
 
         with patch.object(shutil, 'which', side_effect=lambda role, **_: str(files[role])), \
-                patch.dict(globals(), _digest=lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest(),
-                           _run=metadata, _read=lambda _: '100', _clone_policy=lambda: 'not-exposed'):
+                patch.dict(globals(), _run=metadata, _read=lambda _: '100', _clone_policy=lambda: 'not-exposed'):
             for invalid in (None, {}, *({**pins, key: '0' * 64} for key in PIN_FIELDS)):
                 try:
                     observe(invalid)
@@ -203,10 +188,10 @@ def _test_pinned_observer():
             assert observe(pins) == first and len(calls) == 8
 
         def unproven_digest(_):
-            raise ReceiptCleanupFailed()
+            raise digests['DigestCleanupFailed']()
 
         with patch.object(shutil, 'which', side_effect=lambda role, **_: str(files[role])), \
-                patch.dict(globals(), _digest=unproven_digest):
+                patch.dict(digests, runtime_digests=unproven_digest):
             assert observe(pins) == {'kind': 'cleanup-unproven'}
 
 

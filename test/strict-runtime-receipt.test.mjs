@@ -19,6 +19,107 @@ function runPythonCheck(label, args, options = {}) {
   return run;
 }
 
+const worker = fileURLToPath(new URL('../lib/strict-runtime-digests.py', import.meta.url));
+const linux = { skip: process.platform !== 'linux' };
+
+function check(script) {
+  runPythonCheck('runtime digest worker', ['-c', String.raw`
+import hashlib, os, runpy, subprocess, sys, tempfile
+from pathlib import Path
+from unittest.mock import Mock, patch
+module = runpy.run_path(sys.argv[1])
+measure = module['runtime_digests']
+unavailable = module['DigestUnavailable']
+unproven = module['DigestCleanupFailed']
+
+def refused(paths, reason=unavailable):
+    try:
+        measure(paths)
+    except unavailable as exc:
+        assert type(exc) is reason
+    else:
+        raise AssertionError('accepted an invalid digest pass')
+` + script, worker], { env: { TMPDIR: process.env.TMPDIR || '/tmp' } });
+}
+
+test('one passive helper per observation preserves role order and refuses invalid files', linux, () => {
+  check(String.raw`
+with tempfile.TemporaryDirectory() as root:
+    a, b, link, fifo, large = [Path(root) / n for n in ('a b', 'b', 'link', 'fifo', 'large')]
+    a.write_bytes(b'first')
+    b.write_bytes(b'b' * (1024 * 1024 + 1))
+    link.symlink_to(b)
+    os.mkfifo(fifo)
+    with large.open('wb') as stream:
+        stream.truncate(512 * 1024 * 1024 + 1)
+    paths = tuple(map(str, (a, b, a, b)))
+    expected = lambda: tuple(hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths)
+    hash_file = Mock(wraps=module['_hash'])
+    with patch.dict(module['_measure'].__globals__, _hash=hash_file):
+        assert len(module['_measure'](paths)) == 128
+        assert hash_file.call_count == 2
+    with patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as spawn:
+        for bad in ([], ['relative'], [str(a)] * 5, [str(a), None], [str(a) + '\x00']):
+            refused(bad)
+        assert not spawn.called
+        first = measure(paths)
+        assert first == expected() and spawn.call_count == 1
+        a.write_bytes(b'other')
+        second = measure(paths)
+        assert second != first and second == expected() and spawn.call_count == 2
+    for bad in (link, fifo, large, Path(root), Path(root) / 'absent'):
+        refused([str(a), str(bad)])
+
+    # Change an earlier path after hashing its bytes but before the batch ends.
+    real_hash = module['_hash']
+    def swap(fd, size):
+        result = real_hash(fd, size)
+        if size == b.stat().st_size:
+            replacement = Path(root) / 'other'
+            replacement.write_bytes(a.read_bytes())
+            replacement.replace(a)
+        return result
+    with patch.dict(module['_measure'].__globals__, _hash=swap):
+        try:
+            module['_measure'](paths)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('accepted a replaced runtime file')
+`);
+});
+
+test('digest reply requires exact bytes, successful exit and bounded cleanup', linux, () => {
+  check(String.raw`
+class Child:
+    def __init__(self, data, results):
+        read, write = os.pipe()
+        os.write(write, data)
+        os.close(write)
+        self.stdout = os.fdopen(read, 'rb', buffering=0)
+        self.events, self.results = [], iter(results)
+
+    def wait(self, timeout):
+        self.events.append(timeout)
+        result = next(self.results)
+        if result is None:
+            raise subprocess.TimeoutExpired('digest', timeout)
+        return result
+
+    def kill(self):
+        self.events.append('kill')
+
+for length, exits, reason in ((31, [0], unavailable), (33, [0], unavailable), (32, [1], unavailable),
+                              (32, [None, -9], unavailable), (32, [None, None], unproven)):
+    child = Child(b'x' * length, exits)
+    with patch.object(subprocess, 'Popen', return_value=child):
+        refused(['/unused'], reason)
+    assert child.stdout.closed
+    assert 0 < child.events[0] <= 5
+    assert child.events[1:] == (['kill', 2] if len(exits) == 2 else [])
+`);
+});
+
 test('runtime receipt schema and fingerprint self-test', { skip: process.platform !== 'linux' }, () => {
   const run = runPythonCheck(
     'strict-runtime-receipt --self-test',
