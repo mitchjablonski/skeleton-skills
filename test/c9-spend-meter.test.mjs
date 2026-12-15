@@ -212,3 +212,60 @@ test("Bedrock, Vertex and Foundry routes are refused", () => {
   assert.match(providerRefusal({}, { env: { CLAUDE_CODE_USE_VERTEX: "1" } }), /VERTEX/);
   assert.match(providerRefusal({ CLAUDE_CODE_USE_FOUNDRY: "1" }), /FOUNDRY/);
 });
+
+test("a call id already in the ledger is refused, so a restart can't re-charge or re-sample it", async () => {
+  const meter = ready();
+  const client = fakeClient();
+  await meter.meteredCall("S1-run1-t1", client.call);
+  meter.release();
+  const restarted = openMeter({ ledgerPath: meter.ledgerPath });
+  restarted.acquire();
+  assert.match((await restarted.meteredCall("S1-run1-t1", client.call)).refused, /already in the ledger/);
+  assert.equal(client.calls, 1);
+  assert.equal((await restarted.meteredCall("S1-run2-t1", client.call)).refused, undefined);
+});
+
+test("fast mode doubles the per-model total too", () => {
+  const r = { usage: { input_tokens: 0, output_tokens: 0, speed: "fast" }, total_cost_usd: 0,
+    modelUsage: { "claude-fable-5": { inputTokens: 1e6, outputTokens: 0 } } };
+  close(priceResult(r, "claude-haiku-4-5"), 20);
+});
+
+test("a symlinked ledger file is refused", () => {
+  const real = openMeter({ ledgerPath: scratch() });
+  real.init(5);
+  const link = path.join(path.dirname(scratch()), "link.json");
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  fs.symlinkSync(real.ledgerPath, link);
+  assert.throws(() => openMeter({ ledgerPath: link }).acquire(), /symlink/);
+});
+
+test("save() validates: a ledger that would be invalid is never written", async () => {
+  const meter = ready();
+  const huge = fakeClient({ type: "result", usage: { input_tokens: 1e308, output_tokens: 0 }, total_cost_usd: 0 }); // Infinity USD
+  await assert.rejects(meter.meteredCall("S1-run1-t1", huge.call), /rejected/);
+  const onDisk = validateLedger(ledgerOf(meter));
+  assert.equal(onDisk.pending.id, "S1-run1-t1"); // the next before() charges the reserve and locks
+  assert.match(meter.before("S1-run2-t1").refused, /never recorded/);
+});
+
+test("negative spentUsd and negative call costs are each refused on their own", () => {
+  const base = { version: 1, capUsd: 1, pending: null, locked: false, lockReason: null };
+  assert.throws(() => validateLedger({ ...base, spentUsd: -0.5, calls: [{ id: "S1-run1-t1", usd: -0.5, metered: true, at: "t" }] }), /spentUsd$/);
+  assert.throws(() => validateLedger({ ...base, spentUsd: 0.5, calls: [{ id: "S1-run1-t1", usd: -0.5, metered: true, at: "t" }, { id: "S1-run2-t1", usd: 1, metered: true, at: "t" }] }), /call entry/);
+});
+
+test("init refuses while the run lock exists and logs every init", () => {
+  const ledgerPath = scratch();
+  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+  fs.writeFileSync(`${ledgerPath}.lock`, "1\n");
+  assert.throws(() => openMeter({ ledgerPath }).init(5), /lock held/);
+  assert.equal(fs.existsSync(ledgerPath), false);
+  fs.unlinkSync(`${ledgerPath}.lock`);
+  openMeter({ ledgerPath }).init(5);
+  fs.unlinkSync(ledgerPath); // a human deletes it; a re-init starts a new budget, and the log shows both
+  openMeter({ ledgerPath }).init(4);
+  const log = fs.readFileSync(`${ledgerPath}.init.log`, "utf8").trim().split("\n");
+  assert.equal(log.length, 2);
+  assert.match(log[1], /capUsd=4/);
+});

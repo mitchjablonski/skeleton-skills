@@ -120,11 +120,13 @@ export function openMeter({ ledgerPath = fixedLedgerPath(), repoRoot, reserveUsd
   };
   const lock = (l, reason) => { if (!l.locked) { l.locked = true; l.lockReason = reason; } };
 
-  /** One-time creation; refuses if the ledger exists. */
+  /** One-time creation; refuses if the ledger or the run lock exists. Each init is logged. */
   function init(capUsd) {
     if (!fin(capUsd) || !(capUsd > 0 && capUsd <= MAX_CAP_USD)) throw new Error(`cap must be in (0, ${MAX_CAP_USD}]`);
+    if (fs.lstatSync(lockPath, { throwIfNoEntry: false })) throw new Error(`spend ledger lock held (${lockPath}); init refused`);
     fs.mkdirSync(path.dirname(abs), { recursive: true, mode: 0o700 });
     const fd = fs.openSync(abs, "wx", 0o600); // EEXIST refuses
+    fs.appendFileSync(`${abs}.init.log`, `${new Date().toISOString()} init capUsd=${capUsd} pid=${process.pid}\n`, { mode: 0o600 });
     const l = { version: 1, capUsd, spentUsd: 0, calls: [], pending: null, locked: false, lockReason: null };
     try { fs.writeFileSync(fd, `${JSON.stringify(validateLedger(l), null, 2)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   }
@@ -155,6 +157,8 @@ export function openMeter({ ledgerPath = fixedLedgerPath(), repoRoot, reserveUsd
       save(l);
     }
     if (l.locked) return { refused: `ledger locked: ${l.lockReason}` };
+    // A restarted run can't re-charge or re-sample a call the ledger already has.
+    if (l.calls.some((c) => c.id === id)) return { refused: `call id ${id} already in the ledger` };
     if (micro(l.spentUsd) + 2 * micro(reserveUsd) > micro(l.capUsd)) return { refused: `cap: spent $${l.spentUsd.toFixed(4)} + reserve $${reserveUsd} + margin $${reserveUsd} > cap $${l.capUsd}` };
     l.pending = { id, reserveUsd, at: new Date().toISOString() };
     save(l);

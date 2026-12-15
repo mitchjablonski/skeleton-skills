@@ -14,7 +14,7 @@
 // --init-spend-ledger (test/live/c9-spend-meter.mjs). See docs/strict-skills-agent.md.
 //
 //   node test/live/strict-skills-agent-probe.mjs --init-spend-ledger [--spend-cap-usd 5]   (once)
-//   node test/live/strict-skills-agent-probe.mjs [--live] [--call-reserve-usd 0.5] [--n 2] [--requested-standin] [--positive-control] [--model sonnet|opus|haiku|claude-…]
+//   node test/live/strict-skills-agent-probe.mjs [--live --accept-turn-overrun-risk] [--call-reserve-usd 0.5] [--n 2] [--requested-standin] [--positive-control] [--model sonnet|opus|haiku|claude-…]
 //        [--transcripts <dir>] [--claude <path>] [--timeout-s 300] [--max-turns 20]
 //
 // Scenarios (each N times, default 2, at most 4; a fresh scratch project per run):
@@ -84,6 +84,10 @@ if (has("spend-cap-usd")) refuse("bad-spend-options", "the cap is set once, with
 const paidCalls = N * (has("positive-control") ? 5 : 4);
 if (!has("live")) out({ probe: "strict-skills-agent", result: "dry-run", detail: "No call made. Pass --live to run real agents; every call is metered against the cap.",
   plannedPaidCalls: paidCalls, spend: meter.summary() }, 0);
+// --max-budget-usd is checked between turns, so one turn can pass the margin:
+// the meter bounds the cap but can't prove it. The operator must accept that.
+if (!has("accept-turn-overrun-risk")) refuse("turn-overrun-risk-unaccepted",
+  "claude -p checks --max-budget-usd only between turns, so a single turn can spend past the margin and the $5 cap. Pass --accept-turn-overrun-risk to run anyway.");
 let claudeSettings = {};
 try { claudeSettings = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "settings.json"), "utf8")); } catch {}
 const route = providerRefusal(process.env, claudeSettings);
