@@ -291,9 +291,20 @@ in this exact compact key order with one final LF. This example is synthetic.
 
 `readOperatorMountPolicy(plan)` in `lib/strict-operator-mount.mjs` returns
 a candidate and its SHA-256 digest. The trusted host must supply the existing
-canonical project, store parent, scratch, agent home and **every** writable
+canonical project, store parent, scratch and **every** writable host
 bind source. The reader excludes those trees and common temporary directories.
 It refuses aliases of the root device intersecting those trees, even benign ones.
+
+The [home decision](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7684093907)
+requires `agentHome: "fresh-tmpfs"` in the plan. The launcher creates a new,
+empty tmpfs at `/home/agent` inside each namespace on launch and restart.
+There is no corresponding host directory to provision. The host still lists
+every actual writable bind source in `writableBinds`, even if the list is
+empty. A missing inventory or a host path as the home mode refuses.
+The plan alone cannot establish isolation. Before starting the agent, the
+launcher must check the actual mount, reject a covering bind and verify
+that the home is empty. Restart tests must also check that a sentinel from
+the previous home is absent.
 
 The store parent must also be disjoint from the project (even read-only),
 scratch and every writable bind source. A source
@@ -363,7 +374,7 @@ checks above are integrated.
 
 1. Identify the regular launcher account and its numeric effective UID and
    GID. Both must be nonzero. Check that the project, store parent, scratch,
-   agent home, writable bind sources, `/tmp`, `/var/tmp` and `/dev/shm` exist
+   writable host bind sources, `/tmp`, `/var/tmp` and `/dev/shm` exist
    as canonical directories. A symlink, even for `/var/tmp`, refuses.
 2. Independently verify the intended ext4 volume against the host storage
    plan. In the launcher's mount namespace check the mount point, filesystem

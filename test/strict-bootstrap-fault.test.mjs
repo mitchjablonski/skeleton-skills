@@ -1,11 +1,147 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { parseBootstrapRefusal, renderBootstrapRefusal as render } from '../lib/strict-bootstrap-status.mjs';
+import { NO_CLAIM, parseCheckpointReport } from '../lib/strict-checkpoint-status.mjs';
+
+const refusal = (fields = {}) => ({ version: 1, strictState: 'unverified',
+  phase: 'readiness', code: 'evidence-invalid', cleanup: 'unproven', ...fields });
+
+test('bootstrap failures identify the original step and final cleanup separately', () => {
+  const phases = ['preflight', 'directories', 'history', 'authority', 'console', 'readiness',
+    'listener', 'browser', 'agent', 'stop', 'restart'];
+  const codes = ['prerequisite-unavailable', 'evidence-invalid', 'step-failed', 'deadline-exceeded'];
+  const headlines = new Set();
+  for (const phase of phases) for (const code of codes) {
+    const report = refusal({ phase, code, cleanup: phase === 'preflight' ? 'not-started' : 'unproven' });
+    assert.equal(parseCheckpointReport(report), null);
+    const [headline, next, note] = render(Object.freeze(report)).split('\n');
+    assert.match(headline, /^The launcher could not finish /);
+    headlines.add(headline);
+    assert.equal(note, NO_CLAIM);
+    if (phase !== 'preflight') {
+      assert.match(next, /may still be running/);
+      assert.doesNotMatch(next, /verified shutdown|retry|restart/);
+    }
+  }
+  assert.equal(headlines.size, phases.length * codes.length);
+  assert.match(render(refusal({ phase: 'directories', cleanup: 'not-started' })), /had not acquired/);
+  assert.match(render(refusal({ cleanup: 'stopped' })), /verified shutdown and removed/);
+  assert.match(render(refusal({ cleanup: 'retained' })), /verified shutdown and kept/);
+  for (const phase of ['history', 'authority', 'stop', 'restart']) {
+    const text = render(refusal({ phase, code: 'store-outcome-unknown', cleanup: 'retained' }));
+    assert.match(text, /write may have completed/);
+    assert.match(text, /kept its temporary files/);
+    const uncertain = render(refusal({ phase, code: 'store-outcome-unknown' }));
+    assert.match(uncertain, /write may have completed[\s\S]*may still be running[\s\S]*verify shutdown[\s\S]*Only after shutdown is verified, use the host recovery procedure/);
+    assert.match(uncertain, /Do not edit records or remove locks by hand/);
+    assert.doesNotMatch(uncertain, /retry|restart|verified shutdown and|removed its temporary files/i);
+  }
+  const raw = refusal();
+  const copy = parseBootstrapRefusal(raw);
+  assert.ok(Object.isFrozen(copy));
+  raw.cleanup = 'stopped';
+  assert.deepEqual({ ...copy }, refusal());
+});
+
+test('unreadable or contradictory bootstrap reports never reassure or echo input', () => {
+  const unknown = render(null);
+  assert.match(unknown, /status could not be read/);
+  assert.match(unknown, /may still be running/);
+  assert.ok(unknown.endsWith(NO_CLAIM));
+  const bad = [undefined, [], Object.create(refusal()), refusal({ version: '1' }),
+    refusal({ strictState: 'verified' }), refusal({ path: '/private' }), refusal({ phase: 'constructor' }),
+    refusal({ code: '__proto__' }), refusal({ cleanup: 'toString' }),
+    refusal({ phase: 'preflight', cleanup: 'stopped' }), refusal({ cleanup: 'not-started' }),
+    refusal({ code: 'store-outcome-unknown' }), refusal({ phase: 'stop', cleanup: 'retained' }),
+    refusal({ phase: 'stop', cleanup: 'stopped', code: 'store-outcome-unknown' }),
+    Object.defineProperty(refusal(), 'phase', { enumerable: false }),
+    Object.defineProperty(refusal(), 'hidden', { value: 1 }), refusal({ [Symbol()]: 1 })];
+  let touched = false;
+  const trap = () => { touched = true; throw Error('unexpected access'); };
+  bad.push(new Proxy(refusal(), { getPrototypeOf: trap }), refusal({ phase: { toString: trap } }));
+  for (const key of Object.keys(refusal())) {
+    const missing = refusal();
+    delete missing[key];
+    bad.push(missing, refusal({ [key]: 'secret\n\x1b[2J' }),
+      Object.defineProperty(refusal(), key, { get: trap }));
+  }
+  for (const report of bad) {
+    assert.equal(parseBootstrapRefusal(report), null);
+    assert.equal(render(report), unknown);
+  }
+  assert.equal(touched, false);
+});
+
+test('offline plan stops at the first refusal and emits only readable host reports',
+  { skip: process.platform !== 'linux' }, () => {
+    const result = spawnSync('/usr/bin/python3', ['-I', '-c', String.raw`
+import json, runpy
+plan = runpy.run_path("lib/strict-bootstrap-plan.py")
+run = plan["rehearse_bootstrap"]
+phases = plan["PHASES"]
+reports = []
+trace = []
+
+def success(phase):
+    trace.append(phase)
+    return {"phase": phase, "ok": True}
+
+def fault(phase, reply, cleanup):
+    trace.clear()
+    def refuse():
+        trace.append(phase)
+        return reply()
+    def probe(failed):
+        trace.append("cleanup:" + failed)
+        return cleanup()
+    steps = {p: lambda p=p: success(p) for p in phases}
+    steps[phase] = refuse
+    reports.append(run(steps, probe))
+    assert trace == [*phases[:phases.index(phase)+1], "cleanup:" + phase]
+
+def fail():
+    raise RuntimeError("private detail")
+
+def expire():
+    raise TimeoutError("private detail")
+
+assert run({p: lambda p=p: success(p) for p in phases}, trace.append) is None
+assert trace == "preflight directories history authority console readiness listener browser agent stop restart".split()
+for phase in phases:
+    fault(phase, lambda: {"phase": phase, "ok": False, "code": "step-failed"}, fail)
+fault("history", expire, lambda: "retained")
+fault("listener", fail, lambda: "not-started")
+fault("stop", lambda: None, lambda: "stopped")
+fault("restart", lambda: {"phase": "restart", "ok": False, "code": "store-outcome-unknown"}, lambda: "retained")
+for reply in ({"phase": "agent", "ok": True}, {"phase": "console", "ok": 1},
+              {"phase": "console", "ok": True, "extra": 1},
+              {"phase": "console", "ok": False, "code": "store-outcome-unknown"}):
+    fault("console", lambda: reply, lambda: "stopped")
+reports.append(run({}, lambda phase: "not-started"))
+print(json.dumps(reports))
+`], { encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const reports = JSON.parse(result.stdout);
+    for (const report of reports) assert.ok(parseBootstrapRefusal(report));
+    const expected = (phase, code, cleanup) => refusal({ phase, code, cleanup });
+    assert.deepEqual(reports.slice(0, 11), ['preflight', 'directories', 'history', 'authority', 'console',
+      'readiness', 'listener', 'browser', 'agent', 'stop', 'restart'].map(p => expected(p, 'step-failed', 'unproven')));
+    assert.deepEqual(reports.slice(11), [
+      expected('history', 'deadline-exceeded', 'retained'),
+      expected('listener', 'step-failed', 'unproven'),
+      expected('stop', 'evidence-invalid', 'unproven'),
+      expected('restart', 'store-outcome-unknown', 'retained'),
+      ...Array(4).fill(expected('console', 'evidence-invalid', 'stopped')),
+      expected('preflight', 'evidence-invalid', 'not-started'),
+    ]);
+  });
 
 const PHASES = ['preflight', 'directories', 'capture-authority', 'control', 'readiness', 'listener', 'agent'];
 const DEADLINE = 3000;
