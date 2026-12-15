@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory() as d:
                      interactive={"client": "/fixture/client", "node": "/fixture/node"})
         assert args.count("/home/agent") == 1
         index = args.index("/home/agent")
-        assert args[index-5:index] == ["--dir", "/home", "--perms", "0700", "--tmpfs"]
+        assert args[index-7:index] == ["--dir", "/home", "--perms", "0700", "--size", "67108864", "--tmpfs"]
         assert "--bind" not in args and str(root / "work-home") not in args
         assert not any(a.startswith("/home/agent/") for a in args)
         assert args[-1] == "agent-capture-cooperative-desktop-policy-interactive"
@@ -134,13 +134,23 @@ helper = pathlib.Path(sys.argv[1]) / "test/live/strict-lifecycle-fault-helper.py
 matches = runpy.run_path(str(helper))["private_home_mount"]
 info = b"pos:\t0\nmnt_id:\t42\n"
 root = b"30 1 0:2 /newroot / rw - tmpfs tmpfs rw\n"
-home = b"42 30 0:3 / /home/agent rw,nosuid,nodev shared:3 - tmpfs tmpfs rw,mode=700\n"
+home = b"42 30 0:3 / /home/agent rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=65536k,mode=700\n"
 other = b"44 30 0:4 / /tmp rw - tmpfs tmpfs rw\n"
 rows = root + home + other
 assert matches(info, rows, b"0:3")
 for invalid in (b"", b"mnt_id:\t420\n", info + info, b"mnt_id: 42 extra"):
     assert not matches(invalid, rows, b"0:3")
 for bad in (b"", root, home, rows + b"invalid", rows + home, rows + other,
+            root.replace(b"30 1", b"25 1") + rows,
+            rows.replace(b",nosuid", b""), rows.replace(b",nodev", b""),
+            rows.replace(b"relatime", b"relatime,ro"),
+            rows.replace(b"relatime", b"relatime,suid"),
+            rows.replace(b"relatime", b"relatime,dev"),
+            rows.replace(b"relatime", b"relatime shared:3 master:12"),
+            rows.replace(b"size=65536k,", b""),
+            rows.replace(b"size=65536k", b"size=65536k,size=65536k"),
+            rows.replace(b"size=65536k", b"size=655360k"),
+            rows.replace(b"size=65536k", b"size=65536"),
             root + other.replace(b"/tmp ", b"/home ") + home,
             root + other.replace(b"/tmp ", b"/home/agent ") + home,
             root + home + other.replace(b"/tmp ", b"/home/agent/.cache "),
@@ -171,7 +181,7 @@ with tempfile.TemporaryDirectory() as d:
                 pathlib.Path(f"/proc/self/fdinfo/{fd}"): b"mnt_id: 42\n",
                 pathlib.Path("/proc/self/mountinfo"): (
                     b"30 1 0:0 / / rw - tmpfs tmpfs rw\n" +
-                    f"42 30 {device} / /home/agent rw - tmpfs tmpfs rw\n".encode()
+                    f"42 30 {device} / /home/agent rw,nosuid,nodev - tmpfs tmpfs rw,size=65536k\n".encode()
                 ) if mounted else b"",
             }
             read.side_effect = evidence.__getitem__
