@@ -274,13 +274,15 @@ def check_record_finalization():
             events.append('retain')
             return 'a' * 64
 
-        def writer(writer_enrollment, binding, request_bytes):
+        def writer(writer_enrollment, binding, request_bytes, *, before_send):
             assert writer_enrollment is enrollment
             assert binding['expectedGenerationSequence'] == 3 and binding['expectedFinalCaptureVersion'] == 'a' * 64
             record = json.loads(request_bytes)['receipt']
             assert record['generationSequence'] == 3 and record['finalCaptureVersion'] == 'a' * 64
             assert record['provedMembersExited'] == ['init', 'worker']
             events.append('writer')
+            before_send()
+            assert gate.receipt_outcome_unknown()
             return json.dumps(reply, separators=(',', ':'))
 
         def record():
@@ -298,6 +300,7 @@ def check_record_finalization():
             expect_unproven(record, 'finalization-enrollment-unavailable')
         assert gate._owned[id(namespace)].receipt is None
         assert gate.stop_proved(namespace) == (('wait', 30) in events)
+        assert gate.receipt_outcome_unknown() is ('writer' in events and refusal is not None)
         expect_unproven(lambda: gate.stop_planned(namespace, request), 'stop-not-available')
         return events
 
@@ -371,7 +374,7 @@ def check_record_finalization_edge_guards():
             events.append('retain')
             return 'a' * 64
 
-        def writer(writer_enrollment, binding, request_bytes):
+        def writer(writer_enrollment, binding, request_bytes, *, before_send):
             assert writer_enrollment is enrollment
             assert binding['expectedGenerationSequence'] == 3 and binding['expectedFinalCaptureVersion'] == 'a' * 64
             record = json.loads(request_bytes)['receipt']
@@ -380,6 +383,7 @@ def check_record_finalization_edge_guards():
                                  signal=-returncode if returncode < 0 else None)
             assert record['wrapperExit'] == expected_exit
             events.append('writer')
+            before_send()
             return json.dumps(valid_reply, separators=(',', ':'))
 
         def record():
@@ -440,6 +444,86 @@ def check_record_finalization_edge_guards():
                refusal='namespace-proof-missing') == before_retain
     assert run(members=(member_type('init', 41, 102),),
                refusal='namespace-proof-missing') == before_retain
+
+
+def check_unacknowledged_write():
+    # The worker saves exactly the request and exits successfully. Its reply
+    # can still be missing. This is independent of the namespace stop proof.
+    with tempfile.TemporaryDirectory() as root:
+        worker = Path(root) / 'writer.py'
+        worker.write_text("""import json, pathlib, sys
+binding = json.loads(sys.argv[1])
+target = pathlib.Path(binding['stopEvidenceDirectory'])
+with target.open('xb') as record:
+    record.write(sys.stdin.buffer.read())
+if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
+    reply = dict(kind='recorded', generationSequence=binding['expectedGenerationSequence'],
+                 finalCaptureVersion=binding['expectedFinalCaptureVersion'], stopEvidenceVersion='b' * 64)
+    print(json.dumps(reply, separators=(',', ':')), end=' ' if target.name == 'bad-reply' else '')
+    if target.name == 'bad-exit':
+        raise SystemExit(1)
+""", encoding='ascii')
+
+        for case in ('missing', 'confirmed', 'no-exec', 'interrupted', 'bad-exit', 'bad-reply'):
+            clock.now = 100
+            gate = StopHandoff(lambda _: None, lambda *_: True, 30)
+            other = object()
+            gate.own(other, Wrapper([], False, 0))
+            proof = gate.stop(other)
+            assert not gate.receipt_outcome_unknown()
+
+            def record(mode, sequence):
+                namespace = object()
+                wrapper = Wrapper([], False, 0)
+                wrapper.pid = 40
+                node = str(Path(root) / 'absent') if mode == 'no-exec' else sys.executable
+                enrollment = handoff['FinalizationEnrollment'](
+                    node, str(Path(root) / mode), 'project', 'session', 'round', sequence)
+                gate.own(namespace, wrapper, finalization=enrollment)
+
+                def prove(candidate, deadline):
+                    member = handoff['FinalizationMember']
+                    return handoff['FinalizationProof'](
+                        candidate, '12345678-1234-4234-8234-123456789abc', 'pid:[123]', 100, 40, 101,
+                        (member('init', 41, 102), member('worker', 42, 103)))
+
+                def action():
+                    return gate.record_finalization(
+                        namespace, close_admissions=lambda _: True, request_stop=lambda *_: 'graceful',
+                        prove_stopped=prove, retain_capture=lambda _: 'a' * 64)
+
+                with patch.dict(handoff_globals, _WRITER=worker):
+                    if mode == 'confirmed':
+                        assert action()['generationSequence'] == sequence
+                    elif mode == 'interrupted':
+                        def interrupted(sock, data):
+                            assert gate.receipt_outcome_unknown()
+                            raise KeyboardInterrupt()
+                        with patch.object(real_socket.socket, 'sendall', interrupted):
+                            try:
+                                action()
+                            except KeyboardInterrupt:
+                                pass
+                            else:
+                                raise AssertionError('writer interrupt swallowed')
+                    else:
+                        expect_unproven(action, 'stop-writer-unavailable')
+                    assert gate.stop_proved(namespace)
+                    expect_unproven(action, 'finalization-enrollment-unavailable')
+
+            record(case, 1)
+            unknown = case in ('missing', 'interrupted', 'bad-exit', 'bad-reply')
+            assert gate.receipt_outcome_unknown() is unknown
+            if case == 'missing':
+                saved = json.loads((Path(root) / case).read_bytes())
+                assert saved['receipt']['generationSequence'] == 1
+                assert saved['receipt']['finalCaptureVersion'] == 'a' * 64
+                record('confirmed', 2)
+                assert gate.receipt_outcome_unknown()
+            assert gate.consume_restart(other, proof, proof.proved_at + 1) is (not unknown)
+            assert gate._owned[id(other)].receipt is None
+            assert not gate.consume_restart(other, proof, proof.proved_at + 2)
+            (Path(root) / 'confirmed').unlink(missing_ok=True)
 
 
 def check_writer_transport_and_reply():
@@ -1083,6 +1167,7 @@ def check():
     check_finalization_capture_binding()
     check_record_finalization()
     check_record_finalization_edge_guards()
+    check_unacknowledged_write()
     check_writer_transport_and_reply()
 
     print('strict supervisor handoff checks passed')

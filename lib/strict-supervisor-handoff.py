@@ -111,6 +111,7 @@ class StopHandoff:
         self._prove = prove
         self._stop_seconds = stop_seconds
         self._owned = {}
+        self._unacknowledged_receipts = set()
 
     def own(self, namespace, wrapper, *, finalization=None):
         if id(namespace) in self._owned or any(entry.wrapper is wrapper for entry in self._owned.values()):
@@ -148,6 +149,14 @@ class StopHandoff:
     def stop_proved(self, namespace):
         owned = self._owned.get(id(namespace))
         return owned is not None and owned.stopped
+
+    def receipt_outcome_unknown(self):
+        """A receipt may have been written. Host reconciliation is required.
+
+        This covers only this supervisor's stop-receipt writer. Namespace
+        teardown and other durable writes require independent accounting.
+        """
+        return bool(self._unacknowledged_receipts)
 
     def _finish(self, owned, deadline):
         proved_at, _ = self._observe_stop(owned, deadline)
@@ -274,7 +283,15 @@ class StopHandoff:
         capture_version, request = prepare_finalization_request(
             enrollment.context(), enrollment.generation_sequence, observation, proof,
             lambda: self.bind_finalization_capture(namespace, observation, retain_capture))
-        return _write_finalization_receipt(enrollment, capture_version, request)
+        # A partial send, interruption or lost reply can leave a committed
+        # record. Only a canonical, bound acknowledgement after writer exit
+        # resolves this namespace's entry. There is no retry or reset here.
+        key = id(namespace)
+        reply = _write_finalization_receipt(
+            enrollment, capture_version, request,
+            before_send=lambda: self._unacknowledged_receipts.add(key))
+        self._unacknowledged_receipts.remove(key)
+        return reply
 
     def confirm(self, namespace, deadline):
         owned = self._begin(namespace)
@@ -288,7 +305,8 @@ class StopHandoff:
                 or type(requested_at) is not int or requested_at <= receipt.proved_at):
             return False
         owned.receipt = None
-        return True
+        # Burn even a valid proof if this supervisor has an unsettled write.
+        return not self.receipt_outcome_unknown()
 
 
 def prepare_finalization_request(context, generation_sequence, observation, proof, bind_capture):
@@ -329,7 +347,7 @@ def _remaining(deadline):
     return seconds
 
 
-def _writer_reply(enrollment, binding, request):
+def _writer_reply(enrollment, binding, request, *, before_send=None):
     process = None
     deadline = time.monotonic() + _WRITER_SECONDS
     try:
@@ -340,6 +358,8 @@ def _writer_reply(enrollment, binding, request):
                                        cwd=_WRITER.parent, env={}, close_fds=True)
             child.close()
             parent.settimeout(_remaining(deadline))
+            if before_send is not None:
+                before_send()
             parent.sendall(request)
             parent.shutdown(socket.SHUT_WR)
             response = bytearray()
@@ -366,10 +386,10 @@ def _writer_reply(enrollment, binding, request):
                 raise StopUnproven('stop-writer-cleanup-unproven') from exc
 
 
-def _write_finalization_receipt(enrollment, capture_version, request):
+def _write_finalization_receipt(enrollment, capture_version, request, *, before_send=None):
     binding = dict(stopEvidenceDirectory=enrollment.stop_directory, expectedContext=enrollment.context(),
                    expectedGenerationSequence=enrollment.generation_sequence, expectedFinalCaptureVersion=capture_version)
-    wire = _writer_reply(enrollment, binding, request)
+    wire = _writer_reply(enrollment, binding, request, before_send=before_send)
     try:
         reply = json.loads(wire)
         if (type(reply) is dict and set(reply) == {'kind', 'generationSequence', 'finalCaptureVersion', 'stopEvidenceVersion'}

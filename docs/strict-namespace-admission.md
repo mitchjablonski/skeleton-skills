@@ -80,6 +80,15 @@ admission gate and durably revokes authority admissions. The supervisor proves
 teardown and reaps the wrapper before the host captures the stopped stage.
 Only the host capture worker receives the stage descriptor.
 
+The supervisor tracks an outstanding receipt write from immediately before
+the first send until the writer exits successfully and its exact reply
+matches the generation and final capture. A missing or invalid reply leaves
+the write in doubt even after the namespace stops. The same supervisor
+then refuses restart and consumes any valid stop proof presented for it.
+A later receipt for another namespace cannot clear the doubt. This check
+is local to the running supervisor and covers only the receipt writer.
+Reconcile private history on the host before starting a new supervisor.
+
 The host reopens the acknowledged stop receipt and installs the captured
 output as an immutable version. It checks that publication refuses before
 final-output authority exists. After the finalizer records authority, the
