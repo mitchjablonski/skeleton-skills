@@ -316,6 +316,7 @@ def run_probe(mod_g, cases):
             elif cmd[i] == "--setenv": setenvs[cmd[i+1]] = cmd[i+2]; i += 3
             else: i += 1
         check_binds(binds, mod_g["INNER"], mod_g["HOOK_WITNESS"])
+        assert sorted(d for op, s, d in binds if op == "--bind") == ["/home/agent", "/work"], (case, binds)
         for k in ("WSL_INTEROP", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER"):
             assert k not in setenvs, (case, k)
         assert all(not k.startswith("MCP_") for k in setenvs), setenvs
