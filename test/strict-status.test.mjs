@@ -234,6 +234,8 @@ test("refusePrivileged: an active status held past its evidence's expiresAt is r
     { ...active, evidence: (({ expiresAt, ...e }) => e)(evidence) },
     { ...active, evidence: Object.create({ expiresAt: "2999-01-01T00:00:00.000Z" }) },
     { ...active, evidence: { get expiresAt() { throw new Error("getter"); } } },
+    // evidence itself inherited from the status's prototype
+    Object.assign(Object.create({ evidence: active.evidence }), { requested: true, state: "active", privilegedActions: "allowed" }),
   ];
   for (const [i, st] of hand.entries()) assert.equal(refusePrivileged(st, "approve", NOW), expired("approve"), `hand-built ${i}`);
   assert.equal(refusePrivileged({ ...active, evidence: { ...evidence } }, "approve", NOW), null, "a faithful copy is still allowed: this is copy, not a gate");
