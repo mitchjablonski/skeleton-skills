@@ -535,7 +535,7 @@ for (const [stubbornRole, phase, scratchFiles] of [
   });
 }
 
-test('#75: 385-tuple Python/JS grid pins _cleanup normalization and parser bijection',
+test('#75: 385-tuple refusal-code x cleanup-probe grid pins _cleanup normalization and parser bijection',
   { skip: process.platform !== 'linux' }, () => {
     const result = spawnSync('/usr/bin/python3', ['-I', '-c', String.raw`
 import json, runpy
@@ -603,7 +603,7 @@ print(json.dumps(rows))
     assert.deepEqual([...emittedTuples].sort(), [...jsAccepted].sort());
   });
 
-test('#75: cross-layer failure-injection harness covers stale generation, moved mounts, sentinels, missing filter, and unproven stop',
+test('#75: synthetic phase-return and real RelayTextFilter failure harness pins bootstrap refusal handling',
   { skip: process.platform !== 'linux' }, () => {
     const result = spawnSync('/usr/bin/python3', ['-I', '-c', String.raw`
 import json, pathlib, runpy, sys, tempfile
@@ -613,7 +613,7 @@ Filter = runpy.run_path("test/live/strict-agent-relay-filter.py")["RelayTextFilt
 node_bin = sys.argv[1]
 cases = []
 
-def run_fault(label, fail_phase, fail_fn, probe_fn):
+def run_fault(label, fail_phase, fail_fn, probe_fn, obs=None):
     trace = []
     def mk_ok(p):
         def _step():
@@ -630,7 +630,7 @@ def run_fault(label, fail_phase, fail_fn, probe_fn):
     steps[fail_phase] = _bad
     report = run(steps, mk_cleanup)
     assert trace == [*phases[:phases.index(fail_phase) + 1], "cleanup:" + fail_phase], (label, trace)
-    cases.append({"label": label, "report": report, "fallback": fallback(fail_phase), "agentFallback": fallback("agent")})
+    cases.append({"label": label, "report": report, "fallback": fallback(fail_phase), "agentFallback": fallback("agent"), "obs": obs})
 
 run_fault("stale-gen-stopped", "readiness", lambda: {"phase": "readiness", "ok": False, "code": "evidence-invalid"}, lambda _p: "stopped")
 run_fault("stale-gen-unproven", "readiness", lambda: {"phase": "readiness", "ok": False, "code": "evidence-invalid"}, lambda _p: "unproven")
@@ -646,18 +646,25 @@ with tempfile.TemporaryDirectory(prefix="skel-75-harness-") as td:
     corrupt_js.write_text("process.stdout.write(Buffer.from([255, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);\n")
     stalled_js.write_text("setInterval(() => {}, 1000);\n")
     for name, worker, raise_closed in [("filter-corrupt", corrupt_js, False), ("filter-stalled", stalled_js, True)]:
-        def _filter_fault(w=worker, rc=raise_closed):
+        obs = {}
+        def _filter_fault(w=worker, rc=raise_closed, o=obs):
             child = Filter(node_bin, str(w))
+            o["constructed"] = True
             try:
-                assert child.withheld() is None
-                assert child._child.poll() is not None
+                o["withheld"] = child.withheld()
+                o["pollBeforeFinally"] = child._child.poll()
+                o["failedFlag"] = child._failed
                 if rc:
-                    child.push(b"probe")
-                    raise AssertionError("push succeeded on failed filter")
+                    try:
+                        child.push(b"probe")
+                        o["pushOutcome"] = "returned"
+                    except Exception as exc:
+                        o["pushOutcome"] = f"{type(exc).__name__}:{exc}"
+                        raise
                 return {"phase": "agent", "ok": False, "code": "evidence-invalid"}
             finally:
                 child.close()
-        run_fault(name, "agent", _filter_fault, lambda _p: "retained")
+        run_fault(name, "agent", _filter_fault, lambda _p: "retained", obs=obs)
 
 for name, fail_fn, probe_val in [
     ("stop-step-unproven", lambda: {"phase": "stop", "ok": False, "code": "step-failed"}, "unproven"),
@@ -677,24 +684,39 @@ print(json.dumps(cases))
     const cases = JSON.parse(result.stdout);
     assert.equal(cases.length, 12);
     const byLabel = Object.fromEntries(cases.map((c) => [c.label, c]));
+    const expectedTriples = {
+      'stale-gen-stopped': { phase: 'readiness', code: 'evidence-invalid', cleanup: 'stopped' },
+      'stale-gen-unproven': { phase: 'readiness', code: 'evidence-invalid', cleanup: 'unproven' },
+      'moved-mount-drift': { phase: 'history', code: 'evidence-invalid', cleanup: 'stopped' },
+      'moved-mount-midcommit': { phase: 'history', code: 'store-outcome-unknown', cleanup: 'retained' },
+      'sentinel-launch': { phase: 'agent', code: 'evidence-invalid', cleanup: 'stopped' },
+      'sentinel-restart-drift': { phase: 'restart', code: 'evidence-invalid', cleanup: 'retained' },
+      'sentinel-restart-store': { phase: 'restart', code: 'store-outcome-unknown', cleanup: 'retained' },
+      'filter-corrupt': { phase: 'agent', code: 'evidence-invalid', cleanup: 'retained' },
+      'filter-stalled': { phase: 'agent', code: 'step-failed', cleanup: 'retained' },
+      'stop-step-unproven': { phase: 'stop', code: 'step-failed', cleanup: 'unproven' },
+      'stop-timeout-false-stopped': { phase: 'stop', code: 'deadline-exceeded', cleanup: 'unproven' },
+      'stop-store-probe-raises': { phase: 'stop', code: 'store-outcome-unknown', cleanup: 'unproven' },
+    };
+    assert.deepEqual(Object.keys(byLabel).sort(), Object.keys(expectedTriples).sort());
     for (const c of cases) {
       assert.ok(parseBootstrapRefusal(c.report), c.label);
+      assert.deepEqual(c.report, { version: 1, strictState: 'unverified', ...expectedTriples[c.label] }, c.label);
       const rendered = render(c.report);
       assert.ok(rendered.endsWith(NO_CLAIM), c.label);
       assert.doesNotMatch(rendered, /secret-stop|relay-filter-|restart|retry|resume|skel-75-harness/i, c.label);
     }
-    assert.equal(byLabel['stale-gen-stopped'].report.cleanup, 'stopped');
-    assert.equal(byLabel['stale-gen-unproven'].report.cleanup, 'unproven');
-    assert.equal(byLabel['moved-mount-midcommit'].report.code, 'store-outcome-unknown');
     assert.match(render(byLabel['moved-mount-midcommit'].report), /write may have completed[\s\S]*Only after shutdown is verified/);
-    assert.equal(byLabel['sentinel-launch'].report.phase, 'agent');
-    assert.equal(byLabel['sentinel-restart-store'].report.phase, 'restart');
-    assert.equal(byLabel['sentinel-restart-store'].report.code, 'store-outcome-unknown');
-    assert.equal(byLabel['filter-corrupt'].report.code, 'evidence-invalid');
-    assert.equal(byLabel['filter-stalled'].report.code, 'step-failed');
+    for (const filterName of ['filter-corrupt', 'filter-stalled']) {
+      const obs = byLabel[filterName].obs;
+      assert.equal(obs.constructed, true, filterName);
+      assert.equal(obs.withheld, null, filterName);
+      assert.notEqual(obs.pollBeforeFinally, null, filterName);
+      assert.equal(obs.failedFlag, true, filterName);
+    }
+    assert.equal(byLabel['filter-stalled'].obs.pushOutcome, 'RuntimeError:relay-filter-closed');
     for (const stopName of ['stop-step-unproven', 'stop-timeout-false-stopped', 'stop-store-probe-raises']) {
       const c = byLabel[stopName];
-      assert.equal(c.report.cleanup, 'unproven');
       const text = render(c.report);
       assert.match(text, /host controls outside the session .*verify shutdown/);
       assert.doesNotMatch(text, /launcher's stop/);
