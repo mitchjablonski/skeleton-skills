@@ -49,6 +49,48 @@ test('bootstrap failures identify the original step and final cleanup separately
   assert.deepEqual({ ...copy }, refusal());
 });
 
+test('failed stop directs the operator to host shutdown instead of repeating the failed step', () => {
+  for (const code of ['step-failed', 'deadline-exceeded', 'store-outcome-unknown']) {
+    const text = render(refusal({ phase: 'stop', code }));
+    assert.match(text, /host controls outside the session .*verify shutdown/);
+    assert.doesNotMatch(text, /launcher's stop|verified shutdown and/);
+  }
+  assert.match(render(refusal()), /launcher's stop/);
+});
+
+test('private supervisor fallback needs no Node renderer or child-provided details',
+  { skip: process.platform !== 'linux' }, () => {
+    const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', String.raw`
+import json, runpy
+plan = runpy.run_path("lib/strict-bootstrap-plan.py")
+fallback = plan["render_host_fallback"]
+class Trap(str):
+    def __str__(self):
+        raise AssertionError("unexpected conversion")
+    def __eq__(self, other):
+        raise AssertionError("unexpected comparison")
+for bad in (Trap("stop"), None, {"cleanup": "stopped"}, "stop\n\x1b[2J", "/private", ""):
+    assert fallback(bad) == fallback(None)
+print(json.dumps([fallback(phase) for phase in (*plan["PHASES"], None)]))
+`], { encoding: 'utf8', env: {}, timeout: 10_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    const messages = JSON.parse(result.stdout);
+    const phases = ['preflight', 'directories', 'history', 'authority', 'console', 'readiness',
+      'listener', 'browser', 'agent', 'stop', 'restart', 'unknown'];
+    assert.equal(messages.length, phases.length);
+    for (const [i, message] of messages.entries()) {
+      const where = phases[i] === 'unknown' ? '' : ` during ${phases[i]}`;
+      assert.ok(message.startsWith(`Launcher status unavailable${where}. Strict status remains unverified.`));
+      assert.match(message, /may still be running[\s\S]*untrusted[\s\S]*host controls outside the session .*verify shutdown/);
+      assert.doesNotMatch(message, /launcher's stop|verified shutdown and|[{}\x1b]|\/private/);
+      const uncertain = ['history', 'authority', 'stop', 'restart', 'unknown'].includes(phases[i]);
+      assert.equal(message.includes('A write may have completed.'), uncertain);
+      if (uncertain) assert.match(message, /Only after shutdown is verified, reconcile[\s\S]*Do not edit records or remove locks/);
+    }
+  });
+
 test('unreadable or contradictory bootstrap reports never reassure or echo input', () => {
   const unknown = render(null);
   assert.match(unknown, /status could not be read/);
