@@ -300,7 +300,9 @@ test("#78 copy: every agent-facing strict string names the control terminal one 
   const tab = new RegExp(`[Tt]${CONTROL_TAB.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
   const stray = (text) => {
     // Link targets are file names (strict-pty-output.md), not copy; link text still counts.
-    const rest = text.replace(/\]\([^)\s]*\)/g, "]").replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
+    // Emphasis, code, quote and bracket marks go too, so they can't split a phrase.
+    const rest = text.replace(/\]\([^)\s]*\)/g, "]").replace(/[\[\]*`"“”]/g, "").replace(/’/g, "'")
+      .replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
     const m = SURFACE.exec(rest);
     return m ? rest.slice(Math.max(0, m.index - 40), m.index + m[0].length + 20) : null;
   };
@@ -310,7 +312,8 @@ test("#78 copy: every agent-facing strict string names the control terminal one 
   // The allow-list catches synonyms, not only the old name.
   for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL",
     "H0, typing the approval in the private terminal without a code", "Type codes only in the operator terminal.", "the launcher's dedicated private operator terminal",
-    "the launcher's very own separate window", "the protected terminal", "the trusted shell", "the host tty", "the banner tab", "the launcher's PTY", "the control shell", "the operator-facing console", "[the private terminal](strict-pty-output.md)"])
+    "the launcher's very own separate window", "the protected terminal", "the trusted shell", "the host tty", "the banner tab", "the launcher's PTY", "the control shell", "the operator-facing console", "[the private terminal](strict-pty-output.md)",
+    "Type it in the **control** window.", "Type it in the `launcher` terminal.", "Use the launcher’s window."])
     assert.notEqual(stray(`${CONTROL_TAB}. ${mutant}`), null, mutant);
   for (const fine of ["No launcher, console or page does this yet.", "It goes through the protected page, not from this terminal.", "The launcher must refuse when display or seat evidence is missing."])
     assert.equal(stray(`Reopen it from ${CONTROL_TAB}. ${fine}`), null, fine);
