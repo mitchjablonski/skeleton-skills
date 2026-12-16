@@ -1073,7 +1073,7 @@ def check_reopen():
     # Start from an unbound namespace every time. A previously bound
     # namespace would mask any missing guard in the initial bind.
     for fault in ('finalization', 'reused-peer', 'dead-peer', 'aliased', 'wrong-listener',
-                  'admitting', 'changed-enrollment'):
+                  'admitting', 'changed-enrollment', 'wrapper-alias'):
         gate, namespace, events, _ = setup()
         old = SimpleNamespace(enrollment=object(), authority=peer(), console=peer())
         listener = SimpleNamespace(generation=old, process=peer())
@@ -1096,6 +1096,11 @@ def check_reopen():
         elif fault == 'aliased':
             listener.process = old.authority
             reason = 'restart-peer-unavailable'
+        elif fault == 'wrapper-alias':
+            # All three peers are distinct and live. Only the wrapper aliases.
+            namespace = object()
+            gate.own(namespace, listener.process)
+            reason = 'restart-peer-unavailable'
         elif fault == 'wrong-listener':
             listener.generation = object()
         elif fault == 'changed-enrollment':
@@ -1116,7 +1121,7 @@ def check_reopen():
     for fault in ('graceful', 'forced', 'wrong-gate', 'peer-lost', 'stop-failed', 'bad-path', 'missing-path',
                   'proof', 'retire-failed', 'live-console', 'live-authority', 'live-listener',
                   'clock', 'reopen-failed', 'old-generation', 'old-console', 'old-enrollment', 'dead-authority',
-                  'fault-stop', 'reentrant', 'aliased-successor'):
+                  'fault-stop', 'reentrant', 'reentrant-proof-failure', 'aliased-successor'):
         gate, namespace, events, proof = setup()
         old = SimpleNamespace(enrollment=object(), authority=peer(), console=peer(),
                               close_reports=lambda: events.append('close'))
@@ -1184,10 +1189,12 @@ def check_reopen():
         expect_unproven(lambda: restart(object()))
         expect_unproven(lambda: restart(selected=object()))
         assert not events
-        if fault == 'reentrant':
+        if fault in ('reentrant', 'reentrant-proof-failure'):
+            proof.result = fault == 'reentrant'
+
             def during_materialization(*_):
-                expect_unproven(restart, 'restart-admission-unproven')
-                assert gate.stop_proved(namespace)
+                expect_unproven(restart, 'restart-admission-unproven' if proof.result else 'namespace-proof-missing')
+                assert gate.stop_proved(namespace) is proof.result
                 return True
 
             for sequence in (0, 1):
@@ -1195,7 +1202,7 @@ def check_reopen():
                 assert admission.admit(old.enrollment, report, sequence, during_materialization,
                                        lambda _: events.append('start')) is None
             assert not admission.bound_to(old)
-            assert events == ['terminate', ('prove', 130), ('wait', 22)]
+            assert events == ['terminate', ('prove', 130)] + ([('wait', 22)] if proof.result else [])
         elif fault in ('graceful', 'forced'):
             assert restart() is not old
             assert events == ['planned', ('prove', 130), ('wait', 25), 'close', 'retire', 'stage']
