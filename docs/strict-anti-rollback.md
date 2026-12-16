@@ -15,7 +15,7 @@ human confirmation (D4) is an injected callback there, and re-anchoring a
 D1-D4, now decided (see "Decisions"), do not change any of it yet. An unwired
 ext4 file store ([`lib/strict-anchor-file-store.mjs`](../lib/strict-anchor-file-store.mjs))
 implements the injected interface for disposable directories. There is no
-Windows-side storage, recovery event log or store integration. This is the
+Windows-side storage or store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
@@ -399,6 +399,28 @@ records a re-anchor event:
 - under Tier B, the counter value.
 
 It never deletes the evidence of the mismatch.
+
+**Event log (unwired).** The file store can keep the recovery events in one
+`events` file per anchor directory. It is opt-in. The host creates it once with
+`createAnchorEventLog` and a random ID that it has already stored outside the
+directory, and opens the store with the same ID. A missing, damaged or recreated
+log then refuses, and recovery changes nothing. Ordinary reads don't use the log.
+- **Order.** Each event is synced and read back before the write it describes. It
+  therefore says that the write was about to happen, not that it did.
+- **Re-runs.** A re-run after a crash may record an event again. Both are kept,
+  and the reader marks the later one `repeats` when it equals the context's
+  previous event except for its time. That means the earlier attempt may not have
+  finished. A later re-anchor between the same two heads, with no other event in
+  between, is marked the same way.
+- **Format.** A SHA-256 line, then canonical JSON
+  (`skel/strict-anti-rollback/events/v1`). The whole file is replaced for each
+  event, so a partial write leaves the old log or the new one.
+- **Size.** At most 4 MiB. A full log refuses further recovery in that directory,
+  and nothing rotates or trims it.
+- **Limits.** The digest detects damage, not forgery. An older complete copy of
+  the same log is accepted, so a restore of the anchor directory also loses the
+  later events without a refusal. The I/O error rule for the file store applies
+  here too.
 
 **Adoption.** A store created before anchoring existed has no entry, so it opens
 as `anchor-missing`. Adopting it is a first re-anchor, under the same operator

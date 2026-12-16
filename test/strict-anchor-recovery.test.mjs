@@ -178,6 +178,18 @@ onBothStores(fakeAnchor)("retireContext: a crash at any step never lets a lost r
   });
 });
 
+onBothStores(fakeAnchor)("a failed clear stops the retirement", newAnchor => {
+  const anchor = newAnchor(), store = anchor.openStore?.(CTX) ?? anchor, events = [];
+  store.withLock(() => {
+    store.writePending(CTX, { instanceId: ID, token: T1, initialHead: text(0) });
+    store.writeEntry(CTX, { status: "live", instanceId: ID, head: anchorHeadOf("authority", authority(0)) });
+  });
+  const failing = { ...store, appendEvent: (key, event) => { events.push(event); }, clearPending() { throw Error("EIO"); } };
+  assert.throws(() => createAnchorRecovery(failing, { now: () => 1 }).retireContext({ contextKey: CTX }), /EIO/);
+  assert.deepEqual(events, [{ type: "cancel-pending", instanceId: ID, token: T1, at: 1 }]);
+  assert.equal(store.withLock(() => store.readEntry(ID)).status, "live");
+});
+
 test("recovery input and store validation", () => {
   assert.throws(() => createAnchorRecovery({ withLock() {} }, { now: () => 1 }), /lacks/);
   const anchor = fakeAnchor();
