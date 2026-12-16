@@ -1,6 +1,6 @@
 # Strict anti-rollback anchor (X11, proposal)
 
-Status: **design proposal for review.** The only code is a mock-only core,
+Status: **design proposal for review.** The code starts from a mock-only core,
 [`lib/strict-anchor-head.mjs`](../lib/strict-anchor-head.mjs), wired into
 nothing: instance IDs, heads and their ordered comparison, plus the read and
 enrollment decision tables in
@@ -12,8 +12,10 @@ adoption format migration) in
 [`lib/strict-anchor-recovery.mjs`](../lib/strict-anchor-recovery.mjs). The
 human confirmation (D4) is an injected callback there, and re-anchoring a
 `store-missing` entry is left open.
-D1-D4, now decided (see "Decisions"), do not change any of it yet. There is no real anchor storage, lock, sync or
-store integration. This is the
+D1-D4, now decided (see "Decisions"), do not change any of it yet. An unwired
+ext4 file store ([`lib/strict-anchor-file-store.mjs`](../lib/strict-anchor-file-store.mjs))
+implements the injected interface for disposable directories. There is no
+Windows-side storage, recovery event log or store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
@@ -271,6 +273,16 @@ and mismatched entries throw, including retired entries. The reader never
 repairs a record or converts an error to a missing entry. This offline code
 does not establish the file's identity or implement Windows directory
 protection, locks, writes or rollback enforcement.
+
+**File store (unwired).** Each handle is bound by the host to one context and
+kind, because the coordinator looks an entry up by instance ID alone. The files
+are `entry-<context hash>-<instance ID>` and `pending-<context hash>`, mode 0600
+in a 0700 directory. A pending file is canonical JSON with `contextKey`, `format`
+(`skel/strict-anti-rollback/pending/v1`), `initialHead`, `instanceId` and `token`.
+The directory-wide `.anchor-lock` fails fast and is never expired. A failure
+before the rename or unlink leaves the entry unchanged. A later one reports an
+unknown outcome, and the next locked read decides from the files. Retired
+entries are permanent and nothing bounds or cleans them up yet.
 
 **Enrollment.** An initial-shaped store is not proof of an interrupted
 enrollment: the human record and the journal keep their existing initial
