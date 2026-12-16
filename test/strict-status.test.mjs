@@ -292,15 +292,17 @@ test("#78 copy: every agent-facing strict string names the control terminal one 
   // Allow-list: an anchor word (control, launcher, private, operator ...) up to
   // three words before a surface noun (tab, window, terminal, shell ...) names a
   // control surface, and must be CONTROL_TAB itself: removing every CONTROL_TAB
-  // must leave no such phrase. Punctuation ends a phrase, so "launcher, console
+  // must leave no such phrase, nor the banner's name on its own. Punctuation ends a phrase, so "launcher, console
   // or page" as a list of parts is not one.
   const ANCHOR = "control|launcher|strict|private|operator|protected|trusted|host|banner";
   const NOUN = "tab|window|terminal|pane|panel|console|screen|seat|surface|pty|tty|shell";
-  const SURFACE = new RegExp(`\\b(${ANCHOR})(?:'s)?(?:[\\s/-]+[^\\s.!?,;:|()]+){0,3}?[\\s/-]+(${NOUN})s?\\b|\\bwindow titled\\b`, "i");
+  const SURFACE = new RegExp(`\\b(${ANCHOR})(?:'s)?(?:[\\s/-]+[^\\s.!?,;:|()]+){0,3}?[\\s/-]+(${NOUN})s?\\b|\\bwindow titled\\b|SKELETON STRICT CONTROL`, "i");
   const tab = new RegExp(`[Tt]${CONTROL_TAB.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
   const stray = (text) => {
     // Link targets are file names (strict-pty-output.md), not copy; link text still counts.
-    const rest = text.replace(/\]\([^)\s]*\)/g, "]").replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
+    // Emphasis, code, quote and bracket marks go too, so they can't split a phrase.
+    const rest = text.replace(/\]\([^)\s]*\)/g, "]").replace(/[\[\]*`"“”]/g, "").replace(/’/g, "'")
+      .replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
     const m = SURFACE.exec(rest);
     return m ? rest.slice(Math.max(0, m.index - 40), m.index + m[0].length + 20) : null;
   };
@@ -310,7 +312,8 @@ test("#78 copy: every agent-facing strict string names the control terminal one 
   // The allow-list catches synonyms, not only the old name.
   for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL",
     "H0, typing the approval in the private terminal without a code", "Type codes only in the operator terminal.", "the launcher's dedicated private operator terminal",
-    "the launcher's very own separate window", "the protected terminal", "the trusted shell", "the host tty", "the banner tab", "the launcher's PTY", "the control shell", "the operator-facing console", "[the private terminal](strict-pty-output.md)"])
+    "the launcher's very own separate window", "the protected terminal", "the trusted shell", "the host tty", "the banner tab", "the launcher's PTY", "the control shell", "the operator-facing console", "[the private terminal](strict-pty-output.md)",
+    "Type it in the **control** window.", "Type it in the `launcher` terminal.", "Use the launcher’s window.", "the tab showing the SKELETON STRICT CONTROL banner"])
     assert.notEqual(stray(`${CONTROL_TAB}. ${mutant}`), null, mutant);
   for (const fine of ["No launcher, console or page does this yet.", "It goes through the protected page, not from this terminal.", "The launcher must refuse when display or seat evidence is missing."])
     assert.equal(stray(`Reopen it from ${CONTROL_TAB}. ${fine}`), null, fine);
@@ -649,6 +652,31 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
   const flat = guide.replace(/\s+/g, " ");
   assert.ok(flat.includes("Strict is not available in this release and nothing here enforces it."));
   assert.ok(flat.includes("Finalize is not offered in the proposed v1"));
+});
+
+test("operator guide: the next-step table is strict.next for every state and reason but active", () => {
+  const guide = fs.readFileSync(path.join(HERE, "..", "docs", "strict-operator-guide.md"), "utf8");
+  const section = guide.slice(guide.indexOf("## 5. "), guide.indexOf("## 6. "));
+  const table = section.slice(section.indexOf("| State or reason | Next step |"));
+  const rows = new Map([...table.matchAll(/^\| `([a-z-]+)` \| (.+) \|$/gm)].map((m) => [m[1], m[2]]));
+  const want = new Map();
+  for (const { evidence } of EVERY_STATUS) {
+    const st = classifyEvidence(evidence, CONTEXT);
+    if (st.state !== "active") want.set(st.reason ?? st.state, st.next.split(" Approve, reshape and finalize are refused in this session.")[0]);
+  }
+  assert.equal(want.size, EVIDENCE_REASONS.length + LOCAL_REASONS.length + 2);
+  assert.deepEqual([...rows].sort(), [...want].sort());
+});
+
+test("README and operator guide: every gated command refuses in strict in every state, active included", () => {
+  const read = (rel) => fs.readFileSync(path.join(HERE, "..", rel), "utf8").replace(/\s+/g, " ");
+  const readme = read("README.md"), guide = read("docs/strict-operator-guide.md");
+  assert.match(readme, /`skel approve`, `reshape`, `finalize`, `migrate`, `init --force` and a plain `init` over an existing project are refused from inside the session in every state, `active` included/);
+  assert.doesNotMatch(readme, /anything but `active` refuses/);
+  assert.match(guide, /covers `skel init --force`, `skel migrate` and a plain `skel init` over an existing project, in every state, `active` included/);
+  // The commands the docs list are the ones bin/skel.mjs gates.
+  const gated = [...fs.readFileSync(BIN, "utf8").matchAll(/refuseInStrict\(root, "([a-z-]+)"\)/g)].map((m) => m[1]);
+  assert.deepEqual(gated.sort(), ["approve", "finalize", "init", "init-force", "migrate", "reshape"]);
 });
 
 const RECORD_NEXT = {
