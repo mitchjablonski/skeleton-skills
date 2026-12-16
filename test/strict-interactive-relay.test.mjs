@@ -482,6 +482,7 @@ try:
     r.poll(0.01)
     assert idle_events == []
     r.receive(frame(b"O", b"def"))  # status resets timer to 11.9, count -> 9
+    now[0] = 12.1
     r.receive(frame(b"S", b'{"event":"ready"}'))  # status frames must not advance/reset timer
     now[0] = 12.2  # past 10.0 + 2.0, but only 0.3s since last PTY chunk
     r.poll(0.01)
@@ -556,6 +557,52 @@ try:
     next_push_err = outcome(lambda: r.receive(frame(b"O", b"again")))
     r.text_filter.close()
     r.listener.close()
+
+    # 6. Data already queued at deadline is received before check_idle() evaluates.
+    race_root = root / "race"
+    race_root.mkdir()
+    now = [10.0]
+    race_events = []
+    r = Relay(race_root, (1, 1, 1), node, pane,
+              report_idle=lambda g, w: race_events.append([g, list(w)]),
+              idle_window=2.0, clock=lambda: now[0])
+    inner_race = r.prepare()
+    r.receive(frame(b"O", b"\\x1b[3"))
+    assert r.pending_withheld == ("csi", 2)
+    inner_race.sendall(frame(b"O", b"1mhi"))
+    now[0] = 15.0
+    r.poll(0.01)
+    race_output = bytes(r.output).decode()
+    race_cleared = r.pending_withheld is None and r.idle_since is None
+    r.close()
+
+    # 7. poll() honors shorter caller timeout and clamps negative waits to zero.
+    short_root = root / "short"
+    short_root.mkdir()
+    short_events = []
+    r = Relay(short_root, (1, 1, 1), node, pane,
+              report_idle=lambda g, w: short_events.append([g, list(w)]),
+              idle_window=5.0)
+    r.prepare()
+    r.send.clear()  # Drain initial writable byte so select() actually waits on the timeout.
+    r.receive(frame(b"O", b"\\x1b]0;abc"))
+    t1 = _t.monotonic()
+    r.poll(0.02)
+    short_elapsed = _t.monotonic() - t1
+    r.close()
+
+    neg_root = root / "neg"
+    neg_root.mkdir()
+    now = [10.0]
+    neg_events = []
+    r = Relay(neg_root, (1, 1, 1), node, pane,
+              report_idle=lambda g, w: neg_events.append([g, list(w)]),
+              idle_window=2.0, clock=lambda: now[0])
+    r.prepare()
+    r.receive(frame(b"O", b"\\x1b]0;abc"))
+    now[0] = 20.0
+    r.poll(1.0)
+    r.close()
 finally:
     os.dup2(saved_stdin, 0)
     os.close(saved_stdin)
@@ -573,6 +620,12 @@ print(json.dumps({
     "corrupt_idle": corrupt_idle,
     "failed_after_corrupt": failed_after_corrupt,
     "next_push_err": next_push_err,
+    "race_events": race_events,
+    "race_output": race_output,
+    "race_cleared": race_cleared,
+    "short_events": short_events,
+    "short_elapsed_lt_half_sec": short_elapsed < 0.5,
+    "neg_events": neg_events,
 }))
 `, process.execPath, pane, badFilter, dir);
   assert.deepEqual(got, {
@@ -587,5 +640,11 @@ print(json.dumps({
     corrupt_idle: [],
     failed_after_corrupt: true,
     next_push_err: "relay-filter-closed",
+    race_events: [],
+    race_output: "hi",
+    race_cleared: true,
+    short_events: [],
+    short_elapsed_lt_half_sec: true,
+    neg_events: [[1, ["osc", 6]]],
   });
 });
