@@ -19,6 +19,7 @@ import {
   STOP_RECEIPT_REPLY_MAX_BYTES,
   STOP_RECEIPT_REQUEST_MAX_BYTES,
   parseStopReceiptChildReply,
+  parseStopReceiptRequest,
   receiveStopReceiptChild,
 } from "../lib/strict-stop-receipt-child.mjs";
 
@@ -67,6 +68,24 @@ function makeRequest(receiptOverrides = {}, requestOverrides = {}) {
     ...requestOverrides,
   };
 }
+
+plainTest("retained host requests use the writer's bounded single-message framing", () => {
+  const text = JSON.stringify(makeRequest());
+  const bytes = Buffer.from(text);
+  const shared = Buffer.from(new SharedArrayBuffer(bytes.length));
+  bytes.copy(shared);
+  assert.deepEqual(parseStopReceiptRequest(bytes), parseStrictStopReceipt(makeReceiptInput()));
+  for (const bad of [null, text, makeRequest(), shared, new Proxy(bytes, {}),
+    Buffer.alloc(0), Buffer.alloc(STOP_RECEIPT_REQUEST_MAX_BYTES + 1),
+    Buffer.from("\uFEFF" + text), Buffer.from(text + "\n"), Buffer.from(text + text),
+    Buffer.from(text.replace('"generationSequence":1', '"generationSequence":2,"generationSequence":1')),
+    Buffer.from(text.replace('"generationSequence":1', '"generationSequence":1.0')),
+    Buffer.from(text.replace('"format":1', '"format":2')),
+    Buffer.from(text.replace("recordStopReceipt", "registerGeneration")),
+    Buffer.from(JSON.stringify(makeRequest({}, { path: "/tmp" })))]) {
+    assert.equal(parseStopReceiptRequest(bad), null);
+  }
+});
 
 function makeEnrollment(dir, overrides = {}) {
   return {
