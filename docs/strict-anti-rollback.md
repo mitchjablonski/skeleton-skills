@@ -254,8 +254,9 @@ not behind the anchor.
 
 **Anchor layout.** The anchor is one file per instance inside a private anchor
 directory, rather than one file for the host. That limits the blast radius of a
-torn write and the lock contention between projects. Retired entries are kept,
-bounded, until an outside-host cleanup.
+torn write, not lock contention: the current file store takes one fail-fast lock
+for the whole directory, so unrelated projects do contend. Retired entries are
+kept, bounded, until an outside-host cleanup.
 
 **Offline entry format (sts-8qeh).** The proposed v1 envelope is canonical
 UTF-8 JSON, at most 8192 bytes, without a BOM or trailing newline. Its exact
@@ -281,8 +282,23 @@ in a 0700 directory. A pending file is canonical JSON with `contextKey`, `format
 (`skel/strict-anti-rollback/pending/v1`), `initialHead`, `instanceId` and `token`.
 The directory-wide `.anchor-lock` fails fast and is never expired. A failure
 before the rename or unlink leaves the entry unchanged. A later one reports an
-unknown outcome, and the next locked read decides from the files. Retired
-entries are permanent and nothing bounds or cleans them up yet.
+unknown outcome. If the writer was only killed or interrupted, the next locked
+read can decide from the files, because taking the lock syncs the directory
+first. After a real I/O error it can't: a later successful sync or read doesn't
+prove that the earlier writeback error was harmless, yet the next read may still
+return `accept`. The store doesn't detect or block this. As for the other strict
+stores, the host must stop and check storage health before anything uses the
+directory again. Retired entries are permanent and nothing bounds or cleans them
+up yet.
+
+**Open: a stale pending enrollment.** This gap is in the coordinator, so any
+anchor store has it. If the live entry is later lost and the store is back at its
+initial head, a surviving pending enrollment makes the read return `accept` with
+a new live entry, instead of refusing `anchor-missing`. The pending enrollment
+can survive a crash between writing the live entry and clearing it. It can also
+come from an ordinary enrollment attempted after the entry was lost, which writes
+it before the exclusive creation refuses. Nothing may be wired to the anchor
+before this is fixed.
 
 **Enrollment.** An initial-shaped store is not proof of an interrupted
 enrollment: the human record and the journal keep their existing initial
@@ -549,7 +565,7 @@ and cleanup finished. No latency threshold runs in CI.
 
 ## Out of scope
 
-- An implementation beyond the mock-only head core.
+- An implementation beyond the mock-only core and the unwired ext4 file store.
 - Host compromise.
 - Under Tier A, a restore of both domains in which the store is not behind the
   anchor.

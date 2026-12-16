@@ -51,7 +51,8 @@ storeTest("names are hashed, files private, absence is null, and calls need the 
     assert.deepEqual(s.readLiveEntries(CTX), [live(2)]);
     for (const call of [() => s.readPending("x"), () => s.readLiveEntries("x"), () => s.writeEntry("x", live(3)), () => s.writePending("x", PENDING),
       () => s.clearPending("x", PENDING), () => s.readEntry("../x"), () => s.writeEntry(CTX, { ...live(0), head: anchorHeadOf("journal", { entries: [] }) }),
-      () => s.writePending(CTX, { ...PENDING, initialHead: serializeAnchorHead(head(1)) }), () => s.writePending(CTX, { ...PENDING, token: "bad" }),
+      () => s.writePending(CTX, { ...PENDING, initialHead: serializeAnchorHead(head(1)) }),
+      () => s.writePending(CTX, { ...PENDING, initialHead: serializeAnchorHead(anchorHeadOf("journal", { entries: [] })) }), () => s.writePending(CTX, { ...PENDING, token: "bad" }),
     ]) assert.throws(call, code("ANCHOR_REFUSED"));
     s.writeEntry(CTX, { ...live(2), status: "retired" });
     assert.throws(() => s.writeEntry(CTX, live(3)), code("ANCHOR_REFUSED")); // permanent
@@ -99,6 +100,20 @@ storeTest("corrupt, oversized, mismatched or unsafe files refuse and are not rew
   }
   fs.writeFileSync(path.join(dir, "entry-renamed"), "");
   assert.throws(() => count(dir), code("ANCHOR_REFUSED"));
+});
+
+storeTest("a corrupt sibling, a leftover temp and an unsynced name are never read as absent or durable", t => {
+  const dir = anchorDirectory(t); put(dir, 2);
+  const file = fileOf(dir, "entry-"), temp = path.join(dir, `.anchor-${"0".repeat(8)}-0000-4000-8000-${"0".repeat(12)}.tmp`);
+  fs.copyFileSync(file, temp);
+  assert.equal(count(dir), 2);
+  assert.equal(fs.existsSync(temp), true);
+  const synced = [];
+  const s = open(dir, {}, { fsyncSync: fd => { synced.push(fs.readlinkSync(`/proc/self/fd/${fd}`)); fs.fsyncSync(fd); } });
+  s.withLock(() => { assert.ok(synced.includes(dir), "synced on acquire"); synced.length = 0; });
+  assert.ok(synced.includes(dir), "synced on release");
+  fs.writeFileSync(file, "junk");
+  assert.throws(() => s.withLock(() => s.readLiveEntries(CTX)), code("ANCHOR_REFUSED"));
 });
 
 storeTest("a file replaced or removed around a read refuses", t => {
