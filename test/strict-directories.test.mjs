@@ -318,6 +318,33 @@ function operatorFixture(t, privateFile) {
 }
 const approve = text => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1];
 
+function checkLockedReads(t, check, record, blob, receipt) {
+  const held = path.join(path.dirname(record), ".authority-lock");
+  const calls = [], open = fs.openSync, sync = fs.fsyncSync;
+  const trace = (action, name) => {
+    if (name === record || name === blob || (receipt && name === receipt)) {
+      calls.push([action, name, fs.existsSync(held)]);
+    }
+  };
+  const opened = t.mock.method(fs, "openSync", (name, ...args) => {
+    trace("open", name);
+    return open(name, ...args);
+  });
+  const synced = t.mock.method(fs, "fsyncSync", descriptor => {
+    trace("sync", fs.readlinkSync("/proc/self/fd/" + descriptor));
+    return sync(descriptor);
+  });
+  try { assert.equal(check(), "history-checked"); }
+  finally { opened.mock.restore(); synced.mock.restore(); }
+  assert.deepEqual(calls, [
+    ["open", record, true], ["open", blob, true], ["sync", blob, true],
+    // Opening the stop store validates it before the pinned receipt query.
+    ...(receipt ? [["open", receipt, true], ["sync", receipt, true],
+      ["open", receipt, true], ["sync", receipt, true]] : []),
+    ["open", record, true], ["sync", record, true],
+  ], "authority lock spans the reads and successful reopen's fsyncs");
+}
+
 linux("F5 fill reopen checks the pinned live authority and stored bytes without enrollment", t => {
   const f = operatorFixture(t);
   if (!f) return;
@@ -371,22 +398,7 @@ linux("F5 fill reopen checks the pinned live authority and stored bytes without 
   assert.equal(check(), "approval-change-required");
   f.state.source = f.state.observed = "/dev/test";
   const held = path.join(path.dirname(record), ".authority-lock");
-  const calls = [], open = fs.openSync, sync = fs.fsyncSync;
-  const opened = t.mock.method(fs, "openSync", (name, ...args) => {
-    if (name === record || name === blob) calls.push(["open", name, fs.existsSync(held)]);
-    return open(name, ...args);
-  });
-  const synced = t.mock.method(fs, "fsyncSync", descriptor => {
-    const name = fs.readlinkSync("/proc/self/fd/" + descriptor);
-    if (name === record || name === blob) calls.push(["sync", name, fs.existsSync(held)]);
-    return sync(descriptor);
-  });
-  try { assert.equal(check(), "history-checked"); }
-  finally { opened.mock.restore(); synced.mock.restore(); }
-  assert.deepEqual(calls, [
-    ["open", record, true], ["open", blob, true], ["sync", blob, true],
-    ["open", record, true], ["sync", record, true],
-  ], "authority lock spans both reads and the successful reopen's fsyncs");
+  checkLockedReads(t, check, record, blob);
   fs.mkdirSync(held, { mode: 0o700 });
   assert.equal(check(), refused);
   fs.rmdirSync(held);
@@ -423,7 +435,7 @@ linux("F5 fill reopen checks the pinned live authority and stored bytes without 
   assert.equal(check(), refused);
 });
 
-linux("F5 stop reconciliation matches the sent receipt to the enrolled store and revoked history", t => {
+for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks revoked ${phase} history against the enrolled receipt`, t => {
   const f = operatorFixture(t);
   if (!f) return;
   const { plan, run } = f;
@@ -454,7 +466,7 @@ linux("F5 stop reconciliation matches the sent receipt to the enrolled store and
     });
     return true;
   }), "history-checked");
-  assert.equal(authority.verifyAndCommit({ action: "approve", code: deriveHumanCode(state, "approve", key),
+  if (phase === "fill") assert.equal(authority.verifyAndCommit({ action: "approve", code: deriveHumanCode(state, "approve", key),
     requestId: "approve" }).kind, "committed");
   const sent = {
     ...context, format: 1, generationSequence: 1, finalCaptureVersion: final.captureVersion,
@@ -474,24 +486,40 @@ linux("F5 stop reconciliation matches the sent receipt to the enrolled store and
   store.recordStopReceipt(sent);
   assert.equal(check(instanceId), refused, "live admissions");
   assert.equal(authority.endSession({ requestId: "end" }).kind, "admissions-revoked");
-  assert.equal(check(instanceId), "history-checked");
+  if (phase === "skeleton") {
+    assert.equal(check(instanceId), refused, "revocation alone cannot settle a fill receipt");
+    return;
+  }
+  const record = path.join(f.root, "authority-v1", "human-authority.json");
+  const blob = path.join(captures.directory, final.captureVersion + ".json");
+  const evidence = path.join(dir, "stop-evidence.json");
+  checkLockedReads(t, () => check(instanceId), record, blob, evidence);
   assert.equal(check("a".repeat(64)), refused);
   assert.equal(check(undefined), "history-refused");
   assert.equal(check(instanceId, { ...sent, provedAtBootNs: 987654322 }), refused, "different proof");
   assert.equal(check(instanceId, { ...sent, sessionId: "../" }), "history-refused");
-  const other = { ...context, reviewRoundId: "other" };
-  const otherName = createHash("sha256").update('{"projectId":"proj","reviewRoundId":"other","sessionId":"session"}').digest("hex");
-  const otherStore = createStrictStopReceiptStore(path.join(parent, otherName), other);
-  otherStore.registerGeneration(1);
-  otherStore.recordStopReceipt({ ...sent, ...other });
-  assert.equal(check(otherStore.readInstanceIdentity().instanceId, { ...sent, ...other }), refused,
-    "matching stop store for another round cannot substitute for the authority");
+  for (const field of Object.keys(context)) {
+    const other = { ...context, [field]: "other" };
+    const otherName = createHash("sha256").update(JSON.stringify(other, Object.keys(other).sort())).digest("hex");
+    const otherStore = createStrictStopReceiptStore(path.join(parent, otherName), other);
+    otherStore.registerGeneration(1);
+    otherStore.recordStopReceipt({ ...sent, ...other });
+    assert.equal(check(otherStore.readInstanceIdentity().instanceId, { ...sent, ...other }), refused, field);
+  }
+  const saved = fs.readFileSync(evidence);
+  const legacy = JSON.parse(saved);
+  delete legacy.enrollmentNonce;
+  legacy.format = 1;
+  fs.writeFileSync(evidence, JSON.stringify(legacy) + "\n");
+  try {
+    assert.equal(store.readInstanceIdentity().instanceId, null);
+    assert.equal(check(instanceId), refused, "a legacy store cannot establish enrollment");
+  } finally { fs.writeFileSync(evidence, saved); }
   for (const location of [dir, parent]) {
     fs.chmodSync(location, 0o750);
     assert.equal(check(instanceId), refused);
     fs.chmodSync(location, 0o700);
   }
-  const blob = path.join(captures.directory, final.captureVersion + ".json");
   fs.writeFileSync(blob, "{}");
   assert.equal(check(instanceId), refused, "corrupt final capture");
   fs.unlinkSync(blob);
@@ -513,8 +541,23 @@ linux("F5 stop reconciliation matches the sent receipt to the enrolled store and
   });
   try { assert.equal(check(instanceId), refused); }
   finally { mount.mock.restore(); }
-  // A replacement with byte-identical files still changes the pinned directory.
+  // Move the original round back unchanged beneath a replacement parent.
+  const moved = parent + "-moved";
   const sync = fs.fsyncSync;
+  const swap = t.mock.method(fs, "fsyncSync", fd => {
+    const result = sync(fd);
+    if (fs.readlinkSync("/proc/self/fd/" + fd) === record) {
+      fs.renameSync(parent, moved);
+      fs.mkdirSync(parent, { mode: 0o700 });
+      fs.renameSync(path.join(moved, digest), dir);
+    }
+    return result;
+  });
+  try { assert.equal(check(instanceId), refused); }
+  finally { swap.mock.restore(); }
+  assert.ok(fs.existsSync(moved));
+  assert.equal(check(instanceId), "history-checked");
+  // A replacement with byte-identical files still changes the pinned directory.
   let replaced = false;
   const hook = t.mock.method(fs, "fsyncSync", fd => {
     const result = sync(fd);

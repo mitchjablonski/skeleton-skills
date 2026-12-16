@@ -391,8 +391,11 @@ exclude concurrent writers and supply the independently retained enrollment
 instance ID and exact sent receipt body. A missing pin, missing or locked
 store, different enrollment or generation, or unverified capture refuses.
 Never take the expected identity from the directory under inspection.
-Only `history-checked` confirms the matching write. A refusal cannot
-distinguish a missing write from an unobservable one. Keep the state for
+`history-checked` means the matching receipt was visible and this check's
+syncs succeeded. If the original write or an earlier sync reported a storage
+error, stop writers and check storage health before using the store again.
+A later match or successful sync cannot establish durability after that error.
+A refusal cannot distinguish a missing write from an unobservable one. Keep the state for
 outside reconciliation and do not resend. Durable custody of the pins and
 the original request, enrollment wiring and rollback protection remain open.
 
