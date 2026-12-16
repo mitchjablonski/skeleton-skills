@@ -1,6 +1,6 @@
 // #99/X11: anchor coordinator over an injected anchor store (lib/strict-anchor-coordinator.mjs, MOCK-ONLY).
 // Vector numbers refer to docs/strict-anti-rollback.md "Acceptance vectors".
-// The anchor store is an in-memory fake; interleavings are simulated inside
+// The anchor store is an in-memory fake (vector 18 also runs on files); interleavings are simulated inside
 // the caller's prove()/create() callbacks.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -8,6 +8,7 @@ import {
   ANCHOR_HEAD_FORMAT, anchorHeadOf, canonicalAnchorJson, humanRecordInstanceId, journalInstanceId, serializeAnchorHead,
 } from "../lib/strict-anchor-head.mjs";
 import { ANCHOR_COORDINATOR_REFUSAL_CODES, createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
+import { coordinatorFor, onBothStores } from "./strict-anchor-file-fixture.mjs";
 
 const ID = "a".repeat(64), OTHER = "b".repeat(64), T1 = "1".repeat(64), T2 = "2".repeat(64), CTX = "proj/s1";
 const authority = n => ({ journal: Array.from({ length: n }, (_, i) => ({ intent: { requestId: `r${i}` } })) });
@@ -215,9 +216,18 @@ test("resume converts only the exact pending entry seen before the proof (same I
   assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T2, initialHead: INITIAL });
 });
 
-test("independent contexts: two projects and two sessions of one project do not interfere (vector 18)", () => {
-  const anchor = fakeAnchor();
-  const c = createAnchorCoordinator(anchor);
+onBothStores(fakeAnchor)("a read with no instance ID refuses store-missing or store-invalid", newAnchor => {
+  const anchor = newAnchor(), c = coordinatorFor(anchor);
+  for (const [state, code] of [["absent", "store-missing"], ["invalid", "store-invalid"]]) {
+    assert.deepEqual(verify(c, { instanceId: null, snapshot: { state } }), { action: "refuse", code, reason: null });
+  }
+  assert.throws(() => verify(c, { instanceId: null }), /anchor entry refused|invalid anchor digest|store instance ID/);
+  assert.deepEqual(anchor.log, []);
+});
+
+onBothStores(fakeAnchor)("independent contexts: two projects and two sessions of one project do not interfere (vector 18)", newAnchor => {
+  const anchor = newAnchor();
+  const c = coordinatorFor(anchor);
   const idA1 = "c".repeat(64), idA2 = "d".repeat(64), idB1 = "e".repeat(64);
   for (const [contextKey, instanceId, token] of [
     ["projA/s1", idA1, T1],
