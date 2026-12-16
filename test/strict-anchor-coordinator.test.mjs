@@ -20,7 +20,7 @@ function fakeAnchor() {
   const entries = new Map(), pending = new Map(), log = [];
   let locked = false;
   const inLock = name => { if (!locked) throw Error(`${name} outside the anchor lock`); };
-  return {
+  const anchor = {
     entries, pending, log, isLocked: () => locked,
     withLock(fn) { if (locked) throw Error("anchor lock is not reentrant"); locked = true; try { return fn(); } finally { locked = false; } },
     readEntry(id) { inLock("readEntry"); return entries.get(id) ?? null; },
@@ -28,10 +28,13 @@ function fakeAnchor() {
     readLiveEntries(ctx) { inLock("readLiveEntries"); return [...entries.values()].filter(e => e.status === "live" && e.ctx === ctx); },
     writeEntry(ctx, entry) { inLock("writeEntry"); log.push(["writeEntry", entry.instanceId, headCount(entry)]); entries.set(entry.instanceId, { ...entry, ctx }); },
     writePending(ctx, p) { inLock("writePending"); log.push(["writePending", p.instanceId]); pending.set(ctx, p); },
-    clearPending(ctx, p) { inLock("clearPending"); assert.deepEqual(pending.get(ctx), p); log.push(["clearPending", p.instanceId]); pending.delete(ctx); },
+    clearPending(ctx, p) { inLock("clearPending"); assert.deepEqual(pending.get(ctx), p); log.push(["clearPending", p.instanceId]); anchor.beforeClear?.(); pending.delete(ctx); },
     // Outside-host cancellation (writers stopped), for vector 34.
     cancel(ctx) { pending.delete(ctx); log.push(["cancel"]); },
+    pendingId: ctx => pending.get(ctx)?.instanceId ?? null,
+    lose: id => entries.delete(id),
   };
+  return anchor;
 }
 const liveAt = (anchor, n, id = ID) => anchor.entries.set(id, { status: "live", instanceId: id, head: anchorHeadOf("authority", authority(n)), ctx: CTX });
 const verify = (coordinator, over = {}) => coordinator.verifyRead({ kind: "authority", instanceId: ID, contextKey: CTX,
@@ -100,7 +103,7 @@ test("enrollment: pending, create, prove, then convert under the lock", () => {
   const c = createAnchorCoordinator(anchor);
   const steps = [];
   const result = c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
-    create: () => steps.push(["create", anchor.log.length]), prove: () => steps.push(["prove", anchor.log.length]) });
+    storeAbsent: () => true, create: () => steps.push(["create", anchor.log.length]), prove: () => steps.push(["prove", anchor.log.length]) });
   assert.deepEqual(result, { action: "accept" });
   assert.deepEqual(steps, [["create", 1], ["prove", 1]]); // after the pending write, before conversion
   assert.deepEqual(anchor.log, [["writePending", ID], ["writeEntry", ID, 0], ["clearPending", ID]]);
@@ -112,9 +115,9 @@ test("a slow creator: a second enrollment refuses, and a cancelled pending fails
   const anchor = fakeAnchor();
   const c = createAnchorCoordinator(anchor);
   const second = () => c.enroll({ kind: "authority", contextKey: CTX, instanceId: OTHER, token: T2, initialRecord: authority(0),
-    create: () => assert.fail("second creator must not create"), prove: () => {} });
+    storeAbsent: () => true, create: () => assert.fail("second creator must not create"), prove: () => {} });
   const result = c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
-    create: () => {
+    storeAbsent: () => true, create: () => {
       assert.deepEqual(second(), { action: "refuse", code: "enrollment-pending", reason: null });
       anchor.cancel(CTX); // the outside-host operation, writers stopped
     }, prove: () => {} });
@@ -128,7 +131,7 @@ test("an enrollment that fails after its pending write keeps the pending entry (
   const anchor = fakeAnchor();
   const c = createAnchorCoordinator(anchor);
   assert.throws(() => c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
-    create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
+    storeAbsent: () => true, create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
   assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T1, initialHead: INITIAL });
   assert.equal(anchor.entries.size, 0);
   // Restart: a locked read resumes the exact candidate after proving durability.
@@ -155,7 +158,7 @@ test("an ordinary enrollment never displaces a live instance", () => {
   const anchor = fakeAnchor(); liveAt(anchor, 3, OTHER);
   const c = createAnchorCoordinator(anchor);
   const result = c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
-    create: () => assert.fail("must not create"), prove: () => {} });
+    storeAbsent: () => true, create: () => assert.fail("must not create"), prove: () => {} });
   assert.deepEqual(result, { action: "refuse", code: "context-live", reason: null });
   assert.deepEqual(anchor.log, []);
 });
@@ -168,7 +171,7 @@ test("prove() always runs outside the anchor lock (read and enrollment paths)", 
   const fresh = fakeAnchor();
   const freshOutside = () => assert.equal(fresh.isLocked(), false, "create/prove inside the anchor lock");
   assert.deepEqual(createAnchorCoordinator(fresh).enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1,
-    initialRecord: authority(0), create: freshOutside, prove: freshOutside }), { action: "accept" });
+    initialRecord: authority(0), storeAbsent: () => true, create: freshOutside, prove: freshOutside }), { action: "accept" });
 });
 
 test("resume re-decides after the proof: a pending entry cancelled meanwhile does not resume", () => {
@@ -184,7 +187,7 @@ test("enroll refuses an instance that already has an entry; a retired one stays 
   anchor.entries.set(ID, { status: "retired", instanceId: ID, head: anchorHeadOf("authority", authority(3)), ctx: "old" });
   const c = createAnchorCoordinator(anchor);
   const attempt = () => c.enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
-    create: () => assert.fail("must not create"), prove: () => {} });
+    storeAbsent: () => true, create: () => assert.fail("must not create"), prove: () => {} });
   assert.deepEqual(attempt(), { action: "refuse", code: "instance-retired", reason: null });
   anchor.entries.set(ID, { status: "live", instanceId: ID, head: anchorHeadOf("authority", authority(3)), ctx: "other" });
   assert.deepEqual(attempt(), { action: "refuse", code: "context-live", reason: null });
@@ -195,7 +198,7 @@ test("enroll refuses an instance that already has an entry; a retired one stays 
 test("enroll validates before writing anything durable", () => {
   const anchor = fakeAnchor();
   const c = createAnchorCoordinator(anchor);
-  const base = { kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0), create: () => {}, prove: () => {} };
+  const base = { kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0), storeAbsent: () => true, create: () => {}, prove: () => {} };
   assert.throws(() => c.enroll({ ...base, token: "bad" }), /token/);
   assert.throws(() => c.enroll({ ...base, instanceId: "short" }), /instance ID/);
   assert.throws(() => c.enroll({ ...base, prove: undefined }), /create and prove/);
@@ -216,6 +219,91 @@ test("resume converts only the exact pending entry seen before the proof (same I
   assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T2, initialHead: INITIAL });
 });
 
+// The process dies between writing the live entry and clearing the pending one.
+const enrollRequest = (over = {}) => ({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1, initialRecord: authority(0),
+  storeAbsent: () => true, create: () => {}, prove: () => {}, ...over });
+function crashedConversion(newAnchor) {
+  const anchor = newAnchor(), c = coordinatorFor(anchor);
+  anchor.beforeClear = () => { throw Error("crash"); };
+  assert.throws(() => c.enroll(enrollRequest()));
+  anchor.beforeClear = null;
+  assert.equal(anchor.pendingId(CTX), ID);
+  assert.equal(anchor.entries.get(ID).head.prefixes.journal.count, 0);
+  anchor.log.length = 0;
+  return { anchor, c };
+}
+const at = n => ({ snapshot: valid(authority(n)) });
+const MISSING = { action: "refuse", code: "anchor-missing", reason: "no-entry" };
+
+onBothStores(fakeAnchor)("a pending entry left by a crashed conversion cannot revive a lost entry (route 1)", newAnchor => {
+  for (const reads of [[5], [0], [0, 5]]) { // advance directly, only re-read, or both
+    const { anchor, c } = crashedConversion(newAnchor);
+    for (const n of reads) assert.deepEqual(verify(c, at(n)), { action: "accept" });
+    anchor.lose(ID);
+    anchor.log.length = 0;
+    for (const n of [0, 3]) assert.deepEqual(verify(c, at(n)), MISSING, `after ${reads}, store at ${n}`);
+    assert.deepEqual(anchor.log, []);
+  }
+});
+
+onBothStores(fakeAnchor)("the pending entry is cleared before the anchor advances, and a failed clear is not an accept", newAnchor => {
+  const { anchor, c } = crashedConversion(newAnchor);
+  for (const n of [0, 2]) {
+    anchor.beforeClear = () => { throw Error("crash again"); };
+    assert.throws(() => verify(c, at(n)));
+    assert.equal(anchor.entries.get(ID).head.prefixes.journal.count, 0);
+    assert.equal(anchor.pendingId(CTX), ID);
+  }
+  anchor.beforeClear = null;
+  anchor.log.length = 0;
+  assert.deepEqual(verify(c, at(2)), { action: "accept" });
+  assert.deepEqual(anchor.log, [["clearPending", ID], ["writeEntry", ID, 2]]);
+});
+
+onBothStores(fakeAnchor)("unlocked reads and refusals leave the stale pending entry alone", newAnchor => {
+  const { anchor, c } = crashedConversion(newAnchor);
+  assert.deepEqual(verify(c, { ...at(0), locked: false }), { action: "accept" });
+  assert.deepEqual(verify(c, { ...at(2), locked: false }), { action: "retry" });
+  assert.equal(verify(c, { ...at(2), prove: () => { throw Error("EIO"); } }).code, "store-unsynced");
+  assert.equal(verify(c, { instanceId: OTHER, ...at(0) }).code, "anchor-missing");
+  assert.deepEqual(anchor.log, []);
+  assert.equal(anchor.pendingId(CTX), ID);
+});
+
+test("a pending entry naming another instance is never cleared by a read", () => {
+  const anchor = fakeAnchor(); liveAt(anchor, 2);
+  anchor.pending.set(CTX, { instanceId: OTHER, token: T1, initialHead: INITIAL });
+  const c = createAnchorCoordinator(anchor);
+  for (const n of [2, 3]) assert.deepEqual(verify(c, at(n)), { action: "accept" });
+  assert.equal(anchor.pendingId(CTX), OTHER);
+});
+
+onBothStores(fakeAnchor)("an enrollment over an existing store writes nothing (route 2)", newAnchor => {
+  const anchor = newAnchor(), c = coordinatorFor(anchor);
+  assert.deepEqual(c.enroll(enrollRequest()), { action: "accept" });
+  assert.deepEqual(verify(c, at(5)), { action: "accept" });
+  anchor.lose(ID);
+  anchor.log.length = 0;
+  const again = () => c.enroll(enrollRequest({ token: T2, storeAbsent: () => false, create: () => { throw Error("EEXIST"); } }));
+  let result; try { result = again(); } catch { /* today's exclusive creation refusal */ }
+  assert.deepEqual(verify(c, at(0)), MISSING);
+  assert.deepEqual(result, { action: "refuse", code: "anchor-missing", reason: "store-exists" });
+  // Only an explicit true counts, and a check that can't tell writes nothing either.
+  assert.equal(c.enroll(enrollRequest({ storeAbsent: () => undefined })).code, "anchor-missing");
+  assert.throws(() => c.enroll(enrollRequest({ storeAbsent: () => { throw Error("EACCES"); } })), /EACCES/);
+  assert.throws(() => c.enroll(enrollRequest({ storeAbsent: undefined })), /storeAbsent/);
+  assert.deepEqual(anchor.log, []);
+});
+
+onBothStores(fakeAnchor)("an enrollment interrupted before its live entry still finishes (vector 16)", newAnchor => {
+  const anchor = newAnchor(), c = coordinatorFor(anchor);
+  assert.throws(() => c.enroll(enrollRequest({ prove: () => { throw Error("crash"); } })), /crash/);
+  assert.equal(c.enroll(enrollRequest({ token: T2, storeAbsent: () => false })).code, "enrollment-pending");
+  assert.deepEqual(verify(c, at(0)), { action: "accept" });
+  assert.equal(anchor.pendingId(CTX), null);
+  assert.deepEqual(verify(c, at(1)), { action: "accept" });
+});
+
 onBothStores(fakeAnchor)("a read with no instance ID refuses store-missing or store-invalid", newAnchor => {
   const anchor = newAnchor(), c = coordinatorFor(anchor);
   for (const [state, code] of [["absent", "store-missing"], ["invalid", "store-invalid"]]) {
@@ -234,7 +322,7 @@ onBothStores(fakeAnchor)("independent contexts: two projects and two sessions of
     ["projA/s2", idA2, T2],
     ["projB/s1", idB1, "3".repeat(64)],
   ]) {
-    assert.deepEqual(c.enroll({ kind: "authority", contextKey, instanceId, token, initialRecord: authority(0), create: () => {}, prove: () => {} }),
+    assert.deepEqual(c.enroll({ kind: "authority", contextKey, instanceId, token, initialRecord: authority(0), storeAbsent: () => true, create: () => {}, prove: () => {} }),
       { action: "accept" });
   }
   assert.deepEqual(c.verifyRead({ kind: "authority", instanceId: idA1, contextKey: "projA/s1", snapshot: valid(authority(3)), locked: true, prove: () => {} }),
@@ -246,9 +334,9 @@ onBothStores(fakeAnchor)("independent contexts: two projects and two sessions of
 
   // Stalled pending enrollment in another session of projA does not block other enrollments (projB/s2, projA/r1, projA/pub).
   assert.throws(() => c.enroll({ kind: "authority", contextKey: "projA/s3", instanceId: "f".repeat(64), token: T1,
-    initialRecord: authority(0), create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
+    initialRecord: authority(0), storeAbsent: () => true, create: () => {}, prove: () => { throw Error("EIO"); } }), /EIO/);
   assert.deepEqual(c.enroll({ kind: "authority", contextKey: "projB/s2", instanceId: "4".repeat(64), token: T2,
-    initialRecord: authority(0), create: () => {}, prove: () => {} }), { action: "accept" });
+    initialRecord: authority(0), storeAbsent: () => true, create: () => {}, prove: () => {} }), { action: "accept" });
 
   anchor.log.length = 0;
   // Rolling back projA/s1 refuses without affecting projA/s2 or projB/s1.
@@ -269,13 +357,13 @@ onBothStores(fakeAnchor)("independent contexts: two projects and two sessions of
   const jKey = Buffer.alloc(32, 9);
   const jA = journalInstanceId(jKey, "projA"), jB = journalInstanceId(jKey, "projB");
   const journalRec = count => ({ entries: Array.from({ length: count }, (_, i) => ({ requestId: `j${i}` })), pending: null });
-  assert.deepEqual(c.enroll({ kind: "human", contextKey: "projA/r1", instanceId: h1, token: T1, initialRecord: humanRec("aa", 0), create: () => {}, prove: () => {} }),
+  assert.deepEqual(c.enroll({ kind: "human", contextKey: "projA/r1", instanceId: h1, token: T1, initialRecord: humanRec("aa", 0), storeAbsent: () => true, create: () => {}, prove: () => {} }),
     { action: "accept" });
-  assert.deepEqual(c.enroll({ kind: "human", contextKey: "projA/r2", instanceId: h2, token: T2, initialRecord: humanRec("bb", 0), create: () => {}, prove: () => {} }),
+  assert.deepEqual(c.enroll({ kind: "human", contextKey: "projA/r2", instanceId: h2, token: T2, initialRecord: humanRec("bb", 0), storeAbsent: () => true, create: () => {}, prove: () => {} }),
     { action: "accept" });
-  assert.deepEqual(c.enroll({ kind: "journal", contextKey: "projA/pub", instanceId: jA, token: T1, initialRecord: journalRec(0), create: () => {}, prove: () => {} }),
+  assert.deepEqual(c.enroll({ kind: "journal", contextKey: "projA/pub", instanceId: jA, token: T1, initialRecord: journalRec(0), storeAbsent: () => true, create: () => {}, prove: () => {} }),
     { action: "accept" });
-  assert.deepEqual(c.enroll({ kind: "journal", contextKey: "projB/pub", instanceId: jB, token: T2, initialRecord: journalRec(0), create: () => {}, prove: () => {} }),
+  assert.deepEqual(c.enroll({ kind: "journal", contextKey: "projB/pub", instanceId: jB, token: T2, initialRecord: journalRec(0), storeAbsent: () => true, create: () => {}, prove: () => {} }),
     { action: "accept" });
 
   assert.deepEqual(c.verifyRead({ kind: "human", instanceId: h1, contextKey: "projA/r1", snapshot: valid(humanRec("aa", 2)), locked: true, prove: () => {} }),
@@ -353,7 +441,7 @@ test("corrupt, oversized or non-canonical anchor entries refuse and are never re
       anchor.entries.set(ID, structuredClone(entry));
       let created = false, proved = false;
       const res = createAnchorCoordinator(anchor).enroll({ kind: "authority", contextKey: CTX, instanceId: ID, token: T1,
-        initialRecord: authority(0), create: () => { created = true; }, prove: () => { proved = true; } });
+        initialRecord: authority(0), storeAbsent: () => true, create: () => { created = true; }, prove: () => { proved = true; } });
       assert.equal(res.action, "refuse", `${name} enroll must refuse`);
       assert.equal(created, false);
       assert.equal(proved, false);

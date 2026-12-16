@@ -291,19 +291,29 @@ stores, the host must stop and check storage health before anything uses the
 directory again. Retired entries are permanent and nothing bounds or cleans them
 up yet.
 
-**Open: a stale pending enrollment.** This gap is in the coordinator, so any
-anchor store has it. If the live entry is later lost and the store is back at its
-initial head, a surviving pending enrollment makes the read return `accept` with
-a new live entry, instead of refusing `anchor-missing`. The pending enrollment
-can survive a crash between writing the live entry and clearing it. It can also
-come from an ordinary enrollment attempted after the entry was lost, which writes
-it before the exclusive creation refuses. Nothing may be wired to the anchor
-before this is fixed.
+**Spent pending enrollments.** A surviving pending enrollment could turn a lost
+live entry into a fresh enrollment of a store back at its initial head. Two rules
+prevent that after any accepted locked read or rolled-forward commit:
+- a locked read that accepts or rolls forward an instance with a live entry first
+  clears a pending enrollment naming that instance. If the clear fails, the read
+  fails. Unlocked reads and refusals leave it alone;
+- an enrollment checks, under the anchor lock and before step 2, that nothing
+  exists at the store's path. Otherwise it refuses `anchor-missing` and writes
+  nothing.
+
+Between a crash before the clear and the next locked read, losing the entry still
+resumes the enrollment at the initial head. That state is the same as an
+interrupted enrollment, and no later point has been accepted. If both the entry
+and the store directory are lost, an ordinary enrollment is also
+indistinguishable from a first one. The anchor has no record that could tell
+either pair apart. The path check also can't see a store that appears between it
+and the exclusive creation, so a restore must run with every writer stopped.
 
 **Enrollment.** An initial-shaped store is not proof of an interrupted
 enrollment: the human record and the journal keep their existing initial
 formats, so a legacy store, or an unknown instance, can look exactly like one.
-Enrollment is therefore authorized from the anchor domain:
+Enrollment is therefore authorized from the anchor domain, and starts only if
+nothing exists at the store's path:
 1. Build the initial record in memory, which fixes its instance ID.
 2. Write and sync a **pending enrollment** in the anchor domain with the exact
    context, instance ID, canonical initial head and a fresh creator token.

@@ -26,7 +26,7 @@ const fileOf = (dir, prefix) => path.join(dir, fs.readdirSync(dir).find(name => 
 const verify = (dir, n, io) => createAnchorCoordinator(open(dir, {}, io)).verifyRead({ kind: "authority", instanceId: ID, contextKey: CTX,
   snapshot: { state: "valid", record: authority(n) }, locked: true, prove() {} });
 const enroll = (dir, io) => createAnchorCoordinator(open(dir, {}, io)).enroll({ kind: "authority", instanceId: ID, contextKey: CTX, token: T1,
-  initialRecord: authority(0), create: () => assert.fail("must not create"), prove() {} });
+  initialRecord: authority(0), storeAbsent: () => true, create: () => assert.fail("must not create"), prove() {} });
 const code = value => error => { assert.equal(error.code, value, error.stack); return true; };
 
 storeTest("names are hashed, files private, absence is null, and calls need the lock and the binding", t => {
