@@ -260,6 +260,20 @@ onBothStores(fakeAnchor)("the pending entry is cleared before the anchor advance
   assert.deepEqual(anchor.log, [["clearPending", ID], ["writeEntry", ID, 2]]);
 });
 
+onBothStores(fakeAnchor)("a resumed read that finds the entry already live also clears the spent pending entry", newAnchor => {
+  const anchor = newAnchor(), c = coordinatorFor(anchor);
+  assert.throws(() => c.enroll(enrollRequest({ prove: () => { throw Error("crash"); } })), /crash/);
+  assert.deepEqual(verify(c, { ...at(0), prove: () => {
+    anchor.beforeClear = () => { throw Error("EIO"); };
+    assert.throws(() => verify(c, at(0)));
+    anchor.beforeClear = null;
+    assert.equal(anchor.pendingId(CTX), ID); // the other opener left both entries
+  } }), { action: "accept" });
+  assert.equal(anchor.pendingId(CTX), null);
+  anchor.lose(ID);
+  assert.deepEqual(verify(c, at(0)), MISSING);
+});
+
 onBothStores(fakeAnchor)("unlocked reads and refusals leave the stale pending entry alone", newAnchor => {
   const { anchor, c } = crashedConversion(newAnchor);
   assert.deepEqual(verify(c, { ...at(0), locked: false }), { action: "accept" });
@@ -289,7 +303,11 @@ onBothStores(fakeAnchor)("an enrollment over an existing store writes nothing (r
   assert.deepEqual(verify(c, at(0)), MISSING);
   assert.deepEqual(result, { action: "refuse", code: "anchor-missing", reason: "store-exists" });
   // Only an explicit true counts, and a check that can't tell writes nothing either.
-  assert.equal(c.enroll(enrollRequest({ storeAbsent: () => undefined })).code, "anchor-missing");
+  for (const storeAbsent of [() => undefined, () => 1, async () => false, async () => true])
+    assert.equal(c.enroll(enrollRequest({ storeAbsent })).code, "anchor-missing");
+  let locked = null;
+  c.enroll(enrollRequest({ storeAbsent: () => { locked = anchor.isLocked(); return false; } }));
+  assert.equal(locked, true, "storeAbsent runs under the anchor lock");
   assert.throws(() => c.enroll(enrollRequest({ storeAbsent: () => { throw Error("EACCES"); } })), /EACCES/);
   assert.throws(() => c.enroll(enrollRequest({ storeAbsent: undefined })), /storeAbsent/);
   assert.deepEqual(anchor.log, []);

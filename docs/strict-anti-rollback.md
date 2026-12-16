@@ -302,13 +302,23 @@ prevent that after any accepted locked read or rolled-forward commit:
   exists at the store's path. Otherwise it refuses `anchor-missing` and writes
   nothing.
 
-Between a crash before the clear and the next locked read, losing the entry still
-resumes the enrollment at the initial head. That state is the same as an
-interrupted enrollment, and no later point has been accepted. If both the entry
-and the store directory are lost, an ordinary enrollment is also
-indistinguishable from a first one. The anchor has no record that could tell
-either pair apart. The path check also can't see a store that appears between it
-and the exclusive creation, so a restore must run with every writer stopped.
+Three limits remain:
+- **Entry lost before the next accepting locked read.** With the current two-file
+  conversion, a crash before the clear leaves the same state as an interrupted
+  enrollment once the entry is lost, so the store resumes at its initial head. No
+  later point has been accepted by then.
+- **Entry and store both lost.** An ordinary enrollment then looks like a first
+  one. If it uses the same instance ID and stops before its own creation, an old
+  copy of the store restored at its initial head is accepted, even if a later
+  point was accepted before the loss. Standalone authority, stop and human stores
+  draw fresh random values when enrolled again, so their old copies refuse. A
+  journal's ID is fixed by its project and key. The host enrollment API draws a
+  new key each time, but reusing the old key would expose the journal. Whatever
+  wires journal enrollment must never reuse a key.
+- **A store that appears after the path check.** This stays open until the pending
+  enrollment is converted or cancelled, not only until the creation. A store with
+  the same instance ID restored at its initial head in that time resumes. A
+  restore must therefore not run while an enrollment is pending.
 
 **Enrollment.** An initial-shaped store is not proof of an interrupted
 enrollment: the human record and the journal keep their existing initial
