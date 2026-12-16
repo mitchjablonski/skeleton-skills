@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { anchorHeadOf, serializeAnchorHead } from "../lib/strict-anchor-head.mjs";
 import { createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
+import { onBothStores } from "./strict-anchor-file-fixture.mjs";
 import { createAnchorRecovery, REANCHORABLE_CODES } from "../lib/strict-anchor-recovery.mjs";
 
 const ID = "a".repeat(64), NEW = "c".repeat(64), OTHER = "b".repeat(64), T1 = "1".repeat(64), CTX = "proj/s1";
@@ -24,6 +25,7 @@ function fakeAnchor() {
     writeEntry(ctx, entry) { inLock("writeEntry"); writes.push([entry.status, entry.instanceId]); log.push(`write:${entry.status}`); entries.set(entry.instanceId, { ...entry, ctx }); },
     writePending(ctx, p) { inLock("writePending"); pending.set(ctx, p); },
     clearPending(ctx, p) { inLock("clearPending"); assert.deepEqual(pending.get(ctx), p); log.push("clear-pending"); pending.delete(ctx); },
+    lose: id => entries.delete(id),
     appendEvent(ctx, event) { inLock("appendEvent"); log.push(`event:${event.type}`); events.push({ ...event, ctx }); },
   };
 }
@@ -95,8 +97,8 @@ test("replacement: retire, then enroll the new instance; the old one is retired 
   anchor.pending.set(CTX, { instanceId: OTHER, token: T1, initialHead: text(0) }); // stale pending, cancelled
   const r = recoveryFor(anchor);
   assert.deepEqual(r.retireContext({ contextKey: CTX }), { action: "retired", retired: [ID], cancelledPending: true });
-  assert.deepEqual(anchor.events.map(e => e.type), ["retire", "cancel-pending"]);
-  assert.equal(anchor.events[0].head, text(4));
+  assert.deepEqual(anchor.events.map(e => e.type), ["cancel-pending", "retire"]);
+  assert.equal(anchor.events[1].head, text(4));
   const enrolled = createAnchorCoordinator(anchor).enroll({ kind: "authority", contextKey: CTX, instanceId: NEW, token: T1,
     initialRecord: authority(0), storeAbsent: () => true, create: () => {}, prove: () => {} });
   assert.deepEqual(enrolled, { action: "accept" });
@@ -130,6 +132,52 @@ test("restarts after each replacement step end completed or refusing, never with
   assert.equal(read(stale, 0, NEW).code, "anchor-missing");
 });
 
+// Stops the process after the nth durable step of one operation (0: before any).
+// The file store has no event log yet, so events are kept here for both stores.
+function crashAfter(store, events, n) {
+  const stepped = { ...store, appendEvent: (key, event) => { events.push(event.type); } };
+  for (const name of ["appendEvent", "writeEntry", "clearPending"]) {
+    const step = stepped[name];
+    stepped[name] = (key, value) => {
+      if (n === 0) throw Error("crash");
+      step(key, value);
+      if (--n === 0) throw Error("crash");
+    };
+  }
+  return createAnchorRecovery(stepped, { now: () => 1 });
+}
+
+onBothStores(fakeAnchor)("retireContext: a crash at any step never lets a lost retired entry be enrolled again", newAnchor => {
+  // State left by the crash, and what a read says once the entry is lost too.
+  // Before the cancellation it is still the interrupted enrollment, so it resumes.
+  const expected = [["live", true, "accept"], ["live", true, "accept"], ["live", false, "anchor-missing"],
+    ["live", false, "anchor-missing"], ["retired", false, "anchor-missing"]];
+  expected.forEach(([status, pending, afterLoss], n) => {
+    for (const lost of [true, false]) {
+      const anchor = newAnchor(), store = anchor.openStore?.(CTX) ?? anchor, events = [];
+      // A conversion that crashed before its last step, with no locked read since.
+      store.withLock(() => {
+        store.writePending(CTX, { instanceId: ID, token: T1, initialHead: text(0) });
+        store.writeEntry(CTX, { status: "live", instanceId: ID, head: anchorHeadOf("authority", authority(0)) });
+      });
+      const state = () => store.withLock(() => [store.readEntry(ID)?.status, store.readPending(CTX) !== null]);
+      const reread = () => { const { action, code } = read(store, 0); return code ?? action; };
+      assert.throws(() => crashAfter(store, events, n).retireContext({ contextKey: CTX }), /crash/);
+      assert.deepEqual(state(), [status, pending], `after step ${n}`);
+      if (lost) {
+        anchor.lose(ID);
+        assert.equal(reread(), afterLoss, `entry lost after step ${n}`);
+        continue;
+      }
+      // A re-run completes the retirement, with both events recorded.
+      crashAfter(store, events, Infinity).retireContext({ contextKey: CTX });
+      assert.deepEqual(state(), ["retired", false], `re-run after step ${n}`);
+      assert.deepEqual([...new Set(events)], ["cancel-pending", "retire"]);
+      assert.equal(reread(), "instance-retired");
+    }
+  });
+});
+
 test("recovery input and store validation", () => {
   assert.throws(() => createAnchorRecovery({ withLock() {} }, { now: () => 1 }), /lacks/);
   const anchor = fakeAnchor();
@@ -143,7 +191,7 @@ test("every recovery event is recorded before the anchor write it describes", ()
   const anchor = fakeAnchor(); liveAt(anchor, 3);
   anchor.pending.set(CTX, { instanceId: NEW, token: T1, initialHead: text(0) });
   recoveryFor(anchor).retireContext({ contextKey: CTX });
-  assert.deepEqual(anchor.log, ["event:retire", "write:retired", "event:cancel-pending", "clear-pending"]);
+  assert.deepEqual(anchor.log, ["event:cancel-pending", "clear-pending", "event:retire", "write:retired"]);
   const again = fakeAnchor(); liveAt(again, 3);
   recoveryFor(again).reanchor(reanchorReq(again));
   assert.deepEqual(again.log, ["event:reanchor", "write:live"]);

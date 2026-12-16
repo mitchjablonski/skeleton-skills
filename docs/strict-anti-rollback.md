@@ -347,10 +347,13 @@ existing one, and leave a partly created directory for deliberate recovery
 (`lib/strict-authority-file.mjs`, `lib/strict-authority-store.mjs`,
 `lib/strict-human-authority-store.mjs`). Replacement is therefore an explicit
 outside-host operation, run with every writer stopped:
-1. Under the anchor lock, look up the live anchor entries for the context and
-   mark each retired, with its final head, durably. Cancel any stale pending
-   enrollment for the context, and record the cancellation. It never reads the
-   old record, which may be corrupt.
+1. Under the anchor lock, cancel any stale pending enrollment for the context
+   and record the cancellation. Then look up the live anchor entries for the
+   context and mark each retired, with its final head, durably. The cancellation
+   comes first, because a pending enrollment that outlives the retirement could
+   enroll the old instance again if its retired entry were lost. It never reads
+   the old record, which may be corrupt. After a crash inside this step, run it
+   again.
 2. Move the old store directory aside, through the existing deliberate
    cleanup and recovery procedure. The retired tombstone stays.
 3. Enroll the new instance through the pending-enrollment steps above, with the
