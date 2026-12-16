@@ -334,7 +334,9 @@ Agreed on #76 ([boundary](https://github.com/mitchjablonski/skeleton-skills/issu
 
 **Needs from Sol.**
 
-- A production signer and host. The generation, challenge and sequence floor exist only as an [offline fixture](strict-evidence-fixture.md) (sts-psa3). Real key custody, authenticated transport and the refresh policy.
+- A production signer and host. The signer, generation source, challenge and sequence floor now exist, but only as an [offline fixture](strict-evidence-fixture.md) (#557). Real key custody, authenticated transport, wiring and the refresh policy are open.
+- One signer per generation: never create a second one for the same generation. The host would accept it once its sequence passes the floor, so if the first signer's `ended` were lost, the second could still report `active`.
+- Whoever adds transport must refuse an envelope over 8192 bytes, or one with duplicate keys, before parsing it. The host and verifier see only the parsed object.
 - Liveness, revocation and clock-rollback rules. The caps in strict-status.mjs stay provisional until then.
 - Opaque IDs in the launcher context.
 - The enrollment registry: its location, and that the launcher alone writes it.

@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { KeyObject, generateKeyPairSync, sign } from "node:crypto";
 import { EVIDENCE_ERROR_CODES, verifyRuntimeEvidence } from "../lib/strict-evidence-verifier.mjs";
 import { createEvidenceHost, createEvidenceSigner } from "../lib/strict-evidence-signer.mjs";
 import { EVIDENCE_REASONS, classifyEvidence, projectStrictStatus, strictStatus } from "../lib/strict-status.mjs";
@@ -162,13 +162,16 @@ test("envelope shape, base64 and size limits", () => {
 
 test("expectations must be complete, own and well formed, and only an Ed25519 public key is used", () => {
   const good = seal(ACTIVE), bad = (want, label) => refuses(good, want, "expectations-invalid", label);
-  for (const key of Object.keys(WANT)) { const { [key]: value, ...rest } = WANT; bad(rest, `no ${key}`); bad(Object.assign(Object.create({ [key]: value }), rest), `inherited ${key}`); }
+  for (const key of Object.keys(WANT)) { const { [key]: value, ...rest } = WANT; bad(rest, `no ${key}`); bad(Object.assign(Object.create({ [key]: value }), rest), `inherited ${key}`); bad(Object.defineProperty({ ...rest }, key, { get: () => value, enumerable: true }), `getter ${key}`); }
   for (const want of [undefined, null, "x", Object.create(WANT)]) bad(want, "options");
   const keys = { private: privateKey, pem: publicKey.export({ type: "spki", format: "pem" }), lookalike: { type: "public", asymmetricKeyType: "ed25519" },
     ed448: generateKeyPairSync("ed448").publicKey, x25519: generateKeyPairSync("x25519").publicKey, p256: generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey, rsa: generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey };
   for (const [name, key] of Object.entries(keys)) bad({ ...WANT, publicKey: key }, name);
   for (const key of ["issuedAt", "floor", "now"]) for (const v of [NaN, Infinity, -1, 1.5, "7", null]) bad({ ...WANT, [key]: v }, `${key} ${v}`);
   bad({ ...WANT, launchGeneration: GEN.toUpperCase() }, "generation form");
+  // Passes the type checks, so verify() itself throws.
+  const fake = Object.create(KeyObject.prototype, { type: { value: "public" }, asymmetricKeyType: { value: "ed25519" } });
+  refuses(good, { ...WANT, publicKey: fake }, "signature-invalid", "fake key object");
 });
 
 test("refusals leak no payload content", () => {
@@ -177,6 +180,22 @@ test("refusals leak no payload content", () => {
     try { verifyRuntimeEvidence(seal({ ...ACTIVE, ...change }), WANT); } catch (e) { shown.push(`${e}${e.stack}${JSON.stringify(e)}`); }
   assert.equal(shown.length, 5);
   for (const text of shown) assert.ok(!text.includes(hostile));
+});
+
+test("a Proxy can't rewrite, rebuild or imitate a refusal", () => {
+  let nested;
+  try { verifyRuntimeEvidence(null, WANT); } catch (e) { nested = e; }
+  assert.ok(Object.isFrozen(nested));
+  const tricks = {
+    rewrite: () => { nested.message = "leak-me"; return nested; },
+    rebuild: () => Object.assign(new nested.constructor("leak-me"), { code: "leak-me" }),
+    imitate: () => Object.create(Object.getPrototypeOf(nested), { code: { value: "leak-me" }, message: { value: "leak-me" } }),
+  };
+  for (const [name, make] of Object.entries(tricks)) {
+    const trap = () => { throw make(); };
+    refuses(new Proxy({}, { getPrototypeOf: trap }), WANT, "envelope-invalid", name);
+    refuses(seal(ACTIVE), new Proxy({}, { getOwnPropertyDescriptor: trap }), "expectations-invalid", name);
+  }
 });
 
 // ---- end to end with the status module ----
@@ -203,25 +222,40 @@ test("end to end: each verified kind keeps its meaning, and a held snapshot stil
   assert.equal(classifyEvidence(held, { ...CONTEXT, now: NOW + 30_000 }).reason, "evidence-stale");
 });
 
-test("round trip: the sts-psa3 signer and host accept every kind through this verifier, and refuse another launch", () => {
-  const ids = { projectId: "project-1", sessionId: "session-1" };
+test("round trip: the real signer and host from #557, through this verifier and classifyEvidence", () => {
+  const ids = { projectId: "project-1", sessionId: "session-1" }, floors = [];
   const extra = { active: { enforcementProfile: "fixture-profile", revision: 3 }, unverified: { reason: "state-diverged" } };
   const launch = () => {
-    const host = createEvidenceHost({ publicKey, ...ids, verifyRuntimeEvidence });
+    const host = createEvidenceHost({ publicKey, ...ids, verifyRuntimeEvidence: (envelope, pins) => { floors.push(pins.floor); return verifyRuntimeEvidence(envelope, pins); } });
     return { host, signer: createEvidenceSigner({ privateKey, ...ids, launchGeneration: host.launchGeneration }) };
   };
-  const respond = (signer, { challenge, issuedAt }, kind) =>
-    signer.sign({ kind, challenge, observedAt: iso(issuedAt), expiresAt: iso(issuedAt + MIN), ...extra[kind] });
+  const respond = (signer, { challenge, issuedAt }, kind) => signer.sign({ kind, challenge, observedAt: iso(issuedAt), expiresAt: iso(issuedAt + MIN), ...extra[kind] });
   const { host, signer } = launch(), earlier = launch();
-  for (const [i, kind] of ["active", "unverified", "unsupported"].entries()) {
-    const out = host.accept(respond(signer, host.issue(), kind));
-    assert.deepEqual([out.kind, out.sequence, out.launchGeneration], [kind, i + 1, host.launchGeneration], kind);
+  const accept = (kind) => {
+    const envelope = respond(signer, host.issue(), kind), out = host.accept(envelope);
+    const status = classifyEvidence(out, { ...CONTEXT, now: Date.parse(out.observedAt) });
+    assert.equal(status.reason ?? status.state, { unverified: "state-diverged" }[kind] ?? kind);
+    return envelope;
+  };
+  const first = accept("active");
+  accept("unverified"); accept("unsupported");
+  assert.deepEqual(floors, [0, 1, 2], "each acceptance advances the floor");
+
+  // Well above the floor, so only the generation is wrong.
+  for (let i = 0; i < 4; i++) respond(earlier.signer, host.issue(), "active");
+  const bad = {
+    altered: ["signature-invalid", (good) => ({ ...good, payload: first.payload })],
+    replayed: ["challenge-mismatch", () => first],
+    "old generation": ["generation-mismatch", (_, pending) => respond(earlier.signer, pending, "active")],
+  };
+  for (const [name, [code, make]] of Object.entries(bad)) {
+    const pending = host.issue(), good = respond(signer, pending, "active"), calls = floors.length;
+    assert.throws(() => host.accept(make(good, pending)), { code }, name);
+    assert.throws(() => host.accept(good), TypeError, `${name}: the failure used up the challenge`);
+    assert.deepEqual(floors.slice(calls), [3], `${name}: the good record never reached the verifier`);
   }
-  // Above the floor and answering the live challenge: only the generation differs.
-  for (let i = 0; i < 3; i++) respond(earlier.signer, host.issue(), "active");
-  assert.throws(() => host.accept(respond(earlier.signer, host.issue(), "active")), { code: "generation-mismatch" });
-  const pending = host.issue();
-  assert.equal(host.accept(respond(signer, pending, "ended")).kind, "ended");
+  accept("ended");
+  assert.equal(floors.at(-1), 3, "no refusal moved the floor");
   assert.throws(() => host.issue(), TypeError, "ended is terminal");
 });
 
