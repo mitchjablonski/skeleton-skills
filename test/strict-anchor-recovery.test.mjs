@@ -98,7 +98,7 @@ test("replacement: retire, then enroll the new instance; the old one is retired 
   assert.deepEqual(anchor.events.map(e => e.type), ["retire", "cancel-pending"]);
   assert.equal(anchor.events[0].head, text(4));
   const enrolled = createAnchorCoordinator(anchor).enroll({ kind: "authority", contextKey: CTX, instanceId: NEW, token: T1,
-    initialRecord: authority(0), create: () => {}, prove: () => {} });
+    initialRecord: authority(0), storeAbsent: () => true, create: () => {}, prove: () => {} });
   assert.deepEqual(enrolled, { action: "accept" });
   assert.deepEqual(read(anchor, 0, NEW), { action: "accept" });
   assert.deepEqual(read(anchor, 4), { action: "refuse", code: "instance-retired", reason: null }); // old record restored
@@ -119,7 +119,7 @@ test("restarts after each replacement step end completed or refusing, never with
   // A crash inside step 3 after the pending write: the new store resumes, the old stays retired.
   const coordinator = createAnchorCoordinator(anchor);
   assert.throws(() => coordinator.enroll({ kind: "authority", contextKey: CTX, instanceId: NEW, token: T1, initialRecord: authority(0),
-    create: () => {}, prove: () => { throw Error("crash"); } }), /crash/);
+    storeAbsent: () => true, create: () => {}, prove: () => { throw Error("crash"); } }), /crash/);
   assert.equal(read(anchor, 4).code, "instance-retired");
   assert.deepEqual(read(anchor, 0, NEW), { action: "accept" }); // resumed from its pending enrollment
   // A stale pending enrollment for the context at retire time is cancelled and recorded, not resumed.
@@ -173,7 +173,7 @@ test("another instance enrolled while the human confirms an adoption refuses con
   const coordinator = createAnchorCoordinator(anchor);
   const result = recoveryFor(anchor).reanchor(reanchorReq(anchor, { snapshot: valid(authority(2)), confirm: () => {
     const enrolled = coordinator.enroll({ kind: "authority", instanceId: OTHER, contextKey: CTX, token: T1,
-      initialRecord: authority(0), create: () => {}, prove: () => {} });
+      initialRecord: authority(0), storeAbsent: () => true, create: () => {}, prove: () => {} });
     assert.equal(enrolled.action, "accept");
     return true;
   } }));
