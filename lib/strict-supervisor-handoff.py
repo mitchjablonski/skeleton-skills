@@ -84,6 +84,15 @@ class _FinalizationCapture:
     capture_version: str
 
 
+@dataclass(frozen=True, eq=False)
+class _RestartBinding:
+    generation: object
+    admission: object
+    authority: object
+    console: object
+    listener: object
+
+
 @dataclass
 class _Owned:
     namespace: object
@@ -93,6 +102,7 @@ class _Owned:
     stopped: bool = False
     receipt: object = None
     finalization_observation: object = None
+    restart: _RestartBinding | None = None
 
 
 class StopHandoff:
@@ -120,9 +130,83 @@ class StopHandoff:
             raise StopUnproven('finalization-enrollment-unavailable')
         self._owned[id(namespace)] = _Owned(namespace, wrapper, finalization)
 
-    def _begin(self, namespace):
+    def bind_reopen(self, namespace, generation, admission, listener):
+        """Bind a successfully launched fill to its host-owned peers once."""
         owned = self._owned.get(id(namespace))
-        if owned is None or owned.attempted:
+        if (owned is None or owned.attempted or owned.finalization is not None or admission is None
+                or owned.restart is not None or generation is None or listener is None
+                or listener.generation is not generation or admission.bound_to(generation) is not True):
+            raise StopUnproven('restart-binding-unavailable')
+        peers = (generation.authority, generation.console, listener.process)
+        if (len({id(p) for p in (*peers, owned.wrapper)}) != 4
+                or any(p is None or p.poll() is not None for p in peers)):
+            raise StopUnproven('restart-peer-unavailable')
+        for entry in self._owned.values():
+            previous = entry.restart
+            if previous is not None and (previous.generation is generation or previous.admission is admission
+                    or any(p is q for p in peers for q in (previous.authority, previous.console, previous.listener))):
+                raise StopUnproven('restart-binding-reused')
+        owned.restart = _RestartBinding(generation, admission, *peers)
+
+    def reopen(self, namespace, generation, *, request_stop, retire, stage):
+        """Stop a bound fill and enter a new, admission-closed startup.
+
+        Only the trusted supervisor supplies these callbacks. retire must
+        settle all writers, listener descendants and the terminal, preserving
+        unknown store outcomes. stage must recheck preflight and directories,
+        reopen existing protected history and return fresh peers before any
+        admission. The supervisor must retain handles for partial startup
+        cleanup on all exits and check the new listener and admission
+        against the returned generation before launching.
+        """
+        owned = self._owned.get(id(namespace))
+        if (owned is None or owned.restart is None or owned.restart.generation is not generation):
+            raise StopUnproven('restart-generation-unavailable')
+        old = owned.restart
+        self._begin(namespace, bound=True)
+        owned.restart = None
+        try:
+            if old.admission.close_for_stop(generation) is not True:
+                raise StopUnproven('restart-admission-unproven')
+            if (generation.authority is not old.authority or generation.console is not old.console
+                    or any(p.poll() is not None for p in (old.authority, old.console, old.listener))):
+                raise StopUnproven('restart-peer-unavailable')
+            deadline, path = self._request_planned_stop(owned, request_stop)
+            proved_at, _ = self._observe_stop(owned, deadline)
+            if type(path) is not str or path not in ('graceful', 'forced'):
+                raise StopUnproven('stop-disposition-unproven')
+        except BaseException:
+            # A reentrant stop can find admission mid-materialization.
+            # Its normal close refuses, but that launch must not resume.
+            try:
+                old.admission.invalidate()
+            finally:
+                if not owned.stopped:
+                    self._stop_fault(owned, time.monotonic() + self._stop_seconds)
+            raise
+        generation.close_reports()
+        if (retire(generation) is not True
+                or any(type(p.poll()) is not int for p in (old.authority, old.console, old.listener))):
+            raise StopUnproven('restart-retirement-unproven')
+        # Never give a caller or the next generation a reusable receipt.
+        # Consume before entering any callback that can stage a replacement.
+        receipt = owned.receipt = _StopReceipt(proved_at)
+        try:
+            if not self.consume_restart(namespace, receipt, time.monotonic_ns()):
+                raise StopUnproven('restart-proof-unavailable')
+        finally:
+            owned.receipt = None
+        successor = stage(operation='reopen', decision_mode='H3')
+        if (successor is None or successor is generation or successor.authority is successor.console
+                or successor.enrollment is generation.enrollment
+                or any(p is old.authority or p is old.console or p is old.listener or p.poll() is not None
+                       for p in (successor.authority, successor.console))):
+            raise StopUnproven('restart-generation-unavailable')
+        return successor
+
+    def _begin(self, namespace, *, bound=False):
+        owned = self._owned.get(id(namespace))
+        if owned is None or owned.attempted or (owned.restart is not None and not bound):
             raise StopUnproven('stop-not-available')
         owned.attempted = True
         return owned
@@ -171,7 +255,11 @@ class StopHandoff:
 
     def stop_fault(self, namespace, deadline):
         """Stop the exact owned namespace without granting restart permission."""
-        self._stop_fault(self._begin(namespace), deadline)
+        owned = self._begin(namespace, bound=True)
+        if owned.restart is not None:
+            owned.restart.admission.invalidate()
+            owned.restart = None
+        self._stop_fault(owned, deadline)
 
     def _stop_fault(self, owned, deadline, *, prove=None):
         bound = time.monotonic() + self._stop_seconds
