@@ -205,6 +205,7 @@ are long-lived, and each command re-reads the record under the lock
 | No live entry for an existing instance, and no pending enrollment naming it | refuse `anchor-missing` (this covers a legacy store in its initial shape and an unknown initial instance under a live context) |
 | An instance whose anchor entry is retired | refuse `instance-retired` |
 | An anchor entry but no store | refuse `store-missing` (this is not a fresh enrollment) |
+| No store and no instance ID to look up | refuse `store-missing`. No entry was looked up, so this says nothing about whether one exists |
 
 A different pending `P` at the same count refusing is correct, because a pending
 intent is never aborted, only completed.
@@ -291,19 +292,39 @@ stores, the host must stop and check storage health before anything uses the
 directory again. Retired entries are permanent and nothing bounds or cleans them
 up yet.
 
-**Open: a stale pending enrollment.** This gap is in the coordinator, so any
-anchor store has it. If the live entry is later lost and the store is back at its
-initial head, a surviving pending enrollment makes the read return `accept` with
-a new live entry, instead of refusing `anchor-missing`. The pending enrollment
-can survive a crash between writing the live entry and clearing it. It can also
-come from an ordinary enrollment attempted after the entry was lost, which writes
-it before the exclusive creation refuses. Nothing may be wired to the anchor
-before this is fixed.
+**Spent pending enrollments.** A surviving pending enrollment could turn a lost
+live entry into a fresh enrollment of a store back at its initial head. Two rules
+prevent that after any accepted locked read or rolled-forward commit:
+- a locked read that accepts or rolls forward an instance with a live entry first
+  clears a pending enrollment naming that instance. If the clear fails, the read
+  fails. Unlocked reads and refusals leave it alone;
+- an enrollment checks, under the anchor lock and before step 2, that nothing
+  exists at the store's path. Otherwise it refuses `anchor-missing` and writes
+  nothing.
+
+Three limits remain:
+- **Entry lost before the next accepting locked read.** With the current two-file
+  conversion, a crash before the clear leaves the same state as an interrupted
+  enrollment once the entry is lost, so the store resumes at its initial head. No
+  later point has been accepted by then.
+- **Entry and store both lost.** An ordinary enrollment then looks like a first
+  one. If it uses the same instance ID and stops before its own creation, an old
+  copy of the store restored at its initial head is accepted, even if a later
+  point was accepted before the loss. Standalone authority, stop and human stores
+  draw fresh random values when enrolled again, so their old copies refuse. A
+  journal's ID is fixed by its project and key. The host enrollment API draws a
+  new key each time, but reusing the old key would expose the journal. Whatever
+  wires journal enrollment must never reuse a key.
+- **A store that appears after the path check.** This stays open until the pending
+  enrollment is converted or cancelled, not only until the creation. A store with
+  the same instance ID restored at its initial head in that time resumes. A
+  restore must therefore not run while an enrollment is pending.
 
 **Enrollment.** An initial-shaped store is not proof of an interrupted
 enrollment: the human record and the journal keep their existing initial
 formats, so a legacy store, or an unknown instance, can look exactly like one.
-Enrollment is therefore authorized from the anchor domain:
+Enrollment is therefore authorized from the anchor domain, and starts only if
+nothing exists at the store's path:
 1. Build the initial record in memory, which fixes its instance ID.
 2. Write and sync a **pending enrollment** in the anchor domain with the exact
    context, instance ID, canonical initial head and a fresh creator token.

@@ -26,7 +26,7 @@ const fileOf = (dir, prefix) => path.join(dir, fs.readdirSync(dir).find(name => 
 const verify = (dir, n, io) => createAnchorCoordinator(open(dir, {}, io)).verifyRead({ kind: "authority", instanceId: ID, contextKey: CTX,
   snapshot: { state: "valid", record: authority(n) }, locked: true, prove() {} });
 const enroll = (dir, io) => createAnchorCoordinator(open(dir, {}, io)).enroll({ kind: "authority", instanceId: ID, contextKey: CTX, token: T1,
-  initialRecord: authority(0), create: () => assert.fail("must not create"), prove() {} });
+  initialRecord: authority(0), storeAbsent: () => true, create: () => assert.fail("must not create"), prove() {} });
 const code = value => error => { assert.equal(error.code, value, error.stack); return true; };
 
 storeTest("names are hashed, files private, absence is null, and calls need the lock and the binding", t => {
@@ -114,6 +114,16 @@ storeTest("a corrupt sibling, a leftover temp and an unsynced name are never rea
   assert.ok(synced.includes(dir), "synced on release");
   fs.writeFileSync(file, "junk");
   assert.throws(() => s.withLock(() => s.readLiveEntries(CTX)), code("ANCHOR_REFUSED"));
+});
+
+storeTest("only a null instance ID skips the entry lookup, and the pending entry is still read", t => {
+  const dir = anchorDirectory(t); putPending(dir);
+  const read = instanceId => createAnchorCoordinator(open(dir)).verifyRead({ kind: "authority", instanceId, contextKey: CTX,
+    snapshot: { state: "absent" }, locked: true, prove() {} });
+  assert.equal(read(null).code, "store-missing");
+  for (const id of ["", 0, false, undefined]) assert.throws(() => read(id), code("ANCHOR_REFUSED"));
+  fs.writeFileSync(fileOf(dir, "pending-"), "junk");
+  assert.throws(() => read(null), code("ANCHOR_REFUSED"));
 });
 
 storeTest("a file replaced or removed around a read refuses", t => {
