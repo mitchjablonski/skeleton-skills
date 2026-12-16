@@ -289,15 +289,18 @@ test("#78 copy: inherited unrequested copy, values or throwing getters, can't re
 
 test("#78 copy: every agent-facing strict string names the control terminal one way, CONTROL_TAB", () => {
   const repo = path.join(HERE, "..");
-  // Allow-list: any phrase that refers to a control surface (control/launcher/
-  // strict near tab, window, terminal, pane, console, screen, seat or surface,
-  // with no comma between, so "launcher, console or page" as a list of parts
-  // is not one) must be CONTROL_TAB itself. Removing every CONTROL_TAB must
-  // leave no such phrase.
-  const SURFACE = /\b(control|launcher(?:'s)?|strict)\b[^.!?\n,]{0,24}?\b(tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bcontrol (tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bwindow titled\b/i;
+  // Allow-list: an anchor word (control, launcher, private, operator ...) up to
+  // three words before a surface noun (tab, window, terminal, shell ...) names a
+  // control surface, and must be CONTROL_TAB itself: removing every CONTROL_TAB
+  // must leave no such phrase. Punctuation ends a phrase, so "launcher, console
+  // or page" as a list of parts is not one.
+  const ANCHOR = "control|launcher|strict|private|operator|protected|trusted|host|banner";
+  const NOUN = "tab|window|terminal|pane|panel|console|screen|seat|surface|pty|tty|shell";
+  const SURFACE = new RegExp(`\\b(${ANCHOR})(?:'s)?(?:[\\s/-]+[^\\s.!?,;:|()]+){0,3}?[\\s/-]+(${NOUN})s?\\b|\\bwindow titled\\b`, "i");
   const tab = new RegExp(`[Tt]${CONTROL_TAB.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
   const stray = (text) => {
-    const rest = text.replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
+    // Link targets are file names (strict-pty-output.md), not copy; link text still counts.
+    const rest = text.replace(/\]\([^)\s]*\)/g, "]").replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
     const m = SURFACE.exec(rest);
     return m ? rest.slice(Math.max(0, m.index - 40), m.index + m[0].length + 20) : null;
   };
@@ -305,9 +308,12 @@ test("#78 copy: every agent-facing strict string names the control terminal one 
     .map((rel) => [rel, fs.readFileSync(path.join(repo, rel), "utf8")]));
   for (const [rel, text] of Object.entries(surfaces)) assert.equal(stray(text), null, rel);
   // The allow-list catches synonyms, not only the old name.
-  for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL"])
+  for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL",
+    "H0, typing the approval in the private terminal without a code", "Type codes only in the operator terminal.", "the launcher's dedicated private operator terminal",
+    "the launcher's very own separate window", "the protected terminal", "the trusted shell", "the host tty", "the banner tab", "the launcher's PTY", "the control shell", "the operator-facing console", "[the private terminal](strict-pty-output.md)"])
     assert.notEqual(stray(`${CONTROL_TAB}. ${mutant}`), null, mutant);
-  assert.equal(stray(`Reopen it from ${CONTROL_TAB}. No launcher, console or page does this yet.`), null, "CONTROL_TAB and a list of parts pass");
+  for (const fine of ["No launcher, console or page does this yet.", "It goes through the protected page, not from this terminal.", "The launcher must refuse when display or seat evidence is missing."])
+    assert.equal(stray(`Reopen it from ${CONTROL_TAB}. ${fine}`), null, fine);
   // Where a skill sends a pasted code, it names the tab exactly.
   for (const rel of ["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md"])
     assert.match(surfaces[rel], new RegExp(`the code belongs in ${CONTROL_TAB}`), rel);
