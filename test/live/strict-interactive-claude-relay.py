@@ -1,5 +1,6 @@
 """Owned host relay. Only filtered plain text can reach the pane socket."""
 import hashlib
+import math
 import os
 from pathlib import Path
 import runpy
@@ -7,9 +8,11 @@ import select
 import socket
 import stat
 import struct
+import time
 
 MAX_BUFFER = 128 * 1024
 PTY_CHUNK = 8192
+IDLE_NOTICE_SECONDS = 2.0
 PROMPT = b"Desktop witness message: DESKTOP-WITNESS\r"
 FIXTURE_REPLY = b"LOCAL-FIXTURE-REPLY"
 HERE = Path(__file__).resolve().parent
@@ -91,7 +94,19 @@ def pane_process_matches(pid, node_identity, script, sock):
 
 
 class AgentRelay:
-    def __init__(self, root, control_identity, node, pane_script, report_withheld=None):
+    report_idle = None
+    idle_window = IDLE_NOTICE_SECONDS
+    clock = staticmethod(time.monotonic)
+    idle_notified = False
+    idle_since = None
+    pending_withheld = None
+    generation = 0
+
+    def __init__(self, root, control_identity, node, pane_script, report_withheld=None,
+                 *, report_idle=None, idle_window=IDLE_NOTICE_SECONDS, clock=time.monotonic):
+        if (isinstance(idle_window, bool) or not isinstance(idle_window, (int, float))
+                or not math.isfinite(idle_window) or idle_window <= 0):
+            raise ValueError("invalid-idle-window")
         self.path = root / "agent.sock"
         self.control_identity = control_identity
         self.node = node
@@ -113,6 +128,9 @@ class AgentRelay:
         self.text_filter = None
         self.generation = 0
         self.report_withheld = report_withheld
+        self.report_idle = report_idle
+        self.idle_window = float(idle_window)
+        self.clock = clock
 
     def prepare(self):
         self.end_generation()
@@ -127,10 +145,16 @@ class AgentRelay:
         self.prompt_sent = self.reply_delivered = False
         self.pre_prompt_output = 0
         self.reply_tail = b""
+        self.idle_notified = False
+        self.idle_since = None
+        self.pending_withheld = None
         self.channel.setblocking(False)
         return self.inner
 
     def end_generation(self):
+        self.idle_since = None
+        self.pending_withheld = None
+        self.idle_notified = True
         try:
             for peer in (self.channel, self.inner, self.pane):
                 if peer is not None:
@@ -213,6 +237,27 @@ class AgentRelay:
         if len(self.output) + len(text) > MAX_BUFFER:
             raise RuntimeError("interactive-agent-output-limit")
         self.output.extend(text)
+        if pty_bytes and self.report_idle is not None and not self.idle_notified:
+            observed = self.text_filter.withheld()
+            if observed is not None:
+                self.pending_withheld = observed
+                self.idle_since = self.clock()
+            else:
+                self.pending_withheld = None
+                self.idle_since = None
+
+    def check_idle(self):
+        if (self.report_idle is None or self.idle_notified
+                or self.idle_since is None or self.pending_withheld is None):
+            return False
+        if self.clock() - self.idle_since < self.idle_window:
+            return False
+        observed = self.pending_withheld
+        self.idle_notified = True
+        self.idle_since = None
+        self.pending_withheld = None
+        self.report_idle(self.generation, observed)
+        return True
 
     def poll(self, timeout):
         readers = [0, self.listener, self.channel]
@@ -221,7 +266,10 @@ class AgentRelay:
             readers.append(self.pane)
             if self.output:
                 writers.append(self.pane)
-        readable, writable, _ = select.select(readers, writers, [], timeout)
+        wait = timeout
+        if self.report_idle is not None and not self.idle_notified and self.idle_since is not None:
+            wait = min(timeout, max(0.0, self.idle_window - (self.clock() - self.idle_since)))
+        readable, writable, _ = select.select(readers, writers, [], wait)
         if self.channel in readable:
             self.receive(self.channel.recv(PTY_CHUNK))
         if self.channel in writable:
@@ -245,6 +293,7 @@ class AgentRelay:
             self.flush_pane_output()
         if self.listener in readable:
             self.attach()
+        self.check_idle()
         return 0 in readable
 
     def flush_pane_output(self):
