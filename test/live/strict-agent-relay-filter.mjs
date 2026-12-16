@@ -1,24 +1,27 @@
-// Trusted host worker: text replies are length-prefixed. A 0xFFFF request
-// returns one fixed-size status record without closing; 0x0000 finishes the parser.
+// Trusted host worker: push replies carry a length-prefixed plain-text
+// frame followed by a 9-byte withheld status trailer; 0x0000 finishes the parser.
 import { once } from 'node:events';
 import { createStrictPtyOutput } from '../../lib/strict-pty-output.mjs';
 
 const filter = createStrictPtyOutput();
 const kinds = [null, 'osc', 'dcs', 'apc', 'pm', 'sos', 'csi', 'escape'];
-const STATUS_QUERY = 0xffff;
 const header = Buffer.alloc(2);
 let headerUsed = 0;
 let body = null;
 let bodyUsed = 0;
 
-async function writeStatus() {
+function encodeStatus() {
   const pending = filter.withheld();
   const index = kinds.indexOf(pending?.kind ?? null);
   if (index < 0) throw new Error('filter-protocol');
   const record = Buffer.alloc(9);
   record[0] = index;
   record.writeBigUInt64BE(BigInt(pending?.bytes ?? 0), 1);
-  if (!process.stdout.write(record)) await once(process.stdout, 'drain');
+  return record;
+}
+
+async function writeStatus() {
+  if (!process.stdout.write(encodeStatus())) await once(process.stdout, 'drain');
 }
 
 async function respond(input) {
@@ -28,9 +31,11 @@ async function respond(input) {
   if (result.length > input.length || result.some(b => b !== 10 && (b < 32 || b > 126))) {
     throw new Error('filter-protocol');
   }
-  const frame = Buffer.alloc(2 + result.length);
+  const status = encodeStatus();
+  const frame = Buffer.alloc(2 + result.length + status.length);
   frame.writeUInt16BE(result.length);
   result.copy(frame, 2);
+  status.copy(frame, 2 + result.length);
   if (!process.stdout.write(frame)) await once(process.stdout, 'drain');
 }
 
@@ -50,11 +55,6 @@ try {
           await writeStatus();
           headerUsed = 0;
           break input;
-        }
-        if (size === STATUS_QUERY) {
-          await writeStatus();
-          headerUsed = 0;
-          continue;
         }
         if (size > 8192) throw new Error('filter-protocol');
         body = Buffer.alloc(size);
