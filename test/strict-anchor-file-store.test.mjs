@@ -116,6 +116,16 @@ storeTest("a corrupt sibling, a leftover temp and an unsynced name are never rea
   assert.throws(() => s.withLock(() => s.readLiveEntries(CTX)), code("ANCHOR_REFUSED"));
 });
 
+storeTest("only a null instance ID skips the entry lookup, and the pending entry is still read", t => {
+  const dir = anchorDirectory(t); putPending(dir);
+  const read = instanceId => createAnchorCoordinator(open(dir)).verifyRead({ kind: "authority", instanceId, contextKey: CTX,
+    snapshot: { state: "absent" }, locked: true, prove() {} });
+  assert.equal(read(null).code, "store-missing");
+  for (const id of ["", 0, false, undefined]) assert.throws(() => read(id), code("ANCHOR_REFUSED"));
+  fs.writeFileSync(fileOf(dir, "pending-"), "junk");
+  assert.throws(() => read(null), code("ANCHOR_REFUSED"));
+});
+
 storeTest("a file replaced or removed around a read refuses", t => {
   for (const after of [false, true, "keep"]) { // "keep": the old inode stays linked elsewhere, so only its path changed
     const dir = anchorDirectory(t); put(dir, 2);

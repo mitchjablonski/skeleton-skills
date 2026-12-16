@@ -205,6 +205,7 @@ are long-lived, and each command re-reads the record under the lock
 | No live entry for an existing instance, and no pending enrollment naming it | refuse `anchor-missing` (this covers a legacy store in its initial shape and an unknown initial instance under a live context) |
 | An instance whose anchor entry is retired | refuse `instance-retired` |
 | An anchor entry but no store | refuse `store-missing` (this is not a fresh enrollment) |
+| No store and no instance ID to look up | refuse `store-missing`. No entry was looked up, so this says nothing about whether one exists |
 
 A different pending `P` at the same count refusing is correct, because a pending
 intent is never aborted, only completed.
