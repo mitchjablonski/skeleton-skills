@@ -8,7 +8,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
-import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
+import { checkProtectedFillHistory, withProtectedHistory } from "../lib/strict-protected-history.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { lockMountPolicyFile } from "../lib/strict-authority-file.mjs";
 import { parseMountPolicyBytes } from "../lib/strict-operator-mount.mjs";
 import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
@@ -314,6 +315,81 @@ function operatorFixture(t, privateFile) {
   return { state, run, root, file, plan };
 }
 const approve = text => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1];
+
+linux("F5 fill reopen checks the pinned live authority and stored bytes without enrollment", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { plan, file, root, run } = f;
+  const source = path.join(plan.project, "plan.js");
+  fs.writeFileSync(source, "// SKEL[1] body\ninitial\n// /SKEL[1]\n");
+  const fd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  let capture;
+  try { capture = captureStrictManifest(fd, [{ path: "plan.js", mode: "fenced" }]); }
+  finally { fs.closeSync(fd); }
+  const key = Buffer.alloc(32, 7);
+  const initial = {
+    projectId: "project", sessionId: "session", reviewRoundId: "round", revision: 0,
+    reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
+  };
+  const state = { ...initial, protocolVersion: 2, phase: "skeleton", approvedVersion: null, approvedCaptureVersion: null };
+  const policy = { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4,
+    commandCap: 20, authorityCap: 10 };
+  const selected = { ...initial, revision: 1 };
+  const check = (pin = selected) => checkProtectedFillHistory(plan, pin);
+  assert.equal(check(), "history-refused");
+  assert.equal(fs.existsSync(root), false);
+  let store, blob, record;
+  assert.equal(run("enroll", approve, layout => {
+    const captureStore = createCaptureStore(layout.captures);
+    captureStore.put(capture);
+    blob = path.join(layout.captures, capture.captureVersion + ".json");
+    record = path.join(layout.authority, "human-authority.json");
+    store = createHumanAuthorityStore(layout.authority, { state, policy }, {
+      captureStore, observeUnderLock: () => capture, keyBytes: () => key,
+    });
+    return true;
+  }), "history-checked");
+  const refused = "history-reconciliation-required";
+  assert.equal(check(initial), refused, "no approval");
+  assert.equal(store.verifyAndCommit({ action: "approve", code: deriveHumanCode(state, "approve", key),
+    requestId: "approval" }).kind, "committed");
+  const snapshot = () => [file, record, blob].map(name => fs.readFileSync(name));
+  const before = snapshot();
+  fs.unlinkSync(source);
+  assert.equal(check(), "history-checked", "the live workspace is not the approved source");
+  for (const name of Object.keys(selected)) {
+    assert.equal(check({ ...selected, [name]: name === "revision" ? 2 : "c".repeat(64) }), refused, name);
+  }
+  for (const invalid of [null, Object.create(selected), { ...selected, operation: "enroll" },
+    { ...selected, revision: "1" }, { ...selected, get sessionId() { throw Error("getter"); } },
+    new Proxy(selected, { ownKeys() { throw Error("proxy"); } })]) {
+    assert.equal(check(invalid), "history-refused");
+  }
+  f.state.source = f.state.observed = "/dev/other";
+  assert.equal(check(), "approval-change-required");
+  f.state.source = f.state.observed = "/dev/test";
+  const held = path.join(path.dirname(record), ".authority-lock");
+  fs.mkdirSync(held, { mode: 0o700 });
+  assert.equal(check(), refused);
+  fs.rmdirSync(held);
+  assert.deepEqual(snapshot(), before);
+  const mixed = path.join(path.dirname(record), "authority.json");
+  fs.writeFileSync(mixed, "{}", { flag: "wx", mode: 0o600 });
+  assert.equal(check(), refused, "mixed authority namespace");
+  fs.unlinkSync(mixed);
+  fs.unlinkSync(blob);
+  assert.equal(check(), refused, "no capture");
+  assert.equal(fs.existsSync(blob), false, "reopen must not recreate the missing blob");
+  fs.writeFileSync(blob, before[2], { flag: "wx", mode: 0o600 });
+  for (const [index, name] of [[1, record], [2, blob]]) {
+    fs.writeFileSync(name, "{}");
+    assert.equal(check(), refused);
+    fs.writeFileSync(name, before[index]);
+    assert.equal(check(), "history-checked");
+  }
+  assert.equal(store.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  assert.equal(check(), refused);
+});
 
 linux("F5 enroll checks the displayed candidate before creation and on every reopen", t => {
   const f = operatorFixture(t);
