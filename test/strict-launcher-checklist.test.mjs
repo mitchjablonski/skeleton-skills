@@ -1,0 +1,176 @@
+// #75/#78: offline contract-drift test pinning docs/strict-launcher-phase-checklist.md
+// against lib/strict-bootstrap-plan.py, lib/strict-bootstrap-status.mjs, and
+// lib/strict-supervisor-report.mjs. Runs offline only; strict remains unverified.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { parseBootstrapRefusal, renderBootstrapRefusal } from "../lib/strict-bootstrap-status.mjs";
+import {
+  ABANDONED_LOCK_NOTE,
+  BOOTSTRAP_CLEANUP,
+  BOOTSTRAP_CODES,
+  BOOTSTRAP_PHASES,
+  STORE_MUTATION_PHASES,
+  buildSupervisorReport,
+} from "../lib/strict-supervisor-report.mjs";
+
+const docUrl = new URL("../docs/strict-launcher-phase-checklist.md", import.meta.url);
+const doc = fs.readFileSync(docUrl, "utf8");
+
+function parseSectionTable(heading) {
+  const start = doc.indexOf(heading);
+  assert.ok(start >= 0, `missing section heading: ${heading}`);
+  const afterHeading = doc.slice(start + heading.length);
+  const nextHeading = afterHeading.search(/^## /m);
+  const body = nextHeading >= 0 ? afterHeading.slice(0, nextHeading) : afterHeading;
+  const lines = body.split(/\r?\n/).filter((line) => /^\|/.test(line));
+  assert.ok(lines.length >= 3, `missing markdown table under ${heading}`);
+  assert.match(lines[1], /^\|(?:\s*-+\s*\|)+\s*$/, `missing separator row under ${heading}`);
+  return lines.slice(2).map((line) => line.split("|").slice(1, -1).map((cell) => cell.trim()));
+}
+
+function unquote(cell) {
+  const m = /^`([^`]+)`$/.exec(cell);
+  assert.ok(m, `expected backticked verbatim cell, got: ${cell}`);
+  return m[1];
+}
+
+function loadPythonContract() {
+  const script = [
+    "import json, runpy",
+    'm = runpy.run_path("lib/strict-bootstrap-plan.py")',
+    'print(json.dumps({"phases": list(m["PHASES"]), "codes": list(m["_CODES"]), "store": list(m["_STORE_PHASES"]), '
+      + '"fbStop": m["render_host_fallback"]("stop"), "fbPre": m["render_host_fallback"]("preflight"), '
+      + '"fbUnk": m["render_host_fallback"]("bogus")}))',
+  ].join("; ");
+  const out = execFileSync("python3", ["-c", script], {
+    cwd: new URL("..", import.meta.url),
+    encoding: "utf8",
+  });
+  return JSON.parse(out);
+}
+
+test("Section 1 phase table matches Python PHASES, JS BOOTSTRAP_PHASES, STORE_MUTATION_PHASES, and renderBootstrapRefusal phrases", () => {
+  const py = loadPythonContract();
+  assert.deepEqual(py.phases, BOOTSTRAP_PHASES);
+  assert.deepEqual(py.store, STORE_MUTATION_PHASES);
+
+  const rows = parseSectionTable("## 1. Launcher phases in order");
+  assert.equal(rows.length, py.phases.length);
+  assert.deepEqual(rows.map((r) => unquote(r[0])), py.phases);
+
+  const storeSet = new Set(py.store);
+  for (const row of rows) {
+    const phase = unquote(row[0]);
+    const phrase = unquote(row[1]);
+    const storeCol = row[2];
+    assert.ok(storeCol === "yes" || storeCol === "no", `${phase}: invalid store column ${storeCol}`);
+    assert.equal(storeCol === "yes", storeSet.has(phase), `${phase}: store mutation mismatch`);
+
+    const rendered = renderBootstrapRefusal({
+      version: 1,
+      strictState: "unverified",
+      phase,
+      code: "step-failed",
+      cleanup: "unproven",
+    });
+    assert.ok(rendered.startsWith(`The launcher could not finish ${phrase}.`), `${phase}: copy phrase drift`);
+  }
+});
+
+test("Section 2 refusal codes match BOOTSTRAP_CODES, renderBootstrapRefusal reasons, and buildSupervisorReport headlines", () => {
+  const rows = parseSectionTable("## 2. Refusal codes and host-only copy");
+  assert.deepEqual(rows.map((r) => unquote(r[0])), BOOTSTRAP_CODES);
+
+  for (const row of rows) {
+    const code = unquote(row[0]);
+    const reason = unquote(row[1]);
+    const headline = unquote(row[2]);
+    const phase = code === "store-outcome-unknown" ? "restart" : "preflight";
+    const cleanup = phase === "preflight" ? "not-started" : "retained";
+    const report = { version: 1, strictState: "unverified", phase, code, cleanup };
+    assert.ok(parseBootstrapRefusal(report), `${code}: fixture tuple rejected`);
+
+    const lines = renderBootstrapRefusal(report).split("\n");
+    assert.ok(lines[0].endsWith(` ${reason}`), `${code}: reason sentence drift`);
+
+    const sup = buildSupervisorReport({ bootstrap: report });
+    assert.equal(sup.status.headline, headline, `${code}: supervisor headline drift`);
+
+    if (code === "store-outcome-unknown") {
+      const listedPhases = [...row[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]);
+      assert.deepEqual(listedPhases, STORE_MUTATION_PHASES);
+    } else {
+      assert.equal(row[3], "all 11 phases");
+    }
+  }
+});
+
+test("Section 3 cleanup states, host fallback, unreadable copy, and recovery notes match code verbatim", () => {
+  const py = loadPythonContract();
+  const rows = parseSectionTable("## 3. Cleanup states, fallback, and read-only inspection");
+  const byCondition = new Map(rows.map((r) => [r[0], r[1]]));
+
+  for (const cleanup of BOOTSTRAP_CLEANUP) {
+    const key = `\`${cleanup}\``;
+    assert.ok(byCondition.has(key), `missing cleanup row ${key}`);
+    const phase = cleanup === "not-started" ? "preflight" : cleanup === "unproven" ? "agent" : "directories";
+    const rendered = renderBootstrapRefusal({
+      version: 1,
+      strictState: "unverified",
+      phase,
+      code: "step-failed",
+      cleanup,
+    }).split("\n");
+    assert.equal(unquote(byCondition.get(key)), rendered[1], `${cleanup}: copy drift`);
+  }
+
+  const stopUnproven = renderBootstrapRefusal({
+    version: 1,
+    strictState: "unverified",
+    phase: "stop",
+    code: "step-failed",
+    cleanup: "unproven",
+  }).split("\n");
+  assert.equal(unquote(byCondition.get("`stop` + `unproven`")), stopUnproven[1]);
+
+  const unreadable = renderBootstrapRefusal(null).split("\n");
+  assert.equal(unquote(byCondition.get("`unreadable`")), unreadable[0]);
+  assert.ok(doc.includes(unreadable[2]), "missing bootstrap status disclaimer NOTE");
+
+  const storeUnknown = renderBootstrapRefusal({
+    version: 1,
+    strictState: "unverified",
+    phase: "stop",
+    code: "store-outcome-unknown",
+    cleanup: "retained",
+  }).split("\n");
+  assert.ok(doc.includes(storeUnknown[2]), "missing store-outcome-unknown recovery guidance");
+  assert.ok(doc.includes(ABANDONED_LOCK_NOTE), "missing ABANDONED_LOCK_NOTE");
+
+  const fallbackCell = byCondition.get("Host fallback (`render_host_fallback`)");
+  assert.ok(fallbackCell, "missing Host fallback row");
+  const fbStopLines = py.fbStop.split("\n");
+  const fbPreLines = py.fbPre.split("\n");
+  const fbUnkLines = py.fbUnk.split("\n");
+  assert.ok(fallbackCell.includes(fbPreLines[0].replace("preflight", "<phase>")));
+  assert.ok(fallbackCell.includes(fbPreLines[1]));
+  assert.ok(fallbackCell.includes(fbPreLines[2]));
+  assert.ok(doc.includes(fbStopLines[3]), "missing store-phase fallback reconciliation line");
+  assert.equal(fbUnkLines[3], fbStopLines[3]);
+});
+
+test("cited files exist and checklist preserves strictState: unverified and no-fallback invariants", () => {
+  const cited = [...doc.matchAll(/`((?:lib|docs|test|bin)\/[A-Za-z0-9._/-]+)`/g)].map((m) => m[1]);
+  const unique = [...new Set(cited)];
+  assert.ok(unique.length >= 8, `expected >= 8 cited repo paths, got ${unique.length}`);
+  for (const rel of unique) {
+    assert.ok(fs.existsSync(new URL(`../${rel}`, import.meta.url)), `cited file missing: ${rel}`);
+  }
+  assert.match(doc, /strictState:\s*unverified/);
+  assert.match(doc, /No fallback \(X18\)/);
+  assert.match(doc, /No manual lock or record edits/);
+  const skel = fs.readFileSync(new URL("../bin/skel.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(skel, /strict-bootstrap-status/);
+});
