@@ -216,6 +216,15 @@ test("resume converts only the exact pending entry seen before the proof (same I
   assert.deepEqual(anchor.pending.get(CTX), { instanceId: ID, token: T2, initialHead: INITIAL });
 });
 
+onBothStores(fakeAnchor)("a read with no instance ID refuses store-missing or store-invalid", newAnchor => {
+  const anchor = newAnchor(), c = coordinatorFor(anchor);
+  for (const [state, code] of [["absent", "store-missing"], ["invalid", "store-invalid"]]) {
+    assert.deepEqual(verify(c, { instanceId: null, snapshot: { state } }), { action: "refuse", code, reason: null });
+  }
+  assert.throws(() => verify(c, { instanceId: null }), /anchor entry refused|invalid anchor digest|store instance ID/);
+  assert.deepEqual(anchor.log, []);
+});
+
 onBothStores(fakeAnchor)("independent contexts: two projects and two sessions of one project do not interfere (vector 18)", newAnchor => {
   const anchor = newAnchor();
   const c = coordinatorFor(anchor);
