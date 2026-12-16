@@ -112,6 +112,7 @@ class StopHandoff:
         self._stop_seconds = stop_seconds
         self._owned = {}
         self._unacknowledged_receipts = set()
+        self._unacknowledged_callbacks = set()
 
     def own(self, namespace, wrapper, *, finalization=None):
         if id(namespace) in self._owned or any(entry.wrapper is wrapper for entry in self._owned.values()):
@@ -147,6 +148,7 @@ class StopHandoff:
         return proved_at, wrapper_returncode
 
     def stop_proved(self, namespace):
+        """Only the namespace and wrapper exited. A write may still be unsettled."""
         owned = self._owned.get(id(namespace))
         return owned is not None and owned.stopped
 
@@ -157,6 +159,28 @@ class StopHandoff:
         teardown and other durable writes require independent accounting.
         """
         return bool(self._unacknowledged_receipts)
+
+    def stop_outcome_unknown(self):
+        """Account for this supervisor's stop writes, never for an earlier process.
+
+        Reopening private history still requires independent reconciliation.
+        A successful acknowledgement settles only its own operation.
+        """
+        return self.receipt_outcome_unknown() or bool(self._unacknowledged_callbacks)
+
+    def stop_refusal(self, error):
+        """Return a host-only bootstrap refusal after a failed stop.
+
+        This supervisor cannot certify cleanup of all peers or scratch. Never
+        serialize an exception, infer a commit from exit, or authorize retry.
+        """
+        if self.stop_outcome_unknown():
+            code = 'store-outcome-unknown'
+        elif isinstance(error, TimeoutError):
+            code = 'deadline-exceeded'
+        else:
+            code = 'step-failed'
+        return dict(version=1, strictState='unverified', phase='stop', code=code, cleanup='unproven')
 
     def _finish(self, owned, deadline):
         proved_at, _ = self._observe_stop(owned, deadline)
@@ -238,9 +262,12 @@ class StopHandoff:
         if owned is None or observation is None or owned.finalization_observation is not observation:
             raise StopUnproven('finalization-observation-unavailable')
         owned.finalization_observation = None
+        pending = (id(namespace), 'retain-capture')
+        self._unacknowledged_callbacks.add(pending)
         capture_version = retain_capture(owned.namespace)
         if type(capture_version) is not str or _DIGEST.fullmatch(capture_version) is None:
             raise StopUnproven('finalization-capture-unavailable')
+        self._unacknowledged_callbacks.remove(pending)
         return _FinalizationCapture(observation, capture_version)
 
     def record_finalization(self, namespace, *, close_admissions, request_stop, prove_stopped, retain_capture):
@@ -251,6 +278,9 @@ class StopHandoff:
         census before returning FinalizationProof. The capture callback retains
         that same stopped stage. This call opens a dedicated writer only after
         the stop and capture, and never grants restart or retries a lost reply.
+        Return True from close_admissions and a valid digest from retain_capture
+        only after confirming the corresponding durable operation. Anything
+        else, including interruption, leaves its write outcome unknown.
         If closure or the planned stop fails before teardown is proved, the
         supervisor force-stops the owned namespace and verifies cleanup.
         """
@@ -270,11 +300,16 @@ class StopHandoff:
 
         fault_proof = None
         try:
+            # These callbacks can commit before returning. Require a positive
+            # acknowledgement even when a later fault stop proves exit.
+            pending = (id(namespace), 'close-admissions')
+            self._unacknowledged_callbacks.add(pending)
             if close_admissions(owned.namespace) is not True:
                 raise StopUnproven('finalization-admissions-unavailable')
+            self._unacknowledged_callbacks.remove(pending)
             fault_proof = check
             observation = self._stop_for_finalization(owned, request_stop, check)
-        except Exception:
+        except BaseException:
             # Closure may already be irreversible. Prove fault teardown without issuing a receipt.
             if not owned.stopped:
                 self._stop_fault(owned, time.monotonic() + self._stop_seconds, prove=fault_proof)
@@ -306,7 +341,7 @@ class StopHandoff:
             return False
         owned.receipt = None
         # Burn even a valid proof if this supervisor has an unsettled write.
-        return not self.receipt_outcome_unknown()
+        return not self.stop_outcome_unknown()
 
 
 def prepare_finalization_request(context, generation_sequence, observation, proof, bind_capture):
