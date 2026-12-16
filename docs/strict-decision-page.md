@@ -308,10 +308,14 @@ Recovery copy, per state:
 
 **Who produces evidence.**
 
-- Sol's authority signs RuntimeEvidence and refreshes it into a **read-only** mount the launcher supplies, over a launcher-private Unix socket.
-- A production `launcherVerifier` implements the existing `verify({projectId, sessionId}) → RuntimeEvidence`. It reads the mount, checks the signature against a public key pinned in the read-only install, and returns the evidence.
+Agreed on #76 ([boundary](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7756822202), [format](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7757209025), [wire details](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7757258022)). This replaces the earlier proposal of a signed file on a read-only mount inside the boundary: a signature and an expiry can't detect a rollback to an older, still valid file.
+
+- **The outside host signs, and only the outside host verifies,** for the control channel. There is no verifier endpoint inside the boundary, and status there stays advice. A file-only verifier inside may come later, but can't claim replay protection.
+- **Wire format v1.** `{ payload, signature }`, both canonical padded base64. Ed25519 over `skel/strict-runtime-evidence/v1`, one NUL and the exact payload bytes, with no algorithm field. The payload is canonical JSON with an exact key set per kind. Every kind carries the project, session, launch generation, sequence, challenge and times.
+- **`lib/strict-evidence-verifier.mjs`** is the pure verifier. It checks the signature before parsing, and throws for any invalidity or mismatch of any kind, so `classifyEvidence`, which doesn't know about generations, never sees such a record. Status then shows `unverified:evidence-unreadable`. It is wired into nothing.
+- **The host owns the state.** It mints a new launch generation at every launch and restart, consumes its one outstanding challenge before each verification even if that fails, and advances the sequence floor only after one succeeds. The floor lives in the supervisor's memory for v1, and losing it invalidates the generation. `ended` is terminal: the host issues no more challenges for that generation.
 - `classifyEvidence` keeps the freshness caps, binding and profile checks.
-- Project and session IDs come from the launcher's read-only context, as opaque authority IDs. They are not the project root, which is what `skel status` passes today.
+- Project and session IDs come from the launcher's context, as opaque authority IDs. They are not the project root, which is what `skel status` passes today.
 
 **How `requested` is set.** Never from a project file, settings or environment.
 
@@ -319,7 +323,7 @@ Recovery copy, per state:
 - **Outside the launcher:** from a host enrollment registry outside the workspace, written only by the launcher at enrollment. A match gives `requested: true` and `unverified:launcher-absent`, so privileged actions refuse and nothing falls back silently. The registry can only make status stricter, never `active`.
 - **Residual:** outside the launcher, the agent has full user access and can delete the registry entry. Private authority is unaffected (strict-boundary.md: removing public state can't clear private authority), and the next strict launch reports the divergence.
 
-**Recovery copy.** The existing reasons in lib/strict-status.mjs stay. `state-diverged` and `authority-refusing` are now accepted reasons there, with the copy below. lib/strict-status.mjs only renders them when a verifier reports them. It never derives them from `.skeleton/`, because public files can't vouch for their own divergence. Any local derivation would have to live in a verifier, not in the status module. Who emits them is still open (see Needs from Sol). The other rows are still proposals:
+**Recovery copy.** The existing reasons in lib/strict-status.mjs stay. `state-diverged` and `authority-refusing` are now accepted reasons there, with the copy below. lib/strict-status.mjs only renders them when a verifier reports them. It never derives them from `.skeleton/`, because public files can't vouch for their own divergence. The outside host emits them (agreed on #76): at launch it compares the enrolled identity with the public state, and missing or mismatched state gives `state-diverged`; a positive refusal by the authority gives `authority-refusing`. No host code does this yet. The other rows are still proposals:
 
 | Condition | Who detects | Proposed state / reason | Next step |
 |---|---|---|---|
@@ -330,11 +334,12 @@ Recovery copy, per state:
 
 **Needs from Sol.**
 
-- The evidence signature, the pinned key, and the read-only mount with its refresh.
+- A production signer and host. The signer, generation source, challenge and sequence floor now exist, but only as an [offline fixture](strict-evidence-fixture.md) (#557). Real key custody, authenticated transport, wiring and the refresh policy are open.
+- One signer per generation: never create a second one for the same generation. The host would accept it once its sequence passes the floor, so if the first signer's `ended` were lost, the second could still report `active`.
+- Whoever adds transport must refuse an envelope over 8192 bytes, or one with duplicate keys, before parsing it. The host and verifier see only the parsed object.
 - Liveness, revocation and clock-rollback rules. The caps in strict-status.mjs stay provisional until then.
 - Opaque IDs in the launcher context.
 - The enrollment registry: its location, and that the launcher alone writes it.
-- Whether `state-diverged` and `authority-refusing` are emitted by the authority or derived locally.
 
 **Unproven.** Liveness: a signed record proves origin, not that the authority is alive now.
 
@@ -356,4 +361,4 @@ Recovery copy, per state:
 5. (c) Do you accept capture rules C1: path validation before open, no subprocess or git, no symlinks, regular files only, caps, least privilege, a host-side pure-JS marker parse, and host enumeration with agent paths as candidates only, under a fixed ignore policy no project file can change, with no silent drops? Will drift and finalize check every approved file? Do you accept a full SHA-256 over the served exteriors and fence set, with the capture as the approved record?
 6. (c) V2 Recapture now journals unchanged and changed outcomes under the shared cap. How will the protected coordinator order capture publication and authority references? How will approved captures gain integrity and anti-rollback protection? When does first capture happen, and how are empty/partial drafts represented? Is the coverage set part of what the human approves?
 7. (d) Do you accept R1 to R5, consistent with #83? Which codes or reasons will distinguish an unreadable record and a full journal from `unavailable` (today both are `unavailable`)? Is there an anti-rollback plan for restored backups?
-8. (e) How is evidence signed and refreshed, and what are its lifetime and revocation rules? Who writes the enrollment registry? Are `state-diverged` and `authority-refusing` authority-emitted or local?
+8. (e) How is evidence refreshed, and what are its lifetime and revocation rules? Who writes the enrollment registry? (Settled on #76: the signature format, and that the outside host emits `state-diverged` and `authority-refusing`.)
