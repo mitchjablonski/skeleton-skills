@@ -44,7 +44,9 @@ test("host pins one generation, spends challenges on failure and only advances t
   const first = host.issue();
   assert.ok(Object.isFrozen(first));
   const good = response(signer, first);
-  assert.equal(host.accept(good).sequence, 1);
+  const accepted = host.accept(good);
+  assert.ok(Object.isFrozen(accepted));
+  assert.equal(accepted.sequence, 1);
   assert.deepEqual(calls[0], { publicKey, projectId: "project", sessionId: "session",
     launchGeneration: host.launchGeneration, ...first, floor: 0, now: calls[0].now });
   assert.ok(calls[0].now >= first.issuedAt);
@@ -85,6 +87,15 @@ test("restarting a host cannot reuse its predecessor's generation or outstanding
   }
 });
 
+test("failed challenge issuance still retires the prior challenge", t => {
+  const host = createEvidenceHost(hostOptions());
+  const prior = response(signerFor(host), host.issue());
+  const clock = t.mock.method(Date, "now", () => { throw Error("clock unavailable"); });
+  try { assert.throws(() => host.issue(), /clock unavailable/); }
+  finally { clock.mock.restore(); }
+  assert.throws(() => host.accept(prior));
+});
+
 test("host rejects clock reversal, expired requests, invalid verifier results and mid-check closure", t => {
   let now = 1000, called = 0;
   t.mock.method(Date, "now", () => now);
@@ -100,6 +111,9 @@ test("host rejects clock reversal, expired requests, invalid verifier results an
     assert.throws(() => host.accept(null));
   }
   assert.equal(called, 0);
+  const invalidKind = { kind: "other", projectId: "project", sessionId: "session", sequence: 1,
+    launchGeneration: host.launchGeneration, challenge: host.issue().challenge };
+  assert.throws(() => host.accept(invalidKind));
   for (const bad of [null, Promise.resolve(), { sequence: NaN }]) {
     host.issue();
     assert.throws(() => host.accept(bad));
