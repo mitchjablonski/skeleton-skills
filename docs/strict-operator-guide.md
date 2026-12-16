@@ -44,8 +44,9 @@ negative state live in `lib/strict-status.mjs` and are tested in
 | `ended` | The strict session is over | Refused until a new launcher session starts |
 
 Status shown inside the boundary is advice. The agent can forge anything on
-its own terminal, so the proposal has the human rely on the launcher's
-control window and the protected decision page, not on the agent's terminal
+its own terminal, so the proposal has the human rely on
+the terminal tab showing the SKELETON STRICT CONTROL banner
+and the protected decision page, not on the agent's terminal
 or transcript. See
 [strict-decision-page.md (e)](strict-decision-page.md#e-status-and-skills-integration-78).
 
@@ -66,7 +67,8 @@ follow it.
 **How a decision is entered (decided, not implemented).** H3 is adopted
 ([#76](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7684094108)): the human approves each decision by typing a short code
 bound to the exact reviewed version, so browser automation can't approve.
-H0, typing the approval in the control window without a code, remains the
+H0, typing the approval in the terminal tab showing the SKELETON STRICT CONTROL banner
+without a code, remains the
 fallback. Fixtures exercise the H3 codes; no production launcher issues
 them yet.
 
@@ -101,7 +103,7 @@ See [strict-checkpoint-ux.md](strict-checkpoint-ux.md),
 
 | Situation | What the human would see | Where |
 | --- | --- | --- |
-| The stop is in doubt (`teardown-unproven`, `writer-survived`, `restart-unproven`, or `capture-refused` with `CAPTURE_CHANGED`, `ENUM_CHANGED`, `CAPTURE_MISSING`, `CAPTURE_LINK` or `ENUM_UNAVAILABLE`; other capture refusals have their own recovery) | The control window says a session process may still be running and refuses capture, checks and restart. The only actions are show details and launcher stop, and using the launcher's stop again doesn't prove every process is gone. The agent's terminal shows only "Stopped by the strict launcher. Wait for the human." | [strict-checkpoint-ux.md, refusals](strict-checkpoint-ux.md#refusals) |
+| The stop is in doubt (`teardown-unproven`, `writer-survived`, `restart-unproven`, or `capture-refused` with `CAPTURE_CHANGED`, `ENUM_CHANGED`, `CAPTURE_MISSING`, `CAPTURE_LINK` or `ENUM_UNAVAILABLE`; other capture refusals have their own recovery) | The terminal tab showing the SKELETON STRICT CONTROL banner says a session process may still be running and refuses capture, checks and restart. The only actions are show details and launcher stop, and using the launcher's stop again doesn't prove every process is gone. The agent's terminal shows only "Stopped by the strict launcher. Wait for the human." | [strict-checkpoint-ux.md, refusals](strict-checkpoint-ux.md#refusals) |
 | The authority stalls or exits during a stop | The physical stop doesn't depend on the authority, and the fixture shows the stop is still proven. | [strict-lifecycle-fault.md](strict-lifecycle-fault.md) |
 | The strict record is missing or corrupt | Every decision is refused, in this session and new ones, until the record is recovered outside the session. Deleting or editing `.skeleton/` changes nothing. | [strict-decision-page.md (d), R3](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
 | The workspace changed after the capture was shown | The page never live-reloads, and Approve names only the capture the tab drew. Only the human can ask for a new capture (Recapture): a changed capture moves the page and discards any kept intent, after a warning if a Retry is pending, and an unchanged one keeps the revision. Recapture is refused during fill, and no listener offers it yet. | [strict-decision-page.md (c), C4](strict-decision-page.md#c-what-the-human-sees-versus-what-gets-approved), [strict-recapture.md](strict-recapture.md) |
@@ -111,7 +113,7 @@ See [strict-checkpoint-ux.md](strict-checkpoint-ux.md),
 | The review server (`skel serve`) restarts or stops | Nothing is decided or undone: the review page and its Copy/Send are workflow signals, not authority (section 3). Start it again with `skel serve` and open the new URL it prints: a restarted server has a new token, so a tab on the old URL says its link has expired and stops updating. Unsent notes stay in the browser. In strict, decisions go only through the protected decision page, a separate channel. | [Copy/Send is not authority](#3-copysend-is-not-authority) |
 | Evidence expires or belongs to another project or session | `unverified: evidence-stale` or `evidence-mismatch`, with the next step: restart through the launcher. | `lib/strict-status.mjs` |
 | Evidence goes missing or can't be read, or the session restarts | The next status read drops `active`: missing, malformed or failed evidence is `unverified: evidence-unreadable`, and evidence from before a restart is `evidence-mismatch`. Approve, reshape and finalize refuse. The refusal copy is checked against fixed patterns, not read for meaning: it names a privileged action only to refuse it, mentions a code, key or secret only to forbid it, names a workaround only after forbidding it, offers no fallback and claims no containment. Only fresh evidence for the new session gives `active` again. How long evidence lives across a restart is Sol's to set (#76). | `test/strict-status-negative-state.test.mjs` |
-| The witness pane appears incomplete or the expected reply is absent (lab witness) | Record the witness as incomplete. Decline the reply confirmation or interrupt the launcher. The control tab can show an advisory about withheld output after the driver stops. Decided, not implemented ([option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309), [design note](strict-idle-output-notice.md)): if an idle notice fired while the reply question was open, the launcher shows it after the operator's yes, with the exact withheld byte count, and asks again within the time left; with too little time left it refuses the witness. If the result lists `leftover` directories, follow the leftover guidance before starting a fresh run. | [PTY output and withheld text](strict-pty-output.md#withheld-output), [Leftover guidance](strict-human-desktop.md#operator-run-for-the-real-wslg-window), [Interactive witness run](strict-human-desktop.md#operator-run-for-the-interactive-claude-cli) |
+| The witness pane appears incomplete or the expected reply is absent (lab witness) | Record the witness as incomplete. Decline the reply confirmation or interrupt the launcher. The terminal tab showing the SKELETON STRICT CONTROL banner can show an advisory about withheld output after the driver stops. Decided, not implemented ([option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309), [design note](strict-idle-output-notice.md)): if an idle notice fired while the reply question was open, the launcher shows it after the operator's yes, with the exact withheld byte count, and asks again within the time left; with too little time left it refuses the witness. If the result lists `leftover` directories, follow the leftover guidance before starting a fresh run. | [PTY output and withheld text](strict-pty-output.md#withheld-output), [Leftover guidance](strict-human-desktop.md#operator-run-for-the-real-wslg-window), [Interactive witness run](strict-human-desktop.md#operator-run-for-the-interactive-claude-cli) |
 | The session ends | `ended`. No new action is accepted, and nothing claims an earlier request did or didn't commit. | [strict-decision-page.md (d), R5](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
 
 Recovery never quietly turns containment off. Choosing default mode for a
