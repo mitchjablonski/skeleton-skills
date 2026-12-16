@@ -69,12 +69,14 @@ def private_home_mount(info, mounts, device):
     if home is None:
         return False
     options = set(home[5].split(b","))
-    sizes = [item for item in home[-1].split(b",") if item.startswith(b"size=")]
+    super_options = home[-1].split(b",")
+    sizes = [item for item in super_options if item.startswith(b"size=")]
     return (home[0] == ids[0][1] and home[1] == root
             and home[2] == device and home[3] == b"/" and home[-3] == b"tmpfs"
             and {b"rw", b"nosuid", b"nodev"} <= options
             and not options.intersection({b"ro", b"suid", b"dev"})
-            and not any(item.startswith(b"master:") for item in home[6:-4])
+            and b"rw" in super_options and b"ro" not in super_options
+            and home[6:-4] in ([], [b"unbindable"])
             and sizes == [b"size=65536k"]
             and sum(row[2] == device for row in rows.values()) == 1)
 
