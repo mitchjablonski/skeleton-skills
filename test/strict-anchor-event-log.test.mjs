@@ -22,8 +22,8 @@ const FAST = { fsyncSync() {} }; // for setup and checks that are not about dura
 const open = (dir, io = FAST, over = {}) => openAnchorFileStore(dir, { contextKey: CTX, kind: "authority", eventLogId: LOG, ...over }, io);
 const events = dir => { const s = open(dir); return s.withLock(() => s.readEvents(CTX)); };
 const retire = store => createAnchorRecovery(store, { now: () => 1 }).retireContext({ contextKey: CTX });
-const reanchor = store => createAnchorRecovery(store, { now: () => 1 }).reanchor({ kind: "authority", instanceId: ID, contextKey: CTX,
-  snapshot: { state: "valid", record: authority(1) }, confirm: () => true, prove() {} });
+const reanchor = (store, confirm = () => true) => createAnchorRecovery(store, { now: () => 1 }).reanchor({ kind: "authority", instanceId: ID, contextKey: CTX,
+  snapshot: { state: "valid", record: authority(1) }, confirm, prove() {} });
 const code = value => error => { assert.equal(error.code, value, error.stack); return true; };
 function provision(t, n, pending = false) {
   const dir = anchorDirectory(t), s = open(dir);
@@ -52,15 +52,16 @@ test("the format accepts only exact events, and no prefix or single changed byte
     assert.throws(() => serializeAnchorEventLog(LOG, [{ contextKey: CTX, event }]), undefined, JSON.stringify(event));
   }
   assert.throws(() => serializeAnchorEventLog(LOG, [{ contextKey: "", event: RETIRE }]), /invalid anchor event/);
+  assert.throws(() => serializeAnchorEventLog(LOG, [{ contextKey: CTX, event: RETIRE, extra: 1 }]), /invalid anchor event record/);
   // Same content as the context's previous event, other contexts aside.
-  const list = [CANCEL, { ...CANCEL, at: 2 }, { ...CANCEL, token: LOG }, RETIRE].map(event => ({ contextKey: CTX, event }));
+  const list = [CANCEL, { ...CANCEL, at: 2 }, { ...CANCEL, token: LOG }, RETIRE, CANCEL].map(event => ({ contextKey: CTX, event }));
   list.splice(1, 0, { contextKey: "other", event: RETIRE });
-  assert.deepEqual(contextEvents(list, CTX).map(event => event.repeats), [false, true, false, false]);
+  assert.deepEqual(contextEvents(list, CTX).map(event => event.repeats), [false, true, false, false, false]);
 });
 
 storeTest("the log is opt-in, created once, and kept per context", t => {
   const dir = provision(t, 2);
-  assert.throws(() => createAnchorRecovery(open(dir, FAST, { eventLogId: undefined }), { now: () => 1 }), /lacks appendEvent/);
+  assert.throws(() => createAnchorRecovery(open(dir, FAST, { eventLogId: undefined }), { now: () => 1 }), /lacks checkEvents/);
   const before = fs.readFileSync(path.join(dir, "events"));
   for (const id of [LOG, ID]) assert.throws(() => createAnchorEventLog(dir, id), code("ANCHOR_REFUSED"));
   assert.deepEqual(fs.readFileSync(path.join(dir, "events")), before);
@@ -75,22 +76,55 @@ storeTest("the log is opt-in, created once, and kept per context", t => {
   assert.deepEqual(other.withLock(() => other.readEvents("other")), []);
 });
 
+// A valid log of another context's events, with exactly `free` bytes left.
+const size = list => serializeAnchorEventLog(LOG, list).length;
+function logWithRoom(free) {
+  const record = n => ({ contextKey: "c".repeat(n), event: RETIRE }), target = MAX_ANCHOR_EVENT_LOG_BYTES - free;
+  const each = size([record(8000), record(8000)]) - size([record(8000)]), small = each - 8000;
+  const list = Array(Math.floor((target - size([])) / each) - 1).fill(record(8000));
+  list.push(record(4000));
+  for (let left = target - size(list); left > 0; left = target - size(list)) list.push(record(Math.min(left > each ? 4000 : 8000, left - small)));
+  assert.equal(size(list), target);
+  return serializeAnchorEventLog(LOG, list);
+}
+
+storeTest("every event of an operation must fit before anything changes", t => {
+  const room = list => size([RETIRE, ...list].map(event => ({ contextKey: CTX, event }))) - size([{ contextKey: CTX, event: RETIRE }]);
+  for (const [run, setup, need, changed] of [[retire, [0, true], room([CANCEL, RETIRE]), ["retired", 0, false]],
+    [reanchor, [3, false], room([REANCHOR]), ["live", 1, false]]]) {
+    const dir = provision(t, ...setup), file = path.join(dir, "events"), before = status(dir);
+    for (const free of [need - 1, room([CANCEL]), 0]) {
+      const bytes = logWithRoom(Math.min(free, need - 1)); fs.writeFileSync(file, bytes);
+      for (let i = 0; i < 2; i++) assert.throws(() => run(open(dir)), code("ANCHOR_REFUSED"), `${free} of ${need}`);
+      assert.deepEqual(status(dir), before);
+      assert.ok(fs.readFileSync(file).equals(bytes));
+    }
+    fs.writeFileSync(file, logWithRoom(need));
+    run(open(dir));
+    assert.deepEqual(status(dir), changed);
+    assert.equal(fs.statSync(file).size, MAX_ANCHOR_EVENT_LOG_BYTES);
+  }
+});
+
+storeTest("re-anchor checks the log before asking the human, and again before writing", t => {
+  for (const early of [true, false]) {
+    const dir = provision(t, 3), file = path.join(dir, "events"); let asked = 0;
+    if (early) fs.unlinkSync(file);
+    assert.throws(() => reanchor(open(dir), () => { asked++; fs.unlinkSync(file); return true; }), code("ANCHOR_REFUSED"));
+    assert.equal(asked, early ? 0 : 1);
+    assert.deepEqual(status(dir), ["live", 3, false]);
+  }
+});
+
 storeTest("a missing, damaged, swapped or full log refuses recovery, changes nothing and is never repaired", t => {
   const file = dir => path.join(dir, "events");
-  // Valid, and too close to the limit for one more event.
-  const size = list => serializeAnchorEventLog(LOG, list).length, record = n => ({ contextKey: "c".repeat(n), event: RETIRE });
-  const each = size([record(8000), record(8000)]) - size([record(8000)]);
-  const filler = Array(Math.floor((MAX_ANCHOR_EVENT_LOG_BYTES - size([])) / each)).fill(record(8000));
-  const left = MAX_ANCHOR_EVENT_LOG_BYTES - size(filler), small = each - 8000;
-  if (left > small + 1) filler.push(record(left - small - 1));
-  assert.ok(MAX_ANCHOR_EVENT_LOG_BYTES - size(filler) < small);
   const damage = {
     missing: dir => fs.unlinkSync(file(dir)), empty: dir => fs.writeFileSync(file(dir), ""),
     truncated: dir => fs.truncateSync(file(dir), fs.statSync(file(dir)).size - 1),
     recreated: dir => { fs.unlinkSync(file(dir)); createAnchorEventLog(dir, T1, FAST); },
     symlink: dir => { fs.renameSync(file(dir), `${dir}-log`); fs.symlinkSync(`${dir}-log`, file(dir)); },
     mode: dir => fs.chmodSync(file(dir), 0o640),
-    full: dir => fs.writeFileSync(file(dir), serializeAnchorEventLog(LOG, filler)),
+    full: dir => fs.writeFileSync(file(dir), logWithRoom(0)),
   };
   const bytes = dir => { try { return fs.readFileSync(file(dir), "latin1"); } catch { return null; } };
   for (const [name, hurt] of Object.entries(damage)) {

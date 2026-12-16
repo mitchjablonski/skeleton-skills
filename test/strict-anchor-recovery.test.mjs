@@ -26,6 +26,7 @@ function fakeAnchor() {
     writePending(ctx, p) { inLock("writePending"); pending.set(ctx, p); },
     clearPending(ctx, p) { inLock("clearPending"); assert.deepEqual(pending.get(ctx), p); log.push("clear-pending"); pending.delete(ctx); },
     lose: id => entries.delete(id),
+    checkEvents() { inLock("checkEvents"); },
     appendEvent(ctx, event) { inLock("appendEvent"); log.push(`event:${event.type}`); events.push({ ...event, ctx }); },
   };
 }
@@ -135,7 +136,7 @@ test("restarts after each replacement step end completed or refusing, never with
 // Stops the process after the nth durable step of one operation (0: before any).
 // The file store has no event log yet, so events are kept here for both stores.
 function crashAfter(store, events, n) {
-  const stepped = { ...store, appendEvent: (key, event) => { events.push(event.type); } };
+  const stepped = { ...store, checkEvents() {}, appendEvent: (key, event) => { events.push(event.type); } };
   for (const name of ["appendEvent", "writeEntry", "clearPending"]) {
     const step = stepped[name];
     stepped[name] = (key, value) => {
@@ -184,7 +185,7 @@ onBothStores(fakeAnchor)("a failed clear stops the retirement", newAnchor => {
     store.writePending(CTX, { instanceId: ID, token: T1, initialHead: text(0) });
     store.writeEntry(CTX, { status: "live", instanceId: ID, head: anchorHeadOf("authority", authority(0)) });
   });
-  const failing = { ...store, appendEvent: (key, event) => { events.push(event); }, clearPending() { throw Error("EIO"); } };
+  const failing = { ...store, checkEvents() {}, appendEvent: (key, event) => { events.push(event); }, clearPending() { throw Error("EIO"); } };
   assert.throws(() => createAnchorRecovery(failing, { now: () => 1 }).retireContext({ contextKey: CTX }), /EIO/);
   assert.deepEqual(events, [{ type: "cancel-pending", instanceId: ID, token: T1, at: 1 }]);
   assert.equal(store.withLock(() => store.readEntry(ID)).status, "live");

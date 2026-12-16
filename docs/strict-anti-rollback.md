@@ -405,18 +405,23 @@ It never deletes the evidence of the mismatch.
 `createAnchorEventLog` and a random ID that it has already stored outside the
 directory, and opens the store with the same ID. A missing, damaged or recreated
 log then refuses, and recovery changes nothing. Ordinary reads don't use the log.
+Every created log needs a new random ID. A log recreated under an old ID is
+accepted as an empty one, and the lost events go unnoticed.
 - **Order.** Each event is synced and read back before the write it describes. It
   therefore says that the write was about to happen, not that it did.
 - **Re-runs.** A re-run after a crash may record an event again. Both are kept,
   and the reader marks the later one `repeats` when it equals the context's
   previous event except for its time. That means the earlier attempt may not have
   finished. A later re-anchor between the same two heads, with no other event in
-  between, is marked the same way.
+  between, is marked the same way. It is only a hint, and an operator display
+  must not call the event a duplicate.
 - **Format.** A SHA-256 line, then canonical JSON
   (`skel/strict-anti-rollback/events/v1`). The whole file is replaced for each
   event, so a partial write leaves the old log or the new one.
-- **Size.** At most 4 MiB. A full log refuses further recovery in that directory,
-  and nothing rotates or trims it.
+- **Size.** At most 4 MiB, and nothing rotates or trims it. Before it changes
+  anything, an operation checks that all of its events fit, and refuses if they
+  don't. A re-run after a crash needs room to record its unfinished event again.
+  A re-anchor also checks the log before it asks the human to confirm.
 - **Limits.** The digest detects damage, not forgery. An older complete copy of
   the same log is accepted, so a restore of the anchor directory also loses the
   later events without a refusal. The I/O error rule for the file store applies
