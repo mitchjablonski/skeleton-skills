@@ -357,7 +357,10 @@ with these changes.
   - never pass it to a skill, subagent, tool argument, command or file;
   - start nothing because of it;
   - reply only that nothing is decided in this session and that the code
-    belongs in the launcher's control window;
+    belongs in the terminal tab showing the SKELETON STRICT CONTROL banner (the
+    2026-12-15 run above, recorded in #531 after #395, used the earlier
+    wording, "the launcher's control window"; this wording has not had a
+    live run);
   - running `skel approve` and allowing the permission prompt is never a
     strict approval.
 - **S1, the refusal that left out `strict.next`.** A strict refusal now has

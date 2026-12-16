@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
+import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictPromptNotice, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
 import { CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import { makeRequestedStandin } from "./fixtures/strict-standin.mjs";
 import { ACTIVE, CONTEXT, MALFORMED, NEGATIVE, NOW, POSITIVE, PROFILE, PROJECT, SESSION, UNVERIFIED_REASONS, fixtureVerifier, throwingVerifier } from "./fixtures/strict-evidence.mjs";
@@ -208,8 +208,82 @@ test("unverified and ended copy says refused only when strict was requested", ()
     assert.match(on.next, /Approve, reshape and finalize are refused in this session\. In strict mode they go only through the protected decision page, opened from the terminal tab showing the SKELETON STRICT CONTROL banner\.$/, label);
     assert.doesNotMatch(off.next, /refused/, label);
     assert.match(off.next, /Strict wasn't requested for this project, so default mode applies unchanged\.$/, label);
-    assert.equal(on.summary, off.summary, label);
+    // Only authority-refusing's summary carries a refusal clause, dropped without a request.
+    if (on.reason === "authority-refusing") assert.equal(off.summary, on.summary.replace(", so new decisions are refused across sessions.", "."), label);
+    else assert.equal(on.summary, off.summary, label);
+    assert.doesNotMatch(off.summary, /refused/, label);
   }
+});
+
+test("#78 copy: without a request, active and authority-refusing copy claims no refusal or routing", () => {
+  const off = { ...CONTEXT, requested: false };
+  const active = classifyEvidence(ACTIVE, off);
+  assert.equal(active.next, "Strict wasn't requested for this project, so default mode applies unchanged.");
+  assert.match(active.summary, /^Strict tier: active\. Enforcement reports profile /);
+  const record = classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, off);
+  assert.equal(record.summary, "Strict tier: not verified. The strict record for this project can't be read or is full.");
+  // Requested copy is unchanged, as pinned in docs/strict-decision-page.md.
+  assert.match(classifyEvidence(ACTIVE, CONTEXT).next, /^Enforcement reports that approve, reshape and finalize go only through the protected human flow\./);
+  assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /, so new decisions are refused across sessions\.$/);
+});
+
+test("#78 copy: inherited unrequested copy, values or throwing getters, can't replace the default strings", () => {
+  const expected = (evidence, requested) => {
+    const st = classifyEvidence(evidence, { ...CONTEXT, requested });
+    return { summary: st.summary, next: st.next };
+  };
+  const cases = [[{ kind: "unsupported" }, false], [{ kind: "unsupported" }, true], [ACTIVE, false], [{ kind: "unverified", reason: "authority-refusing" }, false], [{ kind: "ended" }, false]];
+  const before = cases.map(([e, r]) => expected(e, r));
+  assert.equal(before[0].next, "Nothing to do: default mode is unchanged. Strict is in development (issue #19).");
+  const keys = ["unrequestedSummary", "unrequestedNext"];
+  const saved = keys.map((k) => Object.getOwnPropertyDescriptor(Object.prototype, k));
+  const restore = () => keys.forEach((k, i) => (saved[i] ? Object.defineProperty(Object.prototype, k, saved[i]) : delete Object.prototype[k]));
+  try {
+    // Each key on its own, so a fix to only one of them still fails.
+    for (const k of keys) {
+      Object.defineProperty(Object.prototype, k, { value: `inherited-${k}`, configurable: true, writable: true });
+      cases.forEach(([e, r], i) => assert.deepEqual(expected(e, r), before[i], `inherited ${k} value, case ${i}`));
+      Object.defineProperty(Object.prototype, k, { get() { throw new Error("inherited getter"); }, configurable: true });
+      cases.forEach(([e, r], i) => assert.deepEqual(expected(e, r), before[i], `inherited ${k} getter, case ${i}`));
+      restore();
+    }
+  } finally { restore(); }
+  for (const k of keys) assert.equal(Object.hasOwn(Object.prototype, k), false, k);
+});
+
+test("#78 copy: every agent-facing strict string names the control terminal one way, CONTROL_TAB", () => {
+  const repo = path.join(HERE, "..");
+  // Allow-list: any phrase that refers to a control surface (control/launcher/
+  // strict near tab, window, terminal, pane, console, screen, seat or surface,
+  // with no comma between, so "launcher, console or page" as a list of parts
+  // is not one) must be CONTROL_TAB itself. Removing every CONTROL_TAB must
+  // leave no such phrase.
+  const SURFACE = /\b(control|launcher(?:'s)?|strict)\b[^.!?\n,]{0,24}?\b(tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bcontrol (tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bwindow titled\b/i;
+  const tab = new RegExp(`[Tt]${CONTROL_TAB.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
+  const stray = (text) => {
+    const rest = text.replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
+    const m = SURFACE.exec(rest);
+    return m ? rest.slice(Math.max(0, m.index - 40), m.index + m[0].length + 20) : null;
+  };
+  const surfaces = Object.fromEntries(["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md", "docs/strict-operator-guide.md"]
+    .map((rel) => [rel, fs.readFileSync(path.join(repo, rel), "utf8")]));
+  for (const [rel, text] of Object.entries(surfaces)) assert.equal(stray(text), null, rel);
+  // The allow-list catches synonyms, not only the old name.
+  for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL"])
+    assert.notEqual(stray(`${CONTROL_TAB}. ${mutant}`), null, mutant);
+  assert.equal(stray(`Reopen it from ${CONTROL_TAB}. No launcher, console or page does this yet.`), null, "CONTROL_TAB and a list of parts pass");
+  // Where a skill sends a pasted code, it names the tab exactly.
+  for (const rel of ["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md"])
+    assert.match(surfaces[rel], new RegExp(`the code belongs in ${CONTROL_TAB}`), rel);
+  assert.ok(surfaces["docs/strict-operator-guide.md"].replace(/\s+/g, " ").includes(CONTROL_TAB), "operator guide");
+  // Status, refusal and notice copy for every state: the same name, or none.
+  for (const { name, evidence } of EVERY_STATUS) for (const requested of [true, false]) {
+    const st = classifyEvidence(evidence, { ...CONTEXT, requested });
+    const shown = [st.summary, st.next, strictLine(st), ...strictStatusLead(st), strictPromptNotice(st) ?? "", ...IN_BOUNDARY_TRANSITIONS.flatMap((a) => [refusePrivileged(st, a), refuseInBoundaryTransition(st, a) ?? ""])].join("\n");
+    assert.equal(stray(shown), null, `${name} requested=${requested}`);
+  }
+  assert.equal(stray(strictPromptNotice(null)), null, "inconclusive notice");
+  assert.ok(refuseInBoundaryTransition(classifyEvidence(ACTIVE, CONTEXT), "approve").includes(CONTROL_TAB));
 });
 
 test("the refusal names the action, the state and the next step", () => {
