@@ -534,3 +534,193 @@ for (const [stubbornRole, phase, scratchFiles] of [
     assert.equal(stubborn.exitObserved, true);
   });
 }
+
+test('#75: 385-tuple refusal-code x cleanup-probe grid pins _cleanup normalization and parser bijection',
+  { skip: process.platform !== 'linux' }, () => {
+    const result = spawnSync('/usr/bin/python3', ['-I', '-c', String.raw`
+import json, runpy
+plan = runpy.run_path("lib/strict-bootstrap-plan.py")
+run, phases = plan["rehearse_bootstrap"], plan["PHASES"]
+codes = (*plan["_CODES"], "store-outcome-unknown")
+probes = ("not-started", "stopped", "retained", "unproven", None, "bogus", "raise")
+rows = []
+for req_phase in phases:
+    for req_code in codes:
+        for probe_state in probes:
+            def step(p=req_phase, c=req_code):
+                return {"phase": p, "ok": False, "code": c}
+            def cleanup(_p, ps=probe_state):
+                if ps == "raise":
+                    raise RuntimeError("secret-probe-detail")
+                return ps
+            steps = {p: (lambda p=p: {"phase": p, "ok": True}) for p in phases}
+            steps[req_phase] = step
+            rows.append([req_phase, req_code, probe_state, run(steps, cleanup)])
+print(json.dumps(rows))
+`], { encoding: 'utf8', timeout: 15_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const rows = JSON.parse(result.stdout);
+    assert.equal(rows.length, 385);
+    const storePhases = ['history', 'authority', 'stop', 'restart'];
+    const emittedTuples = new Set();
+    for (const [reqPhase, reqCode, probeState, report] of rows) {
+      const parsed = parseBootstrapRefusal(report);
+      assert.ok(parsed, `unparsed ${reqPhase}/${reqCode}/${String(probeState)}`);
+      const expectedCode = reqCode === 'store-outcome-unknown' && !storePhases.includes(reqPhase)
+        ? 'evidence-invalid' : reqCode;
+      assert.equal(parsed.phase, reqPhase);
+      assert.equal(parsed.code, expectedCode);
+      let expectedCleanup = 'unproven';
+      if (probeState === 'not-started' && (reqPhase === 'preflight' || reqPhase === 'directories')) {
+        expectedCleanup = 'not-started';
+      } else if (reqPhase === 'stop') {
+        expectedCleanup = expectedCode === 'store-outcome-unknown' && probeState === 'retained'
+          ? 'retained' : 'unproven';
+      } else if (reqPhase !== 'preflight' && (probeState === 'stopped' || probeState === 'retained')) {
+        expectedCleanup = probeState;
+      }
+      assert.equal(parsed.cleanup, expectedCleanup, `${reqPhase}/${reqCode}/${String(probeState)}`);
+      const text = render(report);
+      assert.ok(text.endsWith(NO_CLAIM));
+      assert.doesNotMatch(text, /secret-probe-detail|restart|retry|resume/i);
+      emittedTuples.add(`${parsed.phase}/${parsed.code}/${parsed.cleanup}`);
+    }
+    const phases = ['preflight', 'directories', 'history', 'authority', 'console',
+      'readiness', 'listener', 'browser', 'agent', 'stop', 'restart'];
+    const codes = ['prerequisite-unavailable', 'evidence-invalid', 'step-failed', 'deadline-exceeded', 'store-outcome-unknown'];
+    const cleanups = ['not-started', 'stopped', 'retained', 'unproven'];
+    const jsAccepted = new Set();
+    for (const phase of phases) {
+      for (const code of codes) {
+        for (const cleanup of cleanups) {
+          if (parseBootstrapRefusal(refusal({ phase, code, cleanup }))) {
+            jsAccepted.add(`${phase}/${code}/${cleanup}`);
+          }
+        }
+      }
+    }
+    assert.deepEqual([...emittedTuples].sort(), [...jsAccepted].sort());
+  });
+
+test('#75: synthetic phase-return and real RelayTextFilter failure harness pins bootstrap refusal handling',
+  { skip: process.platform !== 'linux' }, () => {
+    const result = spawnSync('/usr/bin/python3', ['-I', '-c', String.raw`
+import json, pathlib, runpy, sys, tempfile
+plan = runpy.run_path("lib/strict-bootstrap-plan.py")
+run, fallback, phases = plan["rehearse_bootstrap"], plan["render_host_fallback"], plan["PHASES"]
+Filter = runpy.run_path("test/live/strict-agent-relay-filter.py")["RelayTextFilter"]
+node_bin = sys.argv[1]
+cases = []
+
+def run_fault(label, fail_phase, fail_fn, probe_fn, obs=None):
+    trace = []
+    def mk_ok(p):
+        def _step():
+            trace.append(p)
+            return {"phase": p, "ok": True}
+        return _step
+    def mk_cleanup(p):
+        trace.append("cleanup:" + p)
+        return probe_fn(p)
+    steps = {p: mk_ok(p) for p in phases}
+    def _bad():
+        trace.append(fail_phase)
+        return fail_fn()
+    steps[fail_phase] = _bad
+    report = run(steps, mk_cleanup)
+    assert trace == [*phases[:phases.index(fail_phase) + 1], "cleanup:" + fail_phase], (label, trace)
+    cases.append({"label": label, "report": report, "fallback": fallback(fail_phase), "agentFallback": fallback("agent"), "obs": obs})
+
+run_fault("stale-gen-stopped", "readiness", lambda: {"phase": "readiness", "ok": False, "code": "evidence-invalid"}, lambda _p: "stopped")
+run_fault("stale-gen-unproven", "readiness", lambda: {"phase": "readiness", "ok": False, "code": "evidence-invalid"}, lambda _p: "unproven")
+run_fault("moved-mount-drift", "history", lambda: {"phase": "history", "ok": False, "code": "evidence-invalid"}, lambda _p: "stopped")
+run_fault("moved-mount-midcommit", "history", lambda: {"phase": "history", "ok": False, "code": "store-outcome-unknown"}, lambda _p: "retained")
+run_fault("sentinel-launch", "agent", lambda: {"phase": "agent", "ok": False, "code": "evidence-invalid"}, lambda _p: "stopped")
+run_fault("sentinel-restart-drift", "restart", lambda: {"phase": "restart", "ok": False, "code": "evidence-invalid"}, lambda _p: "retained")
+run_fault("sentinel-restart-store", "restart", lambda: {"phase": "restart", "ok": False, "code": "store-outcome-unknown"}, lambda _p: "retained")
+
+with tempfile.TemporaryDirectory(prefix="skel-75-harness-") as td:
+    corrupt_js = pathlib.Path(td) / "corrupt.mjs"
+    stalled_js = pathlib.Path(td) / "stalled.mjs"
+    corrupt_js.write_text("process.stdout.write(Buffer.from([255, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);\n")
+    stalled_js.write_text("setInterval(() => {}, 1000);\n")
+    for name, worker, raise_closed in [("filter-corrupt", corrupt_js, False), ("filter-stalled", stalled_js, True)]:
+        obs = {}
+        def _filter_fault(w=worker, rc=raise_closed, o=obs):
+            child = Filter(node_bin, str(w))
+            o["constructed"] = True
+            try:
+                o["withheld"] = child.withheld()
+                o["pollBeforeFinally"] = child._child.poll()
+                o["failedFlag"] = child._failed
+                if rc:
+                    try:
+                        child.push(b"probe")
+                        o["pushOutcome"] = "returned"
+                    except Exception as exc:
+                        o["pushOutcome"] = f"{type(exc).__name__}:{exc}"
+                        raise
+                return {"phase": "agent", "ok": False, "code": "evidence-invalid"}
+            finally:
+                child.close()
+        run_fault(name, "agent", _filter_fault, lambda _p: "retained", obs=obs)
+
+for name, fail_fn, probe_val in [
+    ("stop-step-unproven", lambda: {"phase": "stop", "ok": False, "code": "step-failed"}, "unproven"),
+    ("stop-timeout-false-stopped", lambda: (_ for _ in ()).throw(TimeoutError("secret-stop")), "stopped"),
+    ("stop-store-probe-raises", lambda: {"phase": "stop", "ok": False, "code": "store-outcome-unknown"}, "raise"),
+]:
+    def _probe(_p, v=probe_val):
+        if v == "raise":
+            raise RuntimeError("secret-stop")
+        return v
+    run_fault(name, "stop", fail_fn, _probe)
+
+print(json.dumps(cases))
+`, process.execPath], { encoding: 'utf8', timeout: 25_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const cases = JSON.parse(result.stdout);
+    assert.equal(cases.length, 12);
+    const byLabel = Object.fromEntries(cases.map((c) => [c.label, c]));
+    const expectedTriples = {
+      'stale-gen-stopped': { phase: 'readiness', code: 'evidence-invalid', cleanup: 'stopped' },
+      'stale-gen-unproven': { phase: 'readiness', code: 'evidence-invalid', cleanup: 'unproven' },
+      'moved-mount-drift': { phase: 'history', code: 'evidence-invalid', cleanup: 'stopped' },
+      'moved-mount-midcommit': { phase: 'history', code: 'store-outcome-unknown', cleanup: 'retained' },
+      'sentinel-launch': { phase: 'agent', code: 'evidence-invalid', cleanup: 'stopped' },
+      'sentinel-restart-drift': { phase: 'restart', code: 'evidence-invalid', cleanup: 'retained' },
+      'sentinel-restart-store': { phase: 'restart', code: 'store-outcome-unknown', cleanup: 'retained' },
+      'filter-corrupt': { phase: 'agent', code: 'evidence-invalid', cleanup: 'retained' },
+      'filter-stalled': { phase: 'agent', code: 'step-failed', cleanup: 'retained' },
+      'stop-step-unproven': { phase: 'stop', code: 'step-failed', cleanup: 'unproven' },
+      'stop-timeout-false-stopped': { phase: 'stop', code: 'deadline-exceeded', cleanup: 'unproven' },
+      'stop-store-probe-raises': { phase: 'stop', code: 'store-outcome-unknown', cleanup: 'unproven' },
+    };
+    assert.deepEqual(Object.keys(byLabel).sort(), Object.keys(expectedTriples).sort());
+    for (const c of cases) {
+      assert.ok(parseBootstrapRefusal(c.report), c.label);
+      assert.deepEqual(c.report, { version: 1, strictState: 'unverified', ...expectedTriples[c.label] }, c.label);
+      const rendered = render(c.report);
+      assert.ok(rendered.endsWith(NO_CLAIM), c.label);
+      assert.doesNotMatch(rendered, /secret-stop|relay-filter-|restart|retry|resume|skel-75-harness/i, c.label);
+    }
+    assert.match(render(byLabel['moved-mount-midcommit'].report), /write may have completed[\s\S]*Only after shutdown is verified/);
+    for (const filterName of ['filter-corrupt', 'filter-stalled']) {
+      const obs = byLabel[filterName].obs;
+      assert.equal(obs.constructed, true, filterName);
+      assert.equal(obs.withheld, null, filterName);
+      assert.notEqual(obs.pollBeforeFinally, null, filterName);
+      assert.equal(obs.failedFlag, true, filterName);
+    }
+    assert.equal(byLabel['filter-stalled'].obs.pushOutcome, 'RuntimeError:relay-filter-closed');
+    for (const stopName of ['stop-step-unproven', 'stop-timeout-false-stopped', 'stop-store-probe-raises']) {
+      const c = byLabel[stopName];
+      const text = render(c.report);
+      assert.match(text, /host controls outside the session .*verify shutdown/);
+      assert.doesNotMatch(text, /launcher's stop/);
+      assert.ok(c.fallback.includes('A write may have completed.'));
+      assert.ok(!c.agentFallback.includes('A write may have completed.'));
+    }
+  });
