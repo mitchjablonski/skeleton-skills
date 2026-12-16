@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import { parseStrictStopReceipt } from '../lib/strict-stop-receipt-store.mjs';
+import { parseBootstrapRefusal, renderBootstrapRefusal } from '../lib/strict-bootstrap-status.mjs';
 
 // This ceiling catches stuck fixtures while leaving startup headroom under CPU contention.
 const pythonCheckTimeoutMs = 60_000;
@@ -341,6 +342,11 @@ test('supervisor handoff requires an exact, fresh, one-use stop receipt', { skip
     { maxBuffer: 16384 },
   );
   assert.match(run.stdout, /strict supervisor handoff checks passed/);
+  // The fixture writer saved the request but never returned its acknowledgement.
+  const refusal = parseBootstrapRefusal(JSON.parse(/^lost-reply (.+)$/m.exec(run.stdout)?.[1]));
+  assert.equal(refusal?.code, 'store-outcome-unknown');
+  assert.equal(refusal.cleanup, 'unproven');
+  assert.match(renderBootstrapRefusal(refusal), /write may have completed[\s\S]*host controls outside the session[\s\S]*reconcile private history/);
 });
 
 test('protected finalization keeps the exact fill owned until its stop is proved', {

@@ -184,6 +184,7 @@ def check_finalization_capture_binding():
                     'finalization-observation-unavailable')
     assert events == [('prove', 130), ('wait', 25)]
     prepared = gate.bind_finalization_capture(namespace, observation, retain_capture)
+    assert not gate.stop_outcome_unknown()
     assert prepared.stop is observation
     assert prepared.capture_version == capture_version
     assert events == [('prove', 130), ('wait', 25), 'retain']
@@ -200,6 +201,7 @@ def check_finalization_capture_binding():
         observation = gate.stop_for_finalization(namespace, lambda *_: 'graceful')
         expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, lambda _: invalid),
                         'finalization-capture-unavailable')
+        assert gate.stop_outcome_unknown() and not gate.receipt_outcome_unknown()
         expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, retain_capture),
                         'finalization-observation-unavailable')
 
@@ -213,6 +215,7 @@ def check_finalization_capture_binding():
         gate.bind_finalization_capture(namespace, observation, interrupted)
     except OSError as error:
         assert error.args == ('private capture interrupted',)
+        assert gate.stop_refusal(error)['code'] == 'store-outcome-unknown'
     else:
         raise AssertionError('interrupted final capture returned an observation')
     expect_unproven(lambda: gate.bind_finalization_capture(namespace, observation, retain_capture),
@@ -301,6 +304,7 @@ def check_record_finalization():
         assert gate._owned[id(namespace)].receipt is None
         assert gate.stop_proved(namespace) == (('wait', 30) in events)
         assert gate.receipt_outcome_unknown() is ('writer' in events and refusal is not None)
+        assert gate.stop_outcome_unknown() is (not closed or gate.receipt_outcome_unknown())
         expect_unproven(lambda: gate.stop_planned(namespace, request), 'stop-not-available')
         return events
 
@@ -464,13 +468,16 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
         raise SystemExit(1)
 """, encoding='ascii')
 
-        for case in ('missing', 'confirmed', 'no-exec', 'interrupted', 'bad-exit', 'bad-reply'):
+        for case in ('missing', 'confirmed', 'no-exec', 'interrupted', 'bad-exit', 'bad-reply',
+                     'close-interrupt', 'close-and-proof-fail', 'retain-timeout', 'retain-interrupt'):
             clock.now = 100
             gate = StopHandoff(lambda _: None, lambda *_: True, 30)
             other = object()
             gate.own(other, Wrapper([], False, 0))
             proof = gate.stop(other)
             assert not gate.receipt_outcome_unknown()
+            assert gate.stop_refusal(TimeoutError('private')) == dict(
+                version=1, strictState='unverified', phase='stop', code='deadline-exceeded', cleanup='unproven')
 
             def record(mode, sequence):
                 namespace = object()
@@ -487,14 +494,43 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
                         candidate, '12345678-1234-4234-8234-123456789abc', 'pid:[123]', 100, 40, 101,
                         (member('init', 41, 102), member('worker', 42, 103)))
 
+                def close(_):
+                    assert gate.stop_outcome_unknown()
+                    if mode == 'close-and-proof-fail':
+                        gate._prove = lambda *_: False
+                        raise KeyboardInterrupt()
+                    if mode == 'close-interrupt':
+                        raise KeyboardInterrupt()
+                    return True
+
+                def retain(_):
+                    assert gate.stop_outcome_unknown()
+                    if mode == 'retain-timeout':
+                        raise TimeoutError('private')
+                    if mode == 'retain-interrupt':
+                        raise KeyboardInterrupt()
+                    return 'a' * 64
+
                 def action():
                     return gate.record_finalization(
-                        namespace, close_admissions=lambda _: True, request_stop=lambda *_: 'graceful',
-                        prove_stopped=prove, retain_capture=lambda _: 'a' * 64)
+                        namespace, close_admissions=close, request_stop=lambda *_: 'graceful',
+                        prove_stopped=prove, retain_capture=retain)
 
                 with patch.dict(handoff_globals, _WRITER=worker):
+                    failure = None
                     if mode == 'confirmed':
                         assert action()['generationSequence'] == sequence
+                    elif mode == 'close-and-proof-fail':
+                        failure = expect_unproven(action, 'namespace-proof-missing')
+                        assert isinstance(failure.__context__, KeyboardInterrupt)
+                    elif mode in ('close-interrupt', 'retain-timeout', 'retain-interrupt'):
+                        try:
+                            action()
+                        except (KeyboardInterrupt, TimeoutError) as exc:
+                            assert type(exc) is (TimeoutError if mode == 'retain-timeout' else KeyboardInterrupt)
+                            failure = exc
+                        else:
+                            raise AssertionError('mutation failure swallowed')
                     elif mode == 'interrupted':
                         def interrupted(sock, data):
                             assert gate.receipt_outcome_unknown()
@@ -502,25 +538,36 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
                         with patch.object(real_socket.socket, 'sendall', interrupted):
                             try:
                                 action()
-                            except KeyboardInterrupt:
-                                pass
+                            except KeyboardInterrupt as exc:
+                                failure = exc
                             else:
                                 raise AssertionError('writer interrupt swallowed')
                     else:
-                        expect_unproven(action, 'stop-writer-unavailable')
-                    assert gate.stop_proved(namespace)
+                        failure = expect_unproven(action, 'stop-writer-unavailable')
+                    assert gate.stop_proved(namespace) is (mode != 'close-and-proof-fail')
+                    if failure is not None:
+                        report = gate.stop_refusal(failure)
+                        code = 'step-failed' if mode == 'no-exec' else 'store-outcome-unknown'
+                        assert report == dict(version=1, strictState='unverified', phase='stop',
+                                              code=code, cleanup='unproven')
+                        if mode == 'missing':
+                            print('lost-reply', json.dumps(report))
                     expect_unproven(action, 'finalization-enrollment-unavailable')
 
             record(case, 1)
             unknown = case in ('missing', 'interrupted', 'bad-exit', 'bad-reply')
             assert gate.receipt_outcome_unknown() is unknown
+            pending = case not in ('confirmed', 'no-exec')
+            assert gate.stop_outcome_unknown() is pending
             if case == 'missing':
                 saved = json.loads((Path(root) / case).read_bytes())
                 assert saved['receipt']['generationSequence'] == 1
                 assert saved['receipt']['finalCaptureVersion'] == 'a' * 64
+            if pending:
                 record('confirmed', 2)
-                assert gate.receipt_outcome_unknown()
-            assert gate.consume_restart(other, proof, proof.proved_at + 1) is (not unknown)
+                assert gate.receipt_outcome_unknown() is unknown
+                assert gate.stop_outcome_unknown()
+            assert gate.consume_restart(other, proof, proof.proved_at + 1) is (not pending)
             assert gate._owned[id(other)].receipt is None
             assert not gate.consume_restart(other, proof, proof.proved_at + 2)
             (Path(root) / 'confirmed').unlink(missing_ok=True)
@@ -1120,6 +1167,7 @@ def check_reopen():
 
     for fault in ('graceful', 'forced', 'wrong-gate', 'peer-lost', 'stop-failed', 'bad-path', 'missing-path',
                   'proof', 'retire-failed', 'live-console', 'live-authority', 'live-listener',
+                  'close-reports-failed', 'retire-timeout', 'retire-interrupted', 'retire-false',
                   'clock', 'reopen-failed', 'old-generation', 'old-console', 'old-enrollment', 'dead-authority',
                   'fault-stop', 'reentrant', 'reentrant-proof-failure', 'aliased-successor'):
         gate, namespace, events, proof = setup()
@@ -1159,7 +1207,14 @@ def check_reopen():
 
         def retire(candidate):
             assert candidate is old and events[-1] == 'close' and gate.stop_proved(namespace)
+            assert gate.stop_outcome_unknown()
             events.append('retire')
+            if fault == 'retire-timeout':
+                raise TimeoutError()
+            if fault == 'retire-interrupted':
+                raise KeyboardInterrupt()
+            if fault == 'retire-false':
+                return False
             for name, process in [('console', old.console), ('authority', old.authority), ('listener', listener.process)]:
                 if fault != 'live-' + name:
                     process.status = 0
@@ -1168,6 +1223,7 @@ def check_reopen():
 
         def stage(*, operation, decision_mode):
             assert (operation, decision_mode) == ('reopen', 'H3')
+            assert not gate.stop_outcome_unknown()
             assert events[-1] == 'retire' and gate._owned[id(namespace)].receipt is None
             events.append('stage')
             expect_unproven(restart)
@@ -1206,6 +1262,28 @@ def check_reopen():
         elif fault in ('graceful', 'forced'):
             assert restart() is not old
             assert events == ['planned', ('prove', 130), ('wait', 25), 'close', 'retire', 'stage']
+        elif fault.startswith(('retire-', 'live-')) or fault == 'close-reports-failed':
+            prior = object()
+            gate.own(prior, Wrapper([], False, 0))
+            with patch.object(gate, '_prove', lambda candidate, _: candidate is prior):
+                receipt = gate.confirm(prior, clock.now + 30)
+            if fault == 'close-reports-failed':
+                def fail_close():
+                    raise OSError()
+                old.close_reports = fail_close
+            expected = {'retire-timeout': TimeoutError, 'retire-interrupted': KeyboardInterrupt,
+                        'close-reports-failed': OSError}.get(fault, StopUnproven)
+            try:
+                restart()
+            except expected as error:
+                assert gate.stop_refusal(error) == dict(version=1, strictState='unverified', phase='stop',
+                                                        code='store-outcome-unknown', cleanup='unproven')
+            else:
+                raise AssertionError('unproven retirement accepted')
+            assert gate.stop_proved(namespace) and 'stage' not in events
+            assert gate.stop_outcome_unknown() and not gate.receipt_outcome_unknown()
+            assert not gate.consume_restart(prior, receipt, receipt.proved_at + 1)
+            assert gate._owned[id(prior)].receipt is None
         else:
             expect_unproven(restart)
             assert ('stage' in events) == (fault in ('reopen-failed', 'old-generation', 'old-console',

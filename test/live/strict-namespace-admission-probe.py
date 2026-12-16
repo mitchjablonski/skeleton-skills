@@ -630,7 +630,7 @@ class NamespaceLauncher(CaptureLauncher):
             receipt = self.supervisor.record_finalization(namespace, close_admissions=close_admissions,
                                                           request_stop=planned, prove_stopped=proof,
                                                           retain_capture=retain_capture)
-        except Exception:
+        except BaseException:
             if closure_attempted:
                 self.peer_fault = True
                 self.admission.invalidate()
