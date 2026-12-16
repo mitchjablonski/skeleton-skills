@@ -220,8 +220,14 @@ test("refusePrivileged: an active status held past its evidence's expiresAt is r
   assert.equal(refusePrivileged(active, "approve", expires - 1), null, "1 ms before expiry");
   for (const now of [expires, expires + 1, expires + 60_000])
     for (const a of ["approve", "reshape", "finalize"]) assert.equal(refusePrivileged(active, a, now), expired(a), `${a} at ${now - expires} ms past`);
-  // The default clock is the real one: this fixture expired in 2026-11.
-  assert.equal(refusePrivileged(active, "approve"), expired("approve"), "default now");
+  // The default clock is Date.now(), read at each call; mocked, so the machine's date doesn't matter.
+  const realNow = Date.now;
+  try {
+    Date.now = () => expires - 1;
+    assert.equal(refusePrivileged(active, "approve"), null, "default now, 1 ms before expiry");
+    Date.now = () => expires;
+    assert.equal(refusePrivileged(active, "approve"), expired("approve"), "default now, at expiry");
+  } finally { Date.now = realNow; }
   for (const now of [NaN, Infinity, -Infinity, "1", String(NOW), null, {}, 1n])
     assert.equal(refusePrivileged(active, "approve", now), expired("approve"), `now=${String(now)}`);
   // Hand-built copies with missing, unreadable or inherited expiry fail closed, without throwing.
