@@ -34,7 +34,7 @@ session can produce `active`; a project file, a settings or dependency
 check, or a review-page result never can. Nothing in this release produces
 or authenticates such evidence, so `active` can't occur. The copy and every
 negative state live in `lib/strict-status.mjs` and are tested in
-`test/strict-status.test.mjs`.
+`test/strict-status.test.mjs` and `test/strict-status-negative-state.test.mjs`.
 
 | State | Meaning | Approve, reshape, finalize (strict requested) |
 | --- | --- | --- |
@@ -42,6 +42,13 @@ negative state live in `lib/strict-status.mjs` and are tested in
 | `unverified` + reason | `launcher-absent`, `profile-unsupported`, `evidence-stale`, `evidence-unreadable`, `dependency-missing`, `state-diverged`, `authority-refusing` or `evidence-mismatch` | Refused, with a next step |
 | `unsupported` | This release has no strict enforcement | Refused if strict was requested; skel never falls back to default mode on its own |
 | `ended` | The strict session is over | Refused until a new launcher session starts |
+
+The same in-session refusal covers `skel init --force`, `skel migrate` and a
+plain `skel init` over an existing project, in every state, `active`
+included. They leave `.skeleton/` and the stores as they were. The protected
+decision page doesn't do setup or migration either, so the human checks the
+project from the strict launcher. Strict can't be requested in this release,
+so today only the tests' stand-in reaches these refusals.
 
 Status shown inside the boundary is advice. The agent can forge anything on
 its own terminal, so the proposal has the human rely on
@@ -105,7 +112,7 @@ See [strict-checkpoint-ux.md](strict-checkpoint-ux.md),
 | --- | --- | --- |
 | The stop is in doubt (`teardown-unproven`, `writer-survived`, `restart-unproven`, or `capture-refused` with `CAPTURE_CHANGED`, `ENUM_CHANGED`, `CAPTURE_MISSING`, `CAPTURE_LINK` or `ENUM_UNAVAILABLE`; other capture refusals have their own recovery) | The terminal tab showing the SKELETON STRICT CONTROL banner says a session process may still be running and refuses capture, checks and restart. The only actions are show details and launcher stop, and using the launcher's stop again doesn't prove every process is gone. The agent's terminal shows only "Stopped by the strict launcher. Wait for the human." | [strict-checkpoint-ux.md, refusals](strict-checkpoint-ux.md#refusals) |
 | The authority stalls or exits during a stop | The physical stop doesn't depend on the authority, and the fixture shows the stop is still proven. | [strict-lifecycle-fault.md](strict-lifecycle-fault.md) |
-| The strict record is missing or corrupt | Every decision is refused, in this session and new ones, until the record is recovered outside the session. Deleting or editing `.skeleton/` changes nothing. | [strict-decision-page.md (d), R3](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
+| The strict record is missing, corrupt or full | Missing or corrupt (R3): every decision is refused, in this session and new ones, until the record is recovered outside the session. Full (R4): new decisions are refused, and a retry of an earlier one still resolves. Status has one reason for all three, `authority-refusing`. Deleting or editing `.skeleton/` changes nothing. | [strict-decision-page.md (d), R3 and R4](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
 | The workspace changed after the capture was shown | The page never live-reloads, and Approve names only the capture the tab drew. Only the human can ask for a new capture (Recapture): a changed capture moves the page and discards any kept intent, after a warning if a Retry is pending, and an unchanged one keeps the revision. Recapture is refused during fill, and no listener offers it yet. | [strict-decision-page.md (c), C4](strict-decision-page.md#c-what-the-human-sees-versus-what-gets-approved), [strict-recapture.md](strict-recapture.md) |
 | The protected decision listener stops mid-request | The old tab treats the outcome as unknown and tells the human to reopen from the terminal tab showing the SKELETON STRICT CONTROL banner. The new tab shows current state and makes no claim about the old request. (The review server is a separate, untrusted channel.) | [strict-decision-page.md (d), R7](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
 | The protected listener or the authority restarts between requests (proposal) | Committed results and terminal rejections stay findable across the restart (R1). A new or reloaded tab shows the current state (R6). An old tab whose request failed treats its outcome as unknown and doesn't diagnose a restart (R7). A restart never switches containment off or falls back to default mode. | [strict-decision-page.md (d)](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) R1, R6, R7 |
@@ -115,6 +122,24 @@ See [strict-checkpoint-ux.md](strict-checkpoint-ux.md),
 | Evidence goes missing or can't be read, or the session restarts | The next status read drops `active`: missing, malformed or failed evidence is `unverified: evidence-unreadable`, and evidence from before a restart is `evidence-mismatch`. Approve, reshape and finalize refuse. The refusal copy is checked against fixed patterns, not read for meaning: it names a privileged action only to refuse it, mentions a code, key or secret only to forbid it, names a workaround only after forbidding it, offers no fallback and claims no containment. Only fresh evidence for the new session gives `active` again. How long evidence lives across a restart is Sol's to set (#76). | `test/strict-status-negative-state.test.mjs` |
 | The witness pane appears incomplete or the expected reply is absent (lab witness) | Record the witness as incomplete. Decline the reply confirmation or interrupt the launcher. The terminal tab showing the SKELETON STRICT CONTROL banner can show an advisory about withheld output after the driver stops. Decided, not implemented ([option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309), [design note](strict-idle-output-notice.md)): if an idle notice fired while the reply question was open, the launcher shows it after the operator's yes, with the exact withheld byte count, and asks again within the time left; with too little time left it refuses the witness. If the result lists `leftover` directories, follow the leftover guidance before starting a fresh run. | [PTY output and withheld text](strict-pty-output.md#withheld-output), [Leftover guidance](strict-human-desktop.md#operator-run-for-the-real-wslg-window), [Interactive witness run](strict-human-desktop.md#operator-run-for-the-interactive-claude-cli) |
 | The session ends | `ended`. No new action is accepted, and nothing claims an earlier request did or didn't commit. | [strict-decision-page.md (d), R5](strict-decision-page.md#d-requestid-retention-and-recovery-ux-requirements-for-sols-journal) |
+
+When strict was requested and status isn't `active`, `strict.next` in
+`skel status --json` starts with this next step. For `ended` and every
+`unverified` reason it then adds that approve, reshape and finalize are
+refused in this session.
+
+| State or reason | Next step |
+| --- | --- |
+| `launcher-absent` | End this session and start Claude Code again through the strict launcher. |
+| `profile-unsupported` | Start again on a verified profile. Strict is not switched off for you here. |
+| `evidence-stale` | Restart the session through the strict launcher to get fresh evidence. |
+| `evidence-unreadable` | Restart the session through the strict launcher. Don't edit or recreate evidence by hand. |
+| `dependency-missing` | Outside this session, install the prerequisite the launcher names, then start again through the launcher. |
+| `state-diverged` | Return to the terminal tab showing the SKELETON STRICT CONTROL banner. Don't edit, restore or delete .skeleton/ to make it match. |
+| `authority-refusing` | It needs recovery outside this session. Don't edit or delete .skeleton/ to work around it. |
+| `evidence-mismatch` | Start Claude Code through the strict launcher from this project. Evidence from another project or an earlier session doesn't count. |
+| `ended` | Start a new session through the strict launcher to continue in strict mode. |
+| `unsupported` | Approve, reshape and finalize are refused in strict mode, and skel doesn't fall back to default mode on its own. Use a release with strict support, or have the human choose default mode for this project explicitly. |
 
 Recovery never quietly turns containment off. Choosing default mode for a
 project is the human's explicit decision, made outside the agent's session.
