@@ -1,8 +1,11 @@
 """Host-side admission for a single launcher-owned authority/console generation."""
 
 from contextlib import ExitStack
+import hashlib
 import os
 from pathlib import Path
+import stat
+import unicodedata
 
 
 def _scratch_mount(mount_id, mountinfo):
@@ -14,6 +17,114 @@ def _scratch_mount(mount_id, mountinfo):
     fs = details.split()
     return (len(fields.split()) >= 6 and len(fs) == 3
             and fs[0] in (b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"tmpfs"))
+
+
+def _capture_tree(manifest):
+    """Index an immutable, host-selected v1 manifest. Never open supplied paths."""
+    if type(manifest) is not tuple or not 1 <= len(manifest) <= 256:
+        raise ValueError()
+    tree = {}
+    for entry in manifest:
+        if type(entry) is not tuple or len(entry) != 2:
+            raise ValueError()
+        path, mode = entry
+        if (type(path) is not str or not 1 <= len(path.encode()) <= 4096
+                or type(mode) is not str or mode not in ('whole', 'fenced')
+                or '\\' in path or (path[:1].isascii() and path[:1].isalpha() and path[1:2] == ':')
+                or any(unicodedata.category(ch) in ('Cc', 'Cf', 'Zl', 'Zp') for ch in path)):
+            raise ValueError()
+        parts = path.split('/')
+        if len(parts) > 64 or any(part in ('', '.', '..') for part in parts):
+            raise ValueError()
+        parent = tree
+        for part in parts[:-1]:
+            parent = parent.setdefault(part, {})
+            if type(parent) is not dict:
+                raise ValueError()
+        if parts[-1] in parent:
+            raise ValueError()
+        parent[parts[-1]] = mode
+    return tree
+
+
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _staged_capture(root, tree, same_mount):
+    """Hash exact staged bytes under a private, quiescent directory descriptor.
+
+    The expected version must come from a host-validated capture. Node
+    validates text and fence semantics before approval. This walk checks
+    the byte identity only. Keep other writers out through exec. These checks
+    detect observed changes, not an atomic snapshot of a live workspace.
+    """
+    files, identities = {}, {}
+    remaining = 8 * 1024 * 1024
+
+    def visit(directory, expected, prefix):
+        nonlocal remaining
+        missing = set(expected)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if name not in missing or os.fsencode(name) != name.encode():
+                    raise ValueError()
+                missing.remove(name)
+                path = prefix + name
+                item = expected[name]
+                nested = type(item) is dict
+                before = entry.stat(follow_symlinks=False)
+                if nested:
+                    if not stat.S_ISDIR(before.st_mode) or before.st_mode & 0o077:
+                        raise ValueError()
+                elif (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                      or not 0 <= before.st_size <= min(1024 * 1024, remaining)):
+                    raise ValueError()
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                fd = os.open(name, flags | (os.O_DIRECTORY if nested else 0), dir_fd=directory)
+                try:
+                    identity = _identity(before)
+                    if before.st_uid != os.geteuid() or _identity(os.fstat(fd)) != identity or not same_mount(fd):
+                        raise ValueError()
+                    if nested:
+                        visit(fd, item, path + '/')
+                    else:
+                        with os.fdopen(fd, 'rb', closefd=False) as stream:
+                            data = stream.read(before.st_size + 1)
+                        if len(data) != before.st_size:
+                            raise ValueError()
+                        remaining -= len(data)
+                        files[path] = (item, stat.S_IMODE(before.st_mode), data)
+                    named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if _identity(named) != identity or _identity(os.fstat(fd)) != identity:
+                        raise ValueError()
+                    identities[path] = identity
+                finally:
+                    os.close(fd)
+        if missing:
+            raise ValueError()
+
+    identities[''] = _identity(os.fstat(root))
+    visit(root, tree, '')
+    if _identity(os.fstat(root)) != identities['']:
+        raise ValueError()
+    digest = hashlib.sha256()
+
+    def atom(value):
+        data = value if type(value) is bytes else str(value).encode()
+        digest.update(len(data).to_bytes(8, 'big'))
+        digest.update(data)
+
+    # Match strict-capture.mjs atom framing and JS UTF-16 code-unit order.
+    atom('skel-strict-capture-v1')
+    atom(len(files))
+    for path in sorted(files, key=lambda name: name.encode('utf-16-be')):
+        atom(path)
+        for value in files[path]:
+            atom(value)
+    return digest.hexdigest(), identities
 
 
 class WorkspaceStage:
@@ -28,6 +139,7 @@ class WorkspaceStage:
         self.path = Path(stage)
         self._pins = ExitStack()
         self._identities = {}
+        self._capture = None
 
     @staticmethod
     def _mount(fd):
@@ -103,7 +215,35 @@ class WorkspaceStage:
         except (OSError, ValueError, RuntimeError):
             return False
 
+    def bind_capture(self, manifest, version):
+        """Require the actual materialization to match the admission's capture."""
+        if self._capture is not None or type(version) is not str or len(version) != 64 or not self.ready():
+            return False
+        try:
+            tree = _capture_tree(manifest)
+            actual, identities = self._measure(tree)
+            if actual != version or not self.ready():
+                return False
+            self._capture = tree, version, identities
+            return True
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def _measure(self, tree):
+        return _staged_capture(self._identities[self.path], tree, lambda fd: self._mount(fd) == self._mount_id)
+
+    def capture_ready(self):
+        """Repeat the measurement at the last host check before launch."""
+        if self._capture is None or not self.ready():
+            return False
+        tree, version, identities = self._capture
+        try:
+            return self._measure(tree) == (version, identities) and self.ready()
+        except (OSError, ValueError, RuntimeError):
+            return False
+
     def close(self):
+        self._capture = None
         self._identities.clear()
         self._pins.close()
 
@@ -145,12 +285,19 @@ class LaunchAdmission:
     def invalidate(self):
         self._generation = None
 
-    def close_for_finalization(self, generation):
+    def bound_to(self, generation):
+        return (generation is not None and self._generation is generation and not self._admitting
+                and self._enrollment is generation.enrollment and self._expected is not None)
+
+    def close_for_stop(self, generation):
         """Irrevocably close this admission gate for its exact idle generation."""
         if self._admitting or generation is None or self._generation is not generation:
             return False
         self.invalidate()
         return True
+
+    def close_for_finalization(self, generation):
+        return self.close_for_stop(generation)
 
     def _live_generation(self, generation):
         return (self._generation is generation and self._peers_live(generation) is True

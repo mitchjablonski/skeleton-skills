@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
+import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, EXPIRED_COPY, strictLine, strictPromptNotice, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
 import { CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import { makeRequestedStandin } from "./fixtures/strict-standin.mjs";
 import { ACTIVE, CONTEXT, MALFORMED, NEGATIVE, NOW, POSITIVE, PROFILE, PROJECT, SESSION, UNVERIFIED_REASONS, fixtureVerifier, throwingVerifier } from "./fixtures/strict-evidence.mjs";
@@ -39,7 +39,7 @@ test("each positive fixture maps to its state, and only active allows privileged
     assert.equal(status.reason, expect.reason, name);
     if (expect.state === "active") {
       assert.equal(status.privilegedActions, "allowed");
-      assert.equal(refusePrivileged(status, "approve"), null);
+      assert.equal(refusePrivileged(status, "approve", NOW), null);
       const { kind, ...bound } = ACTIVE;
       assert.deepEqual({ ...status.evidence }, bound);
     } else notActive(status, name);
@@ -208,8 +208,127 @@ test("unverified and ended copy says refused only when strict was requested", ()
     assert.match(on.next, /Approve, reshape and finalize are refused in this session\. In strict mode they go only through the protected decision page, opened from the terminal tab showing the SKELETON STRICT CONTROL banner\.$/, label);
     assert.doesNotMatch(off.next, /refused/, label);
     assert.match(off.next, /Strict wasn't requested for this project, so default mode applies unchanged\.$/, label);
-    assert.equal(on.summary, off.summary, label);
+    // Only authority-refusing's summary carries a refusal clause, dropped without a request.
+    if (on.reason === "authority-refusing") assert.equal(off.summary, on.summary.replace(", so new decisions are refused across sessions.", "."), label);
+    else assert.equal(on.summary, off.summary, label);
+    assert.doesNotMatch(off.summary, /refused/, label);
   }
+});
+
+test("refusePrivileged: an active status held past its evidence's expiresAt is refused, failing closed at the boundary", () => {
+  const active = classifyEvidence(ACTIVE, CONTEXT);
+  const expires = Date.parse(ACTIVE.expiresAt);
+  const expired = (a) => `refused: ${a} needs strict status active; ${EXPIRED_COPY}`;
+  assert.equal(refusePrivileged(active, "approve", NOW), null, "fresh");
+  assert.equal(refusePrivileged(active, "approve", expires - 1), null, "1 ms before expiry");
+  for (const now of [expires, expires + 1, expires + 60_000])
+    for (const a of ["approve", "reshape", "finalize"]) assert.equal(refusePrivileged(active, a, now), expired(a), `${a} at ${now - expires} ms past`);
+  // The default clock is Date.now(), read at each call; mocked, so the machine's date doesn't matter.
+  const realNow = Date.now;
+  try {
+    Date.now = () => expires - 1;
+    assert.equal(refusePrivileged(active, "approve"), null, "default now, 1 ms before expiry");
+    Date.now = () => expires;
+    assert.equal(refusePrivileged(active, "approve"), expired("approve"), "default now, at expiry");
+  } finally { Date.now = realNow; }
+  for (const now of [NaN, Infinity, -Infinity, "1", String(NOW), null, {}, 1n])
+    assert.equal(refusePrivileged(active, "approve", now), expired("approve"), `now=${String(now)}`);
+  // Hand-built copies with missing, unreadable or inherited expiry fail closed, without throwing.
+  const evidence = { ...active.evidence };
+  const hand = [
+    { ...active, evidence: undefined },
+    { ...active, evidence: null },
+    { ...active, evidence: { ...evidence, expiresAt: "2999-01-01" } },
+    { ...active, evidence: { ...evidence, expiresAt: Date.parse("2999-01-01T00:00:00.000Z") } },
+    { ...active, evidence: (({ expiresAt, ...e }) => e)(evidence) },
+    { ...active, evidence: Object.create({ expiresAt: "2999-01-01T00:00:00.000Z" }) },
+    { ...active, evidence: { get expiresAt() { throw new Error("getter"); } } },
+    // evidence itself inherited from the status's prototype
+    Object.assign(Object.create({ evidence: active.evidence }), { requested: true, state: "active", privilegedActions: "allowed" }),
+  ];
+  for (const [i, st] of hand.entries()) assert.equal(refusePrivileged(st, "approve", NOW), expired("approve"), `hand-built ${i}`);
+  assert.equal(refusePrivileged({ ...active, evidence: { ...evidence } }, "approve", NOW), null, "a faithful copy is still allowed: this is copy, not a gate");
+  assert.doesNotMatch(EXPIRED_COPY, /\bskel (approve|reshape|finalize|init|migrate)\b|--force|by hand/);
+});
+
+test("#78 copy: without a request, active and authority-refusing copy claims no refusal or routing", () => {
+  const off = { ...CONTEXT, requested: false };
+  const active = classifyEvidence(ACTIVE, off);
+  assert.equal(active.next, "Strict wasn't requested for this project, so default mode applies unchanged.");
+  assert.match(active.summary, /^Strict tier: active\. Enforcement reports profile /);
+  const record = classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, off);
+  assert.equal(record.summary, "Strict tier: not verified. The strict record for this project can't be read or is full.");
+  // Requested copy is unchanged, as pinned in docs/strict-decision-page.md.
+  assert.match(classifyEvidence(ACTIVE, CONTEXT).next, /^Enforcement reports that approve, reshape and finalize go only through the protected human flow\./);
+  assert.match(classifyEvidence({ kind: "unverified", reason: "authority-refusing" }, CONTEXT).summary, /, so new decisions are refused across sessions\.$/);
+});
+
+test("#78 copy: inherited unrequested copy, values or throwing getters, can't replace the default strings", () => {
+  const expected = (evidence, requested) => {
+    const st = classifyEvidence(evidence, { ...CONTEXT, requested });
+    return { summary: st.summary, next: st.next };
+  };
+  const cases = [[{ kind: "unsupported" }, false], [{ kind: "unsupported" }, true], [ACTIVE, false], [{ kind: "unverified", reason: "authority-refusing" }, false], [{ kind: "ended" }, false]];
+  const before = cases.map(([e, r]) => expected(e, r));
+  assert.equal(before[0].next, "Nothing to do: default mode is unchanged. Strict is in development (issue #19).");
+  const keys = ["unrequestedSummary", "unrequestedNext"];
+  const saved = keys.map((k) => Object.getOwnPropertyDescriptor(Object.prototype, k));
+  const restore = () => keys.forEach((k, i) => (saved[i] ? Object.defineProperty(Object.prototype, k, saved[i]) : delete Object.prototype[k]));
+  try {
+    // Each key on its own, so a fix to only one of them still fails.
+    for (const k of keys) {
+      Object.defineProperty(Object.prototype, k, { value: `inherited-${k}`, configurable: true, writable: true });
+      cases.forEach(([e, r], i) => assert.deepEqual(expected(e, r), before[i], `inherited ${k} value, case ${i}`));
+      Object.defineProperty(Object.prototype, k, { get() { throw new Error("inherited getter"); }, configurable: true });
+      cases.forEach(([e, r], i) => assert.deepEqual(expected(e, r), before[i], `inherited ${k} getter, case ${i}`));
+      restore();
+    }
+  } finally { restore(); }
+  for (const k of keys) assert.equal(Object.hasOwn(Object.prototype, k), false, k);
+});
+
+test("#78 copy: every agent-facing strict string names the control terminal one way, CONTROL_TAB", () => {
+  const repo = path.join(HERE, "..");
+  // Allow-list: an anchor word (control, launcher, private, operator ...) up to
+  // three words before a surface noun (tab, window, terminal, shell ...) names a
+  // control surface, and must be CONTROL_TAB itself: removing every CONTROL_TAB
+  // must leave no such phrase, nor the banner's name on its own. Punctuation ends a phrase, so "launcher, console
+  // or page" as a list of parts is not one.
+  const ANCHOR = "control|launcher|strict|private|operator|protected|trusted|host|banner";
+  const NOUN = "tab|window|terminal|pane|panel|console|screen|seat|surface|pty|tty|shell";
+  const SURFACE = new RegExp(`\\b(${ANCHOR})(?:'s)?(?:[\\s/-]+[^\\s.!?,;:|()]+){0,3}?[\\s/-]+(${NOUN})s?\\b|\\bwindow titled\\b|SKELETON STRICT CONTROL`, "i");
+  const tab = new RegExp(`[Tt]${CONTROL_TAB.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
+  const stray = (text) => {
+    // Link targets are file names (strict-pty-output.md), not copy; link text still counts.
+    // Emphasis, code, quote and bracket marks go too, so they can't split a phrase.
+    const rest = text.replace(/\]\([^)\s]*\)/g, "]").replace(/[\[\]*`"“”]/g, "").replace(/’/g, "'")
+      .replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
+    const m = SURFACE.exec(rest);
+    return m ? rest.slice(Math.max(0, m.index - 40), m.index + m[0].length + 20) : null;
+  };
+  const surfaces = Object.fromEntries(["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md", "docs/strict-operator-guide.md"]
+    .map((rel) => [rel, fs.readFileSync(path.join(repo, rel), "utf8")]));
+  for (const [rel, text] of Object.entries(surfaces)) assert.equal(stray(text), null, rel);
+  // The allow-list catches synonyms, not only the old name.
+  for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL",
+    "H0, typing the approval in the private terminal without a code", "Type codes only in the operator terminal.", "the launcher's dedicated private operator terminal",
+    "the launcher's very own separate window", "the protected terminal", "the trusted shell", "the host tty", "the banner tab", "the launcher's PTY", "the control shell", "the operator-facing console", "[the private terminal](strict-pty-output.md)",
+    "Type it in the **control** window.", "Type it in the `launcher` terminal.", "Use the launcher’s window.", "the tab showing the SKELETON STRICT CONTROL banner"])
+    assert.notEqual(stray(`${CONTROL_TAB}. ${mutant}`), null, mutant);
+  for (const fine of ["No launcher, console or page does this yet.", "It goes through the protected page, not from this terminal.", "The launcher must refuse when display or seat evidence is missing."])
+    assert.equal(stray(`Reopen it from ${CONTROL_TAB}. ${fine}`), null, fine);
+  // Where a skill sends a pasted code, it names the tab exactly.
+  for (const rel of ["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md"])
+    assert.match(surfaces[rel], new RegExp(`the code belongs in ${CONTROL_TAB}`), rel);
+  assert.ok(surfaces["docs/strict-operator-guide.md"].replace(/\s+/g, " ").includes(CONTROL_TAB), "operator guide");
+  // Status, refusal and notice copy for every state: the same name, or none.
+  for (const { name, evidence } of EVERY_STATUS) for (const requested of [true, false]) {
+    const st = classifyEvidence(evidence, { ...CONTEXT, requested });
+    const shown = [st.summary, st.next, strictLine(st), ...strictStatusLead(st), strictPromptNotice(st) ?? "", ...IN_BOUNDARY_TRANSITIONS.flatMap((a) => [refusePrivileged(st, a), refuseInBoundaryTransition(st, a) ?? ""])].join("\n");
+    assert.equal(stray(shown), null, `${name} requested=${requested}`);
+  }
+  assert.equal(stray(strictPromptNotice(null)), null, "inconclusive notice");
+  assert.ok(refuseInBoundaryTransition(classifyEvidence(ACTIVE, CONTEXT), "approve").includes(CONTROL_TAB));
 });
 
 test("the refusal names the action, the state and the next step", () => {
@@ -267,7 +386,7 @@ test("in-boundary transitions: a strict-requested project ALWAYS refuses approve
   const active = classifyEvidence(ACTIVE, CONTEXT);
   assert.equal(active.state, "active");
   assert.equal(active.privilegedActions, "allowed");
-  assert.equal(refusePrivileged(active, "approve"), null);
+  assert.equal(refusePrivileged(active, "approve", NOW), null);
   assert.ok(refuseInBoundaryTransition(active, "approve"));
   // sts-sj8i: the in-boundary refusal names the control tab by its banner.
   assert.ok(refuseInBoundaryTransition(active, "approve").endsWith(
@@ -533,6 +652,31 @@ test("operator guide: links resolve, anchors exist, every state and reason is co
   const flat = guide.replace(/\s+/g, " ");
   assert.ok(flat.includes("Strict is not available in this release and nothing here enforces it."));
   assert.ok(flat.includes("Finalize is not offered in the proposed v1"));
+});
+
+test("operator guide: the next-step table is strict.next for every state and reason but active", () => {
+  const guide = fs.readFileSync(path.join(HERE, "..", "docs", "strict-operator-guide.md"), "utf8");
+  const section = guide.slice(guide.indexOf("## 5. "), guide.indexOf("## 6. "));
+  const table = section.slice(section.indexOf("| State or reason | Next step |"));
+  const rows = new Map([...table.matchAll(/^\| `([a-z-]+)` \| (.+) \|$/gm)].map((m) => [m[1], m[2]]));
+  const want = new Map();
+  for (const { evidence } of EVERY_STATUS) {
+    const st = classifyEvidence(evidence, CONTEXT);
+    if (st.state !== "active") want.set(st.reason ?? st.state, st.next.split(" Approve, reshape and finalize are refused in this session.")[0]);
+  }
+  assert.equal(want.size, EVIDENCE_REASONS.length + LOCAL_REASONS.length + 2);
+  assert.deepEqual([...rows].sort(), [...want].sort());
+});
+
+test("README and operator guide: every gated command refuses in strict in every state, active included", () => {
+  const read = (rel) => fs.readFileSync(path.join(HERE, "..", rel), "utf8").replace(/\s+/g, " ");
+  const readme = read("README.md"), guide = read("docs/strict-operator-guide.md");
+  assert.match(readme, /`skel approve`, `reshape`, `finalize`, `migrate`, `init --force` and a plain `init` over an existing project are refused from inside the session in every state, `active` included/);
+  assert.doesNotMatch(readme, /anything but `active` refuses/);
+  assert.match(guide, /covers `skel init --force`, `skel migrate` and a plain `skel init` over an existing project, in every state, `active` included/);
+  // The commands the docs list are the ones bin/skel.mjs gates.
+  const gated = [...fs.readFileSync(BIN, "utf8").matchAll(/refuseInStrict\(root, "([a-z-]+)"\)/g)].map((m) => m[1]);
+  assert.deepEqual(gated.sort(), ["approve", "finalize", "init", "init-force", "migrate", "reshape"]);
 });
 
 const RECORD_NEXT = {

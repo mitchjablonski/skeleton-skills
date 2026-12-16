@@ -84,6 +84,15 @@ class _FinalizationCapture:
     capture_version: str
 
 
+@dataclass(frozen=True, eq=False)
+class _RestartBinding:
+    generation: object
+    admission: object
+    authority: object
+    console: object
+    listener: object
+
+
 @dataclass
 class _Owned:
     namespace: object
@@ -93,6 +102,7 @@ class _Owned:
     stopped: bool = False
     receipt: object = None
     finalization_observation: object = None
+    restart: _RestartBinding | None = None
 
 
 class StopHandoff:
@@ -111,6 +121,8 @@ class StopHandoff:
         self._prove = prove
         self._stop_seconds = stop_seconds
         self._owned = {}
+        self._unacknowledged_receipts = set()
+        self._unacknowledged_callbacks = set()
 
     def own(self, namespace, wrapper, *, finalization=None):
         if id(namespace) in self._owned or any(entry.wrapper is wrapper for entry in self._owned.values()):
@@ -119,9 +131,88 @@ class StopHandoff:
             raise StopUnproven('finalization-enrollment-unavailable')
         self._owned[id(namespace)] = _Owned(namespace, wrapper, finalization)
 
-    def _begin(self, namespace):
+    def bind_reopen(self, namespace, generation, admission, listener):
+        """Bind a successfully launched fill to its host-owned peers once."""
         owned = self._owned.get(id(namespace))
-        if owned is None or owned.attempted:
+        if (owned is None or owned.attempted or owned.finalization is not None or admission is None
+                or owned.restart is not None or generation is None or listener is None
+                or listener.generation is not generation or admission.bound_to(generation) is not True):
+            raise StopUnproven('restart-binding-unavailable')
+        peers = (generation.authority, generation.console, listener.process)
+        if (len({id(p) for p in (*peers, owned.wrapper)}) != 4
+                or any(p is None or p.poll() is not None for p in peers)):
+            raise StopUnproven('restart-peer-unavailable')
+        for entry in self._owned.values():
+            previous = entry.restart
+            if previous is not None and (previous.generation is generation or previous.admission is admission
+                    or any(p is q for p in peers for q in (previous.authority, previous.console, previous.listener))):
+                raise StopUnproven('restart-binding-reused')
+        owned.restart = _RestartBinding(generation, admission, *peers)
+
+    def reopen(self, namespace, generation, *, request_stop, retire, stage):
+        """Stop a bound fill and enter a new, admission-closed startup.
+
+        Only the trusted supervisor supplies these callbacks. retire must
+        settle all writers, listener descendants and the terminal, preserving
+        unknown store outcomes. stage must recheck preflight and directories,
+        reopen existing protected history and return fresh peers before any
+        admission. The supervisor must retain handles for partial startup
+        cleanup on all exits and check the new listener and admission
+        against the returned generation before launching.
+        """
+        owned = self._owned.get(id(namespace))
+        if (owned is None or owned.restart is None or owned.restart.generation is not generation):
+            raise StopUnproven('restart-generation-unavailable')
+        old = owned.restart
+        self._begin(namespace, bound=True)
+        owned.restart = None
+        try:
+            if old.admission.close_for_stop(generation) is not True:
+                raise StopUnproven('restart-admission-unproven')
+            if (generation.authority is not old.authority or generation.console is not old.console
+                    or any(p.poll() is not None for p in (old.authority, old.console, old.listener))):
+                raise StopUnproven('restart-peer-unavailable')
+            deadline, path = self._request_planned_stop(owned, request_stop)
+            proved_at, _ = self._observe_stop(owned, deadline)
+            if type(path) is not str or path not in ('graceful', 'forced'):
+                raise StopUnproven('stop-disposition-unproven')
+        except BaseException:
+            # A reentrant stop can find admission mid-materialization.
+            # Its normal close refuses, but that launch must not resume.
+            try:
+                old.admission.invalidate()
+            finally:
+                if not owned.stopped:
+                    self._stop_fault(owned, time.monotonic() + self._stop_seconds)
+            raise
+        # Retirement must settle outstanding writers as well as reap peers.
+        # Even closing the reports can interrupt that sequence.
+        pending = (id(namespace), 'retire')
+        self._unacknowledged_callbacks.add(pending)
+        generation.close_reports()
+        if (retire(generation) is not True
+                or any(type(p.poll()) is not int for p in (old.authority, old.console, old.listener))):
+            raise StopUnproven('restart-retirement-unproven')
+        self._unacknowledged_callbacks.remove(pending)
+        # Never give a caller or the next generation a reusable receipt.
+        # Consume before entering any callback that can stage a replacement.
+        receipt = owned.receipt = _StopReceipt(proved_at)
+        try:
+            if not self.consume_restart(namespace, receipt, time.monotonic_ns()):
+                raise StopUnproven('restart-proof-unavailable')
+        finally:
+            owned.receipt = None
+        successor = stage(operation='reopen', decision_mode='H3')
+        if (successor is None or successor is generation or successor.authority is successor.console
+                or successor.enrollment is generation.enrollment
+                or any(p is old.authority or p is old.console or p is old.listener or p.poll() is not None
+                       for p in (successor.authority, successor.console))):
+            raise StopUnproven('restart-generation-unavailable')
+        return successor
+
+    def _begin(self, namespace, *, bound=False):
+        owned = self._owned.get(id(namespace))
+        if owned is None or owned.attempted or (owned.restart is not None and not bound):
             raise StopUnproven('stop-not-available')
         owned.attempted = True
         return owned
@@ -146,8 +237,42 @@ class StopHandoff:
         return proved_at, wrapper_returncode
 
     def stop_proved(self, namespace):
+        """Only the namespace and wrapper exited. A write may still be unsettled."""
         owned = self._owned.get(id(namespace))
         return owned is not None and owned.stopped
+
+    def receipt_outcome_unknown(self):
+        """A receipt may have been written. Host reconciliation is required.
+
+        This covers only this supervisor's stop-receipt writer. Namespace
+        teardown and other durable writes require independent accounting.
+        """
+        return bool(self._unacknowledged_receipts)
+
+    def stop_outcome_unknown(self):
+        """Account for this supervisor's stop writes, never for an earlier process.
+
+        Reopening private history still requires independent reconciliation.
+        A successful acknowledgement settles only its own operation.
+        """
+        return self.receipt_outcome_unknown() or bool(self._unacknowledged_callbacks)
+
+    def stop_refusal(self, error):
+        """Return a host-only bootstrap refusal after a failed stop.
+
+        This supervisor cannot certify cleanup of all peers or scratch. Never
+        serialize an exception, infer a commit from exit, or authorize retry.
+        This is the complete renderer input, never a rehearsal step reply.
+        Only direct callback timeouts are classified as deadline-exceeded.
+        Wrapped proof and wrapper failures remain generic failed stops.
+        """
+        if self.stop_outcome_unknown():
+            code = 'store-outcome-unknown'
+        elif isinstance(error, TimeoutError):
+            code = 'deadline-exceeded'
+        else:
+            code = 'step-failed'
+        return dict(version=1, strictState='unverified', phase='stop', code=code, cleanup='unproven')
 
     def _finish(self, owned, deadline):
         proved_at, _ = self._observe_stop(owned, deadline)
@@ -162,7 +287,11 @@ class StopHandoff:
 
     def stop_fault(self, namespace, deadline):
         """Stop the exact owned namespace without granting restart permission."""
-        self._stop_fault(self._begin(namespace), deadline)
+        owned = self._begin(namespace, bound=True)
+        if owned.restart is not None:
+            owned.restart.admission.invalidate()
+            owned.restart = None
+        self._stop_fault(owned, deadline)
 
     def _stop_fault(self, owned, deadline, *, prove=None):
         bound = time.monotonic() + self._stop_seconds
@@ -229,9 +358,12 @@ class StopHandoff:
         if owned is None or observation is None or owned.finalization_observation is not observation:
             raise StopUnproven('finalization-observation-unavailable')
         owned.finalization_observation = None
+        pending = (id(namespace), 'retain-capture')
+        self._unacknowledged_callbacks.add(pending)
         capture_version = retain_capture(owned.namespace)
         if type(capture_version) is not str or _DIGEST.fullmatch(capture_version) is None:
             raise StopUnproven('finalization-capture-unavailable')
+        self._unacknowledged_callbacks.remove(pending)
         return _FinalizationCapture(observation, capture_version)
 
     def record_finalization(self, namespace, *, close_admissions, request_stop, prove_stopped, retain_capture):
@@ -242,6 +374,9 @@ class StopHandoff:
         census before returning FinalizationProof. The capture callback retains
         that same stopped stage. This call opens a dedicated writer only after
         the stop and capture, and never grants restart or retries a lost reply.
+        Return True from close_admissions and a valid digest from retain_capture
+        only after confirming the corresponding durable operation. Anything
+        else, including interruption, leaves its write outcome unknown.
         If closure or the planned stop fails before teardown is proved, the
         supervisor force-stops the owned namespace and verifies cleanup.
         """
@@ -261,11 +396,16 @@ class StopHandoff:
 
         fault_proof = None
         try:
+            # These callbacks can commit before returning. Require a positive
+            # acknowledgement even when a later fault stop proves exit.
+            pending = (id(namespace), 'close-admissions')
+            self._unacknowledged_callbacks.add(pending)
             if close_admissions(owned.namespace) is not True:
                 raise StopUnproven('finalization-admissions-unavailable')
+            self._unacknowledged_callbacks.remove(pending)
             fault_proof = check
             observation = self._stop_for_finalization(owned, request_stop, check)
-        except Exception:
+        except BaseException:
             # Closure may already be irreversible. Prove fault teardown without issuing a receipt.
             if not owned.stopped:
                 self._stop_fault(owned, time.monotonic() + self._stop_seconds, prove=fault_proof)
@@ -274,7 +414,15 @@ class StopHandoff:
         capture_version, request = prepare_finalization_request(
             enrollment.context(), enrollment.generation_sequence, observation, proof,
             lambda: self.bind_finalization_capture(namespace, observation, retain_capture))
-        return _write_finalization_receipt(enrollment, capture_version, request)
+        # A partial send, interruption or lost reply can leave a committed
+        # record. Only a canonical, bound acknowledgement after writer exit
+        # resolves this namespace's entry. There is no retry or reset here.
+        key = id(namespace)
+        reply = _write_finalization_receipt(
+            enrollment, capture_version, request,
+            before_send=lambda: self._unacknowledged_receipts.add(key))
+        self._unacknowledged_receipts.remove(key)
+        return reply
 
     def confirm(self, namespace, deadline):
         owned = self._begin(namespace)
@@ -288,7 +436,8 @@ class StopHandoff:
                 or type(requested_at) is not int or requested_at <= receipt.proved_at):
             return False
         owned.receipt = None
-        return True
+        # Burn even a valid proof if this supervisor has an unsettled write.
+        return not self.stop_outcome_unknown()
 
 
 def prepare_finalization_request(context, generation_sequence, observation, proof, bind_capture):
@@ -329,7 +478,7 @@ def _remaining(deadline):
     return seconds
 
 
-def _writer_reply(enrollment, binding, request):
+def _writer_reply(enrollment, binding, request, *, before_send=None):
     process = None
     deadline = time.monotonic() + _WRITER_SECONDS
     try:
@@ -340,6 +489,8 @@ def _writer_reply(enrollment, binding, request):
                                        cwd=_WRITER.parent, env={}, close_fds=True)
             child.close()
             parent.settimeout(_remaining(deadline))
+            if before_send is not None:
+                before_send()
             parent.sendall(request)
             parent.shutdown(socket.SHUT_WR)
             response = bytearray()
@@ -366,10 +517,10 @@ def _writer_reply(enrollment, binding, request):
                 raise StopUnproven('stop-writer-cleanup-unproven') from exc
 
 
-def _write_finalization_receipt(enrollment, capture_version, request):
+def _write_finalization_receipt(enrollment, capture_version, request, *, before_send=None):
     binding = dict(stopEvidenceDirectory=enrollment.stop_directory, expectedContext=enrollment.context(),
                    expectedGenerationSequence=enrollment.generation_sequence, expectedFinalCaptureVersion=capture_version)
-    wire = _writer_reply(enrollment, binding, request)
+    wire = _writer_reply(enrollment, binding, request, before_send=before_send)
     try:
         reply = json.loads(wire)
         if (type(reply) is dict and set(reply) == {'kind', 'generationSequence', 'finalCaptureVersion', 'stopEvidenceVersion'}

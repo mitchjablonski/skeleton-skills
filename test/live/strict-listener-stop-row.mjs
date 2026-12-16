@@ -66,17 +66,18 @@ const BIND_ERRORS = ["error", "EADDRINUSE", "EACCES"];
 const WATCHER_SOURCE = `
 const http = require("node:http");
 const { parentPort, workerData: { shared, mode } } = require("node:worker_threads");
+const nowMs = () => Number(process.hrtime.bigint() / 1000000n) + 1;
 const socketIds = new WeakMap();
 let nextId = 0;
 const server = http.createServer((req, res) => {
-  parentPort.postMessage({ request: { id: socketIds.get(req.socket), phase: Atomics.load(shared, 1), at: Date.now(), port: req.socket.remotePort, method: req.method, url: req.url, tab: req.headers["x-skel-tab"] ?? null } });
+  parentPort.postMessage({ request: { id: socketIds.get(req.socket), phase: Atomics.load(shared, 1), at: nowMs(), port: req.socket.remotePort, method: req.method, url: req.url, tab: req.headers["x-skel-tab"] ?? null } });
   if (mode === "reset") return req.socket.resetAndDestroy(); // RST, no response byte
   // Connection: close, so a later request can't ride this connection unseen.
   res.writeHead(503, { connection: "close" }); res.end();
 });
 server.on("connection", (socket) => {
   socketIds.set(socket, ++nextId);
-  parentPort.postMessage({ id: nextId, connection: Atomics.load(shared, 1), at: Date.now(), port: socket.remotePort });
+  parentPort.postMessage({ id: nextId, connection: Atomics.load(shared, 1), at: nowMs(), port: socket.remotePort });
 });
 const settle = (state, code) => { Atomics.store(shared, 2, code); Atomics.store(shared, 0, state); Atomics.notify(shared, 0); };
 server.once("error", (e) => settle(3, ["EADDRINUSE", "EACCES"].indexOf(e.code) + 1));
@@ -92,6 +93,7 @@ parentPort.on("message", (m) => {
 const COUNT_FETCHES = "(() => { if (window.__skelViewFetches !== undefined) return true; window.__skelViewFetches = 0; const f = window.fetch; window.fetch = function (u) { if (String(u).includes('/api/view')) window.__skelViewFetches++; return f.apply(this, arguments); }; return true; })()";
 const KEEP_ALIVE_WAIT_MS = 6000; // > Node's default server keepAliveTimeout (5000 ms)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const monotonicMs = () => Number(process.hrtime.bigint() / 1000000n) + 1;
 // Exception evidence keeps only an error's name and code, and only when each
 // has the shape of a JavaScript error name (letters only, at most 24) or a
 // Node or system error code (ERR_ or undici's UND_ERR_ plus capitals, digits
@@ -183,7 +185,7 @@ export async function runListenerStopRow({ newPage, read, quietMs = 4000, watche
   try {
     lst = createListener({
       provider: { read: () => {
-        if (stopNext) { stopNext = false; stopAt = log.length; droppedTab = lastViewTab; stopAtMs = Date.now(); stopNow(); }
+        if (stopNext) { stopNext = false; stopAt = log.length; droppedTab = lastViewTab; stopAtMs = monotonicMs(); stopNow(); }
         return read();
       } },
       observe: (e) => log.push(e),

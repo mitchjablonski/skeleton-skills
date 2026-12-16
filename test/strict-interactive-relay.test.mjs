@@ -621,7 +621,6 @@ try:
     now[0] = 20.0
     r.poll(1.0)
     r.close()
-
     # 8. Slow status reply (>0.25s, <1.0s) does not fail the filter, alter output, or lose end_generation report.
     slow_root = root / "slow"
     slow_root.mkdir()

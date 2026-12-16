@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import { parseStrictStopReceipt } from '../lib/strict-stop-receipt-store.mjs';
+import { parseBootstrapRefusal, renderBootstrapRefusal } from '../lib/strict-bootstrap-status.mjs';
 
 // This ceiling catches stuck fixtures while leaving startup headroom under CPU contention.
 const pythonCheckTimeoutMs = 60_000;
@@ -144,7 +145,7 @@ test('runtime admission rejects ambiguous receipts and binds the worker role bef
 }, () => {
   const probe = fileURLToPath(new URL('./live/strict-namespace-admission-probe.py', import.meta.url));
   const script = String.raw`
-import hashlib, json, os, runpy, sys, tempfile
+import hashlib, json, os, runpy, stat, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -227,6 +228,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
         calls.clear()
         assert check() == invalid
+        # Standard streams are never directory capabilities, even if a
+        # caller happens to have a readable directory on one of them.
+        with patch.object(os, 'fstat', side_effect=AssertionError('inspected standard stream')):
+            for stream in (0, 1, 2):
+                assert choose(stream, fingerprint, observe, required_role=role) == invalid
         os.mkfifo(file, 0o600)
         assert check() == invalid
         file.unlink()
@@ -250,7 +256,46 @@ with tempfile.TemporaryDirectory() as tmp:
             assert check() == invalid
         assert check(pin='0' * 64) == check(required='pinned-cli') == invalid
         install(wire.ljust(limit + 1))
-        assert check() == invalid
+        with patch.object(os, 'read', side_effect=AssertionError('read oversized receipt')):
+            assert check() == invalid
+        # A short read can itself be valid JSON with the expected digest.
+        install(wire.ljust(limit))
+        with patch.object(os, 'read', return_value=wire):
+            assert len(wire) < limit and check() == invalid
+        # Isolate type from size and permissions. A real FIFO also has
+        # zero size, which can mask a missing file-type guard.
+        metadata = list(file.stat())
+        metadata[stat.ST_MODE] = stat.S_IFIFO | 0o600
+        with patch.object(os, 'stat', return_value=os.stat_result(metadata)), \
+             patch.object(os, 'open', side_effect=AssertionError('opened non-regular receipt')):
+            assert check() == invalid
+        # Pin both no-follow operations independently of a real symlink,
+        # which would already be refused by either one alone.
+        with patch.object(os, 'stat', wraps=os.stat) as stat_call, patch.object(os, 'open', wraps=os.open) as opened:
+            assert check(pin='0' * 64) == invalid
+            named = [c for c in stat_call.call_args_list if c.kwargs.get('dir_fd') == directory]
+            assert named and all(c.kwargs.get('follow_symlinks') is False for c in named)
+            assert opened.call_args.args[1] & os.O_NOFOLLOW
+        # Change only the identity seen for the parent at each checkpoint.
+        # No rename, ctime change on the receipt or invalid payload to mask it.
+        fstat = os.fstat
+        for changed_at in (2, 3, 4):
+            seen = []
+            def recheck(fd):
+                info = fstat(fd)
+                if fd == directory:
+                    seen.append(fd)
+                    if len(seen) == changed_at:
+                        changed = list(info)
+                        changed[stat.ST_INO] += 1
+                        # The ten-item tuple alone drops both nanosecond fields.
+                        return os.stat_result(changed, {'st_mtime_ns': info.st_mtime_ns,
+                                                        'st_ctime_ns': info.st_ctime_ns})
+                return info
+            observations = []
+            with patch.object(os, 'fstat', recheck):
+                assert check(lambda pins: observations.append(pins) or selected) == invalid
+            assert len(observations) == int(changed_at == 4)
         install(b'{"schema":"strict-runtime-receipt/v1",' + wire[1:])
         assert check() == invalid
         assert not calls
@@ -297,6 +342,11 @@ test('supervisor handoff requires an exact, fresh, one-use stop receipt', { skip
     { maxBuffer: 16384 },
   );
   assert.match(run.stdout, /strict supervisor handoff checks passed/);
+  // The fixture writer saved the request but never returned its acknowledgement.
+  const refusal = parseBootstrapRefusal(JSON.parse(/^lost-reply (.+)$/m.exec(run.stdout)?.[1]));
+  assert.equal(refusal?.code, 'store-outcome-unknown');
+  assert.equal(refusal.cleanup, 'unproven');
+  assert.match(renderBootstrapRefusal(refusal), /write may have completed[\s\S]*host controls outside the session[\s\S]*reconcile private history/);
 });
 
 test('protected finalization keeps the exact fill owned until its stop is proved', {
@@ -406,6 +456,7 @@ test('owned terminal reports watchdog exit separately from a live response timeo
   const probe = fileURLToPath(new URL('./live/strict-terminal-host-probe.py', import.meta.url));
   const script = `
 from contextlib import contextmanager
+import os
 import runpy
 import select
 import subprocess
@@ -453,6 +504,7 @@ with open_probe_terminal('import sys; sys.stdin.read(1); raise SystemExit(3)', s
             assert calls == [True]
             assert str(refusal) == 'terminal-watchdog-expired' and refusal.status == 3, str(refusal)
             assert refusal.phase == 'post-restart-status' and refusal.age_ms >= 0
+            assert refusal.read_progress == {}
         else:
             raise AssertionError('read unexpectedly succeeded')
 
@@ -477,8 +529,29 @@ with open_probe_terminal('import sys; sys.stdin.read(1)', started_at=10.0) as ow
             assert select_calls == [1.0]
             assert str(refusal) == 'terminal-response-timeout' and refusal.status is None, str(refusal)
             assert refusal.phase == 'post-restart-status' and refusal.age_ms == 1500
+            assert refusal.read_progress == dict(terminalReadMs=1500, terminalBudgetMs=1000, terminalBytesRead=0)
         else:
             raise AssertionError('read unexpectedly succeeded')
+
+    # A partial reply consumes the original budget. Report only its size,
+    # and keep console age separate from elapsed time in this read.
+    ticks = iter((12.0, 12.0, 12.75, 13.125))
+    waits = []
+
+    def partial(rlist, wlist, xlist, timeout):
+        waits.append(timeout)
+        return ([owner.master] if len(waits) == 1 else [], [], [])
+
+    with patch.dict(expect.__globals__, TIMEOUT=1, time=SimpleNamespace(monotonic=lambda: next(ticks)),
+                    select=SimpleNamespace(select=partial)), patch.object(os, 'read', return_value=b'private') as read:
+        try:
+            expect(owner.master, b'expected status', terminal=owner, phase='initial-status')
+        except fixture['TerminalReadFailure'] as refusal:
+            assert waits == [1.0, 0.25] and read.call_count == 1
+            assert str(refusal) == 'terminal-response-timeout' and refusal.age_ms == 3125
+            assert refusal.read_progress == dict(terminalReadMs=1125, terminalBudgetMs=1000, terminalBytesRead=7)
+        else:
+            raise AssertionError('partial read unexpectedly succeeded')
 `;
   runPythonCheck('strict-terminal-host-probe', ['-c', script, probe]);
 });

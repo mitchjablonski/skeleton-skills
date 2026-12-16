@@ -18,6 +18,22 @@ reads the immutable capture for that pair and revalidates a fresh stage before
 the launcher starts a fixed leaf. The leaf reports its own digests from the
 stage, which must match the independently recorded approved bytes.
 
+Before starting the leaf or the [namespace](strict-namespace-admission.md),
+the Python supervisor independently recomputes the v1 capture digest from
+the pinned stage. The fixture supplies the exact host manifest, with
+`context.txt` read whole and `plan.js` fenced. The expected digest comes
+from the admission's approved state. Node retains responsibility for
+validating text and fence semantics. A successful materializer exit
+alone cannot authorize launch.
+
+The supervisor checks directory membership, mount IDs, ownership, file
+types, link counts, sizes, permission bits and raw bytes. It repeats the
+measurement at launch, including after namespace argument construction,
+and refuses if either the digest or the recorded identities changed.
+Restart repeats both checks on a new stage. The host must still keep
+other writers out through launch. These synchronous checks require
+supervisor deadline enforcement before production use.
+
 For restart, the launcher observes exit of the exact prior leaf using its
 owned process handle. It asks the same console for another state call on the
 existing command connection. The console writes that result to a second

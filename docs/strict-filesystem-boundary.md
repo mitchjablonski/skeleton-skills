@@ -366,6 +366,16 @@ anchored. Host restoration of an older valid receipt in the same history
 is outside this check. A real launcher still needs trusted seat and
 terminal binding, store enrollment validation and checks at each use.
 
+For a restart of an approved fill, `checkProtectedFillHistory` performs
+one reopen against the supervisor's selection. It compares project,
+session, review round, revision, review version and capture version under
+the authority lock. It requires live admissions and the approved pair,
+then reads and verifies the stored capture. It never consults the workspace
+or offers enrollment. Only `history-checked` means this check passed.
+Treat every other result as a refusal. This snapshot cannot authorize a
+restart or settle a lost write. The host still needs independent stop and
+reconciliation evidence, fresh peers and a new readiness challenge.
+
 #### Operator preparation for a future F5 launch
 
 Only the host operator can provision this file. These steps describe the

@@ -107,14 +107,15 @@ def fd_links(child):
 
 
 class TerminalReadFailure(AssertionError):
-    def __init__(self, code, phase, age_ms, status):
+    def __init__(self, code, phase, age_ms, status, read_progress):
         super().__init__(code)
         self.phase = phase
         self.age_ms = age_ms
         self.status = status
+        self.read_progress = read_progress
 
 
-def terminal_failure(terminal, phase, code, message):
+def terminal_failure(terminal, phase, code, message, *, read_started=None, received=0):
     if terminal is None:
         raise AssertionError(message)
     status = terminal.process.poll()
@@ -122,8 +123,16 @@ def terminal_failure(terminal, phase, code, message):
         code = 'terminal-watchdog-expired'
     elif status is not None:
         code = 'terminal-console-exited'
-    age_ms = round((time.monotonic() - terminal.started_at) * 1000)
-    raise TerminalReadFailure(code, phase, age_ms, status)
+    now = time.monotonic()
+    age_ms = round((now - terminal.started_at) * 1000)
+    # Distinguish silence from a partial reply and a late wake-up. No PTY
+    # data or second read, even if the console exited at the deadline.
+    progress = {} if read_started is None else {
+        'terminalReadMs': round((now - read_started) * 1000),
+        'terminalBudgetMs': round(TIMEOUT * 1000),
+        'terminalBytesRead': received,
+    }
+    raise TerminalReadFailure(code, phase, age_ms, status, progress)
 
 
 def expect_terminal(fd, expected, *, terminal=None, phase=None):
@@ -140,14 +149,16 @@ def expect_terminal(fd, expected, *, terminal=None, phase=None):
                 terminal_failure(terminal, phase, 'terminal-exit-unobservable', 'terminal closed early')
             owned.callback(os.close, console_fd)
             watched.append(console_fd)
-        deadline = time.monotonic() + TIMEOUT
+        read_started = time.monotonic()
+        deadline = read_started + TIMEOUT
         while len(data) < len(expected):
             remaining = deadline - time.monotonic()
             ready = select.select(watched, [], [], remaining)[0] if remaining > 0 else ()
             if console_fd in ready:
                 terminal_failure(terminal, phase, 'terminal-console-exited', 'terminal closed early')
             if fd not in ready:
-                terminal_failure(terminal, phase, 'terminal-response-timeout', 'terminal timeout')
+                terminal_failure(terminal, phase, 'terminal-response-timeout', 'terminal timeout',
+                                 read_started=read_started, received=len(data))
             try:
                 chunk = os.read(fd, len(expected) - len(data))
             except OSError:
