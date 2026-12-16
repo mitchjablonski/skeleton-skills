@@ -34,19 +34,23 @@ export const REASK_MARGIN_MS = 10_000;
 export const REASK_MIN_TIMEOUT_MS = 5_000;
 
 export function renderIdleWithheldNotice(generation, kind, count) {
-  return `The agent pane may be hiding output for worker ${generation}: the filter has been inside ${kind.toUpperCase()} for ${count} withheld bytes with no new output. Check the pane, then answer again.\n`;
+  const detail = count === 0 ? "" : ` (${count} withheld ${count === 1 ? "byte" : "bytes"})`;
+  return `The agent pane may be hiding output for worker ${generation}: the filter was inside ${kind.toUpperCase()}${detail} when output paused. Check the pane, then answer again.\n`;
 }
 
 export function parseWithheldLines(lines) {
   const idleByGen = new Map();
   const endReports = [];
+  let maxIdleGen = 0;
   let lastEndGen = 0;
   for (const line of lines) {
     const idleMatch = /^idle ([12]) (osc|dcs|apc|pm|sos|csi|escape) (0|[1-9][0-9]{0,15})$/.exec(line);
     if (idleMatch) {
       const generation = idleMatch[1];
+      const genNum = Number(generation);
       const count = Number(idleMatch[3]);
-      if (!Number.isSafeInteger(count) || idleByGen.has(generation)) return null;
+      if (!Number.isSafeInteger(count) || genNum <= maxIdleGen || genNum <= lastEndGen || idleByGen.has(generation)) return null;
+      maxIdleGen = genNum;
       idleByGen.set(generation, { generation, kind: idleMatch[2], count });
       continue;
     }
@@ -54,7 +58,7 @@ export function parseWithheldLines(lines) {
     if (!endMatch) return null;
     const genNum = Number(endMatch[1]);
     const count = Number(endMatch[3]);
-    if (!Number.isSafeInteger(count) || genNum <= lastEndGen || endReports.length >= 2) return null;
+    if (!Number.isSafeInteger(count) || genNum <= lastEndGen || genNum < maxIdleGen || endReports.length >= 2) return null;
     lastEndGen = genNum;
     endReports.push([endMatch[1], endMatch[2], endMatch[3]]);
   }

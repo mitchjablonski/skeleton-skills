@@ -350,7 +350,7 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
   result decide it. A missing notice leaves completeness unverified.
   Implemented in the relay/launcher fixture path per [option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309) of the
   [idle-output notice](strict-idle-output-notice.md) (manual check in real terminal emulators stays open under N6; strict remains `unverified`). If an idle notice fired
-  while the reply question was open, the control tab prints "The agent pane may be hiding output for worker N: the filter has been inside KIND for N withheld bytes with no new output. Check the pane, then answer again." after the
+  while the reply question was open, the control tab prints "The agent pane may be hiding output for worker N: the filter was inside KIND (N withheld bytes) when output paused. Check the pane, then answer again." (omitting the parenthetical byte count for 0 withheld bytes) after the
   operator's yes, and asks again within the time each step has left (130 s for step 1, 250 s for step 2, less a 10 s safety margin, capped at 120 s). With under 5 s left it prints the notice and refuses the
   witness without re-asking.
 - **Decision page connection lost.** The page shows the R7 copy ("The

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { parseRecordedLine, readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
 import { resultPacket } from './live/strict-real-seat-launcher.mjs';
 import fs from 'node:fs';
-import { REASK_MARGIN_MS, REASK_MIN_TIMEOUT_MS, STEP_DEADLINE_MS, WITHHELD_REPORT_LIMIT, approvalRecorder, renderWithheldReports, runNamespace } from './live/strict-real-seat-contained.mjs';
+import { REASK_MARGIN_MS, REASK_MIN_TIMEOUT_MS, STEP_DEADLINE_MS, WITHHELD_REPORT_LIMIT, approvalRecorder, parseWithheldLines, renderIdleWithheldNotice, renderWithheldReports, runNamespace } from './live/strict-real-seat-contained.mjs';
 
 const command = 'approve M3P8-4TWZ';
 function fixture(options = {}) {
@@ -371,6 +371,9 @@ test('renderWithheldReports keeps end reports when valid idle records appear and
   ]);
   for (const bad of [
     'idle 1 osc 9\nidle 1 osc 10\n1 osc 12\n',
+    'idle 2 osc 9\nidle 1 osc 10\n1 osc 12\n',
+    '1 osc 12\nidle 1 csi 4\n',
+    'idle 2 osc 9\n1 osc 12\n',
     'idle 3 osc 9\n1 osc 12\n',
     'idle 1 bogus 9\n1 osc 12\n',
     'idle 1 osc 9007199254740992\n1 osc 12\n',
@@ -379,7 +382,36 @@ test('renderWithheldReports keeps end reports when valid idle records appear and
     const out = [];
     renderWithheldReports(Buffer.from(bad), { write: (s) => out.push(s) });
     assert.deepEqual(out, [], bad);
+    assert.equal(parseWithheldLines(bad.trimEnd().split('\n')), null, bad);
   }
+  // 4 maximum-length records (114 bytes <= 128 WITHHELD_REPORT_LIMIT) fit and parse cleanly.
+  const maxLines = [
+    'idle 1 escape 9007199254740991',
+    '1 escape 9007199254740991',
+    'idle 2 escape 9007199254740991',
+    '2 escape 9007199254740991',
+  ];
+  const maxBuf = Buffer.from(`${maxLines.join('\n')}\n`, 'latin1');
+  assert.equal(maxBuf.length, 114);
+  assert.ok(maxBuf.length <= WITHHELD_REPORT_LIMIT);
+  const maxOut = [];
+  renderWithheldReports(maxBuf, { write: (s) => maxOut.push(s) });
+  assert.equal(maxOut.length, 2);
+});
+
+test('renderIdleWithheldNotice formats 0, 1, and multi-byte paused notices cleanly', () => {
+  assert.equal(
+    renderIdleWithheldNotice(1, 'escape', 0),
+    'The agent pane may be hiding output for worker 1: the filter was inside ESCAPE when output paused. Check the pane, then answer again.\n',
+  );
+  assert.equal(
+    renderIdleWithheldNotice(1, 'csi', 1),
+    'The agent pane may be hiding output for worker 1: the filter was inside CSI (1 withheld byte) when output paused. Check the pane, then answer again.\n',
+  );
+  assert.equal(
+    renderIdleWithheldNotice(2, 'osc', 9),
+    'The agent pane may be hiding output for worker 2: the filter was inside OSC (9 withheld bytes) when output paused. Check the pane, then answer again.\n',
+  );
 });
 
 function interactiveDriver({ now, confirmRestart, confirmRetained, onConfirm }) {
@@ -439,7 +471,7 @@ test('Option D step 1 prints idle notice after first yes, re-asks with remaining
   assert.equal(calls.length, 3);
   assert.equal(calls[1].timeoutMs, Math.min(120_000, STEP_DEADLINE_MS['1'] - 5000 - REASK_MARGIN_MS));
   assert.equal(f.acks.join(''), 'yyy');
-  assert.ok(f.output.includes('The agent pane may be hiding output for worker 1: the filter has been inside OSC for 9 withheld bytes with no new output. Check the pane, then answer again.\n'));
+  assert.ok(f.output.includes('The agent pane may be hiding output for worker 1: the filter was inside OSC (9 withheld bytes) when output paused. Check the pane, then answer again.\n'));
 
   // Second answer false -> refuses with no y written.
   let clock2 = 1000;
@@ -500,13 +532,58 @@ test('Option D step 2 counts confirmRetained elapsed time and refuses without re
   await assert.rejects(f.run, { label: 'interactive-agent-witness-refused' });
   assert.equal(step2Calls.length, 1, 'did not re-ask when under remaining time margin');
   assert.equal(f.acks.join(''), 'yy');
-  assert.ok(f.output.includes('The agent pane may be hiding output for worker 2: the filter has been inside DCS for 14 withheld bytes with no new output. Check the pane, then answer again.\n'));
+  assert.ok(f.output.includes('The agent pane may be hiding output for worker 2: the filter was inside DCS (14 withheld bytes) when output paused. Check the pane, then answer again.\n'));
 });
 
-test('strict-real-seat-restart.py report_idle writes idle <gen> <kind> <count> on fd 3', { skip: process.platform !== 'linux' }, () => {
+test('Option D step 2 caps re-ask timeout at 120s and handles 4 maximum-length fd-3 records within WITHHELD_REPORT_LIMIT', { timeout: 2000 }, async () => {
+  let clock = 5000;
+  let callCount = 0;
+  const step2Timeouts = [];
+  const f = interactiveDriver({
+    now: () => clock,
+    confirmRestart: async (child) => { setImmediate(() => { child.stdout.write('2'); }); },
+    onConfirm: async (_p, _s, timeoutMs, report) => {
+      callCount++;
+      if (callCount === 1) {
+        report.write('idle 1 escape 9007199254740991\n');
+        return true;
+      }
+      if (callCount === 2) {
+        report.write('1 escape 9007199254740991\n');
+        setImmediate(() => f.child.stdout.write('R'));
+        return true;
+      }
+      step2Timeouts.push(timeoutMs);
+      if (callCount === 3) {
+        report.write('idle 2 escape 9007199254740991\n');
+        clock += 1000;
+        return true;
+      }
+      report.write('2 escape 9007199254740991\n');
+      setImmediate(() => { f.child.emit('exit', 0); f.child.stdout.end(); f.report.end(); f.child.emit('close', 0); });
+      return true;
+    },
+  });
+  f.child.stdout.write('1');
+  await f.run;
+  assert.equal(callCount, 4);
+  assert.deepEqual(step2Timeouts, [undefined, 120_000]);
+  assert.equal(f.acks.join(''), 'yyy');
+  assert.ok(f.output.includes('Agent pane output may be incomplete for worker 1. The filter ended inside ESCAPE with 9007199254740991 withheld bytes.\n'));
+  assert.ok(f.output.includes('Agent pane output may be incomplete for worker 2. The filter ended inside ESCAPE with 9007199254740991 withheld bytes.\n'));
+});
+
+test('strict-real-seat-restart.py report_idle writes idle <gen> <kind> <count> on fd 3, wires report_idle into AgentRelay, and matches STEP_DEADLINE_MS', { skip: process.platform !== 'linux' }, () => {
   const entry = fileURLToPath(new URL('./live/strict-real-seat-restart.py', import.meta.url));
+  const restartSrc = fs.readFileSync(entry, 'utf8');
+  const m1 = /ask\(b"1",\s*timeout=(\d+)\b/.exec(restartSrc);
+  const m2 = /ask\(b"2",\s*timeout=(\d+)\b/.exec(restartSrc);
+  assert.ok(m1 && m2, 'expected literal step 1/2 ask() timeouts in strict-real-seat-restart.py');
+  assert.equal(STEP_DEADLINE_MS['1'], Number(m1[1]) * 1000);
+  assert.equal(STEP_DEADLINE_MS['2'], Number(m2[1]) * 1000);
+
   const script = `
-import os, runpy, sys
+import os, pathlib, runpy, sys
 m = runpy.run_path(sys.argv[1])
 r_fd, w_fd = os.pipe()
 if r_fd == 3:
@@ -522,6 +599,24 @@ os.close(3)
 data = os.read(r_fd, 256).decode("ascii")
 os.close(r_fd)
 assert data == "idle 1 csi 42\\nidle 2 osc 7\\n", repr(data)
+
+class StopEarly(Exception): pass
+captured = {}
+m["admission"]["read_runtime_selection"] = lambda _: {}
+m["admission"]["runtime_check"] = lambda *a, **kw: (lambda: None)
+m["OperatorLauncher"] = lambda *a, **kw: type("L", (), {"close": lambda self: None})()
+m["interactive"]["pin_client"] = lambda *a: "pinned"
+def fake_relay(*args, **kwargs):
+    captured["args"] = args
+    captured["kwargs"] = kwargs
+    raise StopEarly()
+m["interactive"]["AgentRelay"] = fake_relay
+try:
+    m["exercise"](pathlib.Path("/tmp"), "node", "runtime", "pin", "rev", "cap", profile=("cli", "epin", (1, 1, 1)))
+except StopEarly:
+    pass
+assert captured["args"][4] is m["report_withheld"]
+assert captured["kwargs"].get("report_idle") is m["report_idle"]
 `;
   const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, entry], { encoding: 'utf8', timeout: 5000 });
   assert.ifError(child.error);

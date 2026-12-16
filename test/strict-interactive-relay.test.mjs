@@ -397,6 +397,7 @@ test("#78/N6: AgentRelay idle timer emits one exact withheld notice per generati
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const pane = path.join(dir, "pane.mjs");
   const badFilter = path.join(dir, "bad-filter.mjs");
+  const slowStatusFilter = path.join(dir, "slow-status-filter.mjs");
   fs.writeFileSync(pane, "// placeholder");
   fs.writeFileSync(
     badFilter,
@@ -412,10 +413,27 @@ test("#78/N6: AgentRelay idle timer emits one exact withheld notice per generati
       '  }\n' +
       '});\n',
   );
+  fs.writeFileSync(
+    slowStatusFilter,
+    'let buf = Buffer.alloc(0);\n' +
+      'const reply = (kind, count) => { const b = Buffer.alloc(9); b.writeUInt8(kind, 0); b.writeBigUInt64BE(BigInt(count), 1); process.stdout.write(b); };\n' +
+      'process.stdin.on("data", (d) => {\n' +
+      '  buf = Buffer.concat([buf, d]);\n' +
+      '  while (buf.length >= 2) {\n' +
+      '    const h = buf.readUInt16BE(0);\n' +
+      '    if (h === 0xffff) { buf = buf.subarray(2); setTimeout(() => reply(1, 4), 350); continue; }\n' +
+      '    if (h === 0x0000) { buf = buf.subarray(2); reply(1, 4); process.stdin.once("end", () => process.exit(0)); continue; }\n' +
+      '    if (buf.length < 2 + h) break;\n' +
+      '    const chunk = buf.subarray(2, 2 + h); buf = buf.subarray(2 + h);\n' +
+      '    const hdr = Buffer.alloc(2); hdr.writeUInt16BE(chunk.length, 0);\n' +
+      '    process.stdout.write(Buffer.concat([hdr, chunk]));\n' +
+      '  }\n' +
+      '});\n',
+  );
   const got = python(`
 import os, pathlib, signal
 from contextlib import ExitStack
-node, pane, bad_filter, root = sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5])
+node, pane, bad_filter, slow_filter, root = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], pathlib.Path(sys.argv[6])
 identity = m["terminal_identity"]
 
 def idle_relay(now_ref, window=2.0, with_end=True):
@@ -603,6 +621,29 @@ try:
     now[0] = 20.0
     r.poll(1.0)
     r.close()
+
+    # 8. Slow status reply (>0.25s, <1.0s) does not fail the filter, alter output, or lose end_generation report.
+    slow_root = root / "slow"
+    slow_root.mkdir()
+    slow_idle, slow_end = [], []
+    r = Relay(slow_root, (1, 1, 1), node, pane,
+              lambda g, w: slow_end.append([g, list(w)]),
+              report_idle=lambda g, w: slow_idle.append([g, list(w)]),
+              idle_window=0.05)
+    r.generation = 1
+    r.pending, r.output, r.input, r.send = bytearray(), bytearray(), bytearray(), bytearray()
+    r.ready = r.prompted = r.turn = r.prompt_sent = r.reply_delivered = False
+    r.pre_prompt_output = 0; r.reply_tail = b""
+    r.text_filter = m["RelayTextFilter"](node, slow_filter)
+    r.receive(frame(b"O", b"hello"))
+    slow_output_1 = bytes(r.output).decode()
+    slow_failed_mid = r.text_filter._failed
+    _t.sleep(0.08)
+    r.check_idle()
+    r.receive(frame(b"O", b" world"))
+    slow_output_all = bytes(r.output).decode()
+    slow_end_withheld = r.text_filter.finish()
+    r.listener.close()
 finally:
     os.dup2(saved_stdin, 0)
     os.close(saved_stdin)
@@ -626,8 +667,12 @@ print(json.dumps({
     "short_events": short_events,
     "short_elapsed_lt_half_sec": short_elapsed < 0.5,
     "neg_events": neg_events,
+    "slow_idle": slow_idle,
+    "slow_failed_mid": slow_failed_mid,
+    "slow_output": [slow_output_1, slow_output_all],
+    "slow_end_withheld": list(slow_end_withheld) if slow_end_withheld else None,
 }))
-`, process.execPath, pane, badFilter, dir);
+`, process.execPath, pane, badFilter, slowStatusFilter, dir);
   assert.deepEqual(got, {
     invalid: Array(5).fill("invalid-idle-window"),
     split_events: [],
@@ -646,5 +691,9 @@ print(json.dumps({
     short_events: [],
     short_elapsed_lt_half_sec: true,
     neg_events: [[1, ["osc", 6]]],
+    slow_idle: [[1, ["osc", 4]]],
+    slow_failed_mid: false,
+    slow_output: ["hello", "hello world"],
+    slow_end_withheld: ["osc", 4],
   });
 });

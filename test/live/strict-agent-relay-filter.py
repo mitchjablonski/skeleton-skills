@@ -109,7 +109,7 @@ class RelayTextFilter:
         """Return a positive withheld observation without closing the filter."""
         if self._closed or self._failed:
             return None
-        deadline = time.monotonic() + 0.25
+        deadline = time.monotonic() + 1.0
         try:
             self._write(STATUS_QUERY, deadline)
             raw = self._read(9, deadline)
