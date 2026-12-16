@@ -149,7 +149,7 @@ test("skills and agent resolve under the plugin's names: no {{SKEL}}, the namesp
 test("the legacy copy list includes what this checkout would install, so a later migration can recognize it", () => {
   for (const rel of ["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md", "agents/skeleton-filler.md"]) {
     const h = copyHash(renderLegacy(fs.readFileSync(path.join(REPO, rel), "utf8"), "/any/clone"));
-    assert.ok(LEGACY_COPY_HASHES[rel].includes(h), `${rel}: regenerate lib/legacy-copy-hashes.mjs (node scripts/dev/legacy-copy-hashes.mjs)`);
+    assert.ok(LEGACY_COPY_HASHES[rel].includes(h), `${rel}: regenerate lib/legacy-copy-hashes.mjs (node scripts/dev/legacy-copy-hashes.mjs --write)`);
   }
   const legacy = renderLegacy(fs.readFileSync(path.join(REPO, "skills", "skeleton-fill", "SKILL.md"), "utf8"), "/c/clone");
   assert.ok(legacy.includes('CLI: `node "/c/clone/bin/skel.mjs"`'));

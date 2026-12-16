@@ -196,7 +196,7 @@ def exercise(root, fault):
                     patches.enter_context(patch.object(os, 'geteuid', return_value=os.geteuid() + 1))
                 elif fault == 'encoding':
                     patches.enter_context(patch.object(os, 'fsencode', lambda n: b'other' if n == 'file' else encode(n)))
-                elif fault == 'growth':
+                elif fault in ('growth', 'growth-matching-digest'):
                     patches.enter_context(patch.object(os, 'fdopen', return_value=io.BytesIO(b'x')))
                 elif fault == 'named-after':
                     patches.enter_context(patch.object(os, 'stat', named_info))
@@ -206,7 +206,11 @@ def exercise(root, fault):
 
         with patch.object(stage, '_measure', observe):
             ok = fault in ('clean', 'limit')
-            assert stage.bind_capture((('dir/file', 'whole'),), version(data)) is ok, fault
+            # On an empty file the first growth case needs the extra byte
+            # read. The second approves that byte so only the length check
+            # can detect the disagreement with the earlier stat.
+            approved = b'x' if fault == 'growth-matching-digest' else data
+            assert stage.bind_capture((('dir/file', 'whole'),), version(approved)) is ok, fault
         assert stage.capture_ready() is ok, fault
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -214,7 +218,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / 'external').write_bytes(b'')
     before = set(os.listdir('/proc/self/fd'))
     for fault in ('clean', 'limit', 'alias', 'fifo', 'public-dir', 'owner', 'oversize', 'encoding',
-                  'growth', 'file-before', 'file-after', 'named-after', 'root-after'):
+                  'growth', 'growth-matching-digest', 'file-before', 'file-after', 'named-after', 'root-after'):
         exercise(root, fault)
         assert set(os.listdir('/proc/self/fd')) == before, fault
 `);
@@ -333,6 +337,7 @@ home = b"42 30 0:3 / /home/agent rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=
 other = b"44 30 0:4 / /tmp rw - tmpfs tmpfs rw\n"
 rows = root + home + other
 assert matches(info, rows, b"0:3")
+assert matches(info, rows.replace(b"relatime", b"relatime unbindable"), b"0:3")
 for invalid in (b"", b"mnt_id:\t420\n", info + info, b"mnt_id: 42 extra"):
     assert not matches(invalid, rows, b"0:3")
 for bad in (b"", root, home, rows + b"invalid", rows + home, rows + other,
@@ -342,6 +347,12 @@ for bad in (b"", root, home, rows + b"invalid", rows + home, rows + other,
             rows.replace(b"relatime", b"relatime,suid"),
             rows.replace(b"relatime", b"relatime,dev"),
             rows.replace(b"relatime", b"relatime shared:3 master:12"),
+            rows.replace(b"relatime", b"relatime shared:3"),
+            rows.replace(b"relatime", b"relatime master:12"),
+            rows.replace(b"relatime", b"relatime propagate_from:4"),
+            rows.replace(b"relatime", b"relatime unbindable shared:3"),
+            rows.replace(b"rw,size=", b"ro,rw,size="),
+            rows.replace(b"rw,size=", b"size="),
             rows.replace(b"size=65536k,", b""),
             rows.replace(b"size=65536k", b"size=65536k,size=65536k"),
             rows.replace(b"size=65536k", b"size=655360k"),
