@@ -287,7 +287,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     if len(seen) == changed_at:
                         changed = list(info)
                         changed[stat.ST_INO] += 1
-                        return os.stat_result(changed)
+                        # The ten-item tuple alone drops both nanosecond fields.
+                        return os.stat_result(changed, {'st_mtime_ns': info.st_mtime_ns,
+                                                        'st_ctime_ns': info.st_ctime_ns})
                 return info
             observations = []
             with patch.object(os, 'fstat', recheck):
