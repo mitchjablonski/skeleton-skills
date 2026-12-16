@@ -1060,7 +1060,159 @@ def check_failure_latching_and_consume_types():
     assert not gate.consume_restart(namespace, receipt, 1)
 
 
+def check_reopen():
+    admission_type = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' /
+                                       'strict-launch-admission.py'))['LaunchAdmission']
+    def peer():
+        process = SimpleNamespace(status=None)
+        process.poll = lambda: process.status
+        return process
+
+    state = dict(phase='fill', revision=1, reviewVersion='a' * 64, captureVersion='b' * 64, admissions='live')
+
+    # Start from an unbound namespace every time. A previously bound
+    # namespace would mask any missing guard in the initial bind.
+    for fault in ('finalization', 'reused-peer', 'dead-peer', 'aliased', 'wrong-listener',
+                  'admitting', 'changed-enrollment'):
+        gate, namespace, events, _ = setup()
+        old = SimpleNamespace(enrollment=object(), authority=peer(), console=peer())
+        listener = SimpleNamespace(generation=old, process=peer())
+        admission = admission_type(old, state, lambda _: True)
+        reason = 'restart-binding-unavailable'
+        if fault == 'finalization':
+            namespace = object()
+            enrolled = handoff['FinalizationEnrollment']('/node', '/private', 'project', 'session', 'round', 1)
+            gate.own(namespace, peer(), finalization=enrolled)
+        elif fault == 'reused-peer':
+            first = SimpleNamespace(enrollment=object(), authority=peer(), console=peer())
+            gate.bind_reopen(namespace, first, admission_type(first, state, lambda _: True),
+                             SimpleNamespace(generation=first, process=listener.process))
+            namespace = object()
+            gate.own(namespace, peer())
+            reason = 'restart-binding-reused'
+        elif fault == 'dead-peer':
+            old.console.status = 0
+            reason = 'restart-peer-unavailable'
+        elif fault == 'aliased':
+            listener.process = old.authority
+            reason = 'restart-peer-unavailable'
+        elif fault == 'wrong-listener':
+            listener.generation = object()
+        elif fault == 'changed-enrollment':
+            old.enrollment = object()
+
+        def refuse_bind(*_):
+            events.append('bind')
+            expect_unproven(lambda: gate.bind_reopen(namespace, old, admission, listener), reason)
+            return False
+
+        if fault == 'admitting':
+            report = SimpleNamespace(origin=old, state=state, sequence=0)
+            assert admission.admit(old.enrollment, report, 0, refuse_bind, events.append) is None
+        else:
+            refuse_bind()
+        assert events == ['bind'] and gate._owned[id(namespace)].restart is None
+
+    for fault in ('graceful', 'forced', 'wrong-gate', 'peer-lost', 'stop-failed', 'bad-path', 'missing-path',
+                  'proof', 'retire-failed', 'live-console', 'live-authority', 'live-listener',
+                  'clock', 'reopen-failed', 'old-generation', 'old-console', 'old-enrollment', 'dead-authority',
+                  'fault-stop', 'reentrant', 'aliased-successor'):
+        gate, namespace, events, proof = setup()
+        old = SimpleNamespace(enrollment=object(), authority=peer(), console=peer(),
+                              close_reports=lambda: events.append('close'))
+        listener = SimpleNamespace(generation=old, process=peer())
+        admission = admission_type(old, state, lambda _: True)
+        other = SimpleNamespace(enrollment=old.enrollment)
+        wrong_gate = admission_type(other, state, lambda _: True)
+        expect_unproven(lambda: gate.bind_reopen(namespace, old, wrong_gate, listener))
+        gate.bind_reopen(namespace, old, admission, listener)
+        if fault == 'fault-stop':
+            gate.stop_fault(namespace, 130)
+            assert gate.stop_proved(namespace) and not admission.bound_to(old)
+            assert gate._owned[id(namespace)].receipt is None
+            continue
+        expect_unproven(lambda: gate.bind_reopen(namespace, old, admission, listener))
+        expect_unproven(lambda: gate.stop(namespace))
+        if fault == 'wrong-gate':
+            admission.invalidate()
+        if fault == 'peer-lost':
+            old.authority.status = 9
+        if fault == 'proof':
+            proof.result = False
+
+        def stop(candidate, started, deadline):
+            assert candidate is namespace and started < deadline
+            assert not admission.close_for_stop(old), 'old admission still open'
+            events.append('planned')
+            if fault == 'stop-failed':
+                raise StopUnproven('stop-failed')
+            if fault == 'missing-path':
+                return None
+            if fault == 'bad-path':
+                return 'unknown'
+            return 'forced' if fault == 'forced' else 'graceful'
+
+        def retire(candidate):
+            assert candidate is old and events[-1] == 'close' and gate.stop_proved(namespace)
+            events.append('retire')
+            for name, process in [('console', old.console), ('authority', old.authority), ('listener', listener.process)]:
+                if fault != 'live-' + name:
+                    process.status = 0
+            clock.now += int(fault != 'clock')
+            return 1 if fault == 'retire-failed' else True
+
+        def stage(*, operation, decision_mode):
+            assert (operation, decision_mode) == ('reopen', 'H3')
+            assert events[-1] == 'retire' and gate._owned[id(namespace)].receipt is None
+            events.append('stage')
+            expect_unproven(restart)
+            if fault == 'reopen-failed':
+                raise StopUnproven('history-refused')
+            if fault == 'old-generation':
+                return old
+            fresh = SimpleNamespace(authority=peer(), console=old.console if fault == 'old-console' else peer(),
+                                    enrollment=old.enrollment if fault == 'old-enrollment' else object())
+            if fault == 'dead-authority':
+                fresh.authority.status = 1
+            if fault == 'aliased-successor':
+                fresh.console = fresh.authority
+            return fresh
+
+        def restart(owner=old, selected=namespace):
+            return gate.reopen(selected, owner, request_stop=stop, retire=retire, stage=stage)
+
+        expect_unproven(lambda: restart(object()))
+        expect_unproven(lambda: restart(selected=object()))
+        assert not events
+        if fault == 'reentrant':
+            def during_materialization(*_):
+                expect_unproven(restart, 'restart-admission-unproven')
+                assert gate.stop_proved(namespace)
+                return True
+
+            for sequence in (0, 1):
+                report = SimpleNamespace(origin=old, state=state, sequence=sequence)
+                assert admission.admit(old.enrollment, report, sequence, during_materialization,
+                                       lambda _: events.append('start')) is None
+            assert not admission.bound_to(old)
+            assert events == ['terminate', ('prove', 130), ('wait', 22)]
+        elif fault in ('graceful', 'forced'):
+            assert restart() is not old
+            assert events == ['planned', ('prove', 130), ('wait', 25), 'close', 'retire', 'stage']
+        else:
+            expect_unproven(restart)
+            assert ('stage' in events) == (fault in ('reopen-failed', 'old-generation', 'old-console',
+                                                     'old-enrollment', 'dead-authority', 'aliased-successor'))
+            if fault in ('wrong-gate', 'peer-lost', 'stop-failed', 'proof'):
+                assert 'terminate' in events and 'retire' not in events
+        assert gate._owned[id(namespace)].receipt is None
+        previous = events.copy()
+        expect_unproven(restart)
+        assert events == previous
+
+
 def check():
+    check_reopen()
     gate, namespace, events, _ = setup()
     wrong_namespace = SimpleNamespace(label='owned')
     assert wrong_namespace == namespace and wrong_namespace is not namespace
