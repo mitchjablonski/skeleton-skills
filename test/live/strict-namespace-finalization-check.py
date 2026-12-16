@@ -94,6 +94,8 @@ def run_finalization(case):
             assert json.loads(value) == {'reviewRoundId': 'round', 'captureVersion': 'a' * 64}
             if case == 'revoke-raises':
                 raise OSError('revocation unavailable')
+            if case == 'revoke-interrupted':
+                raise KeyboardInterrupt('revocation interrupted')
             if case in ('revoke-refuses', 'fault-proof-missing'):
                 return {'kind': 'revocation-refused'}
             return {'kind': 'admissions-revoked'}
@@ -150,6 +152,8 @@ def run_finalization(case):
             assert action() == REPLY
         elif case == 'revoke-raises':
             expect_error(OSError, 'revocation unavailable', action)
+        elif case == 'revoke-interrupted':
+            expect_error(KeyboardInterrupt, 'revocation interrupted', action)
         else:
             errors = {'revoke-refuses': 'finalization-admissions-unavailable',
                       'local-close-refuses': 'finalization-admissions-unavailable',
@@ -336,6 +340,7 @@ if __name__ == '__main__':
     if sys.flags.optimize:
         raise SystemExit(2)
     for case in ('success', 'verify-mismatch', 'local-close-refuses', 'revoke-refuses', 'revoke-raises',
+                 'revoke-interrupted',
                  'fault-proof-missing', 'wrong-enrollment', 'missing-stage', 'lost-peers', 'lost-listener',
                  'different-pin', 'borrowed-fill', 'stale-current', 'pre-close-refusal'):
         run_finalization(case)

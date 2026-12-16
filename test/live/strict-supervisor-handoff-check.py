@@ -1162,6 +1162,7 @@ def check_reopen():
 
     for fault in ('graceful', 'forced', 'wrong-gate', 'peer-lost', 'stop-failed', 'bad-path', 'missing-path',
                   'proof', 'retire-failed', 'live-console', 'live-authority', 'live-listener',
+                  'close-reports-failed', 'retire-timeout', 'retire-interrupted', 'retire-false',
                   'clock', 'reopen-failed', 'old-generation', 'old-console', 'old-enrollment', 'dead-authority',
                   'fault-stop', 'reentrant', 'aliased-successor'):
         gate, namespace, events, proof = setup()
@@ -1201,7 +1202,14 @@ def check_reopen():
 
         def retire(candidate):
             assert candidate is old and events[-1] == 'close' and gate.stop_proved(namespace)
+            assert gate.stop_outcome_unknown()
             events.append('retire')
+            if fault == 'retire-timeout':
+                raise TimeoutError()
+            if fault == 'retire-interrupted':
+                raise KeyboardInterrupt()
+            if fault == 'retire-false':
+                return False
             for name, process in [('console', old.console), ('authority', old.authority), ('listener', listener.process)]:
                 if fault != 'live-' + name:
                     process.status = 0
@@ -1210,6 +1218,7 @@ def check_reopen():
 
         def stage(*, operation, decision_mode):
             assert (operation, decision_mode) == ('reopen', 'H3')
+            assert not gate.stop_outcome_unknown()
             assert events[-1] == 'retire' and gate._owned[id(namespace)].receipt is None
             events.append('stage')
             expect_unproven(restart)
@@ -1246,6 +1255,28 @@ def check_reopen():
         elif fault in ('graceful', 'forced'):
             assert restart() is not old
             assert events == ['planned', ('prove', 130), ('wait', 25), 'close', 'retire', 'stage']
+        elif fault.startswith(('retire-', 'live-')) or fault == 'close-reports-failed':
+            prior = object()
+            gate.own(prior, Wrapper([], False, 0))
+            with patch.object(gate, '_prove', lambda candidate, _: candidate is prior):
+                receipt = gate.confirm(prior, clock.now + 30)
+            if fault == 'close-reports-failed':
+                def fail_close():
+                    raise OSError()
+                old.close_reports = fail_close
+            expected = {'retire-timeout': TimeoutError, 'retire-interrupted': KeyboardInterrupt,
+                        'close-reports-failed': OSError}.get(fault, StopUnproven)
+            try:
+                restart()
+            except expected as error:
+                assert gate.stop_refusal(error) == dict(version=1, strictState='unverified', phase='stop',
+                                                        code='store-outcome-unknown', cleanup='unproven')
+            else:
+                raise AssertionError('unproven retirement accepted')
+            assert gate.stop_proved(namespace) and 'stage' not in events
+            assert gate.stop_outcome_unknown() and not gate.receipt_outcome_unknown()
+            assert not gate.consume_restart(prior, receipt, receipt.proved_at + 1)
+            assert gate._owned[id(prior)].receipt is None
         else:
             expect_unproven(restart)
             assert ('stage' in events) == (fault in ('reopen-failed', 'old-generation', 'old-console',

@@ -185,10 +185,15 @@ class StopHandoff:
                 if not owned.stopped:
                     self._stop_fault(owned, time.monotonic() + self._stop_seconds)
             raise
+        # Retirement must settle outstanding writers as well as reap peers.
+        # Even closing the reports can interrupt that sequence.
+        pending = (id(namespace), 'retire')
+        self._unacknowledged_callbacks.add(pending)
         generation.close_reports()
         if (retire(generation) is not True
                 or any(type(p.poll()) is not int for p in (old.authority, old.console, old.listener))):
             raise StopUnproven('restart-retirement-unproven')
+        self._unacknowledged_callbacks.remove(pending)
         # Never give a caller or the next generation a reusable receipt.
         # Consume before entering any callback that can stage a replacement.
         receipt = owned.receipt = _StopReceipt(proved_at)
@@ -257,6 +262,9 @@ class StopHandoff:
 
         This supervisor cannot certify cleanup of all peers or scratch. Never
         serialize an exception, infer a commit from exit, or authorize retry.
+        This is the complete renderer input, never a rehearsal step reply.
+        Only direct callback timeouts are classified as deadline-exceeded.
+        Wrapped proof and wrapper failures remain generic failed stops.
         """
         if self.stop_outcome_unknown():
             code = 'store-outcome-unknown'
