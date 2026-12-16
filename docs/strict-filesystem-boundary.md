@@ -388,7 +388,10 @@ operator-approved ext4 mount. Check their identities before and after use.
 
 `checkProtectedStopReceipt` opens existing history only. The host must
 exclude concurrent writers and supply the independently retained enrollment
-instance ID and exact sent receipt body. A missing pin, missing or locked
+instance ID and exact sent request bytes. Pass the original compact
+`recordStopReceipt` message as a Buffer. The host and writer share one
+bounded decoder. A parsed receipt or a reconstructed message cannot
+establish what the supervisor sent. A missing pin, missing or locked
 store, different enrollment or generation, or unverified capture refuses.
 Never take the expected identity from the directory under inspection.
 `history-checked` means the matching receipt was visible and this check's

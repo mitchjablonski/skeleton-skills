@@ -123,7 +123,8 @@ These checks are local to the running process.
 On the host, [check an uncertain stop receipt](strict-filesystem-boundary.md#checking-an-uncertain-stop-receipt)
 against the enrolled sibling store, revoked authority and retained final
 capture. The instance ID and latest receipt must match in one verified
-snapshot. Even an exact match cannot settle a separate operation, prove
+snapshot. Even an exact match cannot prove durability after an earlier
+storage error, settle a separate operation, prove
 current shutdown or authorize another launch. The disposable namespace
 fixture keeps its own layout. The real launcher must still integrate this
 check and preserve the original host evidence across a crash.

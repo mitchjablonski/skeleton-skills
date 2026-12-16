@@ -477,7 +477,8 @@ for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks r
     namespaceScanEmpty: true, provedAtBootNs: 987654321, stopKind: "finalization-graceful",
   };
   const refused = "history-reconciliation-required";
-  const check = (pin, body = sent) => checkProtectedStopReceipt(plan, pin, body);
+  const wire = receipt => Buffer.from(JSON.stringify({ format: 1, operation: "recordStopReceipt", receipt }));
+  const check = (pin, body = sent) => checkProtectedStopReceipt(plan, pin, wire(body));
   fs.mkdirSync(parent, { mode: 0o700 });
   const store = createStrictStopReceiptStore(dir, context);
   const { instanceId } = store.readInstanceIdentity();
@@ -494,6 +495,13 @@ for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks r
   const blob = path.join(captures.directory, final.captureVersion + ".json");
   const evidence = path.join(dir, "stop-evidence.json");
   checkLockedReads(t, () => check(instanceId), record, blob, evidence);
+  const request = wire(sent);
+  for (const invalid of [sent, request.toString(), Buffer.from(JSON.stringify(sent)),
+    Buffer.from(request.toString().replace("recordStopReceipt", "retireGeneration")),
+    Buffer.from(request.toString().replace('"format":1', '"format":2,"format":1')),
+    Buffer.concat([request, request]), request.subarray(0, -1)]) {
+    assert.equal(checkProtectedStopReceipt(plan, instanceId, invalid), "history-refused");
+  }
   assert.equal(check("a".repeat(64)), refused);
   assert.equal(check(undefined), "history-refused");
   assert.equal(check(instanceId, { ...sent, provedAtBootNs: 987654322 }), refused, "different proof");
