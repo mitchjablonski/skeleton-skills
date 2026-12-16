@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, strictLine, strictPromptNotice, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
+import { DEFAULT_VERIFIER, EVIDENCE_REASONS, IN_BOUNDARY_TRANSITIONS, LOCAL_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, STRICT_STATES, classifyEvidence, refuseInBoundaryTransition, refusePrivileged, EXPIRED_COPY, strictLine, strictPromptNotice, strictStatus, strictStatusLead, CONTROL_TAB_COPY } from "../lib/strict-status.mjs";
 import { CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import { makeRequestedStandin } from "./fixtures/strict-standin.mjs";
 import { ACTIVE, CONTEXT, MALFORMED, NEGATIVE, NOW, POSITIVE, PROFILE, PROJECT, SESSION, UNVERIFIED_REASONS, fixtureVerifier, throwingVerifier } from "./fixtures/strict-evidence.mjs";
@@ -39,7 +39,7 @@ test("each positive fixture maps to its state, and only active allows privileged
     assert.equal(status.reason, expect.reason, name);
     if (expect.state === "active") {
       assert.equal(status.privilegedActions, "allowed");
-      assert.equal(refusePrivileged(status, "approve"), null);
+      assert.equal(refusePrivileged(status, "approve", NOW), null);
       const { kind, ...bound } = ACTIVE;
       assert.deepEqual({ ...status.evidence }, bound);
     } else notActive(status, name);
@@ -215,6 +215,42 @@ test("unverified and ended copy says refused only when strict was requested", ()
   }
 });
 
+test("refusePrivileged: an active status held past its evidence's expiresAt is refused, failing closed at the boundary", () => {
+  const active = classifyEvidence(ACTIVE, CONTEXT);
+  const expires = Date.parse(ACTIVE.expiresAt);
+  const expired = (a) => `refused: ${a} needs strict status active; ${EXPIRED_COPY}`;
+  assert.equal(refusePrivileged(active, "approve", NOW), null, "fresh");
+  assert.equal(refusePrivileged(active, "approve", expires - 1), null, "1 ms before expiry");
+  for (const now of [expires, expires + 1, expires + 60_000])
+    for (const a of ["approve", "reshape", "finalize"]) assert.equal(refusePrivileged(active, a, now), expired(a), `${a} at ${now - expires} ms past`);
+  // The default clock is Date.now(), read at each call; mocked, so the machine's date doesn't matter.
+  const realNow = Date.now;
+  try {
+    Date.now = () => expires - 1;
+    assert.equal(refusePrivileged(active, "approve"), null, "default now, 1 ms before expiry");
+    Date.now = () => expires;
+    assert.equal(refusePrivileged(active, "approve"), expired("approve"), "default now, at expiry");
+  } finally { Date.now = realNow; }
+  for (const now of [NaN, Infinity, -Infinity, "1", String(NOW), null, {}, 1n])
+    assert.equal(refusePrivileged(active, "approve", now), expired("approve"), `now=${String(now)}`);
+  // Hand-built copies with missing, unreadable or inherited expiry fail closed, without throwing.
+  const evidence = { ...active.evidence };
+  const hand = [
+    { ...active, evidence: undefined },
+    { ...active, evidence: null },
+    { ...active, evidence: { ...evidence, expiresAt: "2999-01-01" } },
+    { ...active, evidence: { ...evidence, expiresAt: Date.parse("2999-01-01T00:00:00.000Z") } },
+    { ...active, evidence: (({ expiresAt, ...e }) => e)(evidence) },
+    { ...active, evidence: Object.create({ expiresAt: "2999-01-01T00:00:00.000Z" }) },
+    { ...active, evidence: { get expiresAt() { throw new Error("getter"); } } },
+    // evidence itself inherited from the status's prototype
+    Object.assign(Object.create({ evidence: active.evidence }), { requested: true, state: "active", privilegedActions: "allowed" }),
+  ];
+  for (const [i, st] of hand.entries()) assert.equal(refusePrivileged(st, "approve", NOW), expired("approve"), `hand-built ${i}`);
+  assert.equal(refusePrivileged({ ...active, evidence: { ...evidence } }, "approve", NOW), null, "a faithful copy is still allowed: this is copy, not a gate");
+  assert.doesNotMatch(EXPIRED_COPY, /\bskel (approve|reshape|finalize|init|migrate)\b|--force|by hand/);
+});
+
 test("#78 copy: without a request, active and authority-refusing copy claims no refusal or routing", () => {
   const off = { ...CONTEXT, requested: false };
   const active = classifyEvidence(ACTIVE, off);
@@ -253,15 +289,18 @@ test("#78 copy: inherited unrequested copy, values or throwing getters, can't re
 
 test("#78 copy: every agent-facing strict string names the control terminal one way, CONTROL_TAB", () => {
   const repo = path.join(HERE, "..");
-  // Allow-list: any phrase that refers to a control surface (control/launcher/
-  // strict near tab, window, terminal, pane, console, screen, seat or surface,
-  // with no comma between, so "launcher, console or page" as a list of parts
-  // is not one) must be CONTROL_TAB itself. Removing every CONTROL_TAB must
-  // leave no such phrase.
-  const SURFACE = /\b(control|launcher(?:'s)?|strict)\b[^.!?\n,]{0,24}?\b(tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bcontrol (tab|window|terminal|pane|panel|console|screen|seat|surface)s?\b|\bwindow titled\b/i;
+  // Allow-list: an anchor word (control, launcher, private, operator ...) up to
+  // three words before a surface noun (tab, window, terminal, shell ...) names a
+  // control surface, and must be CONTROL_TAB itself: removing every CONTROL_TAB
+  // must leave no such phrase. Punctuation ends a phrase, so "launcher, console
+  // or page" as a list of parts is not one.
+  const ANCHOR = "control|launcher|strict|private|operator|protected|trusted|host|banner";
+  const NOUN = "tab|window|terminal|pane|panel|console|screen|seat|surface|pty|tty|shell";
+  const SURFACE = new RegExp(`\\b(${ANCHOR})(?:'s)?(?:[\\s/-]+[^\\s.!?,;:|()]+){0,3}?[\\s/-]+(${NOUN})s?\\b|\\bwindow titled\\b`, "i");
   const tab = new RegExp(`[Tt]${CONTROL_TAB.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
   const stray = (text) => {
-    const rest = text.replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
+    // Link targets are file names (strict-pty-output.md), not copy; link text still counts.
+    const rest = text.replace(/\]\([^)\s]*\)/g, "]").replace(/\s+/g, " ").replace(tab, "<CONTROL_TAB>");
     const m = SURFACE.exec(rest);
     return m ? rest.slice(Math.max(0, m.index - 40), m.index + m[0].length + 20) : null;
   };
@@ -269,9 +308,12 @@ test("#78 copy: every agent-facing strict string names the control terminal one 
     .map((rel) => [rel, fs.readFileSync(path.join(repo, rel), "utf8")]));
   for (const [rel, text] of Object.entries(surfaces)) assert.equal(stray(text), null, rel);
   // The allow-list catches synonyms, not only the old name.
-  for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL"])
+  for (const mutant of ["Type codes only in the control pane.", "Reopen it from the control console.", "Use the launcher tab.", "the launcher's control window", "the strict window", "the control surface", "the window titled SKELETON STRICT CONTROL",
+    "H0, typing the approval in the private terminal without a code", "Type codes only in the operator terminal.", "the launcher's dedicated private operator terminal",
+    "the launcher's very own separate window", "the protected terminal", "the trusted shell", "the host tty", "the banner tab", "the launcher's PTY", "the control shell", "the operator-facing console", "[the private terminal](strict-pty-output.md)"])
     assert.notEqual(stray(`${CONTROL_TAB}. ${mutant}`), null, mutant);
-  assert.equal(stray(`Reopen it from ${CONTROL_TAB}. No launcher, console or page does this yet.`), null, "CONTROL_TAB and a list of parts pass");
+  for (const fine of ["No launcher, console or page does this yet.", "It goes through the protected page, not from this terminal.", "The launcher must refuse when display or seat evidence is missing."])
+    assert.equal(stray(`Reopen it from ${CONTROL_TAB}. ${fine}`), null, fine);
   // Where a skill sends a pasted code, it names the tab exactly.
   for (const rel of ["skills/skeleton/SKILL.md", "skills/skeleton-fill/SKILL.md"])
     assert.match(surfaces[rel], new RegExp(`the code belongs in ${CONTROL_TAB}`), rel);
@@ -341,7 +383,7 @@ test("in-boundary transitions: a strict-requested project ALWAYS refuses approve
   const active = classifyEvidence(ACTIVE, CONTEXT);
   assert.equal(active.state, "active");
   assert.equal(active.privilegedActions, "allowed");
-  assert.equal(refusePrivileged(active, "approve"), null);
+  assert.equal(refusePrivileged(active, "approve", NOW), null);
   assert.ok(refuseInBoundaryTransition(active, "approve"));
   // sts-sj8i: the in-boundary refusal names the control tab by its banner.
   assert.ok(refuseInBoundaryTransition(active, "approve").endsWith(
