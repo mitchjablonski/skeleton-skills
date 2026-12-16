@@ -406,6 +406,7 @@ test('owned terminal reports watchdog exit separately from a live response timeo
   const probe = fileURLToPath(new URL('./live/strict-terminal-host-probe.py', import.meta.url));
   const script = `
 from contextlib import contextmanager
+import os
 import runpy
 import select
 import subprocess
@@ -453,6 +454,7 @@ with open_probe_terminal('import sys; sys.stdin.read(1); raise SystemExit(3)', s
             assert calls == [True]
             assert str(refusal) == 'terminal-watchdog-expired' and refusal.status == 3, str(refusal)
             assert refusal.phase == 'post-restart-status' and refusal.age_ms >= 0
+            assert refusal.read_progress == {}
         else:
             raise AssertionError('read unexpectedly succeeded')
 
@@ -477,8 +479,29 @@ with open_probe_terminal('import sys; sys.stdin.read(1)', started_at=10.0) as ow
             assert select_calls == [1.0]
             assert str(refusal) == 'terminal-response-timeout' and refusal.status is None, str(refusal)
             assert refusal.phase == 'post-restart-status' and refusal.age_ms == 1500
+            assert refusal.read_progress == dict(terminalReadMs=1500, terminalBudgetMs=1000, terminalBytesRead=0)
         else:
             raise AssertionError('read unexpectedly succeeded')
+
+    # A partial reply consumes the original budget. Report only its size,
+    # and keep console age separate from elapsed time in this read.
+    ticks = iter((12.0, 12.0, 12.75, 13.125))
+    waits = []
+
+    def partial(rlist, wlist, xlist, timeout):
+        waits.append(timeout)
+        return ([owner.master] if len(waits) == 1 else [], [], [])
+
+    with patch.dict(expect.__globals__, TIMEOUT=1, time=SimpleNamespace(monotonic=lambda: next(ticks)),
+                    select=SimpleNamespace(select=partial)), patch.object(os, 'read', return_value=b'private') as read:
+        try:
+            expect(owner.master, b'expected status', terminal=owner, phase='initial-status')
+        except fixture['TerminalReadFailure'] as refusal:
+            assert waits == [1.0, 0.25] and read.call_count == 1
+            assert str(refusal) == 'terminal-response-timeout' and refusal.age_ms == 3125
+            assert refusal.read_progress == dict(terminalReadMs=1125, terminalBudgetMs=1000, terminalBytesRead=7)
+        else:
+            raise AssertionError('partial read unexpectedly succeeded')
 `;
   runPythonCheck('strict-terminal-host-probe', ['-c', script, probe]);
 });
