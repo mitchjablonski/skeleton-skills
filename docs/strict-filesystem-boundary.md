@@ -376,6 +376,26 @@ Treat every other result as a refusal. This snapshot cannot authorize a
 restart or settle a lost write. The host still needs independent stop and
 reconciliation evidence, fresh peers and a new readiness challenge.
 
+#### Checking an uncertain stop receipt
+
+Keep the round's stop store at `<storeParent>/stop-v1/<context digest>`,
+beside the exact `history-v1` layout. The name is lowercase SHA-256 of the
+UTF-8 canonical JSON object containing `projectId`, `reviewRoundId` and
+`sessionId`, with keys sorted and no whitespace. Neither directory is a
+sandbox bind. Create a new stop store only at enrollment or for a new round.
+The two directories must be launcher-owned, mode 0700, on the same
+operator-approved ext4 mount. Check their identities before and after use.
+
+`checkProtectedStopReceipt` opens existing history only. The host must
+exclude concurrent writers and supply the independently retained enrollment
+instance ID and exact sent receipt body. A missing pin, missing or locked
+store, different enrollment or generation, or unverified capture refuses.
+Never take the expected identity from the directory under inspection.
+Only `history-checked` confirms the matching write. A refusal cannot
+distinguish a missing write from an unobservable one. Keep the state for
+outside reconciliation and do not resend. Durable custody of the pins and
+the original request, enrollment wiring and rollback protection remain open.
+
 #### Operator preparation for a future F5 launch
 
 Only the host operator can provision this file. These steps describe the
