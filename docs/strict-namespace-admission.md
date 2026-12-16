@@ -271,7 +271,11 @@ it reads the terminal. A console that exits with the fixture watchdog
 status reports `terminal-watchdog-expired`; an owned console still running
 at the read deadline reports `terminal-response-timeout`. An unexpected
 terminal refusal records its phase, console age, and exit status without
-terminal contents. Both outcomes fail the run and retain scratch for
+terminal contents. A read deadline also reports the elapsed wait
+(`terminalReadMs`), original budget (`terminalBudgetMs`) and number of
+bytes received (`terminalBytesRead`). Zero bytes indicates silence during
+this read. A late wake-up alone does not identify which process stalled.
+Both outcomes fail the run and retain scratch for
 inspection after owned cleanup.
 
 This fixture uses explicitly pinned binaries and a fixed, owned workload.

@@ -1269,7 +1269,8 @@ def main():
     except terminal_host['TerminalReadFailure'] as exc:
         print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
         print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
-                          'phase': exc.phase, 'consoleAgeMs': exc.age_ms, 'consoleExitStatus': exc.status}))
+                          'phase': exc.phase, 'consoleAgeMs': exc.age_ms, 'consoleExitStatus': exc.status,
+                          **exc.read_progress}))
         raise SystemExit(1)
     except RuntimeRefused as exc:
         code = str(exc)
