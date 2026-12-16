@@ -8,7 +8,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
-import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
+import { checkProtectedFillHistory, checkProtectedStopReceipt, withProtectedHistory } from "../lib/strict-protected-history.mjs";
+import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
+import { createHash } from "node:crypto";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { lockMountPolicyFile } from "../lib/strict-authority-file.mjs";
 import { parseMountPolicyBytes } from "../lib/strict-operator-mount.mjs";
 import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
@@ -314,6 +317,283 @@ function operatorFixture(t, privateFile) {
   return { state, run, root, file, plan };
 }
 const approve = text => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1];
+
+function checkLockedReads(t, check, record, blob, receipt) {
+  const held = path.join(path.dirname(record), ".authority-lock");
+  const calls = [], open = fs.openSync, sync = fs.fsyncSync;
+  const trace = (action, name) => {
+    if (name === record || name === blob || (receipt && name === receipt)) {
+      calls.push([action, name, fs.existsSync(held)]);
+    }
+  };
+  const opened = t.mock.method(fs, "openSync", (name, ...args) => {
+    trace("open", name);
+    return open(name, ...args);
+  });
+  const synced = t.mock.method(fs, "fsyncSync", descriptor => {
+    trace("sync", fs.readlinkSync("/proc/self/fd/" + descriptor));
+    return sync(descriptor);
+  });
+  try { assert.equal(check(), "history-checked"); }
+  finally { opened.mock.restore(); synced.mock.restore(); }
+  assert.deepEqual(calls, [
+    ["open", record, true], ["open", blob, true], ["sync", blob, true],
+    // Opening the stop store validates it before the pinned receipt query.
+    ...(receipt ? [["open", receipt, true], ["sync", receipt, true],
+      ["open", receipt, true], ["sync", receipt, true]] : []),
+    ["open", record, true], ["sync", record, true],
+  ], "authority lock spans the reads and successful reopen's fsyncs");
+}
+
+linux("F5 fill reopen checks the pinned live authority and stored bytes without enrollment", t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { plan, file, root, run } = f;
+  const source = path.join(plan.project, "plan.js");
+  fs.writeFileSync(source, "// SKEL[1] body\ninitial\n// /SKEL[1]\n");
+  const fd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  let capture;
+  try { capture = captureStrictManifest(fd, [{ path: "plan.js", mode: "fenced" }]); }
+  finally { fs.closeSync(fd); }
+  const key = Buffer.alloc(32, 7);
+  const initial = {
+    projectId: "project", sessionId: "session", reviewRoundId: "round", revision: 0,
+    reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
+  };
+  const state = { ...initial, protocolVersion: 2, phase: "skeleton", approvedVersion: null, approvedCaptureVersion: null };
+  const policy = { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4,
+    commandCap: 20, authorityCap: 10 };
+  const selected = { ...initial, revision: 1 };
+  const check = (pin = selected) => checkProtectedFillHistory(plan, pin);
+  assert.equal(check(), "history-refused");
+  assert.equal(fs.existsSync(root), false);
+  let store, blob, record;
+  assert.equal(run("enroll", approve, layout => {
+    const captureStore = createCaptureStore(layout.captures);
+    captureStore.put(capture);
+    blob = path.join(layout.captures, capture.captureVersion + ".json");
+    record = path.join(layout.authority, "human-authority.json");
+    store = createHumanAuthorityStore(layout.authority, { state, policy }, {
+      captureStore, observeUnderLock: () => capture, keyBytes: () => key,
+    });
+    return true;
+  }), "history-checked");
+  const refused = "history-reconciliation-required";
+  assert.equal(check(initial), refused, "no approval");
+  assert.equal(store.verifyAndCommit({ action: "approve", code: deriveHumanCode(state, "approve", key),
+    requestId: "approval" }).kind, "committed");
+  const snapshot = () => [file, record, blob].map(name => fs.readFileSync(name));
+  const before = snapshot();
+  fs.unlinkSync(source);
+  assert.equal(check(), "history-checked", "the live workspace is not the approved source");
+  for (const name of Object.keys(selected)) {
+    assert.equal(check({ ...selected, [name]: name === "revision" ? 2 : "c".repeat(64) }), refused, name);
+  }
+  for (const invalid of [null, Object.create(selected), { ...selected, operation: "enroll" },
+    { ...selected, revision: "1" }, { ...selected, get sessionId() { throw Error("getter"); } },
+    new Proxy(selected, { ownKeys() { throw Error("proxy"); } })]) {
+    assert.equal(check(invalid), "history-refused");
+  }
+  f.state.source = f.state.observed = "/dev/other";
+  assert.equal(check(), "approval-change-required");
+  f.state.source = f.state.observed = "/dev/test";
+  const held = path.join(path.dirname(record), ".authority-lock");
+  checkLockedReads(t, check, record, blob);
+  fs.mkdirSync(held, { mode: 0o700 });
+  assert.equal(check(), refused);
+  fs.rmdirSync(held);
+  assert.deepEqual(snapshot(), before);
+  const mixed = path.join(path.dirname(record), "authority.json");
+  fs.writeFileSync(mixed, "{}", { flag: "wx", mode: 0o600 });
+  assert.equal(check(), refused, "mixed authority namespace");
+  fs.unlinkSync(mixed);
+  fs.unlinkSync(blob);
+  assert.equal(check(), refused, "no capture");
+  assert.equal(fs.existsSync(blob), false, "reopen must not recreate the missing blob");
+  fs.writeFileSync(blob, before[2], { flag: "wx", mode: 0o600 });
+  for (const [index, name] of [[1, record], [2, blob]]) {
+    fs.writeFileSync(name, "{}");
+    assert.equal(check(), refused);
+    fs.writeFileSync(name, before[index]);
+    assert.equal(check(), "history-checked");
+  }
+  // Keep the entire authority replay consistent while its approved shape no
+  // longer matches the independently decoded, otherwise valid capture blob.
+  const wrongShape = capture.shapeVersion === "a".repeat(64) ? "b".repeat(64) : "a".repeat(64);
+  const oldCode = deriveHumanCode(state, "approve", key);
+  const wrongCode = deriveHumanCode({ ...state, reviewVersion: wrongShape }, "approve", key);
+  const wrongRecord = before[1].toString().replaceAll(capture.shapeVersion, wrongShape)
+    .replaceAll(oldCode, wrongCode)
+    .replaceAll(Buffer.from(oldCode).toString("hex"), Buffer.from(wrongCode).toString("hex"));
+  fs.writeFileSync(record, wrongRecord);
+  try {
+    assert.deepEqual(store.state(), { phase: "fill", revision: 1, reviewVersion: wrongShape,
+      captureVersion: capture.captureVersion, admissions: "live" }, "wrong-shape authority is replay-valid");
+    assert.equal(check({ ...selected, reviewVersion: wrongShape }), refused, "approved shape must match stored capture");
+  } finally { fs.writeFileSync(record, before[1]); }
+  assert.equal(store.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  assert.equal(check(), refused);
+});
+
+for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks revoked ${phase} history against the enrolled receipt`, t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { plan, run } = f;
+  const context = { projectId: "proj", sessionId: "session", reviewRoundId: "round" };
+  const parent = path.join(plan.storeParent, "stop-v1");
+  const digest = createHash("sha256").update('{"projectId":"proj","reviewRoundId":"round","sessionId":"session"}').digest("hex");
+  const dir = path.join(parent, digest);
+  const source = path.join(plan.project, "plan.js");
+  const capture = text => {
+    fs.writeFileSync(source, text);
+    const fd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try { return captureStrictManifest(fd, [{ path: "plan.js", mode: "fenced" }]); }
+    finally { fs.closeSync(fd); }
+  };
+  const initial = capture("// SKEL[1] body\ninitial\n// /SKEL[1]\n");
+  const final = capture("// SKEL[1] body\ncompleted\n// /SKEL[1]\n");
+  const state = { ...context, protocolVersion: 2, phase: "skeleton", revision: 0, approvedVersion: null,
+    approvedCaptureVersion: null, reviewVersion: initial.shapeVersion, captureVersion: initial.captureVersion };
+  const policy = { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4,
+    commandCap: 20, authorityCap: 10 };
+  const key = Buffer.alloc(32, 7);
+  let authority, captures;
+  assert.equal(run("enroll", approve, layout => {
+    captures = createCaptureStore(layout.captures);
+    captures.put(initial);
+    authority = createHumanAuthorityStore(layout.authority, { state, policy }, {
+      captureStore: captures, observeUnderLock: () => initial, keyBytes: () => key,
+    });
+    return true;
+  }), "history-checked");
+  if (phase === "fill") assert.equal(authority.verifyAndCommit({ action: "approve", code: deriveHumanCode(state, "approve", key),
+    requestId: "approve" }).kind, "committed");
+  const sent = {
+    ...context, format: 1, generationSequence: 1, finalCaptureVersion: final.captureVersion,
+    bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[123]", sinceTicks: 100,
+    outer: { pid: 40, startTime: "101" }, init: { pid: 41, startTime: "102" },
+    members: [{ role: "init", pid: 41, startTime: "102" }, { role: "worker", pid: 42, startTime: "103" }],
+    wrapperExit: { reaped: true, code: 0, signal: null }, provedMembersExited: ["init", "worker"],
+    namespaceScanEmpty: true, provedAtBootNs: 987654321, stopKind: "finalization-graceful",
+  };
+  const refused = "history-reconciliation-required";
+  const wire = receipt => Buffer.from(JSON.stringify({ format: 1, operation: "recordStopReceipt", receipt }));
+  const check = (pin, body = sent) => checkProtectedStopReceipt(plan, pin, wire(body));
+  fs.mkdirSync(parent, { mode: 0o700 });
+  const store = createStrictStopReceiptStore(dir, context);
+  const { instanceId } = store.readInstanceIdentity();
+  captures.put(final);
+  store.registerGeneration(1);
+  store.recordStopReceipt(sent);
+  assert.equal(check(instanceId), refused, "live admissions");
+  assert.equal(authority.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  if (phase === "skeleton") {
+    assert.equal(check(instanceId), refused, "revocation alone cannot settle a fill receipt");
+    return;
+  }
+  const record = path.join(f.root, "authority-v1", "human-authority.json");
+  const blob = path.join(captures.directory, final.captureVersion + ".json");
+  const evidence = path.join(dir, "stop-evidence.json");
+  checkLockedReads(t, () => check(instanceId), record, blob, evidence);
+  const request = wire(sent);
+  for (const invalid of [sent, request.toString(), Buffer.from(JSON.stringify(sent)),
+    Buffer.from(request.toString().replace("recordStopReceipt", "retireGeneration")),
+    Buffer.from(request.toString().replace('"format":1', '"format":2,"format":1')),
+    Buffer.concat([request, request]), request.subarray(0, -1)]) {
+    assert.equal(checkProtectedStopReceipt(plan, instanceId, invalid), "history-refused");
+  }
+  assert.equal(check("a".repeat(64)), refused);
+  assert.equal(check(undefined), "history-refused");
+  assert.equal(check(instanceId, { ...sent, provedAtBootNs: 987654322 }), refused, "different proof");
+  assert.equal(check(instanceId, { ...sent, sessionId: "../" }), "history-refused");
+  for (const field of Object.keys(context)) {
+    const other = { ...context, [field]: "other" };
+    const otherName = createHash("sha256").update(JSON.stringify(other, Object.keys(other).sort())).digest("hex");
+    const otherStore = createStrictStopReceiptStore(path.join(parent, otherName), other);
+    otherStore.registerGeneration(1);
+    otherStore.recordStopReceipt({ ...sent, ...other });
+    assert.equal(check(otherStore.readInstanceIdentity().instanceId, { ...sent, ...other }), refused, field);
+  }
+  const saved = fs.readFileSync(evidence);
+  const legacy = JSON.parse(saved);
+  delete legacy.enrollmentNonce;
+  legacy.format = 1;
+  fs.writeFileSync(evidence, JSON.stringify(legacy) + "\n");
+  try {
+    assert.equal(store.readInstanceIdentity().instanceId, null);
+    assert.equal(check(instanceId), refused, "a legacy store cannot establish enrollment");
+  } finally { fs.writeFileSync(evidence, saved); }
+  for (const location of [dir, parent]) {
+    fs.chmodSync(location, 0o750);
+    assert.equal(check(instanceId), refused);
+    fs.chmodSync(location, 0o700);
+  }
+  fs.writeFileSync(blob, "{}");
+  assert.equal(check(instanceId), refused, "corrupt final capture");
+  fs.unlinkSync(blob);
+  assert.equal(check(instanceId), refused, "missing final capture");
+  assert.equal(fs.existsSync(blob), false);
+  captures.put(final);
+  const held = path.join(dir, ".stop-lock");
+  fs.mkdirSync(held, { mode: 0o700 });
+  assert.equal(check(instanceId), refused);
+  fs.rmdirSync(held);
+  assert.equal(check(instanceId), "history-checked");
+  // Leave history on the approved mount and change only the sibling's
+  // descriptor mount ID during F5 verification.
+  const readFile = fs.readFileSync;
+  const mount = t.mock.method(fs, "readFileSync", (name, ...args) => {
+    const fd = /^\/proc\/self\/fdinfo\/(\d+)$/.exec(name)?.[1];
+    if (fd && fs.readlinkSync("/proc/self/fd/" + fd) === parent) return "mnt_id: 99999999\n";
+    return readFile(name, ...args);
+  });
+  try { assert.equal(check(instanceId), refused); }
+  finally { mount.mock.restore(); }
+  // Move the original round back unchanged beneath a replacement parent.
+  const moved = parent + "-moved";
+  const sync = fs.fsyncSync;
+  const swap = t.mock.method(fs, "fsyncSync", fd => {
+    const result = sync(fd);
+    if (fs.readlinkSync("/proc/self/fd/" + fd) === record) {
+      fs.renameSync(parent, moved);
+      fs.mkdirSync(parent, { mode: 0o700 });
+      fs.renameSync(path.join(moved, digest), dir);
+    }
+    return result;
+  });
+  try { assert.equal(check(instanceId), refused); }
+  finally { swap.mock.restore(); }
+  assert.ok(fs.existsSync(moved));
+  assert.equal(check(instanceId), "history-checked");
+  // A replacement with byte-identical files still changes the pinned directory.
+  let replaced = false;
+  const hook = t.mock.method(fs, "fsyncSync", fd => {
+    const result = sync(fd);
+    if (!replaced && fs.readlinkSync("/proc/self/fd/" + fd) === path.join(f.root, "authority-v1", "human-authority.json")) {
+      replaced = true;
+      fs.renameSync(dir, path.join(parent, "original"));
+      fs.mkdirSync(dir, { mode: 0o700 });
+      fs.copyFileSync(path.join(parent, "original", "stop-evidence.json"), path.join(dir, "stop-evidence.json"));
+    }
+    return result;
+  });
+  try { assert.equal(check(instanceId), refused); }
+  finally { hook.mock.restore(); }
+  assert.ok(replaced);
+  assert.equal(check(instanceId), "history-checked");
+  fs.renameSync(dir, path.join(parent, "old"));
+  assert.equal(check(instanceId), refused);
+  assert.equal(fs.existsSync(dir), false, "no replacement enrollment");
+  const replacement = createStrictStopReceiptStore(dir, context);
+  const newId = replacement.readInstanceIdentity().instanceId;
+  assert.equal(check(newId), refused, "empty store");
+  replacement.registerGeneration(1);
+  replacement.recordStopReceipt(sent);
+  assert.equal(check(instanceId), refused, "same receipt under a different enrollment");
+  assert.equal(check(newId), "history-checked");
+  replacement.registerGeneration(2);
+  assert.equal(check(newId), refused, "newer generation");
+});
 
 linux("F5 enroll checks the displayed candidate before creation and on every reopen", t => {
   const f = operatorFixture(t);

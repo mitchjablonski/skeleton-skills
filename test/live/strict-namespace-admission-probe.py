@@ -630,7 +630,7 @@ class NamespaceLauncher(CaptureLauncher):
             receipt = self.supervisor.record_finalization(namespace, close_admissions=close_admissions,
                                                           request_stop=planned, prove_stopped=proof,
                                                           retain_capture=retain_capture)
-        except Exception:
+        except BaseException:
             if closure_attempted:
                 self.peer_fault = True
                 self.admission.invalidate()
@@ -677,6 +677,7 @@ class NamespaceLauncher(CaptureLauncher):
 
 ENROLLMENT_REFUSALS = ('wrong-enrollment', 'stale-generation', 'lost-authority', 'lost-console')
 PLANNED_STOPS = {'graceful-restart': 'cooperative', 'forced-restart': 'stubborn',
+                 'fresh-generation-reopen': 'cooperative',
                  'planned-proof-too-late': 'cooperative'}
 LISTENER_REFUSALS = ('listener-store-mismatch', 'listener-missing-selected-view', 'listener-crashed-with-detached-child',
                      'listener-invalid-readiness', 'listener-exited-before-start',
@@ -812,6 +813,60 @@ def exercise_active_peer(launcher, fill, case, selected, before):
 
 
 FINALIZATION_STOPS = {'graceful-finalization': 'cooperative', 'forced-finalization': 'stubborn'}
+
+
+def exercise_reopen(launcher, first, first_stage, expected, before):
+    """Trusted fixture adapters. No F5 enrollment or new decision on restart."""
+    old = first.generation
+    terminal, listener = launcher.terminal, launcher.listener
+    directory = first_stage.parent
+    authority = old.enrollment
+    launcher.supervisor.bind_reopen(first.namespace, old, launcher.admission, listener)
+
+    def planned(owned, started, deadline):
+        return request_stop(lifecycle, owned, started, deadline)['stopPath']
+
+    def retire(previous):
+        assert previous is old and first.child.returncode is not None
+        stop_listener(launcher)
+        launcher.listener = None
+        terminal.close()
+        old.console.wait(capture['TIMEOUT'])
+        # This fixed worker has no in-flight decision or independent writers.
+        # A real authority requires separate reconciliation of unknown outcomes.
+        if old.authority.poll() is None:
+            old.authority.terminate()
+        old.authority.wait(capture['TIMEOUT'])
+        launcher.active = None
+        return capture['snapshot']((authority,)) == before
+
+    def stage(*, operation, decision_mode):
+        assert (operation, decision_mode) == ('reopen', 'H3')
+        assert not listener.alive() and terminal.closed
+        launcher.check_runtime()
+        (first_stage / 'plan.js').write_bytes(b'changed previous stage\n')
+        # The pinned fixture selection stands in for an outside F5 reopen.
+        selected = capture['Enrollment'](directory / 'history', 'selected',
+                                         json.loads((directory / 'expected.json').read_bytes()))
+        return launcher.stage(selected, approved=True)
+
+    generation = launcher.supervisor.reopen(first.namespace, old, request_stop=planned, retire=retire, stage=stage)
+    assert generation is not old and generation.enrollment is not authority
+    assert generation.authority is not old.authority and generation.console is not old.console
+    assert launcher.terminal is not terminal and launcher.terminal.owns(generation)
+    report = launcher.initial_report(generation)
+    assert report.sequence == 0 and report.origin is generation
+    selected = generation.enrollment
+    launcher.stage_listener(selected)
+    launcher.require_listener(generation, phase='replacement')
+    assert launcher.listener is not listener and launcher.listener.generation is generation
+    next_stage = directory / 'stage-reopen'
+    assert launcher.admit_capture(selected, report, next_stage) == expected
+    second = launcher.active
+    assert second.generation is generation and second.namespace['pidNs'] != first.namespace['pidNs']
+    assert all(not os.path.samefile(first_stage / name, next_stage / name) for name in capture['MEMBERS'])
+    launcher.supervisor.stop(second.namespace)
+    assert capture['snapshot']((selected,)) == before
 
 
 def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome_pin=None):
@@ -953,6 +1008,9 @@ def exercise(node, scratch, case, check_runtime=None, *, protected=False, chrome
             return
         assert admitted == expected
         first = launcher.active
+        if case == 'fresh-generation-reopen':
+            exercise_reopen(launcher, first, first_stage, expected, before)
+            return
         if finalization:
             borrowed = NamespaceFill(first.generation, first.child, first.namespace, first.stage_fd)
             try:
@@ -1211,7 +1269,8 @@ def main():
     except terminal_host['TerminalReadFailure'] as exc:
         print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
         print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
-                          'phase': exc.phase, 'consoleAgeMs': exc.age_ms, 'consoleExitStatus': exc.status}))
+                          'phase': exc.phase, 'consoleAgeMs': exc.age_ms, 'consoleExitStatus': exc.status,
+                          **exc.read_progress}))
         raise SystemExit(1)
     except RuntimeRefused as exc:
         code = str(exc)

@@ -68,6 +68,37 @@ that no materialization worker or namespace starts and durable bytes stay
 unchanged. A separate case loses the console during namespace startup and
 requires full teardown and wrapper reaping before admission returns.
 
+### Fresh generation on reopen
+
+The protected suite also runs `fresh-generation-reopen`. This exercises
+the host `StopHandoff.reopen` path independently of the same-console
+restart cases. The supervisor binds the owned fill to its generation,
+admission gate and live peers when choosing restart. Finalization enrollment
+and this restart binding are mutually exclusive. A fault stop never grants
+a replacement.
+
+The supervisor closes admission before requesting a planned stop, verifies
+the namespace and reaps the wrapper. It closes the old report pipes and
+requires host retirement of the listener scope, terminal and writers.
+It checks the authority, console and listener process handles separately.
+Reply EOF alone cannot establish exit. An uncertain write requires outside
+reconciliation even when every process exited. The supervisor consumes its
+own one-use stop receipt before calling the replacement adapter. Failure at
+any point ends the attempt, including failure inside that adapter.
+
+The adapter must recheck prerequisites, open existing history with
+`operation='reopen'`, and return a fresh generation with new authority
+and console handles. Decision mode starts at H3. An earlier plain typed
+approval, report or stage cannot be reused. The trusted caller owns
+cleanup of partial startup, including any processes launched before an
+exception.
+
+The fixture reopens its fixed stored selection, replaces the PTY and
+listener, launches into a different namespace and checks the approved
+bytes despite changes to the old stage. It has no in-flight decisions or
+independent writers. Production F5 storage, writer reconciliation, a
+fresh desktop window and the witnessed run remain outstanding.
+
 ### Protected finalization
 
 Add `--protected-finalization` to the pinned `--protected-launcher` invocation
@@ -85,9 +116,18 @@ the first send until the writer exits successfully and its exact reply
 matches the generation and final capture. A missing or invalid reply leaves
 the write in doubt even after the namespace stops. The same supervisor
 then refuses restart and consumes any valid stop proof presented for it.
-A later receipt for another namespace cannot clear the doubt. This check
-is local to the running supervisor and covers only the receipt writer.
-Reconcile private history on the host before starting a new supervisor.
+A later receipt for another namespace cannot clear the doubt. The supervisor
+also tracks uncertain admission closure, capture retention and retirement.
+These checks are local to the running process.
+
+On the host, [check an uncertain stop receipt](strict-filesystem-boundary.md#checking-an-uncertain-stop-receipt)
+against the enrolled sibling store, revoked authority and retained final
+capture. The instance ID and latest receipt must match in one verified
+snapshot. Even an exact match cannot prove durability after an earlier
+storage error, settle a separate operation, prove
+current shutdown or authorize another launch. The disposable namespace
+fixture keeps its own layout. The real launcher must still integrate this
+check and preserve the original host evidence across a crash.
 
 The host reopens the acknowledged stop receipt and installs the captured
 output as an immutable version. It checks that publication refuses before
@@ -240,7 +280,11 @@ it reads the terminal. A console that exits with the fixture watchdog
 status reports `terminal-watchdog-expired`; an owned console still running
 at the read deadline reports `terminal-response-timeout`. An unexpected
 terminal refusal records its phase, console age, and exit status without
-terminal contents. Both outcomes fail the run and retain scratch for
+terminal contents. A read deadline also reports the elapsed wait
+(`terminalReadMs`), original budget (`terminalBudgetMs`) and number of
+bytes received (`terminalBytesRead`). Zero bytes indicates silence during
+this read. A late wake-up alone does not identify which process stalled.
+Both outcomes fail the run and retain scratch for
 inspection after owned cleanup.
 
 This fixture uses explicitly pinned binaries and a fixed, owned workload.

@@ -1,10 +1,9 @@
 // #99/X11: coordinator roll-forward and refusal-ordering guarantees (lib/strict-anchor-head.mjs + lib/strict-anchor-coordinator.mjs, MOCK-ONLY).
 // Vector numbers refer to docs/strict-anti-rollback.md "Acceptance vectors":
-// vectors 4, 5, and 32 over the fake anchor store.
-import test from "node:test";
+// vectors 4, 5, and 32 over the fake anchor store and the file store.
 import assert from "node:assert/strict";
 import { anchorHeadOf, humanRecordInstanceId, journalInstanceId } from "../lib/strict-anchor-head.mjs";
-import { createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
+import { coordinatorFor, onBothStores } from "./strict-anchor-file-fixture.mjs";
 
 const T1 = "1".repeat(64);
 const AUTHORITY_ID = "a".repeat(64);
@@ -59,7 +58,7 @@ function fakeAnchor() {
 
 function enrollAndAdvance(coordinator, { kind, contextKey, instanceId, initialRecord, advanceTo }) {
   assert.deepEqual(
-    coordinator.enroll({ kind, contextKey, instanceId, token: T1, initialRecord, create: () => {}, prove: () => {} }),
+    coordinator.enroll({ kind, contextKey, instanceId, token: T1, initialRecord, storeAbsent: () => true, create: () => {}, prove: () => {} }),
     { action: "accept" },
   );
   if (advanceTo) {
@@ -70,9 +69,11 @@ function enrollAndAdvance(coordinator, { kind, contextKey, instanceId, initialRe
   }
 }
 
-test("human finalOutput crash rolls forward with unchanged command count (vector 4)", () => {
-  const anchor = fakeAnchor();
-  const coordinator = createAnchorCoordinator(anchor);
+const bothStores = onBothStores(fakeAnchor);
+
+bothStores("human finalOutput crash rolls forward with unchanged command count (vector 4)", newAnchor => {
+  const anchor = newAnchor();
+  const coordinator = coordinatorFor(anchor);
   const id = humanRecordInstanceId(human(0));
   enrollAndAdvance(coordinator, {
     kind: "human",
@@ -149,9 +150,9 @@ test("human finalOutput crash rolls forward with unchanged command count (vector
   assert.deepEqual(anchor.log, [["writeEntry", id, 3]]);
 });
 
-test("publication journal begin and complete crashes roll forward across the coordinator (vector 5)", () => {
-  const anchor = fakeAnchor();
-  const coordinator = createAnchorCoordinator(anchor);
+bothStores("publication journal begin and complete crashes roll forward across the coordinator (vector 5)", newAnchor => {
+  const anchor = newAnchor();
+  const coordinator = coordinatorFor(anchor);
   const id = journalInstanceId(Buffer.alloc(32, 7), "proj");
   enrollAndAdvance(coordinator, {
     kind: "journal",
@@ -247,7 +248,7 @@ test("publication journal begin and complete crashes roll forward across the coo
   );
 });
 
-test("multi-store operation keeps first store's roll-forward when second store read refuses (vector 32)", () => {
+bothStores("multi-store operation keeps first store's roll-forward when second store read refuses (vector 32)", newAnchor => {
   const F = { requestId: "fin", digest: "d1" };
   const P = intent(2);
   const humanId = humanRecordInstanceId(human(0));
@@ -328,8 +329,8 @@ test("multi-store operation keeps first store's roll-forward when second store r
   for (const c of cases) {
     for (const failure of c.second.failures) {
       const label = `${c.name} + second store ${failure.label}`;
-      const anchor = fakeAnchor();
-      const coordinator = createAnchorCoordinator(anchor);
+      const anchor = newAnchor();
+      const coordinator = coordinatorFor(anchor);
       enrollAndAdvance(coordinator, {
         kind: c.first.kind,
         contextKey: c.first.contextKey,

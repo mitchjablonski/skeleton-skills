@@ -515,6 +515,66 @@ def check_protected_launch_observation():
                 assert launcher.admit_capture(selected, initial, root / 'retry') is None
                 assert trace.count('challenge') <= 1 and trace.count('prepare') == int(fault.startswith('prepare-'))
 
+        # Positive control: the first protected admission must reach the
+        # materialized, bound workspace with the exact current owner.
+        launcher = NamespaceLauncher('node', root, None, protected=True)
+        selected = SimpleNamespace(expected=state, identity='selected', directory=root / 'history')
+        owner = launcher.current = SimpleNamespace(enrollment=selected)
+        initial = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+        owner.report = lambda: initial
+        trace = []
+
+        def challenge():
+            trace.append('challenge')
+            return SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+
+        def prepare(workspace):
+            assert workspace.path == root / 'stage'
+            trace.append('prepare')
+            return True
+
+        def materialize_worker(command):
+            assert command[2:] == ['materialize-approved', selected.directory, selected.identity,
+                                   root / 'stage', state['reviewVersion'], state['captureVersion']]
+            trace.append('materialize')
+            return SimpleNamespace(wait=lambda timeout: 0)
+
+        def materialized(workspace):
+            trace.append('materialized')
+            return True
+
+        def bind(workspace, manifest, version):
+            assert version == state['captureVersion']
+            trace.append('bind')
+            return True
+
+        result = object()
+
+        def start_fill(generation, workspace):
+            assert generation is owner and workspace.path == root / 'stage'
+            trace.append('start')
+            return result
+
+        owner.launch_report = challenge
+        launcher.listener_ready = lambda _: True
+        launcher.peers_live = lambda _: True
+        launcher.admission = LaunchAdmission(owner, state, launcher.peers_live)
+        launcher.spawn = Mock(side_effect=materialize_worker)
+        stage = admission['capture']['WorkspaceStage']
+        with patch.object(stage, 'prepare', prepare), patch.object(stage, 'materialized', materialized), \
+                patch.object(stage, 'bind_capture', bind), patch.object(launcher, 'start_fill', start_fill):
+            supplied = launcher.initial_report(owner)
+            assert launcher.admit_capture(selected, supplied, root / 'stage') is result
+        assert trace == ['challenge', 'prepare', 'materialize', 'materialized', 'bind', 'start']
+        launcher.spawn.assert_called_once()
+        assert not launcher.admission.close_for_finalization(object())
+        assert launcher.admission.close_for_finalization(owner)
+        assert not launcher.admission.close_for_finalization(owner)
+        forbidden = Mock(side_effect=AssertionError('closed admission reused'))
+        next_report = SimpleNamespace(origin=owner, sequence=1, state=state.copy())
+        assert launcher.admission.admit(selected, next_report, 1, forbidden, forbidden) is None
+        forbidden.assert_not_called()
+
 
 def check():
     check_challenge_pipes()

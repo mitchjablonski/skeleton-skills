@@ -1,6 +1,6 @@
 # Strict anti-rollback anchor (X11, proposal)
 
-Status: **design proposal for review.** The only code is a mock-only core,
+Status: **design proposal for review.** The code starts from a mock-only core,
 [`lib/strict-anchor-head.mjs`](../lib/strict-anchor-head.mjs), wired into
 nothing: instance IDs, heads and their ordered comparison, plus the read and
 enrollment decision tables in
@@ -12,8 +12,10 @@ adoption format migration) in
 [`lib/strict-anchor-recovery.mjs`](../lib/strict-anchor-recovery.mjs). The
 human confirmation (D4) is an injected callback there, and re-anchoring a
 `store-missing` entry is left open.
-D1-D4, now decided (see "Decisions"), do not change any of it yet. There is no real anchor storage, lock, sync or
-store integration. This is the
+D1-D4, now decided (see "Decisions"), do not change any of it yet. An unwired
+ext4 file store ([`lib/strict-anchor-file-store.mjs`](../lib/strict-anchor-file-store.mjs))
+implements the injected interface for disposable directories. There is no
+Windows-side storage, recovery event log or store integration. This is the
 X11 row of [strict-verification-matrix.md](strict-verification-matrix.md). It
 writes down what every strict store doc already says is missing. For example,
 [strict-authority.md](strict-authority.md) ("rollback-capable
@@ -203,6 +205,7 @@ are long-lived, and each command re-reads the record under the lock
 | No live entry for an existing instance, and no pending enrollment naming it | refuse `anchor-missing` (this covers a legacy store in its initial shape and an unknown initial instance under a live context) |
 | An instance whose anchor entry is retired | refuse `instance-retired` |
 | An anchor entry but no store | refuse `store-missing` (this is not a fresh enrollment) |
+| No store and no instance ID to look up | refuse `store-missing`. No entry was looked up, so this says nothing about whether one exists |
 
 A different pending `P` at the same count refusing is correct, because a pending
 intent is never aborted, only completed.
@@ -252,8 +255,9 @@ not behind the anchor.
 
 **Anchor layout.** The anchor is one file per instance inside a private anchor
 directory, rather than one file for the host. That limits the blast radius of a
-torn write and the lock contention between projects. Retired entries are kept,
-bounded, until an outside-host cleanup.
+torn write, not lock contention: the current file store takes one fail-fast lock
+for the whole directory, so unrelated projects do contend. Retired entries are
+kept, bounded, until an outside-host cleanup.
 
 **Offline entry format (sts-8qeh).** The proposed v1 envelope is canonical
 UTF-8 JSON, at most 8192 bytes, without a BOM or trailing newline. Its exact
@@ -272,10 +276,55 @@ repairs a record or converts an error to a missing entry. This offline code
 does not establish the file's identity or implement Windows directory
 protection, locks, writes or rollback enforcement.
 
+**File store (unwired).** Each handle is bound by the host to one context and
+kind, because the coordinator looks an entry up by instance ID alone. The files
+are `entry-<context hash>-<instance ID>` and `pending-<context hash>`, mode 0600
+in a 0700 directory. A pending file is canonical JSON with `contextKey`, `format`
+(`skel/strict-anti-rollback/pending/v1`), `initialHead`, `instanceId` and `token`.
+The directory-wide `.anchor-lock` fails fast and is never expired. A failure
+before the rename or unlink leaves the entry unchanged. A later one reports an
+unknown outcome. If the writer was only killed or interrupted, the next locked
+read can decide from the files, because taking the lock syncs the directory
+first. After a real I/O error it can't: a later successful sync or read doesn't
+prove that the earlier writeback error was harmless, yet the next read may still
+return `accept`. The store doesn't detect or block this. As for the other strict
+stores, the host must stop and check storage health before anything uses the
+directory again. Retired entries are permanent and nothing bounds or cleans them
+up yet.
+
+**Spent pending enrollments.** A surviving pending enrollment could turn a lost
+live entry into a fresh enrollment of a store back at its initial head. Two rules
+prevent that after any accepted locked read or rolled-forward commit:
+- a locked read that accepts or rolls forward an instance with a live entry first
+  clears a pending enrollment naming that instance. If the clear fails, the read
+  fails. Unlocked reads and refusals leave it alone;
+- an enrollment checks, under the anchor lock and before step 2, that nothing
+  exists at the store's path. Otherwise it refuses `anchor-missing` and writes
+  nothing.
+
+Three limits remain:
+- **Entry lost before the next accepting locked read.** With the current two-file
+  conversion, a crash before the clear leaves the same state as an interrupted
+  enrollment once the entry is lost, so the store resumes at its initial head. No
+  later point has been accepted by then.
+- **Entry and store both lost.** An ordinary enrollment then looks like a first
+  one. If it uses the same instance ID and stops before its own creation, an old
+  copy of the store restored at its initial head is accepted, even if a later
+  point was accepted before the loss. Standalone authority, stop and human stores
+  draw fresh random values when enrolled again, so their old copies refuse. A
+  journal's ID is fixed by its project and key. The host enrollment API draws a
+  new key each time, but reusing the old key would expose the journal. Whatever
+  wires journal enrollment must never reuse a key.
+- **A store that appears after the path check.** This stays open until the pending
+  enrollment is converted or cancelled, not only until the creation. A store with
+  the same instance ID restored at its initial head in that time resumes. A
+  restore must therefore not run while an enrollment is pending.
+
 **Enrollment.** An initial-shaped store is not proof of an interrupted
 enrollment: the human record and the journal keep their existing initial
 formats, so a legacy store, or an unknown instance, can look exactly like one.
-Enrollment is therefore authorized from the anchor domain:
+Enrollment is therefore authorized from the anchor domain, and starts only if
+nothing exists at the store's path:
 1. Build the initial record in memory, which fixes its instance ID.
 2. Write and sync a **pending enrollment** in the anchor domain with the exact
    context, instance ID, canonical initial head and a fresh creator token.
@@ -308,10 +357,13 @@ existing one, and leave a partly created directory for deliberate recovery
 (`lib/strict-authority-file.mjs`, `lib/strict-authority-store.mjs`,
 `lib/strict-human-authority-store.mjs`). Replacement is therefore an explicit
 outside-host operation, run with every writer stopped:
-1. Under the anchor lock, look up the live anchor entries for the context and
-   mark each retired, with its final head, durably. Cancel any stale pending
-   enrollment for the context, and record the cancellation. It never reads the
-   old record, which may be corrupt.
+1. Under the anchor lock, cancel any stale pending enrollment for the context
+   and record the cancellation. Then look up the live anchor entries for the
+   context and mark each retired, with its final head, durably. The cancellation
+   comes first, because a pending enrollment that outlives the retirement could
+   enroll the old instance again if its retired entry were lost. It never reads
+   the old record, which may be corrupt. After a crash inside this step, run it
+   again.
 2. Move the old store directory aside, through the existing deliberate
    cleanup and recovery procedure. The retired tombstone stays.
 3. Enroll the new instance through the pending-enrollment steps above, with the
@@ -537,7 +589,7 @@ and cleanup finished. No latency threshold runs in CI.
 
 ## Out of scope
 
-- An implementation beyond the mock-only head core.
+- An implementation beyond the mock-only core and the unwired ext4 file store.
 - Host compromise.
 - Under Tier A, a restore of both domains in which the store is not behind the
   anchor.

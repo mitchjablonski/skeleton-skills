@@ -366,6 +366,42 @@ anchored. Host restoration of an older valid receipt in the same history
 is outside this check. A real launcher still needs trusted seat and
 terminal binding, store enrollment validation and checks at each use.
 
+For a restart of an approved fill, `checkProtectedFillHistory` performs
+one reopen against the supervisor's selection. It compares project,
+session, review round, revision, review version and capture version under
+the authority lock. It requires live admissions and the approved pair,
+then reads and verifies the stored capture. It never consults the workspace
+or offers enrollment. Only `history-checked` means this check passed.
+Treat every other result as a refusal. This snapshot cannot authorize a
+restart or settle a lost write. The host still needs independent stop and
+reconciliation evidence, fresh peers and a new readiness challenge.
+
+#### Checking an uncertain stop receipt
+
+Keep the round's stop store at `<storeParent>/stop-v1/<context digest>`,
+beside the exact `history-v1` layout. The name is lowercase SHA-256 of the
+UTF-8 canonical JSON object containing `projectId`, `reviewRoundId` and
+`sessionId`, with keys sorted and no whitespace. Neither directory is a
+sandbox bind. Create a new stop store only at enrollment or for a new round.
+The two directories must be launcher-owned, mode 0700, on the same
+operator-approved ext4 mount. Check their identities before and after use.
+
+`checkProtectedStopReceipt` opens existing history only. The host must
+exclude concurrent writers and supply the independently retained enrollment
+instance ID and exact sent request bytes. Pass the original compact
+`recordStopReceipt` message as a Buffer. The host and writer share one
+bounded decoder. A parsed receipt or a reconstructed message cannot
+establish what the supervisor sent. A missing pin, missing or locked
+store, different enrollment or generation, or unverified capture refuses.
+Never take the expected identity from the directory under inspection.
+`history-checked` means the matching receipt was visible and this check's
+syncs succeeded. If the original write or an earlier sync reported a storage
+error, stop writers and check storage health before using the store again.
+A later match or successful sync cannot establish durability after that error.
+A refusal cannot distinguish a missing write from an unobservable one. Keep the state for
+outside reconciliation and do not resend. Durable custody of the pins and
+the original request, enrollment wiring and rollback protection remain open.
+
 #### Operator preparation for a future F5 launch
 
 Only the host operator can provision this file. These steps describe the
