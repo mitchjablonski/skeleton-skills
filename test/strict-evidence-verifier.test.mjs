@@ -1,12 +1,14 @@
 // #78 C10/C16: vectors for lib/strict-evidence-verifier.mjs, written from the
 // wire format agreed on #76 (7757209025, 7757258022) and not from the signer
 // (sts-psa3). Keys are disposable, and the encoder below is deliberately its
-// own. Nothing here is wired into the CLI; strict stays unverified.
+// own; only the round trip uses the signer. Nothing here is wired into the CLI;
+// strict stays unverified.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { EVIDENCE_ERROR_CODES, verifyRuntimeEvidence } from "../lib/strict-evidence-verifier.mjs";
+import { createEvidenceHost, createEvidenceSigner } from "../lib/strict-evidence-signer.mjs";
 import { EVIDENCE_REASONS, classifyEvidence, projectStrictStatus, strictStatus } from "../lib/strict-status.mjs";
 
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -199,6 +201,28 @@ test("end to end: each verified kind keeps its meaning, and a held snapshot stil
   assert.deepEqual(seen, { active: "active", unverified: "state-diverged", ended: "ended", unsupported: "unsupported" });
   const held = verifyRuntimeEvidence(seal(ACTIVE), WANT);
   assert.equal(classifyEvidence(held, { ...CONTEXT, now: NOW + 30_000 }).reason, "evidence-stale");
+});
+
+test("round trip: the sts-psa3 signer and host accept every kind through this verifier, and refuse another launch", () => {
+  const ids = { projectId: "project-1", sessionId: "session-1" };
+  const extra = { active: { enforcementProfile: "fixture-profile", revision: 3 }, unverified: { reason: "state-diverged" } };
+  const launch = () => {
+    const host = createEvidenceHost({ publicKey, ...ids, verifyRuntimeEvidence });
+    return { host, signer: createEvidenceSigner({ privateKey, ...ids, launchGeneration: host.launchGeneration }) };
+  };
+  const respond = (signer, { challenge, issuedAt }, kind) =>
+    signer.sign({ kind, challenge, observedAt: iso(issuedAt), expiresAt: iso(issuedAt + MIN), ...extra[kind] });
+  const { host, signer } = launch(), earlier = launch();
+  for (const [i, kind] of ["active", "unverified", "unsupported"].entries()) {
+    const out = host.accept(respond(signer, host.issue(), kind));
+    assert.deepEqual([out.kind, out.sequence, out.launchGeneration], [kind, i + 1, host.launchGeneration], kind);
+  }
+  // Above the floor and answering the live challenge: only the generation differs.
+  for (let i = 0; i < 3; i++) respond(earlier.signer, host.issue(), "active");
+  assert.throws(() => host.accept(respond(earlier.signer, host.issue(), "active")), { code: "generation-mismatch" });
+  const pending = host.issue();
+  assert.equal(host.accept(respond(signer, pending, "ended")).kind, "ended");
+  assert.throws(() => host.issue(), TypeError, "ended is terminal");
 });
 
 test("no activation: no profile is supported by default, the CLI doesn't import the verifier, and it reads nothing", async () => {

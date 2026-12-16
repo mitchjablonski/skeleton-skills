@@ -334,7 +334,7 @@ Agreed on #76 ([boundary](https://github.com/mitchjablonski/skeleton-skills/issu
 
 **Needs from Sol.**
 
-- The signer, generation source, challenge and sequence floor (sts-psa3). Real key custody, authenticated transport and the refresh policy.
+- A production signer and host. The generation, challenge and sequence floor exist only as an [offline fixture](strict-evidence-fixture.md) (sts-psa3). Real key custody, authenticated transport and the refresh policy.
 - Liveness, revocation and clock-rollback rules. The caps in strict-status.mjs stay provisional until then.
 - Opaque IDs in the launcher context.
 - The enrollment registry: its location, and that the launcher alone writes it.
