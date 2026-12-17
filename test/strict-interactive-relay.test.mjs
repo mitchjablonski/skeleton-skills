@@ -397,6 +397,8 @@ test("#78/N6: AgentRelay idle timer emits one exact withheld notice per generati
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const pane = path.join(dir, "pane.mjs");
   const badFilter = path.join(dir, "bad-filter.mjs");
+  const spyFilter = path.join(dir, "spy-filter.mjs");
+  const spyLog = path.join(dir, "spy-headers.json");
   fs.writeFileSync(pane, "// placeholder");
   fs.writeFileSync(
     badFilter,
@@ -405,17 +407,47 @@ test("#78/N6: AgentRelay idle timer emits one exact withheld notice per generati
       '  buf = Buffer.concat([buf, d]);\n' +
       '  while (buf.length >= 2) {\n' +
       '    const h = buf.readUInt16BE(0);\n' +
-      '    if (h === 0xffff) { buf = buf.subarray(2); process.stdout.write(Buffer.from([99, 0, 0, 0, 0, 0, 0, 0, 0])); continue; }\n' +
       '    if (buf.length < 2 + h) break;\n' +
       '    buf = buf.subarray(2 + h);\n' +
-      '    process.stdout.write(Buffer.from([0, 0]));\n' +
+      '    process.stdout.write(Buffer.from([0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0]));\n' +
       '  }\n' +
       '});\n',
   );
+  const realFilterUrl = new URL("./live/strict-agent-relay-filter.mjs", import.meta.url);
+  const realFilterSrc = fs.readFileSync(realFilterUrl, "utf8");
+  const ptyModUrl = new URL("../lib/strict-pty-output.mjs", import.meta.url).href;
+  fs.writeFileSync(
+    spyFilter,
+    'import fs from "node:fs";\n' +
+      'import { once } from "node:events";\n' +
+      `import { createStrictPtyOutput } from ${JSON.stringify(ptyModUrl)};\n` +
+      `const logPath = ${JSON.stringify(spyLog)};\n` +
+      'const headers = [];\n' +
+      'const filter = createStrictPtyOutput();\n' +
+      'const kinds = [null, "osc", "dcs", "apc", "pm", "sos", "csi", "escape"];\n' +
+      'const statusBuf = () => { const p = filter.withheld(); const b = Buffer.alloc(9); b[0] = kinds.indexOf(p?.kind ?? null); b.writeBigUInt64BE(BigInt(p?.bytes ?? 0), 1); return b; };\n' +
+      'let buf = Buffer.alloc(0);\n' +
+      'for await (const d of process.stdin) {\n' +
+      '  buf = Buffer.concat([buf, d]);\n' +
+      '  while (buf.length >= 2) {\n' +
+      '    const h = buf.readUInt16BE(0);\n' +
+      '    headers.push(h);\n' +
+      '    if (h === 0xffff) { await new Promise((r) => setTimeout(r, 1150)); buf = buf.subarray(2); continue; }\n' +
+      '    if (h === 0) { buf = buf.subarray(2); fs.writeFileSync(logPath, JSON.stringify(headers)); const s = statusBuf(); if (!process.stdout.write(s)) await once(process.stdout, "drain"); break; }\n' +
+      '    if (buf.length < 2 + h) break;\n' +
+      '    const inp = buf.subarray(2, 2 + h); buf = buf.subarray(2 + h);\n' +
+      '    const res = Buffer.from(filter.push(new Uint8Array(inp)), "ascii");\n' +
+      '    const s = statusBuf();\n' +
+      '    const out = Buffer.alloc(2 + res.length + 9); out.writeUInt16BE(res.length, 0); res.copy(out, 2); s.copy(out, 2 + res.length);\n' +
+      '    if (!process.stdout.write(out)) await once(process.stdout, "drain");\n' +
+      '  }\n' +
+      '}\n',
+  );
+  assert.ok(realFilterSrc.includes("encodeStatus"));
   const got = python(`
 import os, pathlib, signal
 from contextlib import ExitStack
-node, pane, bad_filter, root = sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5])
+node, pane, bad_filter, spy_filter, spy_log, root = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], pathlib.Path(sys.argv[7])
 identity = m["terminal_identity"]
 
 def idle_relay(now_ref, window=2.0, with_end=True):
@@ -539,7 +571,7 @@ try:
     elapsed = _t.monotonic() - t0
     r.close()
 
-    # 5. Corrupt filter reply during withheld() yields no idle notice, reaps child, and poisons future push().
+    # 5. Corrupt piggybacked status trailer on push() yields no idle notice and poisons future push().
     corrupt_root = root / "corrupt"
     corrupt_root.mkdir()
     corrupt_idle = []
@@ -551,8 +583,7 @@ try:
     r.ready = r.prompted = r.turn = r.prompt_sent = r.reply_delivered = False
     r.pre_prompt_output = 0; r.reply_tail = b""
     r.text_filter = m["RelayTextFilter"](node, bad_filter)
-    # First chunk pushes fine (wait: bad_filter writes 11 bytes starting with 0x00 0x00, so push accepts empty text, then withheld() reads corrupt 99 status!).
-    r.receive(frame(b"O", b"hi"))
+    first_push_err = outcome(lambda: r.receive(frame(b"O", b"hi")))
     failed_after_corrupt = r.text_filter._failed
     next_push_err = outcome(lambda: r.receive(frame(b"O", b"again")))
     r.text_filter.close()
@@ -603,6 +634,33 @@ try:
     now[0] = 20.0
     r.poll(1.0)
     r.close()
+
+    # 8. Zero standalone 0xffff status queries during push() / idle notice / release / end_generation.
+    spy_root = root / "spy"
+    spy_root.mkdir()
+    now = [1.0]
+    spy_idle, spy_end = [], []
+    r = Relay(spy_root, (1, 1, 1), node, pane,
+              lambda g, w: spy_end.append([g, list(w)]),
+              report_idle=lambda g, w: spy_idle.append([g, list(w)]),
+              idle_window=2.0, clock=lambda: now[0])
+    r.generation = 1
+    r.pending, r.output, r.input, r.send = bytearray(), bytearray(), bytearray(), bytearray()
+    r.ready = r.prompted = r.turn = r.prompt_sent = r.reply_delivered = False
+    r.pre_prompt_output = 0; r.reply_tail = b""
+    r.text_filter = m["RelayTextFilter"](node, spy_filter)
+    r.receive(frame(b"O", b"hello "))
+    r.receive(frame(b"O", b"\\x1b]0;abc"))
+    r.receive(frame(b"O", b"def"))
+    now[0] = 3.5
+    r.check_idle()
+    r.receive(frame(b"O", b"\\x07world"))
+    spy_cleared = r.pending_withheld is None and r.idle_since is None
+    r.receive(frame(b"O", b"\\x1b[31"))
+    spy_out = bytes(r.output).decode()
+    r.end_generation()
+    r.listener.close()
+    spy_headers = json.loads(pathlib.Path(spy_log).read_text())
 finally:
     os.dup2(saved_stdin, 0)
     os.close(saved_stdin)
@@ -618,6 +676,7 @@ print(json.dumps({
     "clamp_idle": clamp_idle,
     "elapsed_lt_half_sec": elapsed < 0.5,
     "corrupt_idle": corrupt_idle,
+    "first_push_err": first_push_err,
     "failed_after_corrupt": failed_after_corrupt,
     "next_push_err": next_push_err,
     "race_events": race_events,
@@ -626,8 +685,14 @@ print(json.dumps({
     "short_events": short_events,
     "short_elapsed_lt_half_sec": short_elapsed < 0.5,
     "neg_events": neg_events,
+    "spy_idle": spy_idle,
+    "spy_cleared": spy_cleared,
+    "spy_out": spy_out,
+    "spy_end": spy_end,
+    "spy_status_queries": spy_headers.count(0xffff),
+    "spy_push_frames": sum(1 for h in spy_headers if h not in (0, 0xffff)),
 }))
-`, process.execPath, pane, badFilter, dir);
+`, process.execPath, pane, badFilter, spyFilter, spyLog, dir);
   assert.deepEqual(got, {
     invalid: Array(5).fill("invalid-idle-window"),
     split_events: [],
@@ -638,6 +703,7 @@ print(json.dumps({
     clamp_idle: [[1, ["osc", 4]]],
     elapsed_lt_half_sec: true,
     corrupt_idle: [],
+    first_push_err: "relay-filter-failed",
     failed_after_corrupt: true,
     next_push_err: "relay-filter-closed",
     race_events: [],
@@ -646,5 +712,11 @@ print(json.dumps({
     short_events: [],
     short_elapsed_lt_half_sec: true,
     neg_events: [[1, ["osc", 6]]],
+    spy_idle: [[1, ["osc", 9]]],
+    spy_cleared: true,
+    spy_out: "hello world",
+    spy_end: [[1, ["csi", 3]]],
+    spy_status_queries: 0,
+    spy_push_frames: 5,
   });
 });
