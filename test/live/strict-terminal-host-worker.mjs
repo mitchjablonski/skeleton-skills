@@ -2,8 +2,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import tty from 'node:tty';
-import {createControlInput} from '../../lib/strict-control-input.mjs';
-import {createControlConsole} from '../../lib/strict-control-console.mjs';
+import {createControlSession} from '../../lib/strict-control-session.mjs';
 import {createHumanCommandClient} from '../../lib/strict-human-channel.mjs';
 
 const [mode, ...fdArgs] = process.argv.slice(2);
@@ -42,7 +41,8 @@ const reject = async () => {
   decisionCalls++;
   return {kind: 'rejected', code: 'unavailable'};
 };
-const control = createControlConsole({
+const session = createControlSession({
+  write: text => fs.writeSync(terminalFd, text),
   authority: {
     state: () => { stateCalls++; return client.state(); },
     verifyAndCommit: mode === 'decision' ? (request) => client.verifyAndCommit(request) : reject,
@@ -50,15 +50,12 @@ const control = createControlConsole({
   },
   newRequestId: () => 'terminal-fixture-only',
 });
-const input = createControlInput();
-let pending = Promise.resolve();
 let finishing = false;
 function finish(status = 0) {
   if (finishing) return;
   finishing = true;
   closeReports();
-  pending.then(() => {
-    const tail = input.end();
+  session.end().then((tail) => {
     const clean = mode !== 'standalone' || (
       stateCalls === 1 && decisionCalls === 0 && tail.length === 1 && tail[0].reason === 'incomplete'
     );
@@ -66,13 +63,6 @@ function finish(status = 0) {
   }, () => process.exit(4));
 }
 process.on('SIGHUP', () => finish());
-
-function queue(operation) {
-  pending = pending.then(() => {
-    if (!finishing) return operation();
-  });
-  pending.catch(() => finish(4));
-}
 
 try {
   fs.writeFileSync(reportFd, JSON.stringify(await client.state()));
@@ -82,18 +72,12 @@ try {
 } finally {
   fs.closeSync(reportFd);
 }
-fs.writeSync(terminalFd, `${control.banner}\r\n`);
+fs.writeSync(terminalFd, `${session.banner}\r\n`);
 
 const terminal = fs.createReadStream(null, {fd: terminalFd, highWaterMark: 1024, autoClose: false});
 terminal.on('data', (chunk) => {
   if (finishing) return;
-  for (const event of input.push(chunk)) {
-    const line = event.type === 'line' ? event.text : null;
-    queue(async () => {
-      const lines = await control.handle(line);
-      if (!finishing && lines.length) fs.writeSync(terminalFd, lines.map((item) => `${item}\r\n`).join(''));
-    });
-  }
+  session.push(chunk).catch(() => finish(4));
 });
 terminal.on('end', finish);
 terminal.on('error', () => finish());
@@ -112,24 +96,24 @@ function observe(signalFd, outputFd, restart) {
     }
     request = Buffer.concat([request, bytes]);
   });
-  refresh.on('end', () => {
+  refresh.on('end', async () => {
+    if (finishing) return;
     if (request.length !== 32) {
       finish(4);
       return;
     }
-    queue(async () => {
-      try {
-        if (!restart || mode === 'restart' || mode === 'operator-restart') {
-          const state = await client.state();
-          if (!restart && mode === 'launch-stale') request[0] ^= 1;
-          if (!finishing) fs.writeFileSync(outputFd, JSON.stringify({challenge: request.toString('hex'), state}));
-        } else if (mode === 'refresh-malformed') {
-          fs.writeFileSync(outputFd, '[]');
-        }
-      } finally {
-        closeOutput(outputFd);
+    try {
+      if (!restart || mode === 'restart' || mode === 'operator-restart') {
+        if (!restart && mode === 'launch-stale') request[0] ^= 1;
+        await session.observe(request, reply => fs.writeFileSync(outputFd, JSON.stringify(reply)));
+      } else if (mode === 'refresh-malformed') {
+        fs.writeFileSync(outputFd, '[]');
       }
-    });
+    } catch {
+      finish(4);
+    } finally {
+      closeOutput(outputFd);
+    }
   });
 }
 if (refreshEnabled) {

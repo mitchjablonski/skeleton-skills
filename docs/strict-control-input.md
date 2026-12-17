@@ -1,7 +1,7 @@
 # Control-terminal input parser (#151)
 
 Status: **disabled prototype.** `lib/strict-control-input.mjs` is pure,
-imports nothing, and nothing in `lib/` or `bin/` loads it. It doesn't make a
+imports nothing, and is used by the disabled control session. It doesn't make a
 terminal trusted. Raw mode, terminal ownership, human origin and output
 escape filtering are separate gates (see
 [strict-protected-bootstrap.md](strict-protected-bootstrap.md), N6–N8).
