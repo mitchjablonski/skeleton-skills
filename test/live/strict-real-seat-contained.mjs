@@ -34,6 +34,7 @@ export const STEP_DEADLINE_MS = Object.freeze({ "1": 130_000, "2": 250_000 });
 export const REASK_MARGIN_MS = 10_000;
 export const REASK_MIN_TIMEOUT_MS = 5_000;
 export const REASK_QUIET_MS = 50;
+export const REASK_CONFIRM_WORD = "confirm";
 
 export function renderIdleWithheldNotice(generation, kind, count) {
   const detail = count === 0 ? "" : ` (${count} withheld ${count === 1 ? "byte" : "bytes"})`;
@@ -231,7 +232,7 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
           if (!Number.isFinite(remainingMs) || remainingMs < REASK_MIN_TIMEOUT_MS)
             throw new Fail("interactive-agent-witness-refused");
           const reconfirmed = await confirmAgent("Did the separate agent pane show its expected reply?",
-            promptSignal, Math.min(120_000, Math.floor(remainingMs)));
+            promptSignal, Math.min(120_000, Math.floor(remainingMs)), REASK_CONFIRM_WORD);
           driverEnded.signal.throwIfAborted();
           if (!reconfirmed)
             throw new Fail("interactive-agent-witness-refused");

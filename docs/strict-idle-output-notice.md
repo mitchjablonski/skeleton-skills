@@ -152,11 +152,14 @@ Implemented follow-up (option D with exact withheld count):
    withheld records (`WITHHELD_REPORT_LIMIT = 128` bytes), validated by
    `parseWithheldLines()`.
 5. **Launcher** (`test/live/strict-real-seat-contained.mjs` and
-   `requireQuietTerminal()` in `test/live/strict-real-seat-rehearsal.mjs`):
-   after the operator's first `yes`, requires stdin to stay quiet for 50 ms
+   `requireQuietTerminal()` / `confirmAtTerminal()` in `test/live/strict-real-seat-rehearsal.mjs`):
+   after the operator's first `yes`, combines a 50 ms quiet-stdin check
    (`REASK_QUIET_MS = 50`) before printing the idle notice or re-asking (any
-   buffered or arriving input refuses immediately without discarding pending
-   bytes or re-asking). The re-ask's timeout is the time left before the
+   queued complete line or arriving byte refuses immediately without discarding
+   pending input or re-asking) with a distinct confirmation word
+   (`REASK_CONFIRM_WORD = "confirm"`, prompting `"Type confirm to continue."`)
+   so cooked-TTY partial `yes` + bare Enter and reflexive `yes` answers are
+   both refused. The re-ask's timeout is the time left before the
    driver's deadline for that step (130 s for step 1, 250 s for step 2, counted
    from the step's arrival and including the quiet check), less a 10 s safety
    margin and capped at 120 s; with under 5 s left it refuses the witness
