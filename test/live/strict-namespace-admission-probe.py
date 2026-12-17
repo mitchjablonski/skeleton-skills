@@ -258,6 +258,9 @@ class NamespaceLauncher(CaptureLauncher):
         self.finalization_closed = False
         self.supervisor = StopHandoff(lifecycle['stop_namespace'], self.prove_stopped, lifecycle['STOP_BOUND'])
 
+    def reconcile_history(self, enrollment):
+        return not self.supervisor.stop_outcome_unknown() and super().reconcile_history(enrollment)
+
     def stage(self, enrollment, directory=None, *, approved=False):
         self.initial = None
         if self.finalization_closed or self.finalization_enrollment is not None:
