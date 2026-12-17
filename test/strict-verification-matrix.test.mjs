@@ -291,10 +291,11 @@ test("offline test inventory catches exclusions, non-regular entries, script dri
   t.after(() => fs.rmSync(execRoot, { recursive: true, force: true }));
   fs.mkdirSync(path.join(execRoot, "test", "live"), { recursive: true });
   fs.writeFileSync(path.join(execRoot, "test", "pass.test.mjs"),
-    "import { test } from 'node:test';\ntest('ok', () => {});\n");
+    "import { test } from 'node:test';\nimport fs from 'node:fs';\ntest('ok', () => fs.writeFileSync('ran.txt', 'ok'));\n");
   fs.writeFileSync(path.join(execRoot, "test", "live", "boom.test.mjs"),
     "throw new Error('live suite must never execute under runOfflineTests');\n");
   assert.equal(runOfflineTests(execRoot, { stdio: "pipe" }), 0);
+  assert.equal(fs.readFileSync(path.join(execRoot, "ran.txt"), "utf8"), "ok");
 
   fs.writeFileSync(path.join(execRoot, "test", "fail.test.mjs"),
     "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('bad', () => assert.fail('boom'));\n");

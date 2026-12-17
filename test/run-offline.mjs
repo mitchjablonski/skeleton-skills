@@ -53,10 +53,12 @@ export function discoverOfflineTests(root, excluded = EXCLUDED_OFFLINE_TESTS) {
 
 export function runOfflineTests(
   root,
-  { args = [], execPath = process.execPath, excluded = EXCLUDED_OFFLINE_TESTS, stdio = "inherit" } = {},
+  { args = [], execPath = process.execPath, excluded = EXCLUDED_OFFLINE_TESTS, stdio = "inherit", env = process.env } = {},
 ) {
   const paths = discoverOfflineTests(root, excluded);
-  const result = spawnSync(execPath, ["--test", ...args, ...paths], { cwd: root, stdio });
+  const cleanEnv = { ...env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  const result = spawnSync(execPath, ["--test", ...args, ...paths], { cwd: root, stdio, env: cleanEnv });
   if (result.error) {
     throw result.error;
   }
