@@ -424,6 +424,15 @@ function interactiveDriver({ now, input = new PassThrough(), quietMs, confirmRes
   child.stdio = [child.stdin, child.stdout, null, report];
   const output = [];
   const acks = [];
+  let exitCode = null;
+  child.once('exit', (code) => { exitCode = code ?? 1; });
+  child.stdin.once('close', () => {
+    setImmediate(() => {
+      child.stdout.end();
+      report.end();
+      child.emit('close', exitCode ?? 1);
+    });
+  });
   child.stdin.on('data', (bytes) => acks.push(bytes.toString()));
   const run = runNamespace({
     scratch: '/fixture', review: { binding: {} },
@@ -529,7 +538,6 @@ test('Option D step 2 counts confirmRetained elapsed time and refuses without re
       step2Calls.push(timeoutMs);
       report.write('idle 2 dcs 14\n');
       clock += STEP_DEADLINE_MS['2'] - 200_000 - REASK_MARGIN_MS - REASK_MIN_TIMEOUT_MS + 1;
-      setImmediate(() => { f.child.emit('exit', 1); f.child.stdout.end(); f.report.end(); f.child.emit('close', 1); });
       return true;
     },
   });
@@ -641,7 +649,7 @@ test('Option D quiet-stdin guard rejects missing input, buffered type-ahead, and
         return true;
       },
     });
-    f.child.stdout.write('\n1\n');
+    f.child.stdout.write('1');
     await assert.rejects(f.run, (err) => err?.label === 'interactive-agent-witness-refused');
     assert.equal(calls.length, 1);
     assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
@@ -662,7 +670,7 @@ test('Option D quiet-stdin guard rejects missing input, buffered type-ahead, and
         return true;
       },
     });
-    f.child.stdout.write('\n1\n');
+    f.child.stdout.write('1');
     await assert.rejects(f.run, (err) => err?.label === 'interactive-agent-witness-refused');
     assert.equal(calls.length, 1);
     assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
@@ -685,7 +693,7 @@ test('Option D quiet-stdin guard rejects missing input, buffered type-ahead, and
         return true;
       },
     });
-    f.child.stdout.write('\n1\n');
+    f.child.stdout.write('1');
     await assert.rejects(f.run, (err) => err?.label === 'interactive-agent-witness-refused');
     assert.equal(calls.length, 1);
     assert.ok(f.output.some((line) => line.includes('The agent pane may be hiding output for worker 1:')));
@@ -702,8 +710,8 @@ test('Option D quiet-stdin guard rejects missing input, buffered type-ahead, and
         return true;
       },
     });
-    f.child.stdout.write('\n1\n');
-    await assert.rejects(f.run, (err) => err?.name === 'AbortError');
+    f.child.stdout.write('1');
+    await assert.rejects(f.run, (err) => err?.label === 'contained-restart-refused');
   }
 });
 
@@ -730,8 +738,8 @@ test('Option D re-ask forwards promptSignal, honors post-re-ask driverEnded abor
         });
       },
     });
-    f.child.stdout.write('\n1\n');
-    await assert.rejects(f.run, (err) => err?.name === 'AbortError');
+    f.child.stdout.write('1');
+    await assert.rejects(f.run, (err) => err?.label === 'contained-restart-refused');
     assert.equal(signals.length, 2);
     assert.ok(signals[1] instanceof AbortSignal);
     assert.equal(abortedInCall2, true);
@@ -753,10 +761,12 @@ test('Option D re-ask forwards promptSignal, honors post-re-ask driverEnded abor
       },
     });
     f.child.stdin.on('data', () => {
-      if (f.acks.length === 1) setImmediate(() => f.child.stdout.write('\n2\n'));
-      else if (f.acks.length >= 2) setImmediate(() => { f.report.end(); f.child.emit('exit', 0, null); });
+      const joined = f.acks.join('');
+      if (joined === 'y') setImmediate(() => f.child.stdout.write('R'));
+      else if (joined === 'yy') setImmediate(() => f.child.stdout.write('2'));
+      else if (joined === 'yyy') setImmediate(() => { f.report.end(); f.child.emit('exit', 0, null); f.child.stdout.end(); f.child.emit('close', 0); });
     });
-    f.child.stdout.write('\n1\n');
+    f.child.stdout.write('1');
     await f.run;
     assert.equal(calls.length, 2);
     assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
@@ -778,10 +788,12 @@ test('Option D re-ask forwards promptSignal, honors post-re-ask driverEnded abor
       },
     });
     f.child.stdin.on('data', () => {
-      if (f.acks.length === 1) setImmediate(() => f.child.stdout.write('\n2\n'));
-      else if (f.acks.length >= 2) setImmediate(() => { f.report.end(); f.child.emit('exit', 0, null); });
+      const joined = f.acks.join('');
+      if (joined === 'y') setImmediate(() => f.child.stdout.write('R'));
+      else if (joined === 'yy') setImmediate(() => f.child.stdout.write('2'));
+      else if (joined === 'yyy') setImmediate(() => { f.report.end(); f.child.emit('exit', 0, null); f.child.stdout.end(); f.child.emit('close', 0); });
     });
-    f.child.stdout.write('\n1\n');
+    f.child.stdout.write('1');
     await f.run;
     assert.equal(calls.length, 2);
     assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
@@ -830,22 +842,35 @@ child.stdio = [child.stdin, child.stdout, null, report];
 let acks = '';
 let confirmCalls = 0;
 let firstConfirmed = false;
+let exitCode = null;
+child.once('exit', (code) => { exitCode = code ?? 1; });
+child.stdin.once('close', () => {
+  setImmediate(() => {
+    child.stdout.end();
+    report.end();
+    child.emit('close', exitCode ?? 1);
+  });
+});
 
 child.stdin.on('data', (b) => {
   acks += b.toString();
   if (acks === 'y') {
-    setImmediate(() => child.stdout.write('\\n2\\n'));
+    setImmediate(() => child.stdout.write('R'));
   } else if (acks === 'yy') {
+    setImmediate(() => child.stdout.write('2'));
+  } else if (acks === 'yyy') {
     setImmediate(() => {
       report.end();
       child.emit('exit', 0, null);
+      child.stdout.end();
+      child.emit('close', 0);
     });
   }
 });
 
 setTimeout(() => {
   report.write('idle 1 csi 12\\n');
-  child.stdout.write('\\n1\\n');
+  child.stdout.write('1');
 }, 10);
 
 const codePromise = runNamespace({
@@ -999,7 +1024,7 @@ print(json.dumps(payload))
       assert.equal(data.confirmPromptsSeen, 1, mode);
       assert.equal(data.noticeSeen, true, mode);
       assert.equal(data.result, 'OK', mode);
-      assert.equal(data.acks, 'yy', mode);
+      assert.equal(data.acks, 'yyy', mode);
     }
   }
 });
