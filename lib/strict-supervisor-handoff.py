@@ -366,14 +366,17 @@ class StopHandoff:
         self._unacknowledged_callbacks.remove(pending)
         return _FinalizationCapture(observation, capture_version)
 
-    def record_finalization(self, namespace, *, close_admissions, request_stop, prove_stopped, retain_capture):
+    def record_finalization(self, namespace, *, close_admissions, request_stop, prove_stopped,
+                            retain_capture, retain_request):
         """Record the exact owned generation's stop after irrevocable admission closure.
 
         The trusted host callbacks close this generation's admissions, signal
         the owned namespace, and prove its pinned members exited with an empty
         census before returning FinalizationProof. The capture callback retains
-        that same stopped stage. This call opens a dedicated writer only after
-        the stop and capture, and never grants restart or retries a lost reply.
+        that same stopped stage. Before opening a writer, retain_request gets
+        the owned enrollment and the exact immutable bytes that will be sent.
+        Return literal True only after durable host custody with independent
+        enrollment and request pins. Never retry a lost acknowledgment.
         Return True from close_admissions and a valid digest from retain_capture
         only after confirming the corresponding durable operation. Anything
         else, including interruption, leaves its write outcome unknown.
@@ -414,6 +417,12 @@ class StopHandoff:
         capture_version, request = prepare_finalization_request(
             enrollment.context(), enrollment.generation_sequence, observation, proof,
             lambda: self.bind_finalization_capture(namespace, observation, retain_capture))
+        # A request record with no confirmed receipt is itself unresolved.
+        # Keep this guard even across writer startup, before a send is possible.
+        custody = (id(namespace), 'retain-request')
+        self._unacknowledged_callbacks.add(custody)
+        if retain_request(enrollment, request) is not True:
+            raise StopUnproven('stop-request-custody-unavailable')
         # A partial send, interruption or lost reply can leave a committed
         # record. Only a canonical, bound acknowledgement after writer exit
         # resolves this namespace's entry. There is no retry or reset here.
@@ -422,6 +431,7 @@ class StopHandoff:
             enrollment, capture_version, request,
             before_send=lambda: self._unacknowledged_receipts.add(key))
         self._unacknowledged_receipts.remove(key)
+        self._unacknowledged_callbacks.remove(custody)
         return reply
 
     def confirm(self, namespace, deadline):

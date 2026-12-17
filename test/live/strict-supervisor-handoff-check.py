@@ -277,7 +277,18 @@ def check_record_finalization():
             events.append('retain')
             return 'a' * 64
 
+        retained = []
+
+        def custody(candidate, data):
+            assert candidate is enrollment and type(data) is bytes
+            assert gate.stop_outcome_unknown() and not gate.receipt_outcome_unknown()
+            retained.append(data)
+            events.append('custody')
+            return True
+
         def writer(writer_enrollment, binding, request_bytes, *, before_send):
+            assert retained == [request_bytes] and retained[0] is request_bytes
+            assert gate.stop_outcome_unknown() and not gate.receipt_outcome_unknown()
             assert writer_enrollment is enrollment
             assert binding['expectedGenerationSequence'] == 3 and binding['expectedFinalCaptureVersion'] == 'a' * 64
             record = json.loads(request_bytes)['receipt']
@@ -290,7 +301,7 @@ def check_record_finalization():
 
         def record():
             return gate.record_finalization(namespace, close_admissions=close, request_stop=request,
-                                            prove_stopped=prove, retain_capture=retain)
+                                            prove_stopped=prove, retain_capture=retain, retain_request=custody)
 
         with patch.dict(handoff_globals, _writer_reply=writer):
             if refusal:
@@ -308,7 +319,7 @@ def check_record_finalization():
         expect_unproven(lambda: gate.stop_planned(namespace, request), 'stop-not-available')
         return events
 
-    completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'writer']
+    completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'custody', 'writer']
     assert run() == completed
     assert run(closed=False, refusal='finalization-admissions-unavailable') == [
         'close', 'fault-stop', 'prove-fault-stop', ('wait', 30)
@@ -390,9 +401,14 @@ def check_record_finalization_edge_guards():
             before_send()
             return json.dumps(valid_reply, separators=(',', ':'))
 
+        def custody(candidate, data):
+            assert candidate is enrollment and type(data) is bytes
+            events.append('custody')
+            return True
+
         def record():
             return gate.record_finalization(namespace, close_admissions=close, request_stop=request,
-                                            prove_stopped=prove, retain_capture=retain)
+                                            prove_stopped=prove, retain_capture=retain, retain_request=custody)
 
         with patch.dict(handoff_globals, _writer_reply=writer):
             if refusal:
@@ -427,7 +443,7 @@ def check_record_finalization_edge_guards():
     ) == rejected_proof
 
     # F18: wrapper status boundaries for forced and graceful stops.
-    completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'writer']
+    completed = ['close', 'request', 'prove', ('wait', 30), 'retain', 'custody', 'writer']
     before_retain = ['close', 'request', 'prove', ('wait', 30)]
     for stop_path, returncode in (('forced', -64), ('forced', 255), ('graceful', 0)):
         assert run(stop_path=stop_path, returncode=returncode) == completed
@@ -469,6 +485,7 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
 """, encoding='ascii')
 
         for case in ('missing', 'confirmed', 'no-exec', 'interrupted', 'bad-exit', 'bad-reply',
+                     'custody-interrupt', 'custody-timeout', 'custody-refused', 'custody-truthy',
                      'close-interrupt', 'close-and-proof-fail', 'retain-timeout', 'retain-interrupt'):
             clock.now = 100
             gate = StopHandoff(lambda _: None, lambda *_: True, 30)
@@ -511,10 +528,21 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
                         raise KeyboardInterrupt()
                     return 'a' * 64
 
+                def custody(candidate, data):
+                    assert candidate is enrollment and gate.stop_outcome_unknown()
+                    assert not (Path(root) / mode).exists()
+                    if mode == 'custody-timeout':
+                        raise TimeoutError('private')
+                    if mode == 'custody-interrupt':
+                        raise KeyboardInterrupt()
+                    if mode == 'custody-truthy':
+                        return 'history-refused'
+                    return mode != 'custody-refused'
+
                 def action():
                     return gate.record_finalization(
                         namespace, close_admissions=close, request_stop=lambda *_: 'graceful',
-                        prove_stopped=prove, retain_capture=retain)
+                        prove_stopped=prove, retain_capture=retain, retain_request=custody)
 
                 with patch.dict(handoff_globals, _WRITER=worker):
                     failure = None
@@ -523,11 +551,14 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
                     elif mode == 'close-and-proof-fail':
                         failure = expect_unproven(action, 'namespace-proof-missing')
                         assert isinstance(failure.__context__, KeyboardInterrupt)
-                    elif mode in ('close-interrupt', 'retain-timeout', 'retain-interrupt'):
+                    elif mode in ('custody-truthy', 'custody-refused'):
+                        failure = expect_unproven(action, 'stop-request-custody-unavailable')
+                    elif mode in ('close-interrupt', 'retain-timeout', 'retain-interrupt',
+                                  'custody-interrupt', 'custody-timeout'):
                         try:
                             action()
                         except (KeyboardInterrupt, TimeoutError) as exc:
-                            assert type(exc) is (TimeoutError if mode == 'retain-timeout' else KeyboardInterrupt)
+                            assert type(exc) is (TimeoutError if mode.endswith('-timeout') else KeyboardInterrupt)
                             failure = exc
                         else:
                             raise AssertionError('mutation failure swallowed')
@@ -547,9 +578,8 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
                     assert gate.stop_proved(namespace) is (mode != 'close-and-proof-fail')
                     if failure is not None:
                         report = gate.stop_refusal(failure)
-                        code = 'step-failed' if mode == 'no-exec' else 'store-outcome-unknown'
                         assert report == dict(version=1, strictState='unverified', phase='stop',
-                                              code=code, cleanup='unproven')
+                                              code='store-outcome-unknown', cleanup='unproven')
                         if mode == 'missing':
                             print('lost-reply', json.dumps(report))
                     expect_unproven(action, 'finalization-enrollment-unavailable')
@@ -557,7 +587,9 @@ if target.name in ('confirmed', 'bad-exit', 'bad-reply'):
             record(case, 1)
             unknown = case in ('missing', 'interrupted', 'bad-exit', 'bad-reply')
             assert gate.receipt_outcome_unknown() is unknown
-            pending = case not in ('confirmed', 'no-exec')
+            pending = case != 'confirmed'
+            if case.startswith('custody-'):
+                assert not (Path(root) / case).exists()
             assert gate.stop_outcome_unknown() is pending
             if case == 'missing':
                 saved = json.loads((Path(root) / case).read_bytes())

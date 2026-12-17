@@ -25,7 +25,8 @@ HERE = Path(__file__).resolve().parent
 capture = runpy.run_path(str(HERE / 'strict-capture-admission-probe.py'))
 terminal_host = runpy.run_path(str(HERE / 'strict-terminal-host-probe.py'))
 lifecycle = runpy.run_path(str(HERE / 'strict-lifecycle-fault-probe.py'))
-request_stop = runpy.run_path(str(HERE / 'strict-graceful-stop-probe.py'))['request_stop']
+graceful = runpy.run_path(str(HERE / 'strict-graceful-stop-probe.py'))
+request_stop = graceful['request_stop']
 CaptureLauncher = capture['CaptureLauncher']
 AuthorityReadinessFailure = capture['binding']['AuthorityReadinessFailure']
 ReportTimeout = capture['binding']['ReportTimeout']
@@ -629,7 +630,8 @@ class NamespaceLauncher(CaptureLauncher):
         try:
             receipt = self.supervisor.record_finalization(namespace, close_admissions=close_admissions,
                                                           request_stop=planned, prove_stopped=proof,
-                                                          retain_capture=retain_capture)
+                                                          retain_capture=retain_capture,
+                                                          retain_request=graceful['retain_fixture_request'])
         except BaseException:
             if closure_attempted:
                 self.peer_fault = True
