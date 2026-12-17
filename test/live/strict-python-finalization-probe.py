@@ -39,7 +39,8 @@ def record_with_supervisor(fixture, lifecycle, namespace, node, capture, context
         return fixture["request_stop"](vars(lifecycle), owned, started, deadline)["stopPath"]
 
     reply = supervisor.record_finalization(namespace, close_admissions=close_admissions,
-                                           request_stop=request_stop, prove_stopped=proof, retain_capture=capture)
+                                           request_stop=request_stop, prove_stopped=proof, retain_capture=capture,
+                                           retain_request=fixture["retain_fixture_request"])
     return json.dumps(reply, separators=(",", ":")).encode("ascii")
 
 

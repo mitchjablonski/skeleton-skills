@@ -123,7 +123,16 @@ def run_finalization(case):
         return probe['lifecycle']['NamespaceStopProof'](
             'boot-id', 'pid:[123]', 100, 40, 101, (('init', 41, 102), ('worker', 42, 103)))
 
+    retained = []
+
+    def custody(enrollment, request):
+        assert enrollment is enrolled and launcher.supervisor.stop_outcome_unknown()
+        events.append('custody')
+        retained.append(request)
+        return True
+
     def writer(enrollment, binding, request, *, before_send):
+        assert retained == [request]
         assert enrollment is enrolled and launcher.supervisor.stop_proved(namespace)
         assert binding['expectedFinalCaptureVersion'] == CAPTURE
         assert json.loads(request)['receipt']['finalCaptureVersion'] == CAPTURE
@@ -145,6 +154,7 @@ def run_finalization(case):
         launcher.supervisor._owned[id(namespace)].attempted = True
 
     with patch.dict(Launcher.finalize_active.__globals__, request_stop=planned), \
+         patch.dict(probe['graceful'], retain_fixture_request=custody), \
          patch.dict(probe['lifecycle'], prove_stopped=prove), \
          patch.dict(StopHandoff.record_finalization.__globals__, _writer_reply=writer):
         action = lambda: launcher.finalize_active(fill)
@@ -175,7 +185,7 @@ def run_finalization(case):
     if case in ('success', 'verify-mismatch'):
         assert not launcher.peer_fault
         assert events == prefix + ['planned', 'proof', 'reap', 'retain-finalization-capture',
-                                   'writer', 'verify-finalization-receipt']
+                                   'custody', 'writer', 'verify-finalization-receipt']
         admission.invalidate.assert_not_called()
     else:
         assert launcher.peer_fault
