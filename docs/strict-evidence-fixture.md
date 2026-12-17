@@ -6,8 +6,9 @@ No command creates keys, opens an endpoint or reads evidence from a workspace.
 
 ## Outside host lifecycle
 
-1. Create one `createEvidenceHost` per supervisor lifetime. Pin the public
-   Ed25519 key, project and session on the host. Inject the trusted synchronous
+1. Create one `createEvidenceHost` per supervisor lifetime, with the project and
+   session. Give its generation to the signer, then pin the signer's public
+   Ed25519 key once with `pinPublicKey()`. The host issues nothing before that. Inject the trusted synchronous
    verifier. Each host draws a fresh 32-byte generation and starts at floor 0.
 2. Bind exactly one signer to that generation, project and session and the
    matching private key. Never replace a signer in the same generation.
@@ -69,3 +70,27 @@ that ends inside a frame is a refusal.
 The codec checks shape only. Its caller must match the generation, allow one
 outstanding request, retire the channel on late bytes or a deadline, and verify
 every reply. Run `node --test test/strict-evidence-frame.test.mjs`.
+
+## Two-process lifecycle fixture
+
+`test/fixtures/strict-evidence-lifecycle.mjs` runs the host in one process and a
+signer in a child. It lives under `test/` and is not an isolation boundary: both
+processes have the same user, so a same-user process could still inspect them.
+
+- **Keys.** The child makes its own key pair. Only the public key is sent, in the
+  key frame. The child's arguments hold the project, session and generation, and
+  its environment is empty.
+- **Channel.** On Linux, Node's extra `"pipe"` descriptor is an unnamed Unix
+  socketpair, with no listener. Each process holds one end, close-on-exec. The
+  fixture's host is also its launcher, so it keeps its end; a child started later
+  has neither. The production launcher must still close both before the agent.
+- **Exchange.** One request at a time, under one monotonic deadline that partial
+  data does not extend. The key frame has its own deadline.
+- **Retirement.** A timeout, partial frame, lost reply, peer exit, refusal or
+  unexpected bytes close the host and the channel, and kill the child, for good.
+  After an accepted `ended` the child exits by itself. A replacement is a new
+  host, generation, child and key.
+- **Facts and clock.** The fact source is fake and cannot report `active`. The
+  wall clock is faked too, because a real one can step back, as seen by seconds
+  on one WSL machine. The host refuses a reply after such a step, which retires
+  the generation. Which clock production trusts is still open.

@@ -147,7 +147,8 @@ test("bad arguments: a chunk that isn't bytes closes the decoder, and unknown si
 
 test("a real signed exchange passes through frames and the verifier", () => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519"), ids = { projectId: "project-1", sessionId: "session-1" };
-  const host = createEvidenceHost({ publicKey, ...ids, verifyRuntimeEvidence }), { launchGeneration } = host;
+  const host = createEvidenceHost({ ...ids, verifyRuntimeEvidence }), { launchGeneration } = host;
+  host.pinPublicKey(publicKey);
   const toSigner = createEvidenceFrameDecoder("signer"), toHost = expecting("reply");
   const { challenge, issuedAt } = host.issue();
   const request = toSigner.push(encodeEvidenceFrame("request", { format: FORMAT, kind: "request", ...ids, launchGeneration, challenge }));

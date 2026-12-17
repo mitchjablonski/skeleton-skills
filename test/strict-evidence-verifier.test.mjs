@@ -226,7 +226,8 @@ test("round trip: the real signer and host from #557, through this verifier and 
   const ids = { projectId: "project-1", sessionId: "session-1" }, floors = [];
   const extra = { active: { enforcementProfile: "fixture-profile", revision: 3 }, unverified: { reason: "state-diverged" } };
   const launch = () => {
-    const host = createEvidenceHost({ publicKey, ...ids, verifyRuntimeEvidence: (envelope, pins) => { floors.push(pins.floor); return verifyRuntimeEvidence(envelope, pins); } });
+    const host = createEvidenceHost({ ...ids, verifyRuntimeEvidence: (envelope, pins) => { floors.push(pins.floor); return verifyRuntimeEvidence(envelope, pins); } });
+    host.pinPublicKey(publicKey);
     return { host, signer: createEvidenceSigner({ privateKey, ...ids, launchGeneration: host.launchGeneration }) };
   };
   const respond = (signer, { challenge, issuedAt }, kind) => signer.sign({ kind, challenge, observedAt: iso(issuedAt), expiresAt: iso(issuedAt + MIN), ...extra[kind] });
