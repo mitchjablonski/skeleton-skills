@@ -419,14 +419,19 @@ directory and its parent before use. Neither operation creates a directory.
    opening the writer. The filename is the SHA-256 of the canonical JSON
    of the three IDs and generation sequence, followed by `.request`. Each
    0600 file holds the 64 ASCII bytes of the instance ID, LF, then the
-   original message. The adapter creates exclusively, syncs the file and
-   directory and checks the bytes again. Only `history-checked` acknowledges
+   original message. The adapter creates a `.pending` file exclusively,
+   syncs it, links it to the final name without replacement, unlinks the
+   pending name, syncs the directory and checks the bytes again. A leftover
+   pending name refuses both operations. Only `history-checked` acknowledges
    this step. On any other result or lost response, stop before sending.
    Preserve even a partial file. Never overwrite or retry a consumed slot.
 3. With verified shutdown and independent current pins, the host can call
    `checkRetainedStopReceipt(plan, pins)` to check the original byte digest
    and run the receipt comparison above under the same mount approval lock.
-   A match cannot clear a prior storage failure or grant restart.
+   A request without a matching receipt remains unknown. A receipt without
+   a request also refuses. Block launch and restart in both cases. Keep the
+   request after success. A match cannot clear a prior storage failure or
+   grant restart, even if the new file and directory syncs succeed.
 
 The two stores can roll back together. Independent durable pins, rollback
 checks, enrollment, supervisor wiring and reconciliation of every outstanding

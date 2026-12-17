@@ -450,6 +450,8 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
   assert.equal(retain(), refused);
   assert.equal(fs.existsSync(dir), false, "no implicit enrollment");
   fs.mkdirSync(dir, { mode: 0o700 });
+  const exposed = { ...plan, writableBinds: [...plan.writableBinds, dir] };
+  assert.equal(retainProtectedStopRequest(exposed, pins, request), "history-refused");
   fs.chmodSync(dir, 0o750);
   assert.equal(retain(), refused);
   fs.chmodSync(dir, 0o700);
@@ -462,17 +464,23 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
   assert.deepEqual(fs.readdirSync(dir), []);
   const slot = hash('{"generationSequence":1,"projectId":"proj","reviewRoundId":"round","sessionId":"session"}');
   const file = path.join(dir, slot + ".request");
+  const pending = path.join(dir, slot + ".pending");
   const expected = Buffer.concat([Buffer.from(instanceId + "\n"), request]);
   const sync = fs.fsyncSync;
   const barriers = [];
   const trace = t.mock.method(fs, "fsyncSync", fd => {
     const target = fs.readlinkSync("/proc/self/fd/" + fd);
-    if (target === file || target === dir) barriers.push(target);
+    if (target === pending || target === dir) barriers.push(target);
     sync(fd);
   });
+  const link = fs.linkSync;
+  const publish = t.mock.method(fs, "linkSync", (from, to) => {
+    if (from === pending && to === file) barriers.push("publish");
+    link(from, to);
+  });
   try { assert.equal(retain(), "history-checked"); }
-  finally { trace.mock.restore(); }
-  assert.deepEqual(barriers, [file, dir]);
+  finally { trace.mock.restore(); publish.mock.restore(); }
+  assert.deepEqual(barriers, [pending, "publish", dir]);
   assert.equal(fs.statSync(file).mode & 0o7777, 0o600);
   assert.equal(retain(), refused, "even an exact duplicate cannot resend");
   assert.equal(retain({ ...pins, instanceId: "0".repeat(64) }), refused);
@@ -523,8 +531,11 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
   const changed = wire({ ...sent, generationSequence: 4, provedAtBootNs: 987654322 });
   assert.equal(retain({ ...fourthPins, requestSha256: hash(changed) }, changed), refused);
   assert.deepEqual(fs.readFileSync(partial), Buffer.concat([Buffer.from(instanceId + "\n"), fourth.subarray(0, 5)]));
+  assert.match(partial, /\.pending$/);
+  assert.equal(fs.existsSync(partial.replace(/\.pending$/, ".request")), false);
   return () => {
     assert.equal(check(), "history-checked");
+    assert.equal(checkRetainedStopReceipt(exposed, pins), "history-refused");
     failSync("file", check);
     failSync("directory", check);
     assert.equal(check({ ...pins, instanceId: "0".repeat(64) }), refused);
@@ -549,7 +560,9 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
   };
 }
 
-for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks revoked ${phase} history against the enrolled receipt`, t => {
+for (const phase of ["skeleton", "fill", "custody"]) linux(phase === "custody"
+  ? "F5 retains exact requests before sending and checks them against the receipt after restart"
+  : `F5 stop reconciliation checks revoked ${phase} history against the enrolled receipt`, t => {
   const f = operatorFixture(t);
   if (!f) return;
   const { plan, run } = f;
@@ -580,7 +593,7 @@ for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks r
     });
     return true;
   }), "history-checked");
-  if (phase === "fill") assert.equal(authority.verifyAndCommit({ action: "approve", code: deriveHumanCode(state, "approve", key),
+  if (phase !== "skeleton") assert.equal(authority.verifyAndCommit({ action: "approve", code: deriveHumanCode(state, "approve", key),
     requestId: "approve" }).kind, "committed");
   const sent = {
     ...context, format: 1, generationSequence: 1, finalCaptureVersion: final.captureVersion,
@@ -598,7 +611,13 @@ for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks r
   const { instanceId } = store.readInstanceIdentity();
   captures.put(final);
   store.registerGeneration(1);
-  const checkCustody = phase === "fill" && exerciseCustody(t, plan, context, instanceId, sent, wire);
+  if (phase === "custody") {
+    assert.equal(authority.endSession({ requestId: "end" }).kind, "admissions-revoked");
+    const checkCustody = exerciseCustody(t, plan, context, instanceId, sent, wire);
+    store.recordStopReceipt(sent);
+    checkCustody();
+    return;
+  }
   store.recordStopReceipt(sent);
   assert.equal(check(instanceId), refused, "live admissions");
   assert.equal(authority.endSession({ requestId: "end" }).kind, "admissions-revoked");
@@ -606,7 +625,6 @@ for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks r
     assert.equal(check(instanceId), refused, "revocation alone cannot settle a fill receipt");
     return;
   }
-  checkCustody();
   const record = path.join(f.root, "authority-v1", "human-authority.json");
   const blob = path.join(captures.directory, final.captureVersion + ".json");
   const evidence = path.join(dir, "stop-evidence.json");
