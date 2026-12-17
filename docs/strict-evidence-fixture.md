@@ -42,7 +42,30 @@ and is separate from the authority revision in an active observation.
 
 Run `node --test test/strict-evidence-signer.test.mjs` for independent byte
 and lifecycle checks. Isolated host tests use a signature-only test double.
-The host currently takes a parsed envelope. Future transport must enforce
-the 8192-byte envelope limit before parsing and reject duplicate keys.
+The host takes a parsed envelope. Transport must enforce the 8192-byte limit
+before parsing and reject duplicate keys; the frame codec below does both.
 Production key custody, trusted observation, authenticated transport and
 qualification remain open. No test result here grants launch or restart.
+
+## Channel frames
+
+`lib/strict-evidence-frame.mjs` is a pure codec for the private channel agreed
+on [#76](https://github.com/mitchjablonski/skeleton-skills/issues/76#issuecomment-7792081205).
+No transport uses it yet. A frame is a 4-byte big-endian length, then 1 to 8192
+bytes of canonical JSON. The length is refused before the body is allocated.
+
+| Frame | Direction | Exact fields |
+|---|---|---|
+| key | signer to host, first and once | `format`, `kind`, `launchGeneration`, `publicKey` (raw 32 bytes, base64) |
+| request | host to signer | `format`, `kind`, `projectId`, `sessionId`, `launchGeneration`, `challenge` |
+| reply | signer to host, after the key | `payload`, `signature` (the verifier's envelope, unchanged) |
+
+`format` is `skel/strict-evidence-channel/v1`. Each side expects one kind at a
+time, so a second key, a reply before the key or a frame sent the wrong way is
+refused. So are bytes after a complete frame in the same chunk, because each
+side waits for the other. Any refusal closes the decoder for good, and a stream
+that ends inside a frame is a refusal.
+
+The codec checks shape only. Its caller must match the generation, allow one
+outstanding request, retire the channel on late bytes or a deadline, and verify
+every reply. Run `node --test test/strict-evidence-frame.test.mjs`.
