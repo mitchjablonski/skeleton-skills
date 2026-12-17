@@ -26,7 +26,7 @@ UNAVAILABLE = admission['capture']['UNAVAILABLE']
 state = {'phase': 'fill', 'revision': 1, 'reviewVersion': 'a' * 64,
          'captureVersion': 'b' * 64, 'admissions': 'live'}
 enrollment = object()
-generation = SimpleNamespace(enrollment=enrollment)
+generation = SimpleNamespace(enrollment=enrollment, reconcile_history=lambda candidate: candidate is enrollment)
 report = SimpleNamespace(origin=generation, sequence=0, state=state.copy())
 events = []
 
@@ -49,6 +49,7 @@ def check_report_deadline():
     for ticks, chunks, expected, reads in (
         ((0, .1, .2, .3, .4, .5), (b'{"phase":"fill"}', b''), {'phase': 'fill'}, 2),
         ((0, .1, 1), (b'{"phase":"fill"}', b''), None, 0),
+        ((0, .1, .2, 1), (b'{"phase":"fill"}', b''), None, 1),
         ((0, .1, .2, .3, .4, 1), (b'{"phase":"fill"}', b''), None, 2),
     ):
         timer = SimpleNamespace(monotonic=Mock(side_effect=ticks))
@@ -59,9 +60,48 @@ def check_report_deadline():
             except ReportTimeout as error:
                 assert type(error) is ReportTimeout
                 assert str(error) == 'missing report EOF'
+                assert error.bytes_read == (len(chunks[0]) if reads else 0)
+                assert error.eof is (reads == 2)
                 result = None
         assert result == expected
         assert read.call_count == reads
+
+
+def check_listener_deadline():
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+        launcher = NamespaceLauncher('node', Path(tmp), lambda *_: True, protected=True)
+        selected = SimpleNamespace(expected=state.copy(), directory=Path(tmp), identity='test')
+        launcher.current = SimpleNamespace(enrollment=selected)
+        for phase, status in (('initial', None), ('replacement', 23)):
+            child = Mock()
+            child.poll.return_value = status
+            launcher.spawn = Mock(return_value=child)
+            timer = SimpleNamespace(monotonic=Mock(side_effect=[1, 1.25, 7.75]))
+            reader = Mock(side_effect=AdmissionReportTimeout('private', bytes_read=9))
+            with patch.dict(launcher.stage_listener.__globals__, time=timer), \
+                    patch.dict(admission['capture'], read_json=reader):
+                launcher.stage_listener(selected)
+            cleanup.callback(launcher.listener_scopes[-1].lifeline.close)
+            assert reader.call_args.kwargs == {'timeout': 6}
+            child.poll.assert_called_once_with()
+            child.poll.return_value = 0  # Status at refusal must survive later cleanup.
+            try:
+                launcher.require_listener(launcher.current, phase=phase)
+            except admission['ListenerReadinessTimeout'] as error:
+                assert str(error) == 'listener-readiness-report-timeout'
+                assert error.phase == phase
+                assert error.progress == {
+                    'listenerScopeAgeMs': 6750, 'listenerScopeExitStatus': status,
+                    'listenerReadMs': 6500, 'listenerBudgetMs': 6000,
+                    'listenerBytesRead': 9, 'listenerEof': False,
+                }
+            else:
+                raise AssertionError('missing listener refusal')
+        with patch.dict(admission['capture'], read_json=Mock(side_effect=RuntimeError('missing report EOF'))):
+            launcher.stage_listener(selected)
+        cleanup.callback(launcher.listener_scopes[-1].lifeline.close)
+        assert launcher.listener_timeout is None
+        assert launcher.listener_refusal == 'listener-readiness-report-invalid'
 
 
 def check_authority_precedes_console():
@@ -335,7 +375,7 @@ def check_workspace_stage():
         for fault in ('unavailable', 'outside', 'changed', 'bad-copy', 'late-write', 'argv-write', 'ok'):
             stage = owned / ('stage-' + fault)
             selected = SimpleNamespace(directory=owned / 'history', expected=staged, identity='selected')
-            generation = SimpleNamespace(enrollment=selected)
+            generation = SimpleNamespace(enrollment=selected, reconcile_history=lambda candidate: candidate is selected)
             report = SimpleNamespace(origin=generation, state=staged, sequence=0)
             launcher = NamespaceLauncher('/unused/node', root, None)
             launcher.current = generation
@@ -407,6 +447,89 @@ def check_workspace_stage():
         runner.launch.assert_not_called()
 
 
+def check_history_reconciliation():
+    stage = binding['stage_generation']
+    forbidden = Mock(side_effect=AssertionError('unsettled history reached a peer or workspace'))
+    for outcome in (False, None, 1, 'history-checked', 'history-refused', TimeoutError(), KeyboardInterrupt()):
+        def reconcile(candidate):
+            assert candidate is enrollment
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        # No descriptors or peers before independent reconciliation, even
+        # for a brand new host with an empty local ledger.
+        with patch.object(stage.__globals__['socket'], 'socketpair', forbidden):
+            try:
+                stage(enrollment, forbidden, forbidden, reconcile_history=reconcile)
+            except (TimeoutError, KeyboardInterrupt) as exc:
+                assert exc is outcome
+            except RuntimeError as exc:
+                assert str(exc) == 'store-outcome-unknown' and not isinstance(outcome, BaseException)
+            else:
+                raise AssertionError('unsettled history staged')
+
+        for sequence in (0, 1):
+            seen = []
+
+            def observe(candidate):
+                seen.append(candidate)
+                return True if len(seen) <= sequence else reconcile(candidate)
+
+            owner = SimpleNamespace(enrollment=enrollment, reconcile_history=observe)
+            gate = LaunchAdmission(owner, state, lambda _: True)
+            current = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+            if sequence:
+                assert gate.admit(enrollment, current, 0, lambda *_: True, lambda _: 'first') == 'first'
+                current.sequence = 1
+            try:
+                assert gate.admit(enrollment, current, sequence, forbidden, forbidden) is None
+                assert not isinstance(outcome, BaseException)
+            except (TimeoutError, KeyboardInterrupt) as exc:
+                assert exc is outcome
+            assert not gate.bound_to(owner)
+            current.sequence += 1
+            assert gate.admit(enrollment, current, current.sequence, forbidden, forbidden) is None
+            assert seen == [enrollment] * (sequence + 1)
+
+    for fault in ('changed-before', 'changed-during', 'invalidated'):
+        def change(candidate):
+            assert candidate is enrollment and fault != 'changed-before'
+            if fault == 'invalidated':
+                gate.invalidate()
+            else:
+                owner.enrollment = object()
+            return True
+
+        owner = SimpleNamespace(enrollment=enrollment, reconcile_history=change)
+        gate = LaunchAdmission(owner, state, lambda _: True)
+        if fault == 'changed-before':
+            owner.enrollment = object()
+        current = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+        assert gate.admit(enrollment, current, 0, forbidden, forbidden) is None
+        owner.enrollment = enrollment
+        assert not gate.bound_to(owner)
+    forbidden.assert_not_called()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        selected = binding['Enrollment'](Path(tmp) / 'history', 'selected', state)
+        launcher = NamespaceLauncher('node', Path(tmp), None)
+        assert not launcher.supervisor.stop_outcome_unknown()
+        launcher.unsettled_history.add(selected.identity)
+        expect_runtime_error(lambda: launcher.stage(selected, approved=True), 'store-outcome-unknown')
+        assert launcher.current is None and not launcher.children and launcher.admission is None
+        launcher.unsettled_history.clear()
+        with patch.object(launcher, 'spawn', return_value=SimpleNamespace(poll=lambda: None)):
+            owner = launcher.stage(selected, approved=True)
+        try:
+            launcher.unsettled_history.add(selected.identity)
+            current = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+            assert launcher.admission.admit(selected, current, 0, forbidden, forbidden) is None
+            assert not launcher.admission.bound_to(owner)
+        finally:
+            owner.close_reports()
+
+
 def check_challenge_pipes():
     stage = binding['stage_generation']
     first, second = bytes(range(32)), bytes(reversed(range(32)))
@@ -426,7 +549,8 @@ def check_challenge_pipes():
                 os.write(ready, json.dumps(invalid.get(fault, reply)).encode())
                 os.write(resumed, json.dumps(dict(reply, challenge=second.hex())).encode())
 
-            owner = stage(enrollment, lambda _: None, console, refresh=True, launch_check=True)
+            owner = stage(enrollment, lambda _: None, console, refresh=True, launch_check=True,
+                          reconcile_history=lambda candidate: candidate is enrollment)
             stack.callback(owner.close_reports)
             assert owner.report().state == state
             # Predictable nonces only in this fixture let us preload replies
@@ -463,7 +587,7 @@ def check_protected_launch_observation():
         for fault in (*early, 'wrong-state', 'stale', 'peer-loss', 'timeout', 'prepare-refused', 'prepare-error'):
             launcher = NamespaceLauncher('node', root, None, protected=True)
             selected = SimpleNamespace(expected=state, identity='selected', directory=root / 'history')
-            owner = launcher.current = SimpleNamespace(enrollment=selected)
+            owner = launcher.current = SimpleNamespace(enrollment=selected, reconcile_history=launcher.reconcile_history)
             initial = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
             owner.report = lambda: initial
             trace = []
@@ -519,7 +643,7 @@ def check_protected_launch_observation():
         # materialized, bound workspace with the exact current owner.
         launcher = NamespaceLauncher('node', root, None, protected=True)
         selected = SimpleNamespace(expected=state, identity='selected', directory=root / 'history')
-        owner = launcher.current = SimpleNamespace(enrollment=selected)
+        owner = launcher.current = SimpleNamespace(enrollment=selected, reconcile_history=launcher.reconcile_history)
         initial = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
         owner.report = lambda: initial
         trace = []
@@ -577,10 +701,12 @@ def check_protected_launch_observation():
 
 
 def check():
+    check_history_reconciliation()
     check_challenge_pipes()
     check_protected_launch_observation()
     check_workspace_stage()
     check_report_deadline()
+    check_listener_deadline()
     expected = state.copy()
     gate = LaunchAdmission(generation, expected, lambda _: True)
     expected['captureVersion'] = 'c' * 64

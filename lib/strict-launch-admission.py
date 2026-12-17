@@ -277,6 +277,7 @@ class LaunchAdmission:
     def __init__(self, generation, expected, peers_live):
         self._generation = generation
         self._enrollment = generation.enrollment
+        self._reconcile_history = generation.reconcile_history
         self._expected = _live_state(expected)
         self._peers_live = peers_live
         self._next_sequence = 0
@@ -313,7 +314,20 @@ class LaunchAdmission:
         self._next_sequence += 1
         self._admitting = True
         try:
-            if _live_state(getattr(report, 'state', None)) != self._expected or not self._live_generation(generation):
+            if _live_state(getattr(report, 'state', None)) != self._expected:
+                return None
+            # A readiness report cannot settle a write from a former host.
+            # Recheck on first admission and every restart. Lose the gate
+            # permanently on refusal, interruption or a changed binding.
+            settled = False
+            try:
+                settled = (generation.enrollment is enrollment
+                           and self._reconcile_history(enrollment) is True
+                           and generation.enrollment is enrollment and self._generation is generation)
+            finally:
+                if not settled:
+                    self.invalidate()
+            if not settled or not self._live_generation(generation):
                 return None
             _, _, review, capture = self._expected
             if materialize(review, capture) is not True:

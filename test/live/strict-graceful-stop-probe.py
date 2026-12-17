@@ -18,6 +18,25 @@ GRACE_SECONDS = 0.5
 SCRATCH_PREFIX = "strict-graceful-stop-"
 
 
+def retain_fixture_request(enrollment, request):
+    """Disposable private fixture only. No F5 enrollment or rollback claim."""
+    store = pathlib.Path(enrollment.stop_directory)
+    target = store.with_name(f"{store.name}-{enrollment.generation_sequence}.request")
+    pending = target.with_suffix(".pending")
+    with os.fdopen(os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+        stream.write(request)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.link(pending, target)
+    pending.unlink()
+    directory = os.open(target.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return target.read_bytes() == request
+
+
 def load_lifecycle():
     spec = importlib.util.spec_from_file_location(
         "strict_lifecycle_fault", HERE / "strict-lifecycle-fault-probe.py")

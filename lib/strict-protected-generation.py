@@ -10,14 +10,17 @@ import select
 import socket
 from subprocess import Popen
 import time
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 MAX_REPORT = 512
 TIMEOUT = 6
 
 
 class ReportTimeout(RuntimeError):
-    pass
+    def __init__(self, message, *, bytes_read=0, eof=False):
+        super().__init__(message)
+        self.bytes_read = bytes_read
+        self.eof = eof
 
 
 def _unique_object(pairs):
@@ -41,7 +44,7 @@ def read_json(reader, *, timeout=TIMEOUT):
         remaining = deadline - time.monotonic()
         if (remaining <= 0 or not select.select([reader], [], [], remaining)[0]
                 or time.monotonic() >= deadline):
-            raise ReportTimeout('missing report EOF')
+            raise ReportTimeout('missing report EOF', bytes_read=len(data))
         chunk = os.read(reader.fileno(), MAX_REPORT + 1 - len(data))
         if not chunk:
             report = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_object,
@@ -49,7 +52,7 @@ def read_json(reader, *, timeout=TIMEOUT):
             if not isinstance(report, dict):
                 raise ValueError('report must be a JSON object')
             if time.monotonic() >= deadline:
-                raise ReportTimeout('missing report EOF')
+                raise ReportTimeout('missing report EOF', bytes_read=len(data), eof=True)
             return report
         data.extend(chunk)
         if len(data) > MAX_REPORT:
@@ -89,6 +92,7 @@ class Generation:
     console: Popen
     reader: BinaryIO
     descriptors: frozenset
+    reconcile_history: Callable[[object], bool]
     consumed: bool = False
     launch: _Challenge | None = None
     restart: _Challenge | None = None
@@ -133,8 +137,17 @@ def _pipe(peers, reports, *, parent_reads):
     return reports.enter_context(parent), child_fd
 
 
-def stage_generation(enrollment, launch_authority, launch_console, *, refresh=False, launch_check=False):
-    """Stage a pair through trusted launch callbacks that track their child processes."""
+def stage_generation(enrollment, launch_authority, launch_console, *, reconcile_history,
+                     refresh=False, launch_check=False):
+    """Reconcile before opening either peer, including after supervisor loss.
+
+    The outside host must consult independent, current evidence for this
+    enrollment. Return literal True only if all earlier mutations are settled.
+    Neither a new supervisor's empty ledger nor a matching receipt alone is
+    sufficient. Keep writers excluded through staging and admission.
+    """
+    if enrollment is None or not callable(reconcile_history) or reconcile_history(enrollment) is not True:
+        raise RuntimeError('store-outcome-unknown')
     with ExitStack() as peers, ExitStack() as reports:
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         peers.enter_context(left)
@@ -159,7 +172,7 @@ def stage_generation(enrollment, launch_authority, launch_console, *, refresh=Fa
         descriptors.update(os.readlink(f'/proc/self/fd/{fd}') for fd in console_fds)
         console = launch_console(console_fds)
         generation = Generation(enrollment, authority, console, reader, frozenset(descriptors),
-                                launch=launch, restart=restart)
+                                reconcile_history=reconcile_history, launch=launch, restart=restart)
         peers.close()
         reports.pop_all()  # Generation owns the readiness pipes after setup succeeds.
         return generation

@@ -274,6 +274,17 @@ onBothStores(fakeAnchor)("a resumed read that finds the entry already live also 
   assert.deepEqual(verify(c, at(0)), MISSING);
 });
 
+onBothStores(fakeAnchor)("a resumed read that cannot clear the spent pending entry does not accept", newAnchor => {
+  const anchor = newAnchor(), c = coordinatorFor(anchor);
+  assert.throws(() => c.enroll(enrollRequest({ prove: () => { throw Error("crash"); } })), /crash/);
+  let clears = 0;
+  anchor.beforeClear = () => { clears++; throw Error("EIO"); };
+  assert.throws(() => verify(c, { ...at(0), prove: () => { assert.throws(() => verify(c, at(0))); } }));
+  anchor.beforeClear = null;
+  assert.equal(clears, 2); // the other opener's, then this read's second check
+  assert.equal(anchor.pendingId(CTX), ID);
+});
+
 onBothStores(fakeAnchor)("unlocked reads and refusals leave the stale pending entry alone", newAnchor => {
   const { anchor, c } = crashedConversion(newAnchor);
   assert.deepEqual(verify(c, { ...at(0), locked: false }), { action: "accept" });

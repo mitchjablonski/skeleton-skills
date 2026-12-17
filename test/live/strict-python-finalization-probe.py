@@ -14,7 +14,7 @@ def record_with_supervisor(fixture, lifecycle, namespace, node, capture, context
     admission_type = runpy.run_path(str(lib / "strict-launch-admission.py"))["LaunchAdmission"]
     enrollment = handoff["FinalizationEnrollment"](
         node, stop_directory, context["projectId"], context["sessionId"], context["reviewRoundId"], 1)
-    generation = SimpleNamespace(enrollment=enrollment)
+    generation = SimpleNamespace(enrollment=enrollment, reconcile_history=lambda candidate: candidate is enrollment)
     admission = admission_type(generation, {
         "phase": "fill", "revision": 1, "reviewVersion": "a" * 64, "captureVersion": "b" * 64,
         "admissions": "live",
@@ -39,7 +39,8 @@ def record_with_supervisor(fixture, lifecycle, namespace, node, capture, context
         return fixture["request_stop"](vars(lifecycle), owned, started, deadline)["stopPath"]
 
     reply = supervisor.record_finalization(namespace, close_admissions=close_admissions,
-                                           request_stop=request_stop, prove_stopped=proof, retain_capture=capture)
+                                           request_stop=request_stop, prove_stopped=proof, retain_capture=capture,
+                                           retain_request=fixture["retain_fixture_request"])
     return json.dumps(reply, separators=(",", ":")).encode("ascii")
 
 

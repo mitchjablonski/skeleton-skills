@@ -68,6 +68,24 @@ that no materialization worker or namespace starts and durable bytes stay
 unchanged. A separate case loses the console during namespace startup and
 requires full teardown and wrapper reaping before admission returns.
 
+### Prior writes at launch and restart
+
+The host must supply a synchronous `reconcile_history(enrollment)` check.
+It runs before opening the authority or console, including when a new
+supervisor has lost the old one's memory. It runs again after the report
+matches, before materializing a capture on first admission or restart.
+Only literal `True` confirms that earlier writes are settled for this
+enrollment. A refusal or interruption during admission invalidates that
+gate. A consumed stop proof stays consumed even if staging refuses.
+
+The check must consult independent, current host evidence and exclude
+concurrent writers while the result is used. A visible receipt alone
+cannot resolve a storage error or an outstanding admission, capture or
+retirement write. The disposable launcher models unresolved history
+separately from the running supervisor. Production still needs a bounded
+adapter with durable pins and rollback checks. Neither the callback nor
+the fixture grants approval or establishes shutdown.
+
 ### Fresh generation on reopen
 
 The protected suite also runs `fresh-generation-reopen`. This exercises
@@ -111,7 +129,15 @@ admission gate and durably revokes authority admissions. The supervisor proves
 teardown and reaps the wrapper before the host captures the stopped stage.
 Only the host capture worker receives the stage descriptor.
 
-The supervisor tracks an outstanding receipt write from immediately before
+Before opening the receipt writer, the supervisor calls the trusted host's
+`retain_request(enrollment, request)` with the owned enrollment and the
+same immutable bytes the writer will receive. Only literal `True` acknowledges
+durable custody. Start tracking uncertainty before that call. Keep it until
+the writer confirms the receipt, even if starting the writer fails. A lost
+custody acknowledgment stops the send. A request with no receipt still
+needs reconciliation. Neither case allows another attempt.
+
+The supervisor separately tracks an outstanding receipt write from immediately before
 the first send until the writer exits successfully and its exact reply
 matches the generation and final capture. A missing or invalid reply leaves
 the write in doubt even after the namespace stops. The same supervisor
@@ -126,8 +152,10 @@ capture. The instance ID and latest receipt must match in one verified
 snapshot. Even an exact match cannot prove durability after an earlier
 storage error, settle a separate operation, prove
 current shutdown or authorize another launch. The disposable namespace
-fixture keeps its own layout. The real launcher must still integrate this
-check and preserve the original host evidence across a crash.
+fixture saves and syncs a copy in disposable host scratch beside the stop
+directory. It has no independent enrollment pins. The real launcher must
+still connect the [F5 custody adapter](strict-filesystem-boundary.md#retaining-the-original-stop-request-before-sending),
+protect those pins and reconcile unknown writes across a crash.
 
 The host reopens the acknowledged stop receipt and installs the captured
 output as an immutable version. It checks that publication refuses before
@@ -274,6 +302,14 @@ launcher distinguishes the private window check from the HTTP listener
 health check. These labels carry no navigation data. After an empty
 report, diagnostics allow the existing scope cleanup interval to collect
 the worker exit status. Admission deadlines and evidence are unchanged.
+
+For a headless listener readiness timeout, the fixture reports the case,
+initial or replacement phase, elapsed read time and budget in milliseconds,
+bytes read and whether the reader saw EOF before timing out. It records the
+owned listener scope's age and exit status before cleanup. A null status
+means the scope had no observed exit at that point. It says nothing about
+which child was slow. No report contents are included. The timeout still
+fails the run and retains scratch.
 
 The protected fixture also watches the owned control-console pidfd while
 it reads the terminal. A console that exits with the fixture watchdog
