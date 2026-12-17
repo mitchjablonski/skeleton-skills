@@ -390,8 +390,9 @@ operator-approved ext4 mount. Check their identities before and after use.
 exclude concurrent writers and supply the independently retained enrollment
 instance ID and exact sent request bytes. Pass the original compact
 `recordStopReceipt` message as a Buffer. The host and writer share one
-bounded decoder. A parsed receipt or a reconstructed message cannot
-establish what the supervisor sent. A missing pin, missing or locked
+bounded decoder. The comparison uses the decoded receipt digest. It cannot
+distinguish the original message from an equivalent reconstruction.
+Preserving the original bytes is the host's job. A missing pin, missing or locked
 store, different enrollment or generation, or unverified capture refuses.
 Never take the expected identity from the directory under inspection.
 `history-checked` means the matching receipt was visible and this check's
@@ -399,8 +400,37 @@ syncs succeeded. If the original write or an earlier sync reported a storage
 error, stop writers and check storage health before using the store again.
 A later match or successful sync cannot establish durability after that error.
 A refusal cannot distinguish a missing write from an unobservable one. Keep the state for
-outside reconciliation and do not resend. Durable custody of the pins and
-the original request, enrollment wiring and rollback protection remain open.
+outside reconciliation and do not resend.
+
+#### Retaining the original stop request before sending
+
+The offline adapter requires a separately provisioned, durable
+`<storeParent>/stop-requests-v1` on the approved mount. This private
+0700 directory stays outside the agent, `history-v1` and `stop-v1`.
+The host must exclude concurrent changes. Provisioning must sync the
+directory and its parent before use. Neither operation creates a directory.
+
+1. After proving shutdown and retaining the capture, the supervisor freezes
+   the exact request. The host must independently protect the enrollment
+   `instanceId`, `projectId`, `sessionId`, `reviewRoundId`, `generationSequence`
+   and the lowercase SHA-256 of those request bytes (`requestSha256`).
+   Never learn these pins from the files being checked.
+2. Call `retainProtectedStopRequest(plan, pins, requestBytes)` once before
+   opening the writer. The filename is the SHA-256 of the canonical JSON
+   of the three IDs and generation sequence, followed by `.request`. Each
+   0600 file holds the 64 ASCII bytes of the instance ID, LF, then the
+   original message. The adapter creates exclusively, syncs the file and
+   directory and checks the bytes again. Only `history-checked` acknowledges
+   this step. On any other result or lost response, stop before sending.
+   Preserve even a partial file. Never overwrite or retry a consumed slot.
+3. With verified shutdown and independent current pins, the host can call
+   `checkRetainedStopReceipt(plan, pins)` to check the original byte digest
+   and run the receipt comparison above under the same mount approval lock.
+   A match cannot clear a prior storage failure or grant restart.
+
+The two stores can roll back together. Independent durable pins, rollback
+checks, enrollment, supervisor wiring and reconciliation of every outstanding
+write are still required. This adapter does not activate a launcher.
 
 #### Operator preparation for a future F5 launch
 

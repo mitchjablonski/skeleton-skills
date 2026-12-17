@@ -8,7 +8,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
-import { checkProtectedFillHistory, checkProtectedStopReceipt, withProtectedHistory } from "../lib/strict-protected-history.mjs";
+import {
+  checkProtectedFillHistory, checkProtectedStopReceipt, checkRetainedStopReceipt,
+  retainProtectedStopRequest, withProtectedHistory,
+} from "../lib/strict-protected-history.mjs";
 import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
 import { createHash } from "node:crypto";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
@@ -435,6 +438,117 @@ linux("F5 fill reopen checks the pinned live authority and stored bytes without 
   assert.equal(check(), refused);
 });
 
+function exerciseCustody(t, plan, context, instanceId, sent, wire) {
+  const dir = path.join(plan.storeParent, "stop-requests-v1");
+  const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+  const request = wire(sent);
+  const pins = { ...context, generationSequence: 1, instanceId, requestSha256: hash(request) };
+  const refused = "history-reconciliation-required";
+  const check = (input = pins) => checkRetainedStopReceipt(plan, input);
+  const retain = (input = pins, bytes = request) => retainProtectedStopRequest(plan, input, bytes);
+  assert.equal(check(), refused);
+  assert.equal(retain(), refused);
+  assert.equal(fs.existsSync(dir), false, "no implicit enrollment");
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.chmodSync(dir, 0o750);
+  assert.equal(retain(), refused);
+  fs.chmodSync(dir, 0o700);
+  for (const override of [{ projectId: "other" }, { sessionId: "other" }, { reviewRoundId: "other" },
+    { generationSequence: 2 }, { instanceId: "" }, { requestSha256: "b".repeat(64) }, { extra: true }]) {
+    assert.equal(retain({ ...pins, ...override }), "history-refused");
+  }
+  assert.equal(retain({ ...pins, get instanceId() { throw Error("getter"); } }), "history-refused");
+  assert.equal(retain(pins, Buffer.from("{}")), "history-refused");
+  assert.deepEqual(fs.readdirSync(dir), []);
+  const slot = hash('{"generationSequence":1,"projectId":"proj","reviewRoundId":"round","sessionId":"session"}');
+  const file = path.join(dir, slot + ".request");
+  const expected = Buffer.concat([Buffer.from(instanceId + "\n"), request]);
+  const sync = fs.fsyncSync;
+  const barriers = [];
+  const trace = t.mock.method(fs, "fsyncSync", fd => {
+    const target = fs.readlinkSync("/proc/self/fd/" + fd);
+    if (target === file || target === dir) barriers.push(target);
+    sync(fd);
+  });
+  try { assert.equal(retain(), "history-checked"); }
+  finally { trace.mock.restore(); }
+  assert.deepEqual(barriers, [file, dir]);
+  assert.equal(fs.statSync(file).mode & 0o7777, 0o600);
+  assert.equal(retain(), refused, "even an exact duplicate cannot resend");
+  assert.equal(retain({ ...pins, instanceId: "0".repeat(64) }), refused);
+  const conflict = wire({ ...sent, provedAtBootNs: sent.provedAtBootNs + 1 });
+  assert.equal(retain({ ...pins, requestSha256: hash(conflict) }, conflict), refused);
+  assert.deepEqual(fs.readFileSync(file), expected);
+  assert.equal(check(), refused, "custody alone does not settle a write");
+
+  function failSync(target, action) {
+    let fired = false;
+    const fault = t.mock.method(fs, "fsyncSync", fd => {
+      const location = fs.readlinkSync("/proc/self/fd/" + fd);
+      if (target === "directory" ? location === dir : path.dirname(location) === dir) {
+        fired = true;
+        throw Error("storage failure");
+      }
+      sync(fd);
+    });
+    try { assert.equal(action(), refused); }
+    finally { fault.mock.restore(); }
+    assert.ok(fired);
+  }
+  for (const [sequence, target] of [[2, "file"], [3, "directory"]]) {
+    const bytes = wire({ ...sent, generationSequence: sequence });
+    const input = { ...pins, generationSequence: sequence, requestSha256: hash(bytes) };
+    failSync(target, () => retain(input, bytes));
+    assert.equal(retain(input, bytes), refused, "unknown outcome consumes the slot");
+  }
+  const fourth = wire({ ...sent, generationSequence: 4 });
+  const fourthPins = { ...pins, generationSequence: 4, requestSha256: hash(fourth) };
+  const write = fs.writeFileSync;
+  let partial;
+  const interrupted = t.mock.method(fs, "writeFileSync", (fd, data, ...args) => {
+    if (typeof fd === "number") {
+      const target = fs.readlinkSync("/proc/self/fd/" + fd);
+      if (path.dirname(target) === dir) {
+        partial = target;
+        write(fd, data.subarray(0, 70));
+        throw Error("interrupted");
+      }
+    }
+    return write(fd, data, ...args);
+  });
+  try { assert.equal(retain(fourthPins, fourth), refused); }
+  finally { interrupted.mock.restore(); }
+  assert.equal(check(fourthPins), refused);
+  assert.equal(retain(fourthPins, fourth), refused);
+  const changed = wire({ ...sent, generationSequence: 4, provedAtBootNs: 987654322 });
+  assert.equal(retain({ ...fourthPins, requestSha256: hash(changed) }, changed), refused);
+  assert.deepEqual(fs.readFileSync(partial), Buffer.concat([Buffer.from(instanceId + "\n"), fourth.subarray(0, 5)]));
+  return () => {
+    assert.equal(check(), "history-checked");
+    failSync("file", check);
+    failSync("directory", check);
+    assert.equal(check({ ...pins, instanceId: "0".repeat(64) }), refused);
+    assert.equal(check({ ...pins, requestSha256: "a".repeat(64) }), refused);
+    // Same decoded receipt and digest, different original bytes.
+    const { bootId, ...rest } = sent;
+    const reordered = wire({ bootId, ...rest });
+    assert.notDeepEqual(reordered, request);
+    fs.writeFileSync(file, Buffer.concat([Buffer.from(instanceId + "\n"), reordered]));
+    assert.equal(check(), refused);
+    fs.writeFileSync(file, expected);
+    fs.chmodSync(file, 0o640);
+    assert.equal(check(), refused);
+    fs.chmodSync(file, 0o600);
+    fs.linkSync(file, file + ".link");
+    assert.equal(check(), refused);
+    fs.unlinkSync(file + ".link");
+    assert.equal(check(), "history-checked");
+    fs.unlinkSync(file);
+    assert.equal(check(), refused);
+    assert.equal(fs.existsSync(file), false);
+  };
+}
+
 for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks revoked ${phase} history against the enrolled receipt`, t => {
   const f = operatorFixture(t);
   if (!f) return;
@@ -484,6 +598,7 @@ for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks r
   const { instanceId } = store.readInstanceIdentity();
   captures.put(final);
   store.registerGeneration(1);
+  const checkCustody = phase === "fill" && exerciseCustody(t, plan, context, instanceId, sent, wire);
   store.recordStopReceipt(sent);
   assert.equal(check(instanceId), refused, "live admissions");
   assert.equal(authority.endSession({ requestId: "end" }).kind, "admissions-revoked");
@@ -491,6 +606,7 @@ for (const phase of ["skeleton", "fill"]) linux(`F5 stop reconciliation checks r
     assert.equal(check(instanceId), refused, "revocation alone cannot settle a fill receipt");
     return;
   }
+  checkCustody();
   const record = path.join(f.root, "authority-v1", "human-authority.json");
   const blob = path.join(captures.directory, final.captureVersion + ".json");
   const evidence = path.join(dir, "stop-evidence.json");
