@@ -58,6 +58,13 @@ class RuntimeRefused(Exception):
     pass
 
 
+class ListenerReadinessTimeout(AssertionError):
+    def __init__(self, phase, progress):
+        super().__init__('listener-readiness-report-timeout')
+        self.phase = phase
+        self.progress = progress
+
+
 class WindowReadinessRefused(RuntimeRefused):
     def __init__(self, code, phase, *, unavailable):
         super().__init__(code)
@@ -250,6 +257,7 @@ class NamespaceLauncher(CaptureLauncher):
         self.terminal = None
         self.listener = None
         self.listener_refusal = None
+        self.listener_timeout = None
         self.listener_scopes = []
         self.peer_fault = False
         self.peer_watch = None
@@ -331,6 +339,7 @@ class NamespaceLauncher(CaptureLauncher):
         if self.listener is not None:
             raise RuntimeError('listener already staged')
         self.listener_refusal = None
+        self.listener_timeout = None
         selected = enrollment.expected if binding is None else binding
         versions = selected['reviewVersion'], selected['captureVersion']
         read_fd, write_fd = os.pipe()
@@ -359,17 +368,32 @@ class NamespaceLauncher(CaptureLauncher):
                     if role == 'decision-listener':
                         role = 'protected-window-listener'
                     worker_args = [profile, self.chrome_pin, str(control)]
+                started = time.monotonic()
                 process = self.spawn([*command, self.node, capture['WORKER'], role, enrollment.directory / 'captures',
                                       enrollment.identity, str(write_fd), *versions, *worker_args], tuple(pass_fds))
                 scope = ListenerScope(process, lifeline, window)
                 self.listener_scopes.append(scope)
                 scope_owner.pop_all()
+            budget = capture['TIMEOUT'] if window is None else WINDOW_READY_TIMEOUT
+            reading = time.monotonic()
             try:
-                ready = (capture['read_json'](report) if window is None else
-                         capture['read_json'](report, timeout=WINDOW_READY_TIMEOUT))
-            except RuntimeError as error:
-                self.listener_refusal = ('listener-readiness-report-timeout' if str(error) == 'missing report EOF'
-                                         else 'listener-readiness-report-invalid')
+                ready = capture['read_json'](report, timeout=budget)
+            except ReportTimeout as error:
+                self.listener_refusal = 'listener-readiness-report-timeout'
+                if window is None:
+                    # Snapshot before cleanup. The owned process is the scope, not its Node child.
+                    now = time.monotonic()
+                    self.listener_timeout = {
+                        'listenerScopeAgeMs': int((now - started) * 1000),
+                        'listenerScopeExitStatus': process.poll(),
+                        'listenerReadMs': int((now - reading) * 1000),
+                        'listenerBudgetMs': budget * 1000,
+                        'listenerBytesRead': error.bytes_read,
+                        'listenerEof': error.eof,
+                    }
+                return
+            except RuntimeError:
+                self.listener_refusal = 'listener-readiness-report-invalid'
                 return
             except (OSError, ValueError):
                 self.listener_refusal = (scope.startup_refusal() if window is not None else
@@ -402,6 +426,8 @@ class NamespaceLauncher(CaptureLauncher):
             if self.chrome_pin is not None:
                 raise WindowReadinessRefused(self.listener_refusal, phase,
                                              unavailable=phase == 'initial' and self.listener is None)
+            if self.listener_timeout is not None:
+                raise ListenerReadinessTimeout(phase, self.listener_timeout)
             raise AssertionError(self.listener_refusal)
 
     def admit_capture(self, selected, report, stage, stop=None):
@@ -1265,6 +1291,11 @@ def main():
     try:
         for case in cases:
             exercise(node, scratch, case, check_runtime, protected=args.protected_launcher, chrome_pin=chrome_pin)
+    except ListenerReadinessTimeout as exc:
+        print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.phase, **exc.progress}))
+        raise SystemExit(1)
     except AuthorityReadinessFailure as exc:
         print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
         print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,

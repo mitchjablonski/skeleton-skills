@@ -49,6 +49,7 @@ def check_report_deadline():
     for ticks, chunks, expected, reads in (
         ((0, .1, .2, .3, .4, .5), (b'{"phase":"fill"}', b''), {'phase': 'fill'}, 2),
         ((0, .1, 1), (b'{"phase":"fill"}', b''), None, 0),
+        ((0, .1, .2, 1), (b'{"phase":"fill"}', b''), None, 1),
         ((0, .1, .2, .3, .4, 1), (b'{"phase":"fill"}', b''), None, 2),
     ):
         timer = SimpleNamespace(monotonic=Mock(side_effect=ticks))
@@ -59,9 +60,48 @@ def check_report_deadline():
             except ReportTimeout as error:
                 assert type(error) is ReportTimeout
                 assert str(error) == 'missing report EOF'
+                assert error.bytes_read == (len(chunks[0]) if reads else 0)
+                assert error.eof is (reads == 2)
                 result = None
         assert result == expected
         assert read.call_count == reads
+
+
+def check_listener_deadline():
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+        launcher = NamespaceLauncher('node', Path(tmp), lambda *_: True, protected=True)
+        selected = SimpleNamespace(expected=state.copy(), directory=Path(tmp), identity='test')
+        launcher.current = SimpleNamespace(enrollment=selected)
+        for phase, status in (('initial', None), ('replacement', 23)):
+            child = Mock()
+            child.poll.return_value = status
+            launcher.spawn = Mock(return_value=child)
+            timer = SimpleNamespace(monotonic=Mock(side_effect=[1, 1.25, 7.75]))
+            reader = Mock(side_effect=AdmissionReportTimeout('private', bytes_read=9))
+            with patch.dict(launcher.stage_listener.__globals__, time=timer), \
+                    patch.dict(admission['capture'], read_json=reader):
+                launcher.stage_listener(selected)
+            cleanup.callback(launcher.listener_scopes[-1].lifeline.close)
+            assert reader.call_args.kwargs == {'timeout': 6}
+            child.poll.assert_called_once_with()
+            child.poll.return_value = 0  # Status at refusal must survive later cleanup.
+            try:
+                launcher.require_listener(launcher.current, phase=phase)
+            except admission['ListenerReadinessTimeout'] as error:
+                assert str(error) == 'listener-readiness-report-timeout'
+                assert error.phase == phase
+                assert error.progress == {
+                    'listenerScopeAgeMs': 6750, 'listenerScopeExitStatus': status,
+                    'listenerReadMs': 6500, 'listenerBudgetMs': 6000,
+                    'listenerBytesRead': 9, 'listenerEof': False,
+                }
+            else:
+                raise AssertionError('missing listener refusal')
+        with patch.dict(admission['capture'], read_json=Mock(side_effect=RuntimeError('missing report EOF'))):
+            launcher.stage_listener(selected)
+        cleanup.callback(launcher.listener_scopes[-1].lifeline.close)
+        assert launcher.listener_timeout is None
+        assert launcher.listener_refusal == 'listener-readiness-report-invalid'
 
 
 def check_authority_precedes_console():
@@ -666,6 +706,7 @@ def check():
     check_protected_launch_observation()
     check_workspace_stage()
     check_report_deadline()
+    check_listener_deadline()
     expected = state.copy()
     gate = LaunchAdmission(generation, expected, lambda _: True)
     expected['captureVersion'] = 'c' * 64
