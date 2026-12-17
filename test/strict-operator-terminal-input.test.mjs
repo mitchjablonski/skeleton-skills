@@ -755,7 +755,9 @@ test('Option D re-ask forwards promptSignal, honors post-re-ask driverEnded abor
       onConfirm: async (_prompt, _sig, _timeoutMs, report) => {
         calls.push(calls.length);
         if (calls.length === 1) {
-          report.write('idle 1 csi 5\nbogus\n');
+          report.write('idle 1 csi 5\n');
+          await new Promise((resolve) => setImmediate(resolve));
+          report.write('bogus\n');
         }
         return true;
       },
