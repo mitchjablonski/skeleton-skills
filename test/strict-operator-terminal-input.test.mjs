@@ -934,7 +934,7 @@ notice_str = b"The agent pane may be hiding output for worker 1: the filter was 
 sent_p1 = False
 sent_p2 = False
 sent_step2 = False
-handled_pre = False
+handled_pre = mode not in ("buffered_yes", "buffered_confirm", "partial_yes_enter")
 
 deadline = time.monotonic() + 8.0
 while time.monotonic() < deadline:
@@ -968,6 +968,8 @@ while time.monotonic() < deadline:
             if mode == "fresh_confirm" and not sent_step2 and yes_prompts >= 2:
                 sent_step2 = True
                 os.write(master_fd, b"yes\\n")
+        else:
+            break
     if c_to_p_r in ready:
         sig = os.read(c_to_p_r, 64)
         if b"CONFIRMED1" in sig and not handled_pre:
