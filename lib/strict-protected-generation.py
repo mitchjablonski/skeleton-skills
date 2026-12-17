@@ -17,7 +17,10 @@ TIMEOUT = 6
 
 
 class ReportTimeout(RuntimeError):
-    pass
+    def __init__(self, message, *, bytes_read=0, eof=False):
+        super().__init__(message)
+        self.bytes_read = bytes_read
+        self.eof = eof
 
 
 def _unique_object(pairs):
@@ -41,7 +44,7 @@ def read_json(reader, *, timeout=TIMEOUT):
         remaining = deadline - time.monotonic()
         if (remaining <= 0 or not select.select([reader], [], [], remaining)[0]
                 or time.monotonic() >= deadline):
-            raise ReportTimeout('missing report EOF')
+            raise ReportTimeout('missing report EOF', bytes_read=len(data))
         chunk = os.read(reader.fileno(), MAX_REPORT + 1 - len(data))
         if not chunk:
             report = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_object,
@@ -49,7 +52,7 @@ def read_json(reader, *, timeout=TIMEOUT):
             if not isinstance(report, dict):
                 raise ValueError('report must be a JSON object')
             if time.monotonic() >= deadline:
-                raise ReportTimeout('missing report EOF')
+                raise ReportTimeout('missing report EOF', bytes_read=len(data), eof=True)
             return report
         data.extend(chunk)
         if len(data) > MAX_REPORT:
