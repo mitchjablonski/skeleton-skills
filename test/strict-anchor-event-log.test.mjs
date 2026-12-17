@@ -47,7 +47,7 @@ test("the format accepts only exact events, and no prefix or single changed byte
   }
   assert.throws(() => parseAnchorEventLog(Buffer.concat([bytes, Buffer.from("\n")]), LOG));
   assert.throws(() => parseAnchorEventLog(bytes, ID), /invalid anchor event log/);
-  for (const event of [null, {}, { ...RETIRE, type: "other" }, { type: "toString", instanceId: ID, at: 1 }, { ...RETIRE, extra: 1 }, { ...RETIRE, at: -1 }, { ...RETIRE, head: "{}" },
+  for (const event of [null, {}, { ...RETIRE, type: "other" }, { type: "toString", instanceId: ID, at: 1 }, { ...CANCEL, type: ["cancel-pending"] }, { ...RETIRE, extra: 1 }, { ...RETIRE, at: -1 }, { ...RETIRE, head: "{}" },
     { ...RETIRE, instanceId: "x" }, { ...CANCEL, token: undefined }, { ...REANCHOR, from: null }, { ...ADOPT, from: text(0) }, { ...REANCHOR, code: "store-missing" }]) {
     assert.throws(() => serializeAnchorEventLog(LOG, [{ contextKey: CTX, event }]), undefined, JSON.stringify(event));
   }
