@@ -14,7 +14,7 @@ def record_with_supervisor(fixture, lifecycle, namespace, node, capture, context
     admission_type = runpy.run_path(str(lib / "strict-launch-admission.py"))["LaunchAdmission"]
     enrollment = handoff["FinalizationEnrollment"](
         node, stop_directory, context["projectId"], context["sessionId"], context["reviewRoundId"], 1)
-    generation = SimpleNamespace(enrollment=enrollment)
+    generation = SimpleNamespace(enrollment=enrollment, reconcile_history=lambda candidate: candidate is enrollment)
     admission = admission_type(generation, {
         "phase": "fill", "revision": 1, "reviewVersion": "a" * 64, "captureVersion": "b" * 64,
         "admissions": "live",
