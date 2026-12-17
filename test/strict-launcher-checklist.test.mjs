@@ -3,7 +3,7 @@
 // lib/strict-supervisor-report.mjs. Runs offline only; strict remains unverified.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { CONTROL_TAB } from "../lib/strict-decision-codes.mjs";
 import { parseBootstrapRefusal, renderBootstrapRefusal } from "../lib/strict-bootstrap-status.mjs";
@@ -45,23 +45,24 @@ function loadPythonContract() {
       + '"fbStop": m["render_host_fallback"]("stop"), "fbPre": m["render_host_fallback"]("preflight"), '
       + '"fbUnk": m["render_host_fallback"]("bogus")}))',
   ].join("; ");
-  const out = execFileSync("python3", ["-c", script], {
+  const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", script], {
     cwd: new URL("..", import.meta.url),
     encoding: "utf8",
+    env: {},
+    timeout: 10_000,
   });
-  return JSON.parse(out);
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  return JSON.parse(result.stdout);
 }
 
-test("Section 1 phase table matches Python PHASES, JS BOOTSTRAP_PHASES, STORE_MUTATION_PHASES, CONTROL_TAB, and renderBootstrapRefusal", () => {
-  const py = loadPythonContract();
-  assert.deepEqual(py.phases, BOOTSTRAP_PHASES);
-  assert.deepEqual(py.store, STORE_MUTATION_PHASES);
-
+test("Section 1 phase table matches JS BOOTSTRAP_PHASES, STORE_MUTATION_PHASES, CONTROL_TAB, and renderBootstrapRefusal", () => {
   const rows = parseSectionTable("## 1. Launcher phases in order");
-  assert.equal(rows.length, py.phases.length);
-  assert.deepEqual(rows.map((r) => unquote(r[0])), py.phases);
+  assert.equal(rows.length, BOOTSTRAP_PHASES.length);
+  assert.deepEqual(rows.map((r) => unquote(r[0])), BOOTSTRAP_PHASES);
 
-  const storeSet = new Set(py.store);
+  const storeSet = new Set(STORE_MUTATION_PHASES);
   const rowByPhase = new Map();
   for (const row of rows) {
     const phase = unquote(row[0]);
@@ -87,10 +88,7 @@ test("Section 1 phase table matches Python PHASES, JS BOOTSTRAP_PHASES, STORE_MU
   assert.match(rowByPhase.get("stop")[3], /always reports `unproven`/);
 });
 
-test("Section 2 refusal codes match Python _CODES, JS BOOTSTRAP_CODES, renderBootstrapRefusal reasons, and buildSupervisorReport headlines", () => {
-  const py = loadPythonContract();
-  assert.deepEqual(py.codes, BOOTSTRAP_CODES.filter((c) => c !== "store-outcome-unknown"));
-
+test("Section 2 refusal codes match JS BOOTSTRAP_CODES, renderBootstrapRefusal reasons, and buildSupervisorReport headlines", () => {
   const rows = parseSectionTable("## 2. Refusal codes and host-only copy");
   assert.deepEqual(rows.map((r) => unquote(r[0])), BOOTSTRAP_CODES);
 
@@ -119,8 +117,7 @@ test("Section 2 refusal codes match Python _CODES, JS BOOTSTRAP_CODES, renderBoo
   }
 });
 
-test("Section 3 cleanup states, Allowed phases, host fallback, unreadable copy, and recovery notes match parser rules", () => {
-  const py = loadPythonContract();
+test("Section 3 cleanup states, Allowed phases, unreadable copy, and recovery notes match parser rules", () => {
   const rows = parseSectionTable("## 3. Cleanup states, fallback, and read-only inspection");
   const byCondition = new Map(rows.map((r) => [r[0], r]));
 
@@ -178,16 +175,33 @@ test("Section 3 cleanup states, Allowed phases, host fallback, unreadable copy, 
 
   const fbRow = byCondition.get("Host fallback (`render_host_fallback`)");
   assert.ok(fbRow, "missing Host fallback row");
-  const fbStopLines = py.fbStop.split("\n");
-  const fbPreLines = py.fbPre.split("\n");
-  const fbUnkLines = py.fbUnk.split("\n");
-  assert.ok(fbRow[2].includes(fbPreLines[0].replace("preflight", "<phase>")));
-  assert.ok(fbRow[2].includes(fbPreLines[1]));
-  assert.ok(fbRow[2].includes(fbPreLines[2]));
-  assert.ok(fbRow[3].includes(fbStopLines[3]), "missing store-phase fallback reconciliation line");
   assert.deepEqual([...fbRow[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]), STORE_MUTATION_PHASES);
-  assert.equal(fbUnkLines[3], fbStopLines[3]);
 });
+
+test(
+  "Python lib/strict-bootstrap-plan.py constants and render_host_fallback match JS exports and Section 3 checklist",
+  { skip: process.platform !== "linux" },
+  () => {
+    const py = loadPythonContract();
+    assert.deepEqual(py.phases, BOOTSTRAP_PHASES);
+    assert.deepEqual(py.store, STORE_MUTATION_PHASES);
+    assert.deepEqual(py.codes, BOOTSTRAP_CODES.filter((c) => c !== "store-outcome-unknown"));
+
+    const rows = parseSectionTable("## 3. Cleanup states, fallback, and read-only inspection");
+    const byCondition = new Map(rows.map((r) => [r[0], r]));
+    const fbRow = byCondition.get("Host fallback (`render_host_fallback`)");
+    assert.ok(fbRow, "missing Host fallback row");
+    const fbStopLines = py.fbStop.split("\n");
+    const fbPreLines = py.fbPre.split("\n");
+    const fbUnkLines = py.fbUnk.split("\n");
+    assert.ok(fbRow[2].includes(fbPreLines[0].replace("preflight", "<phase>")));
+    assert.ok(fbRow[2].includes(fbPreLines[1]));
+    assert.ok(fbRow[2].includes(fbPreLines[2]));
+    assert.ok(fbRow[3].includes(fbStopLines[3]), "missing store-phase fallback reconciliation line");
+    assert.deepEqual([...fbRow[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]), STORE_MUTATION_PHASES);
+    assert.equal(fbUnkLines[3], fbStopLines[3]);
+  },
+);
 
 test("cited files exist and checklist enforces no-launcher, unconditional lock, and unverified invariants", () => {
   const cited = [...doc.matchAll(/`((?:lib|docs|test|bin)\/[A-Za-z0-9._/-]+)`/g)].map((m) => m[1]);
