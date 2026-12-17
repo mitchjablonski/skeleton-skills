@@ -68,6 +68,24 @@ that no materialization worker or namespace starts and durable bytes stay
 unchanged. A separate case loses the console during namespace startup and
 requires full teardown and wrapper reaping before admission returns.
 
+### Prior writes at launch and restart
+
+The host must supply a synchronous `reconcile_history(enrollment)` check.
+It runs before opening the authority or console, including when a new
+supervisor has lost the old one's memory. It runs again after the report
+matches, before materializing a capture on first admission or restart.
+Only literal `True` confirms that earlier writes are settled for this
+enrollment. A refusal or interruption during admission invalidates that
+gate. A consumed stop proof stays consumed even if staging refuses.
+
+The check must consult independent, current host evidence and exclude
+concurrent writers while the result is used. A visible receipt alone
+cannot resolve a storage error or an outstanding admission, capture or
+retirement write. The disposable launcher models unresolved history
+separately from the running supervisor. Production still needs a bounded
+adapter with durable pins and rollback checks. Neither the callback nor
+the fixture grants approval or establishes shutdown.
+
 ### Fresh generation on reopen
 
 The protected suite also runs `fresh-generation-reopen`. This exercises

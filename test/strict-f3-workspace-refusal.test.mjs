@@ -622,7 +622,7 @@ with tempfile.TemporaryDirectory() as d:
 
     # 5. Distinct approved-import source outside scratch: /mnt stage refused without spawning worker, scratch stage succeeds
     selected = SimpleNamespace(directory=outside / 'history', expected=state, identity='selected')
-    generation = SimpleNamespace(enrollment=selected)
+    generation = SimpleNamespace(enrollment=selected, reconcile_history=lambda candidate: candidate is selected)
     with patch.dict(policy, _scratch_mount=lambda *_: True):
         for bad_stage in (pathlib.Path('/mnt/c/stage'), existing_dir):
             launcher = CaptureLauncher('/unused/node', root)

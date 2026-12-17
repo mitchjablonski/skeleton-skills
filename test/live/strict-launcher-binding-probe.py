@@ -73,6 +73,12 @@ class Launcher:
         self.scratch = scratch
         self.children = []
         self.current = None
+        # Disposable fixture history starts clean. This host-owned set is a
+        # stand-in for external reconciliation, independent of StopHandoff.
+        self.unsettled_history = set()
+
+    def reconcile_history(self, enrollment):
+        return enrollment.identity not in self.unsettled_history
 
     def spawn(self, command, fds=()):
         child = subprocess.Popen(command, pass_fds=fds, env={}, cwd=self.scratch,
@@ -108,6 +114,7 @@ class Launcher:
                                *map(str, fds)], fds)
 
         self.current = stage_generation(enrollment, launch_authority, launch_console, refresh=approved,
+                                        reconcile_history=self.reconcile_history,
                                         launch_check=approved and require_authority_ready)
         return self.current
 

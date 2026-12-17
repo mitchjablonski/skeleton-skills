@@ -23,7 +23,12 @@ function signedPayload(envelope, pins) {
   assert.equal(verify(null, message, pins.publicKey, Buffer.from(envelope.signature, "base64")), true);
   return decode(envelope);
 }
-const hostOptions = () => ({ publicKey, projectId: "project", sessionId: "session", verifyRuntimeEvidence: signedPayload });
+const hostOptions = () => ({ projectId: "project", sessionId: "session", verifyRuntimeEvidence: signedPayload });
+const pinnedHost = options => {
+  const host = createEvidenceHost(options);
+  host.pinPublicKey(publicKey);
+  return host;
+};
 const signerFor = host => createEvidenceSigner({ ...context(), launchGeneration: host.launchGeneration });
 const response = (signer, { challenge, issuedAt }, kind = "unsupported") => signer.sign({
   kind, challenge, observedAt: new Date(issuedAt).toISOString(), expiresAt: new Date(issuedAt + 30000).toISOString(),
@@ -31,7 +36,7 @@ const response = (signer, { challenge, issuedAt }, kind = "unsupported") => sign
 
 test("host pins one generation, spends challenges on failure and only advances the accepted floor", () => {
   const calls = [];
-  const host = createEvidenceHost({ ...hostOptions(), verifyRuntimeEvidence(envelope, pins) {
+  const host = pinnedHost({ ...hostOptions(), verifyRuntimeEvidence(envelope, pins) {
     calls.push(pins);
     assert.ok(Object.isFrozen(pins));
     assert.throws(() => host.issue());
@@ -68,8 +73,23 @@ test("host pins one generation, spends challenges on failure and only advances t
   assert.throws(() => host.accept(good));
 });
 
+test("the host mints its generation first, then pins one public key exactly once", () => {
+  const host = createEvidenceHost(hostOptions()), signer = signerFor(host);
+  assert.throws(() => host.issue(), TypeError);
+  assert.throws(() => host.accept({}), TypeError);
+  for (const key of [undefined, null, privateKey, createSecretKey(Buffer.alloc(32)), generateKeyPairSync("x25519").publicKey,
+    publicKey.export({ type: "spki", format: "pem" }), new Proxy(publicKey, {})]) assert.throws(() => host.pinPublicKey(key), TypeError);
+  assert.throws(() => host.issue(), TypeError, "a refused key pins nothing");
+  host.pinPublicKey(publicKey);
+  for (const key of [publicKey, generateKeyPairSync("ed25519").publicKey]) assert.throws(() => host.pinPublicKey(key), TypeError);
+  assert.equal(host.accept(response(signer, host.issue())).sequence, 1, "the first key stays pinned");
+  const closed = createEvidenceHost(hostOptions());
+  closed.close();
+  assert.throws(() => closed.pinPublicKey(publicKey), TypeError);
+});
+
 test("restarting a host cannot reuse its predecessor's generation or outstanding challenge", () => {
-  const old = createEvidenceHost(hostOptions()), fresh = createEvidenceHost(hostOptions());
+  const old = pinnedHost(hostOptions()), fresh = pinnedHost(hostOptions());
   const signer = signerFor(old), late = response(signer, old.issue());
   old.close();
   assert.throws(() => old.accept(late));
@@ -81,14 +101,14 @@ test("restarting a host cannot reuse its predecessor's generation or outstanding
     assert.throws(() => fresh.accept(response(other, fresh.issue())));
   }
   assert.equal(fresh.accept(response(signerFor(fresh), fresh.issue())).sequence, 1);
-  for (const extra of [{ floor: 0 }, { launchGeneration: old.launchGeneration }, { publicKey: privateKey },
+  for (const extra of [{ floor: 0 }, { launchGeneration: old.launchGeneration }, { publicKey },
     { verifyRuntimeEvidence: null }, { projectId: "" }]) {
     assert.throws(() => createEvidenceHost({ ...hostOptions(), ...extra }));
   }
 });
 
 test("failed challenge issuance still retires the prior challenge", t => {
-  const host = createEvidenceHost(hostOptions());
+  const host = pinnedHost(hostOptions());
   const prior = response(signerFor(host), host.issue());
   const clock = t.mock.method(Date, "now", () => { throw Error("clock unavailable"); });
   try { assert.throws(() => host.issue(), /clock unavailable/); }
@@ -99,7 +119,7 @@ test("failed challenge issuance still retires the prior challenge", t => {
 test("host rejects clock reversal, expired requests, invalid verifier results and mid-check closure", t => {
   let now = 1000, called = 0;
   t.mock.method(Date, "now", () => now);
-  const host = createEvidenceHost({ ...hostOptions(), verifyRuntimeEvidence(value) {
+  const host = pinnedHost({ ...hostOptions(), verifyRuntimeEvidence(value) {
     called++;
     return value;
   } });
@@ -119,7 +139,7 @@ test("host rejects clock reversal, expired requests, invalid verifier results an
     assert.throws(() => host.accept(bad));
     assert.throws(() => host.accept(bad));
   }
-  const closing = createEvidenceHost({ ...hostOptions(), verifyRuntimeEvidence(envelope, pins) {
+  const closing = pinnedHost({ ...hostOptions(), verifyRuntimeEvidence(envelope, pins) {
     closing.close();
     return signedPayload(envelope, pins);
   } });
