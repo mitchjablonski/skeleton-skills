@@ -3,19 +3,26 @@
 // only; strict remains unverified.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { parseBootstrapRefusal, renderBootstrapRefusal } from "../lib/strict-bootstrap-status.mjs";
 
+const LINUX_ONLY = { skip: process.platform !== "linux" };
+
 function pyJson(script) {
-  const out = execFileSync("python3", ["-c", script], {
+  const result = spawnSync("/usr/bin/python3", ["-I", "-c", script], {
     cwd: new URL("..", import.meta.url),
     encoding: "utf8",
+    env: {},
+    timeout: 10_000,
   });
-  return JSON.parse(out);
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  return JSON.parse(result.stdout);
 }
 
-test("#75/X13: fixture shim re-exports the exact canonical BPF bytes and arch gate from lib", () => {
+test("#75/X13: fixture shim re-exports the exact canonical BPF bytes and arch gate from lib", LINUX_ONLY, () => {
   const got = pyJson(`
 import hashlib, json, runpy
 lib = runpy.run_path("lib/strict-desktop-seccomp.py")
@@ -41,7 +48,7 @@ print(json.dumps({
   assert.deepEqual(got.arches, ["x86_64"]);
 });
 
-test("#75/X13: evaluate_x13_preflight returns check-level results and fails closed across missing, unsupported, failed, timed-out, inherited-filter, and adversarial-type inputs", () => {
+test("#75/X13: evaluate_x13_preflight returns check-level results and fails closed across missing, unsupported, failed, timed-out, inherited-filter, and adversarial-type inputs", LINUX_ONLY, () => {
   const got = pyJson(`
 import inspect, json, runpy
 lib = runpy.run_path("lib/strict-desktop-seccomp.py")
@@ -205,7 +212,7 @@ print(json.dumps({label: ev(val) for label, val in cases}))
   }
 });
 
-test("#75/X13: check result cannot be used directly as #517 preflight and must be combined by supervisor", () => {
+test("#75/X13: check result cannot be used directly as #517 preflight and must be combined by supervisor", LINUX_ONLY, () => {
   const reports = pyJson(`
 import json, runpy
 lib = runpy.run_path("lib/strict-desktop-seccomp.py")
@@ -282,6 +289,7 @@ test("#75/X13: lib/strict-desktop-seccomp.py stays pure and out of bin/skel.mjs"
   const src = fs.readFileSync(new URL("../lib/strict-desktop-seccomp.py", import.meta.url), "utf8");
   assert.doesNotMatch(src, /^\s*(?:import|from)\s+(?:os|subprocess|socket|pathlib|shutil|tempfile)\b/m);
   assert.doesNotMatch(src, /\bopen\s*\(/);
+  assert.match(src, /struct\.pack\("<HBBI",/);
   const skel = fs.readFileSync(new URL("../bin/skel.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(skel, /strict-desktop-seccomp/);
 });

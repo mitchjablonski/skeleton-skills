@@ -19,7 +19,7 @@ EXPECTED_PROGRAM_SHA256 = "8379f2ce5c2db21d4b418dabc2b16e408178ccfaa0e4ff6e53930
 def seccomp_program():
     """x86_64 BPF: refuse socket(AF_VSOCK) and io_uring_setup; kill other ABIs."""
     def ins(code, jt, jf, k):
-        return struct.pack("HBBI", code, jt, jf, k)
+        return struct.pack("<HBBI", code, jt, jf, k)
     LD_ABS, JEQ, JGE, RET = 0x20, 0x15, 0x35, 0x06
     KILL, ALLOW, ERRNO = 0x80000000, 0x7FFF0000, 0x00050000
     prog = [
