@@ -3074,11 +3074,15 @@ test("#127: a briefly busy preferred port is waited for, so the review keeps its
   const release = setTimeout(free, 10_000);
   let second;
   try {
-    second = await serve(dir, [], {}, { onStdout: (out) => { if (/port \d+ is busy; waiting/.test(out)) free(); } });
+    // If the first launch fell back, a stopped server's record won't select
+    // that port on restart. Target the port we actually hold in that case.
+    const args = port === projectReviewPort(dir) ? [] : ["--port", String(port)];
+    const waiting = `port ${port} is busy; waiting`;
+    second = await serve(dir, args, {}, { onStdout: (out) => { if (out.includes(waiting)) free(); } });
     assert.equal(second.url, first.url, "same port, so the page's origin and drafts survive");
     await new Promise((r) => setTimeout(r, 300)); // let any duplicate banner arrive
     assert.equal(second.stdout().match(/skel review: /g)?.length, 1, "the banner prints once, not once per retry");
-    assert.match(second.stdout(), /port \d+ is busy; waiting/);
+    assert.ok(second.stdout().includes(waiting), second.stdout());
     assert.doesNotMatch(second.stderr(), /MaxListeners|Warning/, "no stacked listeners");
   } finally {
     clearTimeout(release);
