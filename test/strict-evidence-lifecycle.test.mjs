@@ -10,7 +10,8 @@ import { createFakeFactSource, fakeNow } from "./fixtures/strict-evidence-fake-f
 import { startEvidencePeer } from "./fixtures/strict-evidence-lifecycle.mjs";
 
 const IDS = { projectId: "project-1", sessionId: "session-1" }, FIXTURE = new URL("./fixtures/strict-evidence-lifecycle.mjs", import.meta.url).href;
-const linux = { skip: process.platform !== "linux" && "reads /proc" };
+// The private socketpair, the signals and /proc are Linux; strict runs nowhere else.
+const linux = { skip: process.platform !== "linux" && "Linux only" };
 mock.method(Date, "now", fakeNow);
 const started = [];
 const start = (t, options) => {
@@ -20,7 +21,7 @@ const start = (t, options) => {
   return peer;
 };
 const exited = (child) => child.exitCode !== null || child.signalCode !== null;
-after(() => { assert.ok(started.length > 0); for (const child of started) assert.ok(exited(child), "a signer was left behind"); });
+after(() => { assert.ok(linux.skip || started.length > 0); for (const child of started) assert.ok(exited(child), "a signer was left behind"); });
 /** Torn down at once, before the child has been reaped. */
 const tornDown = (peer, label) => { assert.ok(peer.channel.destroyed, label); assert.throws(() => peer.host.issue(), TypeError, label); };
 /** The peer is gone for `reason`, its child is reaped, and nothing revives it. */
@@ -31,7 +32,7 @@ const retired = async (peer, reason, label = reason) => {
   await assert.rejects(peer.request(), { code: "channel-retired" }, label);
 };
 
-test("one generation: each fake fact is verified in turn, and an accepted ended closes both ends", async (t) => {
+test("one generation: each fake fact is verified in turn, and an accepted ended closes both ends", linux, async (t) => {
   const peer = start(t);
   await peer.ready;
   const seen = [];
@@ -41,7 +42,7 @@ test("one generation: each fake fact is verified in turn, and an accepted ended 
   assert.deepEqual(await peer.closed, { reason: "ended", code: 0, signal: null }, "the child exited by itself");
 });
 
-test("a second request, or one before the key, is refused without disturbing the first", async (t) => {
+test("a second request, or one before the key, is refused without disturbing the first", linux, async (t) => {
   const peer = start(t);
   await assert.rejects(peer.request(), { code: "request-outstanding" });
   await peer.ready;
@@ -50,7 +51,7 @@ test("a second request, or one before the key, is refused without disturbing the
   assert.equal((await first).sequence, 1);
 });
 
-test("every failure before the key is pinned retires the channel", async (t) => {
+test("every failure before the key is pinned retires the channel", linux, async (t) => {
   for (const [fault, reason, options] of [["no-key", "deadline", { startupMs: 200 }], ["key-generation", "key-generation"]]) {
     const peer = start(t, { fault: [fault], ...options });
     await assert.rejects(peer.ready, { code: reason }, fault);
@@ -58,7 +59,7 @@ test("every failure before the key is pinned retires the channel", async (t) => 
   }
 });
 
-test("every failed reply rejects the request and retires the channel", async (t) => {
+test("every failed reply rejects the request and retires the channel", linux, async (t) => {
   const cases = { silent: "deadline", dribble: "deadline", lost: "peer-closed", hangup: "peer-closed", partial: "incomplete-frame", altered: "signature-invalid", "old-generation": "generation-mismatch", "second-key": "message-invalid" };
   for (const [fault, reason] of Object.entries(cases)) {
     const peer = start(t, { fault: [fault], ...(reason === "deadline" && { deadlineMs: 300 }) });
@@ -69,7 +70,7 @@ test("every failed reply rejects the request and retires the channel", async (t)
   }
 });
 
-test("a signer that won't exit is killed, at once on close and after the deadline on ended", async (t) => {
+test("a signer that won't exit is killed, at once on close and after the deadline on ended", linux, async (t) => {
   const closing = start(t, { fault: ["stubborn"] }), ending = start(t, { fault: ["stubborn"], deadlineMs: 2_000 });
   await Promise.all([closing.ready, ending.ready]);
   assert.deepEqual(await closing.close(), { reason: "closed", code: null, signal: "SIGKILL" });
@@ -77,7 +78,7 @@ test("a signer that won't exit is killed, at once on close and after the deadlin
   assert.deepEqual(await ending.closed, { reason: "ended", code: null, signal: "SIGKILL" });
 });
 
-test("a reply that arrives after the deadline is refused even if the timer hasn't run", async (t) => {
+test("a reply that arrives after the deadline is refused even if the timer hasn't run", linux, async (t) => {
   const peer = start(t);
   await peer.ready;
   const reply = peer.request(), late = performance.now() + 60_000;
@@ -87,7 +88,7 @@ test("a reply that arrives after the deadline is refused even if the timer hasn'
   await retired(peer, "deadline");
 });
 
-test("a host clock that steps back during an exchange retires the channel", async (t) => {
+test("a host clock that steps back during an exchange retires the channel", linux, async (t) => {
   const peer = start(t);
   await peer.ready;
   const reply = peer.request(), clock = t.mock.method(Date, "now", () => fakeNow() - 60_000);
@@ -96,7 +97,7 @@ test("a host clock that steps back during an exchange retires the channel", asyn
   await retired(peer, "refused");
 });
 
-test("bytes with no request outstanding retire the channel, before and after an exchange", async (t) => {
+test("bytes with no request outstanding retire the channel, before and after an exchange", linux, async (t) => {
   for (const exchanges of [0, 1]) {
     const peer = start(t, { fault: ["late"] });
     await peer.ready;
@@ -106,7 +107,7 @@ test("bytes with no request outstanding retire the channel, before and after an 
   }
 });
 
-test("a dead peer and a closed host retire the channel, with or without a request", async (t) => {
+test("a dead peer and a closed host retire the channel, with or without a request", linux, async (t) => {
   for (const outstanding of [false, true]) for (const [reason, act] of [["peer-closed", (peer) => peer.child.kill("SIGKILL")], ["closed", (peer) => peer.close()]]) {
     const peer = start(t, { fault: ["silent"] });
     await peer.ready;
@@ -117,7 +118,7 @@ test("a dead peer and a closed host retire the channel, with or without a reques
   }
 });
 
-test("the signer exits on a request for another binding, or two at once", async (t) => {
+test("the signer exits on a request for another binding, or two at once", linux, async (t) => {
   const other = { projectId: "project-2", sessionId: "session-2", launchGeneration: "0".repeat(64) };
   for (const key of [...Object.keys(other), null]) {
     const peer = start(t), request = { format, kind: "request", ...peer.binding, challenge: "c3".repeat(32) };
@@ -128,7 +129,7 @@ test("the signer exits on a request for another binding, or two at once", async 
   }
 });
 
-test("a replacement has a new generation and key, and an old reply is refused", async (t) => {
+test("a replacement has a new generation and key, and an old reply is refused", linux, async (t) => {
   const old = start(t), bytes = [];
   const oldKey = await old.ready;
   old.channel.on("data", (chunk) => bytes.push(chunk));
