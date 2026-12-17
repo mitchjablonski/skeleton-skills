@@ -111,7 +111,15 @@ admission gate and durably revokes authority admissions. The supervisor proves
 teardown and reaps the wrapper before the host captures the stopped stage.
 Only the host capture worker receives the stage descriptor.
 
-The supervisor tracks an outstanding receipt write from immediately before
+Before opening the receipt writer, the supervisor calls the trusted host's
+`retain_request(enrollment, request)` with the owned enrollment and the
+same immutable bytes the writer will receive. Only literal `True` acknowledges
+durable custody. Start tracking uncertainty before that call. Keep it until
+the writer confirms the receipt, even if starting the writer fails. A lost
+custody acknowledgment stops the send. A request with no receipt still
+needs reconciliation. Neither case allows another attempt.
+
+The supervisor separately tracks an outstanding receipt write from immediately before
 the first send until the writer exits successfully and its exact reply
 matches the generation and final capture. A missing or invalid reply leaves
 the write in doubt even after the namespace stops. The same supervisor
@@ -126,8 +134,10 @@ capture. The instance ID and latest receipt must match in one verified
 snapshot. Even an exact match cannot prove durability after an earlier
 storage error, settle a separate operation, prove
 current shutdown or authorize another launch. The disposable namespace
-fixture keeps its own layout. The real launcher must still integrate this
-check and preserve the original host evidence across a crash.
+fixture saves and syncs a copy in disposable host scratch beside the stop
+directory. It has no independent enrollment pins. The real launcher must
+still connect the [F5 custody adapter](strict-filesystem-boundary.md#retaining-the-original-stop-request-before-sending),
+protect those pins and reconcile unknown writes across a crash.
 
 The host reopens the acknowledged stop receipt and installs the captured
 output as an immutable version. It checks that publication refuses before
