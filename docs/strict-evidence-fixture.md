@@ -8,15 +8,16 @@ No command creates keys, opens an endpoint or reads evidence from a workspace.
 
 1. Create one `createEvidenceHost` per supervisor lifetime, with the project and
    session. Give its generation to the signer, then pin the signer's public
-   Ed25519 key once with `pinPublicKey()`. The host issues nothing before that. Inject the trusted synchronous
-   verifier. Each host draws a fresh 32-byte generation and starts at floor 0.
+   Ed25519 key once with `pinPublicKey()`. The host issues nothing before that.
+   Inject the trusted synchronous verifier. Each host draws a fresh 32-byte generation and starts at floor 0.
 2. Bind exactly one signer to that generation, project and session and the
    matching private key. Never replace a signer in the same generation.
    The fixture uses disposable keys. Only the trusted producer
    may select a kind and observation from actual enforcement state.
 3. Call `issue()` before the observation. It generates a random 32-byte
-   challenge and records the issue time. Issuing again discards the prior
-   challenge. The host keeps the generation, clock and floor outside the agent.
+   challenge and records its own steady-clock reading, which it never shares.
+   Issuing again discards the prior challenge. The host keeps the generation,
+   clock and floor outside the agent.
 4. The producer signs one observation. Its sequence starts at 1 and advances
    with each successful signature. A lost response can leave a gap.
 5. Call `accept(envelope)` once. The host consumes the outstanding challenge
@@ -31,9 +32,8 @@ No command creates keys, opens an endpoint or reads evidence from a workspace.
 
 The verifier receives the envelope and the host's frozen pins. It must throw
 on any signature, schema, identity, generation, challenge, sequence or timing
-failure for **every** kind. It must reject observations before issuance or
-after the supplied clock time and enforce the expiry and lifetime limits in
-`strict-status.mjs`. Only a successful synchronous return of the authenticated
+failure for **every** kind. For times that means their form, their order and the
+lifetime cap in `strict-status.mjs`; the host judges their age (below). Only a successful synchronous return of the authenticated
 payload can advance the floor. Classification alone cannot verify a generation.
 
 The signature covers the UTF-8 bytes of `skel/strict-runtime-evidence/v1`,
@@ -47,6 +47,28 @@ The host takes a parsed envelope. Transport must enforce the 8192-byte limit
 before parsing and reject duplicate keys; the frame codec below does both.
 Production key custody, trusted observation, authenticated transport and
 qualification remain open. No test result here grants launch or restart.
+
+## Freshness
+
+Elapsed time on the host's steady clock decides freshness. The wall clock can
+step, by seconds on one WSL machine, so it decides nothing for a live exchange.
+
+- **Reply.** Refused at or past the exchange deadline (30 seconds, or less if the
+  host sets `exchangeMs`), from issuing the challenge to the end of verification.
+  This bounds the age of the facts only if the trusted source samples them after
+  the challenge arrives.
+- **Held result.** Stale at the earliest of the host's age cap (`maxAgeMs`), the
+  classifier's cap and the signed lifetime, all measured from issuing the
+  challenge. The host vouches only for its latest accepted result. A refused
+  reply, `ended` or a close ends that at once.
+- **Bad clock.** A missing, non-finite or backward reading closes the host.
+- **Status.** `classifyEvidence` and `refusePrivileged` read the same host clock
+  for a live result, and the status shows the time left instead of `expiresAt`.
+  A copy or a standalone record keeps the stricter wall-clock rules.
+
+**Required before production: suspend.** This clock can stop while the machine
+sleeps, so old evidence could look fresh after a resume. The host must use a
+clock that counts suspend, or retire the generation on resume. Neither exists.
 
 ## Channel frames
 
@@ -90,7 +112,4 @@ processes have the same user, so a same-user process could still inspect them.
   unexpected bytes close the host and the channel, and kill the child, for good.
   After an accepted `ended` the child exits by itself. A replacement is a new
   host, generation, child and key.
-- **Facts and clock.** The fact source is fake and cannot report `active`. The
-  wall clock is faked too, because a real one can step back, as seen by seconds
-  on one WSL machine. The host refuses a reply after such a step, which retires
-  the generation. Which clock production trusts is still open.
+- **Facts.** The fact source is fake and cannot report `active`.

@@ -4,7 +4,7 @@ import net from "node:net";
 import { generateKeyPairSync } from "node:crypto";
 import { EVIDENCE_CHANNEL_FORMAT as format, createEvidenceFrameDecoder, encodeEvidenceFrame } from "../../lib/strict-evidence-frame.mjs";
 import { createEvidenceSigner } from "../../lib/strict-evidence-signer.mjs";
-import { createFakeFactSource, fakeNow } from "./strict-evidence-fake-facts.mjs";
+import { createFakeFactSource } from "./strict-evidence-fake-facts.mjs";
 
 const [bindingText, fault, faultHex] = process.argv.slice(2);
 const binding = JSON.parse(bindingText), OTHER = "0".repeat(64);
@@ -37,7 +37,7 @@ channel.on("data", (chunk) => {
   try { request = decoder.push(chunk); } catch { return stop(1); }
   if (!request) return;
   if (Object.keys(binding).some((key) => request[key] !== binding[key])) return stop(1);
-  const fact = facts.sample(), now = fakeNow(); // Only after the challenge arrives.
+  const fact = facts.sample(), now = Date.now(); // Only after the challenge arrives.
   const reply = signer.sign({ ...fact, challenge: request.challenge, observedAt: new Date(now).toISOString(), expiresAt: new Date(now + 30_000).toISOString() });
   const frame = encodeEvidenceFrame("reply", reply);
   if (Object.hasOwn(FAULTS, fault ?? "")) FAULTS[fault](frame, reply);
