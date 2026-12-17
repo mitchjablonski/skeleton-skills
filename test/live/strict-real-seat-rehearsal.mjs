@@ -90,6 +90,49 @@ export function confirmAtTerminal(input, output, prompt, timeout = 120_000, sign
   });
 }
 
+// Require the operator's terminal to stay quiet before printing a delayed idle notice and re-asking,
+// so buffered type-ahead input (e.g. a second yes\n) is detected and rejected rather than auto-answering.
+export function requireQuietTerminal(input, durationMs = 50, signal) {
+  if (!input || input.readableEnded || input.destroyed || signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  if (!Number.isFinite(durationMs) || durationMs < 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (quiet) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      input.off("data", dirty);
+      input.off("end", lost);
+      input.off("close", lost);
+      input.off("error", lost);
+      signal?.removeEventListener("abort", aborted);
+      try {
+        input.pause();
+      } catch {}
+      resolve(quiet);
+    };
+    const dirty = () => finish(false);
+    const lost = () => finish(false);
+    const aborted = () => finish(false);
+    const timer = setTimeout(() => finish(true), durationMs);
+    input.pause();
+    input.on("data", dirty);
+    input.once("end", lost);
+    input.once("close", lost);
+    input.once("error", lost);
+    signal?.addEventListener("abort", aborted, { once: true });
+    try {
+      input.resume();
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 // Keep the terminal and seat checks together so readiness and restart use the
 // same evidence captured after the operator confirmed the session conditions.
 export async function bindOperatorSeat({ interactive, confirm, bind = bindRealSeat }) {

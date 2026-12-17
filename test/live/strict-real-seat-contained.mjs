@@ -15,6 +15,7 @@ import { Fail } from "./strict-browser-fixture.mjs";
 import { FIXTURE_CONTEXT, FIXTURE_PLAN } from "./strict-candidate-inner.mjs";
 import { readOperatorApproval } from "./strict-operator-terminal-input.mjs";
 import { STATE_DIRECTORY } from "./strict-real-seat-paths.mjs";
+import { requireQuietTerminal } from "./strict-real-seat-rehearsal.mjs";
 import { phaseEnd, phaseStart } from "./strict-phase-log.mjs";
 
 const DRIVER = fileURLToPath(new URL("./strict-real-seat-restart.py", import.meta.url));
@@ -32,6 +33,7 @@ export const WITHHELD_REPORT_LIMIT = 128;
 export const STEP_DEADLINE_MS = Object.freeze({ "1": 130_000, "2": 250_000 });
 export const REASK_MARGIN_MS = 10_000;
 export const REASK_MIN_TIMEOUT_MS = 5_000;
+export const REASK_QUIET_MS = 50;
 
 export function renderIdleWithheldNotice(generation, kind, count) {
   const detail = count === 0 ? "" : ` (${count} withheld ${count === 1 ? "byte" : "bytes"})`;
@@ -126,7 +128,7 @@ async function waitForExit(exited, ms) {
   }
 }
 
-export async function runNamespace({ scratch, receipt, terminalPin, review, output, control, client, terminal, confirmAgent, now = () => performance.now() }, spawnDriver = spawn) {
+export async function runNamespace({ scratch, receipt, terminalPin, review, output, control, client, terminal, input, confirmAgent, quietMs = REASK_QUIET_MS, now = () => performance.now() }, spawnDriver = spawn) {
   const { signal, windowCurrent, confirmRestart, confirmRetained } = control;
   const { reviewVersion, captureVersion } = review.binding;
   const clientArgs = client ? [client.path, client.pin, terminal] : [];
@@ -220,6 +222,10 @@ export async function runNamespace({ scratch, receipt, terminalPin, review, outp
           throw new Fail("interactive-agent-witness-refused");
         const idle = idleValid ? idleByGen.get(step) : null;
         if (idle) {
+          const quiet = await requireQuietTerminal(input, quietMs, promptSignal);
+          driverEnded.signal.throwIfAborted();
+          if (!quiet)
+            throw new Fail("interactive-agent-witness-refused");
           output.write(renderIdleWithheldNotice(idle.generation, idle.kind, idle.count));
           const remainingMs = STEP_DEADLINE_MS[step] - (now() - stepArrivedAt) - REASK_MARGIN_MS;
           if (!Number.isFinite(remainingMs) || remainingMs < REASK_MIN_TIMEOUT_MS)
@@ -353,7 +359,7 @@ export function configureContainedRun(workspace, receipt, terminalPin, client = 
           output.write("Approval recorded for the selected capture.\n");
           phaseEnd("confirm");
           await runNamespace({ scratch: workspace, receipt, terminalPin, review, output, control,
-            client, terminal, confirmAgent });
+            client, terminal, input, confirmAgent });
         },
       };
     },

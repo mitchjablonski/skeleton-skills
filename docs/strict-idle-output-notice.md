@@ -1,9 +1,9 @@
 # Idle-time withheld-output notice: design note
 
-Status: a design note for #78 N6 (sts-l1pm). Mitch chose option D on
+Status: design and implementation note for #78 N6 (sts-l1pm / sts-ptnb). Mitch chose option D on
 2026-12-13, with the exact withheld byte count
 ([#78 comment](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309)).
-Decided, not implemented. This note changes no code and no behavior. Strict remains `unverified`. Nothing here is
+Implemented in the fixture path (PRs #545, #563, and #546); manual check in real terminal emulators remains open under N6. Strict remains `unverified`. Nothing here is
 support evidence; the [verification matrix](strict-verification-matrix.md)
 stays the only claim gate.
 
@@ -70,11 +70,8 @@ run result.
   imitate it. It never goes on the decision page, the window title, an OSC
   sequence or the clipboard.
 - **Copy:** fixed launcher text with only a validated generation, kind and
-  integer substituted, matching the existing report. For example: "The agent
-  pane may be hiding output for worker N: the filter has been inside KIND for
-  N withheld bytes with no new output. Check the pane, then answer again."
-  (Under option D this follows the operator's first yes; see Options.)
-- **Rate:** at most one idle notice per generation, plus the existing
+  integer substituted, matching the existing report: `"The agent pane may be hiding output for worker N: the filter was inside KIND (N withheld bytes) when output paused. Check the pane, then answer again."` (omitting `(N withheld bytes)` when `count === 0`). Under option D this follows a 50 ms quiet-stdin check after the operator's first `yes` (see Implemented follow-up).
+- **Rate:** at most one idle notice snapshot per generation (emitted once when the 2 s idle timer fires while `withheld()` is non-null), plus the existing
   end-of-driver report. A sequence that later finishes doesn't retract the
   notice. Repeated idle periods don't print again.
 
@@ -135,45 +132,39 @@ control prompt never echoes input or uses raw mode, and the redraw would have
 to be reliable in each real terminal emulator. It is a larger change than D
 and adds to the manual check.
 
-If Mitch approves D, the follow-up work is:
+Implemented follow-up (option D with exact withheld count):
 
-1. **Worker protocol** (`test/live/strict-agent-relay-filter.mjs`): a new
-   request frame that returns the current `withheld()` record without ending
-   the parser. Today the only non-text request is a zero-length frame, which
-   writes the 9-byte `>BQ` record, finishes the parser and ends the worker.
-2. **Python client** (`test/live/strict-agent-relay-filter.py`): a method
-   on `RelayTextFilter` that sends that frame and returns `(kind, count)` or
-   `None` without reaping the child. `finish()` stays as it is: it returns
-   `(kind, count)` or `None`, then reaps the child.
-3. **Relay** (`test/live/strict-interactive-claude-relay.py`): the per-push
-   status check and the idle timer, sending at most one idle record per
-   generation through the driver.
+1. **Worker protocol** (`test/live/strict-agent-relay-filter.mjs`): every
+   `push()` text frame writes both its filtered payload and a piggybacked 9-byte
+   `>BQ` withheld-state trailer (`withheld()` after that push) without ending
+   the parser. A zero-length frame still finishes the parser and ends the worker.
+2. **Python client** (`test/live/strict-agent-relay-filter.py`): `push()` reads
+   and validates the filtered text plus the piggybacked 9-byte `>BQ` state on
+   each frame and exposes the latest `(kind, count)` or `None` via `withheld()`
+   without reaping the child. `finish()` returns `(kind, count)` or `None`,
+   then reaps the child.
+3. **Relay** (`test/live/strict-interactive-claude-relay.py`): tracks the
+   2 s idle timer (`IDLE_DELAY_SECONDS = 2.0`) after the last PTY bytes while
+   `withheld()` is non-null, firing `report_idle` at most once per generation.
 4. **Report records** (`test/live/strict-real-seat-restart.py` and
-   `test/live/strict-real-seat-contained.mjs`): a distinct idle record type,
-   or a separate pipe. Today the report pipe holds at most 64 bytes, and
-   `renderWithheldReports()` accepts only up to two `<generation> <kind>
-   <count>` lines in increasing generation order; anything else makes it
-   print nothing. An idle record added to that pipe unchanged would therefore
-   suppress the end-of-driver report. The validator and the buffer limit
-   change with it, and a test shows the end report still renders when idle
-   records are present.
-5. **Launcher** (`test/live/strict-real-seat-contained.mjs`, around
-   `confirmAgent()`): the check after a yes, the notice and the re-ask. The
-   re-ask's timeout is the time left before the driver's deadline for that
-   step (130 s for step 1, 250 s for step 2, counted from the step's arrival),
-   less a margin; with too little left it refuses the witness instead of
-   asking. The driver deadlines in `test/live/strict-real-seat-restart.py`
-   are not raised.
+   `test/live/strict-real-seat-contained.mjs`): `idle <gen> <kind> <count>`
+   records share host-only fd 3 alongside the final `<gen> <kind> <count>`
+   withheld records (`WITHHELD_REPORT_LIMIT = 128` bytes), validated by
+   `parseWithheldLines()`.
+5. **Launcher** (`test/live/strict-real-seat-contained.mjs` and
+   `requireQuietTerminal()` in `test/live/strict-real-seat-rehearsal.mjs`):
+   after the operator's first `yes`, requires stdin to stay quiet for 50 ms
+   (`REASK_QUIET_MS = 50`) before printing the idle notice or re-asking (any
+   buffered or arriving input refuses immediately without discarding pending
+   bytes or re-asking). The re-ask's timeout is the time left before the
+   driver's deadline for that step (130 s for step 1, 250 s for step 2, counted
+   from the step's arrival and including the quiet check), less a 10 s safety
+   margin and capped at 120 s; with under 5 s left it refuses the witness
+   instead of re-asking. The driver deadlines in
+   `test/live/strict-real-seat-restart.py` are not raised.
 6. **Copy and checklist** (`docs/strict-operator-session-checklist.md`).
 
 Acceptance in each real terminal emulator stays part of the open N6 manual
-check. The idle window (2 seconds above) is a starting point to measure, not a
-decided budget.
-
-Questions for Mitch:
-
-- **Option:** D, B, C, or stay with A for now.
-- **Exact count or bucket:** whether the notice shows the exact withheld count
-  (as the end report does) or a coarse bucket such as "over 1 KiB". One
-  notice per generation limits frequency. A coarse bucket also limits the
-  information in the count.
+check. The 2 s idle window and 50 ms quiet-stdin window remain subject to
+real-terminal measurement; Mitch resolved the original Option D and exact
+withheld-count questions on 2026-12-13.
