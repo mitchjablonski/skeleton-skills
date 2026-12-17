@@ -303,6 +303,14 @@ health check. These labels carry no navigation data. After an empty
 report, diagnostics allow the existing scope cleanup interval to collect
 the worker exit status. Admission deadlines and evidence are unchanged.
 
+For a headless listener readiness timeout, the fixture reports the case,
+initial or replacement phase, elapsed read time and budget in milliseconds,
+bytes read and whether the reader saw EOF before timing out. It records the
+owned listener scope's age and exit status before cleanup. A null status
+means the scope had no observed exit at that point. It says nothing about
+which child was slow. No report contents are included. The timeout still
+fails the run and retains scratch.
+
 The protected fixture also watches the owned control-console pidfd while
 it reads the terminal. A console that exits with the fixture watchdog
 status reports `terminal-watchdog-expired`; an owned console still running
