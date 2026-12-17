@@ -8,7 +8,6 @@ import time
 
 WITHHELD_KINDS = (None, "osc", "dcs", "apc", "pm", "sos", "csi", "escape")
 MAX_SAFE_INTEGER = (1 << 53) - 1
-STATUS_QUERY = b"\xff\xff"
 
 
 def _decode_status(raw):
@@ -37,6 +36,7 @@ class RelayTextFilter:
         )
         self._failed = False
         self._closed = False
+        self._last_withheld = None
         try:
             os.set_blocking(self._child.stdin.fileno(), False)
             os.set_blocking(self._child.stdout.fileno(), False)
@@ -97,32 +97,25 @@ class RelayTextFilter:
             result = self._read(size, deadline)
             if any(b != 10 and not 32 <= b <= 126 for b in result):
                 raise RuntimeError("relay-filter-text")
-            if time.monotonic() > deadline:
-                raise RuntimeError("relay-filter-deadline")
-            return result
-        except Exception:
-            self._failed = True
-            # The relay receives a fixed error, never any child or pane bytes.
-            raise RuntimeError("relay-filter-failed") from None
-
-    def withheld(self):
-        """Return a positive withheld observation without closing the filter."""
-        if self._closed or self._failed:
-            return None
-        deadline = time.monotonic() + 1.0
-        try:
-            self._write(STATUS_QUERY, deadline)
-            raw = self._read(9, deadline)
+            raw_status = self._read(9, deadline)
             if time.monotonic() > deadline:
                 raise RuntimeError("relay-filter-deadline")
             readable, _, _ = select.select([self._child.stdout], [], [], 0)
             if readable:
                 raise RuntimeError("relay-filter-corrupt")
-            return _decode_status(raw)
-        except (OSError, RuntimeError):
+            self._last_withheld = _decode_status(raw_status)
+            return result
+        except Exception:
             self._failed = True
-            self.close()
+            self._last_withheld = None
+            # The relay receives a fixed error, never any child or pane bytes.
+            raise RuntimeError("relay-filter-failed") from None
+
+    def withheld(self):
+        """Return the last withheld observation returned by push(), without I/O."""
+        if self._closed or self._failed:
             return None
+        return self._last_withheld
 
     def finish(self):
         """Return a positive withheld observation, then reap the filter child."""
@@ -149,6 +142,7 @@ class RelayTextFilter:
         if self._closed:
             return
         self._failed = True
+        self._last_withheld = None
         for stream in (self._child.stdin, self._child.stdout):
             if stream is not None:
                 stream.close()

@@ -116,9 +116,18 @@ the first send until the writer exits successfully and its exact reply
 matches the generation and final capture. A missing or invalid reply leaves
 the write in doubt even after the namespace stops. The same supervisor
 then refuses restart and consumes any valid stop proof presented for it.
-A later receipt for another namespace cannot clear the doubt. This check
-is local to the running supervisor and covers only the receipt writer.
-Reconcile private history on the host before starting a new supervisor.
+A later receipt for another namespace cannot clear the doubt. The supervisor
+also tracks uncertain admission closure, capture retention and retirement.
+These checks are local to the running process.
+
+On the host, [check an uncertain stop receipt](strict-filesystem-boundary.md#checking-an-uncertain-stop-receipt)
+against the enrolled sibling store, revoked authority and retained final
+capture. The instance ID and latest receipt must match in one verified
+snapshot. Even an exact match cannot prove durability after an earlier
+storage error, settle a separate operation, prove
+current shutdown or authorize another launch. The disposable namespace
+fixture keeps its own layout. The real launcher must still integrate this
+check and preserve the original host evidence across a crash.
 
 The host reopens the acknowledged stop receipt and installs the captured
 output as an immutable version. It checks that publication refuses before

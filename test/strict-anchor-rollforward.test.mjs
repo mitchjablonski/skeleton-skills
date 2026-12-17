@@ -58,7 +58,7 @@ function fakeAnchor() {
 
 function enrollAndAdvance(coordinator, { kind, contextKey, instanceId, initialRecord, advanceTo }) {
   assert.deepEqual(
-    coordinator.enroll({ kind, contextKey, instanceId, token: T1, initialRecord, create: () => {}, prove: () => {} }),
+    coordinator.enroll({ kind, contextKey, instanceId, token: T1, initialRecord, storeAbsent: () => true, create: () => {}, prove: () => {} }),
     { action: "accept" },
   );
   if (advanceTo) {

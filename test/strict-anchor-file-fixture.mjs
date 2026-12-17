@@ -24,11 +24,13 @@ function fileAnchor(t) {
     for (const name of ["writeEntry", "writePending", "clearPending"]) logged[name] = (key, value) => {
       const count = name === "writeEntry" ? [Object.values(value.head.prefixes)[0].count] : [];
       log.push([name, value.instanceId, ...count]);
+      if (name === "clearPending") anchor.beforeClear?.();
       store[name](key, value);
     };
     return createAnchorCoordinator(logged)[method](request);
   };
-  return {
+  const anchor = {
+    openStore: key => openAnchorFileStore(dir, { contextKey: key, kind: "authority" }),
     log, coordinator: { enroll: run("enroll"), verifyRead: run("verifyRead") },
     isLocked: () => fs.existsSync(path.join(dir, ".anchor-lock")),
     entries: { get(id) {
@@ -36,7 +38,11 @@ function fileAnchor(t) {
       const { status, instanceId, head } = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
       return { status, instanceId, head: parseAnchorHead(head) };
     } },
+    pendingId(key) { const store = anchor.openStore(key);
+      return store.withLock(() => store.readPending(key))?.instanceId ?? null; },
+    lose: id => fs.unlinkSync(path.join(dir, fs.readdirSync(dir).find(item => item.endsWith(`-${id}`)))),
   };
+  return anchor;
 }
 
 export const coordinatorFor = anchor => anchor.coordinator ?? createAnchorCoordinator(anchor);

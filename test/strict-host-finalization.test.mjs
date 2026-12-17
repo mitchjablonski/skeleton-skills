@@ -15,7 +15,7 @@ import { deriveRoundHistoryFromAuthority } from "../lib/strict-round-history.mjs
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { createStrictOutputManifest } from "../lib/strict-output-manifest.mjs";
 import { Readable } from "node:stream";
-import { parseStopReceiptChildReply, receiveStopReceiptChild, STOP_RECEIPT_REPLY_MAX_BYTES } from "../lib/strict-stop-receipt-child.mjs";
+import { parseStopReceiptChildReply, parseStopReceiptRequest, receiveStopReceiptChild, STOP_RECEIPT_REPLY_MAX_BYTES } from "../lib/strict-stop-receipt-child.mjs";
 import {
   createStrictStopReceiptStore, openStrictStopReceiptStore, parseStrictStopReceipt, STOP_RECEIPT_FORMAT,
 } from "../lib/strict-stop-receipt-store.mjs";
@@ -626,7 +626,8 @@ for (const [mode, stopKind] of [["cooperative", "finalization-graceful"], ["stub
           { kind: "rejected", code: "unavailable" });
         refusesWith(() => host.completion("request-1"), "COMPLETION_STOP");
         reply = send(enrollment);
-        const producedReceipt = parseStrictStopReceipt(JSON.parse(produced.stdout).receipt);
+        const producedReceipt = parseStopReceiptRequest(produced.stdout);
+        assert.ok(producedReceipt);
         assert.equal(reply.stopEvidenceVersion, producedReceipt.stopEvidenceVersion);
         assert.equal(producedReceipt.stopKind, stopKind);
         assert.deepEqual(producedReceipt.provedMembersExited, ["child", "escapee", "init", "worker"]);

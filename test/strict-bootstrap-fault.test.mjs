@@ -643,7 +643,7 @@ run_fault("sentinel-restart-store", "restart", lambda: {"phase": "restart", "ok"
 with tempfile.TemporaryDirectory(prefix="skel-75-harness-") as td:
     corrupt_js = pathlib.Path(td) / "corrupt.mjs"
     stalled_js = pathlib.Path(td) / "stalled.mjs"
-    corrupt_js.write_text("process.stdout.write(Buffer.from([255, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);\n")
+    corrupt_js.write_text("process.stdout.write(Buffer.from([0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);\n")
     stalled_js.write_text("setInterval(() => {}, 1000);\n")
     for name, worker, raise_closed in [("filter-corrupt", corrupt_js, False), ("filter-stalled", stalled_js, True)]:
         obs = {}
@@ -651,12 +651,18 @@ with tempfile.TemporaryDirectory(prefix="skel-75-harness-") as td:
             child = Filter(node_bin, str(w))
             o["constructed"] = True
             try:
+                try:
+                    child.push(b"probe")
+                    o["firstPushOutcome"] = "returned"
+                except Exception as exc:
+                    o["firstPushOutcome"] = f"{type(exc).__name__}:{exc}"
                 o["withheld"] = child.withheld()
-                o["pollBeforeFinally"] = child._child.poll()
                 o["failedFlag"] = child._failed
+                child.close()
+                o["pollBeforeFinally"] = child._child.poll()
                 if rc:
                     try:
-                        child.push(b"probe")
+                        child.push(b"probe2")
                         o["pushOutcome"] = "returned"
                     except Exception as exc:
                         o["pushOutcome"] = f"{type(exc).__name__}:{exc}"
@@ -710,6 +716,7 @@ print(json.dumps(cases))
     for (const filterName of ['filter-corrupt', 'filter-stalled']) {
       const obs = byLabel[filterName].obs;
       assert.equal(obs.constructed, true, filterName);
+      assert.equal(obs.firstPushOutcome, 'RuntimeError:relay-filter-failed', filterName);
       assert.equal(obs.withheld, null, filterName);
       assert.notEqual(obs.pollBeforeFinally, null, filterName);
       assert.equal(obs.failedFlag, true, filterName);

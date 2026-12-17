@@ -689,16 +689,10 @@ try:
 finally:
     child.close()
 
-# Raw worker framing: split 0xFFFF query stays open for subsequent pipelined frames; 0xFFFE refuses quietly.
+# Raw worker framing: push replies include the 9-byte status trailer; 0x0000 finishes; 0xFFFF refuses quietly.
 proc = subprocess.Popen([sys.argv[2], sys.argv[3]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 try:
-    proc.stdin.write(b"\\xff")
-    proc.stdin.flush()
-    proc.stdin.write(b"\\xff")
-    proc.stdin.flush()
-    assert proc.stdout.read(9) == b"\\x00" * 9
-    assert proc.poll() is None
-    proc.stdin.write(b"\\x00\\x05hello\\xff\\xff\\x00\\x00")
+    proc.stdin.write(b"\\x00\\x05hello\\x00\\x00")
     proc.stdin.close()
     rest = proc.stdout.read()
     assert rest == b"\\x00\\x05hello" + (b"\\x00" * 18)
@@ -708,9 +702,22 @@ finally:
     if proc.poll() is None:
         proc.kill()
 
-bad = subprocess.run([sys.argv[2], sys.argv[3]], input=b"\\xff\\xfe", capture_output=True, timeout=5)
-assert bad.returncode == 1
-assert bad.stdout == b"" and bad.stderr == b""
+proc_esc = subprocess.Popen([sys.argv[2], sys.argv[3]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    proc_esc.stdin.write(b"\\x00\\x07\\x1b]0;abc\\x00\\x00")
+    proc_esc.stdin.close()
+    want_status = b"\\x01" + (6).to_bytes(8, "big")
+    assert proc_esc.stdout.read() == b"\\x00\\x00" + want_status + want_status
+    assert proc_esc.wait(timeout=5) == 0
+    assert proc_esc.stderr.read() == b""
+finally:
+    if proc_esc.poll() is None:
+        proc_esc.kill()
+
+for req in (b"\\xff\\xfe", b"\\xff\\xff"):
+    bad = subprocess.run([sys.argv[2], sys.argv[3]], input=req, capture_output=True, timeout=5)
+    assert bad.returncode == 1
+    assert bad.stdout == b"" and bad.stderr == b""
 `;
   const child = spawnSync("/usr/bin/python3", ["-I", "-c", script, filter, process.execPath, worker],
     { encoding: "utf8", timeout: 12000 });
@@ -718,16 +725,16 @@ assert bad.stdout == b"" and bad.stderr == b""
   assert.equal(child.status, 0, child.stderr);
 });
 
-test("#78: corrupt or stalled filter withheld() yields no diagnostic and reaps the child", { skip: process.platform !== "linux" }, (t) => {
+test("#78: corrupt or stalled piggybacked status on push() yields no diagnostic, clears withheld(), and reaps the child", { skip: process.platform !== "linux" }, (t) => {
   const filter = fileURLToPath(new URL("./live/strict-agent-relay-filter.py", import.meta.url));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skel-relay-withheld-fault-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const workers = [
-    "process.stdout.write(Buffer.from([255, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);",
-    "process.stdout.write(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);",
-    "process.stdout.write(Buffer.from([1, 0, 32, 0, 0, 0, 0, 0, 0])); setInterval(() => {}, 1000);",
-    "process.stdout.write(Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 1, 65])); setInterval(() => {}, 1000);",
-    "process.stdout.write(Buffer.from([1, 0, 0]));",
+    "process.stdout.write(Buffer.from([0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 0])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 65])); setInterval(() => {}, 1000);",
+    "process.stdout.write(Buffer.from([0, 0, 1, 0, 0]));",
     "setInterval(() => {}, 1000);",
   ].map((source, index) => {
     const filename = path.join(dir, `child-${index}.mjs`);
@@ -740,12 +747,19 @@ Filter = runpy.run_path(sys.argv[1])["RelayTextFilter"]
 for script in sys.argv[3:]:
     child = Filter(sys.argv[2], script)
     try:
+        try:
+            child.push(b"ok")
+            raise AssertionError("push succeeded on corrupt status trailer")
+        except RuntimeError as error:
+            assert str(error) == "relay-filter-failed"
+        assert child._failed is True
         assert child.withheld() is None
+        child.close()
         assert child._child.poll() is not None
         assert child.withheld() is None
         try:
-            child.push(b"ok")
-            raise AssertionError("push succeeded after failed withheld()")
+            child.push(b"ok2")
+            raise AssertionError("push succeeded after failed filter")
         except RuntimeError as error:
             assert str(error) == "relay-filter-closed"
     finally:
