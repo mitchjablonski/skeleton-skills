@@ -461,16 +461,36 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
   }
   assert.equal(retain({ ...pins, get instanceId() { throw Error("getter"); } }), "history-refused");
   assert.equal(retain(pins, Buffer.from("{}")), "history-refused");
+  assert.equal(retain({ ...pins, instanceId: "0".repeat(64) }), refused, "wrong pin before create");
+  const future = wire({ ...sent, generationSequence: 2 });
+  assert.equal(retain({ ...pins, generationSequence: 2, requestSha256: hash(future) }, future),
+    refused, "unregistered generation");
+  const readFile = fs.readFileSync;
+  const mount = t.mock.method(fs, "readFileSync", (name, ...args) => {
+    const fd = /^\/proc\/self\/fdinfo\/(\d+)$/.exec(name)?.[1];
+    if (fd && fs.readlinkSync("/proc/self/fd/" + fd) === dir) return "mnt_id: 99999999\n";
+    return readFile(name, ...args);
+  });
+  try { assert.equal(retain(), refused); }
+  finally { mount.mock.restore(); }
   assert.deepEqual(fs.readdirSync(dir), []);
   const slot = hash('{"generationSequence":1,"projectId":"proj","reviewRoundId":"round","sessionId":"session"}');
   const file = path.join(dir, slot + ".request");
   const pending = path.join(dir, slot + ".pending");
+  const round = hash('{"projectId":"proj","reviewRoundId":"round","sessionId":"session"}');
+  const lock = path.join(plan.storeParent, "stop-v1", round, ".stop-lock");
+  fs.mkdirSync(lock, { mode: 0o700 });
+  try { assert.equal(retain(), refused, "stop writer already holds this generation"); }
+  finally { fs.rmdirSync(lock); }
+  assert.deepEqual(fs.readdirSync(dir), []);
   const expected = Buffer.concat([Buffer.from(instanceId + "\n"), request]);
   const sync = fs.fsyncSync;
   const barriers = [];
   const trace = t.mock.method(fs, "fsyncSync", fd => {
     const target = fs.readlinkSync("/proc/self/fd/" + fd);
-    if (target === pending || target === dir) barriers.push(target);
+    if (target === pending || target === dir) assert.ok(fs.existsSync(lock), "hold stop lock through publication");
+    if (target === pending) barriers.push("file");
+    if (target === dir) barriers.push(fs.existsSync(pending) ? "linked" : "published");
     sync(fd);
   });
   const link = fs.linkSync;
@@ -480,7 +500,8 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
   });
   try { assert.equal(retain(), "history-checked"); }
   finally { trace.mock.restore(); publish.mock.restore(); }
-  assert.deepEqual(barriers, [pending, "publish", dir]);
+  assert.deepEqual(barriers, ["file", "publish", "linked", "published"]);
+  assert.equal(fs.existsSync(lock), false);
   assert.equal(fs.statSync(file).mode & 0o7777, 0o600);
   assert.equal(retain(), refused, "even an exact duplicate cannot resend");
   assert.equal(retain({ ...pins, instanceId: "0".repeat(64) }), refused);
@@ -503,14 +524,26 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
     finally { fault.mock.restore(); }
     assert.ok(fired);
   }
-  for (const [sequence, target] of [[2, "file"], [3, "directory"]]) {
-    const bytes = wire({ ...sent, generationSequence: sequence });
-    const input = { ...pins, generationSequence: sequence, requestSha256: hash(bytes) };
+  // Give every interruption a distinct, actually enrolled slot.
+  function otherRound(reviewRoundId) {
+    const ctx = { projectId: "proj", reviewRoundId, sessionId: "session" };
+    const location = path.join(plan.storeParent, "stop-v1", hash(JSON.stringify(ctx)));
+    const store = createStrictStopReceiptStore(location, ctx);
+    store.registerGeneration(1);
+    const body = { ...sent, reviewRoundId };
+    const bytes = wire(body);
+    const input = { ...pins, reviewRoundId, instanceId: store.readInstanceIdentity().instanceId,
+      requestSha256: hash(bytes) };
+    return { input, bytes, body };
+  }
+  for (const target of ["file", "directory"]) {
+    const { input, bytes } = otherRound(target);
+    const before = fs.readdirSync(dir).filter(name => name.endsWith(".pending")).length;
     failSync(target, () => retain(input, bytes));
+    assert.equal(fs.readdirSync(dir).filter(name => name.endsWith(".pending")).length, before + 1);
     assert.equal(retain(input, bytes), refused, "unknown outcome consumes the slot");
   }
-  const fourth = wire({ ...sent, generationSequence: 4 });
-  const fourthPins = { ...pins, generationSequence: 4, requestSha256: hash(fourth) };
+  const { input: fourthPins, bytes: fourth, body } = otherRound("partial");
   const write = fs.writeFileSync;
   let partial;
   const interrupted = t.mock.method(fs, "writeFileSync", (fd, data, ...args) => {
@@ -528,9 +561,9 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
   finally { interrupted.mock.restore(); }
   assert.equal(check(fourthPins), refused);
   assert.equal(retain(fourthPins, fourth), refused);
-  const changed = wire({ ...sent, generationSequence: 4, provedAtBootNs: 987654322 });
+  const changed = wire({ ...body, provedAtBootNs: 987654322 });
   assert.equal(retain({ ...fourthPins, requestSha256: hash(changed) }, changed), refused);
-  assert.deepEqual(fs.readFileSync(partial), Buffer.concat([Buffer.from(instanceId + "\n"), fourth.subarray(0, 5)]));
+  assert.deepEqual(fs.readFileSync(partial), Buffer.concat([Buffer.from(fourthPins.instanceId + "\n"), fourth.subarray(0, 5)]));
   assert.match(partial, /\.pending$/);
   assert.equal(fs.existsSync(partial.replace(/\.pending$/, ".request")), false);
   return () => {
@@ -540,6 +573,8 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
     failSync("directory", check);
     assert.equal(check({ ...pins, instanceId: "0".repeat(64) }), refused);
     assert.equal(check({ ...pins, requestSha256: "a".repeat(64) }), refused);
+    fs.writeFileSync(file, Buffer.concat([Buffer.from("0".repeat(64) + "\n"), request]));
+    assert.equal(check(), refused, "stored instance must match the independent pin");
     // Same decoded receipt and digest, different original bytes.
     const { bootId, ...rest } = sent;
     const reordered = wire({ bootId, ...rest });
@@ -556,6 +591,8 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
     assert.equal(check(), "history-checked");
     fs.unlinkSync(file);
     assert.equal(check(), refused);
+    assert.equal(retain(), refused, "never backfill custody after recording the receipt");
+    assert.equal(fs.existsSync(pending), false);
     assert.equal(fs.existsSync(file), false);
   };
 }

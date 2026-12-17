@@ -416,12 +416,16 @@ directory and its parent before use. Neither operation creates a directory.
    and the lowercase SHA-256 of those request bytes (`requestSha256`).
    Never learn these pins from the files being checked.
 2. Call `retainProtectedStopRequest(plan, pins, requestBytes)` once before
-   opening the writer. The filename is the SHA-256 of the canonical JSON
+   opening the writer. Under the stop lock, the adapter checks that the
+   pinned instance has that generation active. A completed, retired or
+   unregistered generation refuses. Never fill in a lost request after
+   the fact. The filename is the SHA-256 of the canonical JSON
    of the three IDs and generation sequence, followed by `.request`. Each
    0600 file holds the 64 ASCII bytes of the instance ID, LF, then the
    original message. The adapter creates a `.pending` file exclusively,
-   syncs it, links it to the final name without replacement, unlinks the
-   pending name, syncs the directory and checks the bytes again. A leftover
+   syncs it, links it to the final name without replacement, syncs the
+   directory, unlinks the pending name, syncs the directory again and
+   checks the bytes again. A leftover
    pending name refuses both operations. Only `history-checked` acknowledges
    this step. On any other result or lost response, stop before sending.
    Preserve even a partial file. Never overwrite or retry a consumed slot.
