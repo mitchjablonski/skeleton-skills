@@ -12,7 +12,7 @@ const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 const signer = createEvidenceSigner({ privateKey, ...binding, ...(fault === "old-generation" && { launchGeneration: OTHER }) });
 const facts = createFakeFactSource(), decoder = createEvidenceFrameDecoder("signer");
 const channel = new net.Socket({ fd: 3, readable: true, writable: true });
-const stubborn = fault === "stubborn" || fault === "hangup"; // Never exits by itself.
+const stubborn = fault === "stubborn" || fault === "hangup"; // Ignores every reason to exit.
 const stop = (code) => { if (!stubborn) process.exit(code); };
 
 const raw = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("base64");
@@ -46,5 +46,5 @@ channel.on("data", (chunk) => {
 });
 // Lets a test send unrequested bytes at a moment it chooses.
 if (fault === "late") process.on("SIGUSR2", () => channel.write(Buffer.from([0])));
-if (stubborn) setInterval(() => {}, 1000);
+if (stubborn) setTimeout(() => process.exit(3), 60_000); // In case the test runner itself dies.
 if (fault !== "no-key") channel.write(keyFrame);
