@@ -1,6 +1,8 @@
-// Crash, failure, and custody-boundary tests for the #565 saved stop-request
+// Injected failure and custody-boundary tests for the #565 saved stop-request
 // store (lib/strict-protected-history.mjs, lib/strict-authority-file.mjs,
-// lib/strict-stop-receipt-store.mjs). Linux ext4 only.
+// lib/strict-stop-receipt-store.mjs). Exceptions still run finally blocks and
+// release locks; real SIGKILL or power loss leaving abandoned locks behind is
+// not covered here. Linux ext4 only.
 import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -243,23 +245,44 @@ linux("retainProtectedStopRequest refuses and consumes the slot at every write, 
       }));
     }, { pending: false, req: true, nlink: 1 }],
   ];
-  for (const [label, install, expected] of cases) {
-    const r = provisionRound("fault-" + label);
+  // Run all 8 fault cases as successive generations on the matching "round"
+  // store so every check() refusal is isolated to the fault itself rather than
+  // an authority round mismatch.
+  const r = provisionRound("round");
+  for (let i = 0; i < cases.length; i += 1) {
+    const [label, install, expected] = cases[i];
+    const seq = i + 1;
+    if (seq > 1) r.store.registerGeneration(seq);
+    const g = r.buildGeneration(r.ctx, r.instanceId, seq);
     const restore = [];
-    install(r, restore);
-    try { assert.equal(retain(r.pins, r.request), refused, label); }
+    install(g, restore);
+    try { assert.equal(retain(g.pins, g.request), refused, label); }
     finally { for (const m of restore.reverse()) m.mock.restore(); }
     assertLocksReleased(r.stopLock);
-    assert.equal(fs.existsSync(r.pendingFile), expected.pending, label + " pending");
-    assert.equal(fs.existsSync(r.reqFile), expected.req, label + " request");
-    if (expected.size !== undefined) assert.equal(fs.statSync(r.pendingFile).size, expected.size, label + " size");
-    if (expected.nlink !== undefined) assert.equal(fs.statSync(r.reqFile).nlink, expected.nlink, label + " nlink");
-    assert.equal(retain(r.pins, r.request), refused, label + " retry identical");
-    const alt = wire({ ...r.sent, provedAtBootNs: r.sent.provedAtBootNs + 10 });
-    assert.equal(retain({ ...r.pins, requestSha256: sha256(alt) }, alt), refused, label + " retry modified");
+    assert.equal(fs.existsSync(g.pendingFile), expected.pending, label + " pending");
+    assert.equal(fs.existsSync(g.reqFile), expected.req, label + " request");
+    if (expected.size !== undefined) assert.equal(fs.statSync(g.pendingFile).size, expected.size, label + " size");
+    if (expected.nlink !== undefined) assert.equal(fs.statSync(g.reqFile).nlink, expected.nlink, label + " nlink");
+    assert.equal(retain(g.pins, g.request), refused, label + " retry identical");
+    const alt = wire({ ...g.sent, provedAtBootNs: g.sent.provedAtBootNs + 10 });
+    assert.equal(retain({ ...g.pins, requestSha256: sha256(alt) }, alt), refused, label + " retry modified");
+    const exactBytes = Buffer.concat([Buffer.from(r.instanceId + "\n"), g.request]);
+    r.store.recordStopReceipt(g.sent);
     if (expected.pending) {
-      r.store.recordStopReceipt(r.sent);
-      assert.equal(check(r.pins), refused, label + " pending blocks check");
+      assert.equal(check(g.pins), refused, label + " pending blocks check");
+      fs.unlinkSync(g.pendingFile);
+      if (!expected.req) fs.writeFileSync(g.reqFile, exactBytes, { mode: 0o600 });
+      assert.equal(check(g.pins), "history-checked", label + " positive control after removing pending");
+    } else if (label === "second-dir-sync") {
+      // Storage errors are sticky only for resending (the slot stays consumed).
+      // Once a matching receipt is recorded, check() observes matching bytes and
+      // returns history-checked; per docs/strict-filesystem-boundary.md, a later
+      // match cannot clear an earlier storage error and the host must still stop.
+      assert.equal(check(g.pins), "history-checked", label + " matching bytes pass check despite prior sync error");
+    } else {
+      assert.equal(check(g.pins), refused, label + " tampered request blocks check");
+      fs.writeFileSync(g.reqFile, exactBytes, { mode: 0o600 });
+      assert.equal(check(g.pins), "history-checked", label + " positive control after restoring exact bytes");
     }
   }
 });
@@ -300,40 +323,59 @@ linux("existing records, record-without-receipt, and receipt-without-record all 
     assertLocksReleased(r.stopLock);
   }
 
-  // Record with no receipt: active and retired without receipt both refuse check.
-  const noReceipt = provisionRound("record-no-receipt");
-  assert.equal(retain(noReceipt.pins, noReceipt.request), "history-checked");
-  assert.equal(check(noReceipt.pins), refused, "active without receipt");
-  noReceipt.retire();
-  assert.equal(check(noReceipt.pins), refused, "retired without receipt");
+  // Run all check() refusal and transition cases on the matching "round" store
+  // across successive generations so every refusal isolates the custody condition.
+  const round = provisionRound("round");
 
-  // Receipt with no record (never-retained and deleted-after-receipt): no backfill.
-  const neverRetained = provisionRound("receipt-never-retained");
-  neverRetained.store.recordStopReceipt(neverRetained.sent);
-  assert.equal(check(neverRetained.pins), refused);
-  assert.equal(retain(neverRetained.pins, neverRetained.request), refused);
-  assert.equal(fs.existsSync(neverRetained.reqFile), false);
-  assert.equal(fs.existsSync(neverRetained.pendingFile), false);
-  assert.equal(check(neverRetained.pins), refused);
+  // Gen 1: record with no receipt refuses while active, then transitions to
+  // history-checked by recording only the receipt with original pins unchanged.
+  assert.equal(retain(round.pins, round.request), "history-checked");
+  assert.equal(check(round.pins), refused, "active without receipt");
+  round.store.recordStopReceipt(round.sent);
+  assert.equal(check(round.pins), "history-checked", "recording matching receipt clears absent-receipt refusal");
 
-  const deletedAfter = provisionRound("round");
-  assert.equal(retain(deletedAfter.pins, deletedAfter.request), "history-checked");
-  deletedAfter.store.recordStopReceipt(deletedAfter.sent);
-  assert.equal(check(deletedAfter.pins), "history-checked");
-  fs.unlinkSync(deletedAfter.reqFile);
-  assert.equal(check(deletedAfter.pins), refused);
-  assert.equal(retain(deletedAfter.pins, deletedAfter.request), refused);
-  assert.equal(fs.existsSync(deletedAfter.reqFile), false);
-  assert.equal(fs.existsSync(deletedAfter.pendingFile), false);
+  // Gen 2: record with no receipt refuses both while active and after retirement.
+  round.store.registerGeneration(2);
+  const g2 = round.buildGeneration(round.ctx, round.instanceId, 2);
+  assert.equal(retain(g2.pins, g2.request), "history-checked");
+  assert.equal(check(g2.pins), refused, "gen2 active without receipt");
+  round.retire(g2);
+  assert.equal(check(g2.pins), refused, "gen2 retired without receipt");
 
-  // Leftover .pending beside a valid .request and receipt must still refuse check.
-  deletedAfter.store.registerGeneration(2);
-  const strayPending = deletedAfter.buildGeneration(deletedAfter.ctx, deletedAfter.instanceId, 2);
-  assert.equal(retain(strayPending.pins, strayPending.request), "history-checked");
-  deletedAfter.store.recordStopReceipt(strayPending.sent);
-  assert.equal(check(strayPending.pins), "history-checked");
-  fs.writeFileSync(strayPending.pendingFile, "", { mode: 0o600 });
-  assert.equal(check(strayPending.pins), refused);
+  // Gen 3: receipt with no record (never retained) refuses check and backfill.
+  round.store.registerGeneration(3);
+  const g3 = round.buildGeneration(round.ctx, round.instanceId, 3);
+  round.store.recordStopReceipt(g3.sent);
+  assert.equal(check(g3.pins), refused, "receipt never retained");
+  assert.equal(retain(g3.pins, g3.request), refused, "no backfill after receipt");
+  assert.equal(fs.existsSync(g3.reqFile), false);
+  assert.equal(fs.existsSync(g3.pendingFile), false);
+  assert.equal(check(g3.pins), refused);
+  fs.writeFileSync(g3.reqFile, Buffer.concat([Buffer.from(round.instanceId + "\n"), g3.request]), { mode: 0o600 });
+  assert.equal(check(g3.pins), "history-checked", "gen3 positive control with matching record");
+
+  // Gen 4: receipt deleted after check refuses check and backfill.
+  round.store.registerGeneration(4);
+  const g4 = round.buildGeneration(round.ctx, round.instanceId, 4);
+  assert.equal(retain(g4.pins, g4.request), "history-checked");
+  round.store.recordStopReceipt(g4.sent);
+  assert.equal(check(g4.pins), "history-checked");
+  fs.unlinkSync(g4.reqFile);
+  assert.equal(check(g4.pins), refused);
+  assert.equal(retain(g4.pins, g4.request), refused);
+  assert.equal(fs.existsSync(g4.reqFile), false);
+  assert.equal(fs.existsSync(g4.pendingFile), false);
+
+  // Gen 5: leftover .pending beside a valid .request and receipt refuses check.
+  round.store.registerGeneration(5);
+  const g5 = round.buildGeneration(round.ctx, round.instanceId, 5);
+  assert.equal(retain(g5.pins, g5.request), "history-checked");
+  round.store.recordStopReceipt(g5.sent);
+  assert.equal(check(g5.pins), "history-checked");
+  fs.writeFileSync(g5.pendingFile, "", { mode: 0o600 });
+  assert.equal(check(g5.pins), refused);
+  fs.unlinkSync(g5.pendingFile);
+  assert.equal(check(g5.pins), "history-checked", "gen5 positive control after removing stray pending");
 });
 
 linux("active-generation and enrollment requirements block retain without consuming a slot", (t) => {
@@ -361,13 +403,6 @@ linux("active-generation and enrollment requirements block retain without consum
   retired.store.recordStopReceipt(gen2.sent);
   assert.equal(check(gen2.pins), "history-checked");
 
-  const completed = provisionRound("completed-gen1-gen2");
-  completed.store.recordStopReceipt(completed.sent);
-  completed.store.registerGeneration(2);
-  assert.equal(retain(completed.pins, completed.request), refused);
-  assert.equal(fs.existsSync(completed.reqFile), false);
-  assert.equal(check(completed.pins), refused, "gen1 receipt refused while gen2 active");
-
   // Legacy format-1 store without enrollmentNonce.
   const legacy = provisionRound("legacy-store");
   const evidence = path.join(legacy.stopDir, "stop-evidence.json");
@@ -378,8 +413,14 @@ linux("active-generation and enrollment requirements block retain without consum
   assert.equal(retain(legacy.pins, legacy.request), refused);
   assert.equal(fs.existsSync(legacy.reqFile), false);
 
-  // Held .stop-lock and .mount-approval-lock refuse both retain and check intact.
+  // Completed gen2 refuses retain and check once gen3 is active on the same
+  // matching "round" store (proven by the history-checked control above).
   retired.store.registerGeneration(3);
+  assert.equal(retain(gen2.pins, gen2.request), refused, "completed gen2 while gen3 active");
+  assert.equal(fs.existsSync(gen2.pendingFile), false);
+  assert.equal(check(gen2.pins), refused, "gen2 receipt refused while gen3 active");
+
+  // Held .stop-lock and .mount-approval-lock refuse both retain and check intact.
   const locked = retired.buildGeneration(retired.ctx, retired.instanceId, 3);
   for (const [lockPath, expectedOutcome] of [[retired.stopLock, refused], [approvalLock, "history-refused"]]) {
     fs.mkdirSync(lockPath, { mode: 0o700 });
