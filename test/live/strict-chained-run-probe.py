@@ -118,16 +118,30 @@ class ClientDescriptors:
 
     The report covers one process, the fill itself: the first CLI process run with -p.
     The earlier --version process and any CLI helper are checked but not counted.
+    The CLI holds a pidfd for each shell it runs. One passes only with proof that its target is in this sandbox.
     """
 
-    def __init__(self, client):
+    def __init__(self, client, namespace):
+        self.namespace = namespace  # the sandbox init's PID namespace, as the host reads it
         self.client, self.main, self.seen, self.unexplained, self.samples = os.stat(client), None, set(), set(), 0
 
     @staticmethod
-    def explain(pid, name, link):
+    def pidfd_target(pid, name):
+        """The target's PID as the host sees it, 0 or less if it has exited or is out of sight."""
+        rows = [line.split() for line in Path(f'/proc/{pid}/fdinfo/{name}').read_text().splitlines()]
+        return next(int(row[1]) for row in rows if row[0] == 'Pid:')
+
+    def explain(self, pid, name, link):
         path = f'/proc/{pid}/fd/{name}'
         if link in ('anon_inode:[eventpoll]', 'anon_inode:[eventfd]', 'anon_inode:inotify'):
             return link
+        if link == 'anon_inode:[pidfd]':
+            # A pidfd shows -1 once its target is gone, so the same PID before and after means it was not reused.
+            target = self.pidfd_target(pid, name)
+            if (target > 0 and os.readlink(f'/proc/{target}/ns/pid') == self.namespace
+                    and self.pidfd_target(pid, name) == target):
+                return 'pidfd for a process in this sandbox'
+            return None
         if link.startswith('socket:['):
             # A socket from the host's network namespace is missing from these lists.
             for table, column in {'unix': 6, 'tcp': 9, 'tcp6': 9, 'udp': 9, 'udp6': 9, 'netlink': 9}.items():
@@ -238,7 +252,7 @@ class ChainedLauncher(admission['NamespaceLauncher']):
 
     def run_client(self, active):
         """The CLI exits; its detached writer stays alive and becomes the pinned worker."""
-        held = ClientDescriptors(self.client)
+        held = ClientDescriptors(self.client, os.readlink(f'/proc/{self.fill.init_pid}/ns/pid'))
         done = self.fill.complete(held.sample)
         self.isolation['clientDescriptors'] = held.report()
         self.pin(active.namespace, 'worker', done.writer_pid, self.run.fd(os.pidfd_open(done.writer_pid)))
