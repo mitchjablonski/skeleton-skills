@@ -22,7 +22,17 @@ The server checks the instance again at open and on every locked read.
 Keep other writers excluded throughout startup. The observer must be
 synchronous and must independently establish that the observed workspace
 is quiescent. Reopening and reading state do not call it. A rejected
-startup closes the endpoint. A returned handle owns transport close only.
+startup closes the endpoint. The handle exposes `close` and a frozen
+`binding` from the attachment check. Only the binding may be forwarded
+to the listener. It contains the protocol version, project, session,
+review round, phase, review and capture versions, both approved versions
+and revision. The host keeps the enrollment pin and paths private.
+
+This snapshot describes startup only. Match it to a fresh report from the
+same console generation before starting a listener. A later commit needs a
+fresh binding on a separate, protected one-way channel. An old page cannot
+continue issuing decisions while an update is missing. The update channel
+and code issuance are still unwired.
 
 These host adapters do not establish peer identity or settle a lost write.
 The supervisor still owns prior-write reconciliation, runtime and descriptor
