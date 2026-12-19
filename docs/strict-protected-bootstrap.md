@@ -342,6 +342,38 @@ What the listener does:
 - **Code issuance:** Codex owns it, and Claude owns the page side. The first version
   is read-only.
 
+## Browser phase
+
+`lib/strict-launcher-browser.py` is a draft adapter. **Its slot is still empty.**
+It has run only against a fake browser process, never a real Chrome.
+
+**What it does.** It creates a fresh profile, mints the listener's one-time URL,
+starts headless Chrome on that profile, and publishes `process` only after the
+listener reports that the URL's tab loaded the selected capture. There is no
+other browser or profile to fall back to, and the URL is never printed.
+- **The URL** isn't in any command line, environment or refusal. It goes into
+  Chrome's own `Preferences` file (mode 0600, in a 0700 directory) as the startup
+  page. Processes of the same user can read that file until cleanup. A command
+  line would be readable by every user on the machine. The token works once.
+- **Processes:** a small scope process starts Chrome, adopts every helper it leaves
+  behind, and kills and reaps them all when the launcher closes its pipe or dies.
+  Its exit status 0 is the exit proof. If the scope itself is killed, the kernel
+  kills Chrome's main process, but helpers are unknown. That is `unproven`, and the
+  profile is kept.
+- **Closing the browser ends the session,** as for any lasting child.
+
+**Inputs:** the listener phase's published value, a verified absolute path of the
+Chrome binary (required, never from `PATH`), and a private directory of mode 0700
+that is never mounted into the agent.
+
+**Before the slot is filled:**
+- Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
+  the one place to change.
+- A real Chrome run must show that the startup page opens from `Preferences` with
+  `Sec-Fetch-Site: none`, which the listener requires.
+- A person can't see a headless page. The windowed start needs its own review.
+- The private directory must be agreed. It can't be one the agent can write to.
+
 ## Connection lifetime
 
 **Channel bounds** come from #145, as prototype values rather than adopted
