@@ -39,23 +39,7 @@ finished = {}
 def finished_stop(client, node, root):
     """A session whose launcher was killed right after the stop receipt was stored."""
     root.mkdir(mode=0o700)
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, 'rb', buffering=0) as report:
-        try:
-            launcher = subprocess.Popen([sys.executable, '-I', HERE / 'strict-launcher-kill-probe.py', '--launcher', client, node, root,
-                                         'receipt-stored', str(write_fd)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                        pass_fds=(write_fd,), env={})
-        finally:
-            os.close(write_fd)
-        try:
-            check(select.select([report], [], [], 50)[0], 'launcher did not report')
-            reached = json.loads(report.readline() or '{}')
-            check(reached.get('point') == 'receipt-stored', 'launcher stopped early')
-            kills['kill_launcher'](launcher, {pid: role for role, pid in reached['roles'].items()}, kills['PEERS'])
-        finally:
-            if launcher.poll() is None:
-                launcher.kill()
-            launcher.wait()
+    kills['run_launcher'](client, node, root, 'receipt-stored')
     return root / 'finalize'
 
 
@@ -142,9 +126,12 @@ def exercise(client, node, scratch, case, check_pins):
     check(stores['refusal'] is None and stores['receipts'] == 1 and stores['admissions'] == 'revoked' and published['sequence'] == 1
           and published['files'] == stores['final'] and published['outputVersion'] == output, 'publication')
     check([item.name for item in (directory / 'managed-outputs').iterdir()] == [output], 'more than one output')
-    check(output == finished.setdefault('output', output), "differs from the uninterrupted run's output")
+    if case == 'uninterrupted':
+        finished['output'] = published['outputVersion']
+    check(published['outputVersion'] == finished['output'], "differs from the uninterrupted run's output")
     return {**result, 'continued': [f'{name}: {answer[0]}' for name, answer in continuation], 'outputVersion': output}
 
 
 if __name__ == '__main__':
+    runpy.run_path(str(HERE / 'strict-browser-endpoint-probe.py'))['enable_child_supervision']()
     chained['main'](__doc__, 'strict-finalization-kill-', exercise, CASES)

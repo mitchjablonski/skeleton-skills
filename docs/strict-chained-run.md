@@ -198,8 +198,9 @@ it remove the lock, in this disposable copy. Removing only the lock was enough t
 continue, so nothing else was refusing. **This is not a recovery procedure.** A real
 host must leave the lock for an operator.
 
-Observed on 2026-12-18 with the versions above: three runs passed, in 8.4 to 10.0 seconds.
-Nine deliberate breaks each made the run fail.
+Observed on 2026-12-18 with the versions above: three runs passed, in 8.1 to 8.2 seconds.
+Nine deliberate breaks each made the run fail, as did giving the control a different
+output version, tried for each of the other eight cases.
 
 These are process kills, not power loss: a killed process loses no data the kernel
 already has. The first publication of one session is covered, not replacing an earlier one.
