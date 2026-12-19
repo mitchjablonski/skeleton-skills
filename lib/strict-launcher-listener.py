@@ -1,0 +1,200 @@
+"""#75 listener phase: own the loopback decision listener. Not attached.
+
+`lib/strict-launcher.py` still has None in its listener slot. make_adapter()
+needs a select(context) that reads what the earlier phases publish. Those phases
+aren't attached yet (docs/strict-protected-bootstrap.md, "Listener phase"). The page is read-only: no code issuance exists, so none is offered.
+
+Linux only. The worker starts no processes, so its own exit is the whole proof.
+"""
+import base64
+import ctypes
+import hashlib
+import hmac
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import time
+
+_WORKER = Path(__file__).resolve().with_name("strict-launcher-listener-worker.mjs")
+_LIBC = ctypes.CDLL(None, use_errno=True)  # Loaded here, not between fork and exec.
+_PR_SET_PDEATHSIG = 1
+_MAX_REPLY = 8192
+_PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
+_STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
+               "captureVersion", "approvedVersion", "approvedCaptureVersion", "revision"}
+_SEEN_KEYS = ("phase", "revision", "reviewVersion", "captureVersion")
+
+
+class _Link:
+    """The private launcher end of the worker's stdin socketpair."""
+
+    def __init__(self):
+        self.parent, self.child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.usable = True
+
+    def close(self):
+        self.parent.close()
+        self.child.close()
+        return True
+
+    def ask(self, request, seconds):
+        """One request, one reply line. After any failure the link stays unusable,
+        so a late reply can never answer a later request."""
+        if not self.usable:
+            raise RuntimeError("listener link unusable")
+        self.usable = False
+        until = time.monotonic() + seconds
+        data = json.dumps(request).encode() + b"\n"
+        reply = b""
+        while not reply.endswith(b"\n"):
+            left = until - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("listener reply late")
+            self.parent.settimeout(left)
+            if data:
+                self.parent.sendall(data)
+                data = b""
+                continue
+            chunk = self.parent.recv(_MAX_REPLY + 1 - len(reply))
+            reply += chunk
+            if not chunk or len(reply) > _MAX_REPLY:
+                raise RuntimeError("listener reply invalid")
+        answer = json.loads(reply)
+        self.usable = True
+        return answer
+
+
+class Listener:
+    """What the phase publishes. StopHandoff.bind_reopen reads process and generation."""
+
+    def __init__(self, process, generation, port, link):
+        self.process, self.generation, self.port, self._link = process, generation, port, link
+
+    def mint(self, seconds, phrase=None):
+        """A fresh one-time URL for the launcher-owned browser. It revokes every
+        earlier URL and tab. It is a secret: never print it or put it in argv."""
+        url = self._link.ask({"op": "mint", "phrase": phrase}, seconds)["url"]
+        if type(url) is not str or not url.startswith(f"http://127.0.0.1:{self.port}/#n="):
+            raise RuntimeError("listener URL invalid")
+        return url
+
+    def viewed(self, seconds):
+        """True once, after a tab from the latest mint() loaded the selected capture."""
+        return self._link.ask({"op": "viewed"}, seconds)["viewed"] is True
+
+
+def _start(node, link):
+    launcher = os.getpid()
+
+    def die_with_launcher():
+        # A stopped or busy worker can't notice its link closing, so the kernel
+        # kills it. The second check covers a launcher that died before the prctl.
+        if _LIBC.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0 or os.getppid() != launcher:
+            os._exit(127)
+
+    # Its own session: no controlling terminal and no terminal signals. Popen closes
+    # every other descriptor. Ids and paths go over the link, not through argv.
+    child = subprocess.Popen([node, str(_WORKER)], stdin=link.child, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True,
+                             start_new_session=True, preexec_fn=die_with_launcher)
+    link.child.close()
+    return child
+
+
+def _decode(value):
+    return base64.urlsafe_b64decode(value + "=")
+
+
+def _check_answers(listener, binding, seconds):
+    """Load the state as a tab would. The MAC key came from the one-time bind, so
+    the answer is from the process that minted the URL and names this binding."""
+    origin = f"http://127.0.0.1:{listener.port}"
+    nonce = listener.mint(seconds).partition("#n=")[2]
+    connection = HTTPConnection("127.0.0.1", listener.port, timeout=seconds)
+
+    def call(method, path, body=None, **headers):
+        headers = {name.replace("_", "-"): value for name, value in headers.items()}
+        connection.request(method, path, body, {"Sec-Fetch-Site": "same-origin", **headers})
+        response = connection.getresponse()
+        data = response.read(_MAX_REPLY + 1)
+        if response.status != 200 or len(data) > _MAX_REPLY:
+            raise RuntimeError("listener answer invalid")
+        return response, data
+    try:
+        _, data = call("POST", "/api/bind", json.dumps({"nonce": nonce}), Origin=origin,
+                       Content_Type="application/json")
+        bound = json.loads(data)
+        request = secrets.token_urlsafe(32)
+        response, data = call("GET", "/api/state", x_skel_tab=bound["tab"], x_skel_req=request)
+    finally:
+        connection.close()
+    signed = f"200\n/api/state\n{bound['tab']}\n{request}\n".encode() + data
+    expected = hmac.new(_decode(bound["key"]), signed, hashlib.sha256).digest()
+    if (not hmac.compare_digest(expected, _decode(response.getheader("x-skel-mac") or ""))
+            or json.loads(data) != {"binding": binding}):
+        raise RuntimeError("listener answer unauthenticated")
+    listener.mint(seconds)  # Revokes the tab used here. Nobody receives this URL.
+
+
+def _page_binding(state):
+    """The page's binding for an authority state, or None. The authority has no
+    pendingNotes: True is the value under which no approve code can be offered."""
+    if (type(state) is not dict or set(state) != _STATE_KEYS or type(state["phase"]) is not str
+            or state["phase"] not in _PAGE_PHASES or type(state["revision"]) is not int
+            or not 0 <= state["revision"] < 1 << 53):
+        return None
+    page = {**state, "phase": _PAGE_PHASES[state["phase"]], "pendingNotes": True}
+    del page["revision"]  # The page has no field for it.
+    return page
+
+
+def _confirmed(state, report, generation):
+    """Whether this console generation's challenged report still shows the state
+    the authority attached with. Only the report carries admissions."""
+    seen = getattr(report, "state", None)
+    return (generation is not None and getattr(report, "origin", None) is generation
+            and type(getattr(report, "requested_at", None)) is int  # None: not an answer to a challenge.
+            and type(seen) is dict and type(seen.get("revision")) is int
+            and seen == {**{key: state[key] for key in _SEEN_KEYS}, "admissions": "live"})
+
+
+def make_adapter(select):
+    """select(context) returns exactly node, captures, state, generation and report:
+    a verified absolute Node path, the absolute capture store directory, the binding
+    the authority attachment returned, the console's generation, and the Report that
+    generation gave to the readiness challenge."""
+    def adapter(context):
+        def refuse(code):
+            return {"phase": context.phase, "ok": False, "code": code}
+
+        chosen = select(context)
+        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "report"}:
+            return refuse("evidence-invalid")
+        node, captures, binding = chosen["node"], chosen["captures"], _page_binding(chosen["state"])
+        if node is None:
+            return refuse("prerequisite-unavailable")
+        if (any(type(path) is not str or not path.startswith("/") for path in (node, captures))
+                or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])):
+            return refuse("evidence-invalid")
+
+        def start():
+            try:
+                return _start(node, link)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise context.NotAcquired() from error  # Popen reaped whatever it forked.
+
+        link = context.own(_Link, _Link.close)
+        child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
+        port = link.ask({"op": "open", "captures": captures, "binding": binding}, context.remaining())["port"]
+        if type(port) is not int or not 1 <= port <= 65535:
+            return refuse("evidence-invalid")
+        listener = Listener(child, chosen["generation"], port, link)
+        _check_answers(listener, binding, context.remaining())
+        context.publish(listener)
+        return {"phase": context.phase, "ok": True}
+    return adapter

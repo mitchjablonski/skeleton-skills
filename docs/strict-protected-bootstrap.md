@@ -276,6 +276,57 @@ will never come from `PATH`, the workspace or an operator-supplied executable.
 **Not shown yet:** any real phase, namespace or client. The tests use injected
 adapters and plain child processes.
 
+## Listener phase
+
+`lib/strict-launcher-listener.py` is a draft adapter. **Its slot is still
+empty**, because it needs values that no earlier phase publishes yet.
+
+**What it does.** It starts `lib/strict-launcher-listener-worker.mjs` as an owned
+lasting child in the host network namespace. The worker loads one capture by
+digest and serves the [decision listener](strict-decision-listener.md) on
+127.0.0.1. Before publishing, the adapter binds a tab, checks the authenticated
+state answer against the selected binding, and revokes that tab.
+- **Link:** requests and one-time URLs use a private socketpair. The worker gets
+  no environment, no terminal and no other inherited descriptor, and nothing
+  identifying appears in its arguments.
+- **Parent death:** the kernel kills the worker when the launcher dies, even if
+  the worker is stopped or busy. It also exits when its link closes.
+- **Published:** `process`, `generation`, `port`, `mint(seconds, phrase)` for the
+  browser phase, and `viewed(seconds)`, which is true once after the latest
+  URL's tab loads the capture.
+
+**Agreed inputs.** None is published yet, because those phases aren't attached:
+
+| From | Value | Why |
+| --- | --- | --- |
+| `preflight` or host configuration | Verified absolute Node path | Required: without it the phase refuses. Never looked up in `PATH` |
+| `history` | Absolute capture store directory | The capture is read by digest |
+| `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
+| `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
+| `readiness` | That generation's `Report`, answering the readiness challenge | The binding is a startup snapshot and can already be stale. The phase refuses unless phase, revision and both selected versions match and admissions are `live` |
+
+The report has no round or approved pair. Those come only from the binding, and
+are trusted because the revision matches within the pinned authority. A commit
+after the report isn't caught here. The agent phase rechecks before the agent
+starts, and updates (below) will cover the page.
+
+The authority publishes its own phase names. The adapter maps `skeleton` to the
+page's `scaffold` and `finalized` to `done`, and refuses any other name.
+
+**Pending notes** don't come from the authority. The adapter starts them at
+`true`, the value under which no approve code can be offered. The page's C5
+declaration can't change that yet: it appears only beside an approve code, and
+it is never sent to the listener. Code issuance has to settle this.
+
+**Not built yet:**
+- **Updates:** the listener shows only the launch state, so it would go on showing
+  that as current after a decision or Recapture. The agreed design is a one-way
+  pipe from the host carrying a fresh full binding after each commit. A change
+  revokes the stale view. End of file, an invalid message or a missed update makes
+  the listener refuse. The slot stays empty until this exists.
+- **Code issuance:** Codex owns it, and Claude owns the page side. The first version
+  is read-only.
+
 ## Connection lifetime
 
 **Channel bounds** come from #145, as prototype values rather than adopted
@@ -311,7 +362,7 @@ waiting for the authority to answer, recover or revoke admissions.
 | --- | --- |
 | Authority process exits or stops answering | The launcher **stops the agent immediately**. The console reports unknown and accepts no new decisions. The launcher may try to reopen the authority from durable history **once**, but only to resolve a same-id result. After a crash that reopen is expected to refuse (leftover holder lock), and recovery goes through the outside-host process. A reopen can't clear a broken gate, doesn't imply that resuming is safe, and never restarts the agent by itself |
 | Control process or its terminal exits (under A, closing the control terminal hangs up the launcher too, so the row below applies) | The launcher **stops the agent immediately** and asks the authority to revoke admissions (best effort; their state stays unknown until confirmed). Any kept request in the console is **lost**, because the console holds it only in memory. Durable pending records and lookup-by-id across a control restart are separate, unadopted design choices. A new decision is never a substitute for recovering the old one |
-| Listener exits | Decisions are unaffected, because they travel through the console. Reopening it with a fresh listener and nonce needs a new console command or launcher control, which **doesn't exist yet** |
+| Listener exits | The session ends: the launcher closes admission and stops the agent. Recorded decisions are unaffected, because they travel through the console. Reopening only the listener would need a new console command or launcher control, which **doesn't exist yet** |
 | Agent exits | Normal end of a run. Admissions stay open until the human ends the session |
 | Launcher exits or crashes | Required: nothing it started keeps running. A parent-death signal reaches **direct children only**, and no watchdog survives the launcher itself, so the agent namespace must die through `--die-with-parent` on its own PID 1. The authority, console and listener each need their own parent-death handling. Under candidate A the console runs in the human's terminal, which isn't a child at all. A later launcher run finds durable history and refuses to resume automatically; it needs an explicit human restart. This cascade is a **test to implement**, not current evidence; [the N10 fixture](strict-lifecycle-fault.md) covers only a stand-in launcher and its Bubblewrap namespace |
 | Cleanup can't be proven (a helper can't be reaped, a namespace member is still alive) | Retain the scratch, report "cleanup unproven", and never report success. Durable history is never touched |

@@ -378,9 +378,10 @@ lt("no decision routes, no preflight, no CORS headers, cookies grant nothing", a
   assert.equal((await s.req("GET", "/api/view", { ...s.api, cookie: `tab=${tab}` })).status, 403, "cookie is not a binding");
 });
 
-test("listener and app are prototypes: nothing in lib/bin imports them; app has no storage or sinks", () => {
+test("listener and app are prototypes: only the unattached launcher worker in lib/bin imports them; app has no storage or sinks", () => {
   const lib = new URL("../lib/", import.meta.url);
-  const own = new Set(["strict-decision-listener.mjs", "strict-decision-app.mjs"]);
+  // test/strict-launcher-listener.test.mjs pins that nothing reaches the worker.
+  const own = new Set(["strict-decision-listener.mjs", "strict-decision-app.mjs", "strict-launcher-listener-worker.mjs"]);
   for (const f of fs.readdirSync(lib).filter((n) => !own.has(n)))
     assert.doesNotMatch(fs.readFileSync(new URL(f, lib), "utf8"), /strict-decision-(listener|app)/, f);
   for (const f of fs.readdirSync(new URL("../bin/", import.meta.url)))
