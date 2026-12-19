@@ -357,6 +357,17 @@ test("Node runs only as the pinned file", t => {
   const f = fixture(t);
   assert.equal(f.run({ node: { ...f.data.node, sha256: "0".repeat(64) } }), EVIDENCE);
   assert.equal(f.run({ node: { ...f.data.node, allowSelfOwned: false } }), EVIDENCE);
+  // The same file, with the same digest, where it must not be trusted.
+  const earlier = temporary(t, "earlier"), context = { projectId: "project", sessionId: "earlier", reviewRoundId: "round" };
+  const savedStop = { storeParent: earlier, pins: { ...context, generationSequence: 1, instanceId: "0".repeat(64), requestSha256: "0".repeat(64) } };
+  for (const [dir, changes] of [...["store", "project", "scratch", "private"].map(name => [f.places[name], {}]), [earlier, f.pins({ savedStop })]]) {
+    const copy = path.join(dir, "node");
+    fs.copyFileSync(f.data.node.path, copy);
+    fs.chmodSync(copy, 0o755);
+    assert.equal(f.run({ ...changes, node: { ...f.data.node, path: copy } }), EVIDENCE, dir);
+    fs.unlinkSync(copy);
+  }
+  assert.equal(f.run(f.pins({ savedStop })), UNKNOWN, "with the pinned Node, this one fails only on its missing receipt");
   assert.equal(f.run(), "opened");
   const source = fs.readFileSync(path.join(ROOT, "lib/strict-launcher-history.py"), "utf8");
   assert.doesNotMatch(source, /subprocess|own_pinned_child|environ|except BaseException/);

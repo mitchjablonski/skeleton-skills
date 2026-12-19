@@ -306,11 +306,14 @@ enrolls, and it starts nothing that outlives it.
 | Refusal | Cause |
 | --- | --- |
 | `prerequisite-unavailable` | No pins, no usable operator mount policy, or a first enrollment |
-| `evidence-invalid` | Another pin, selection, project or mount; a missing or corrupt record; an ended session; a first enrollment after a restart |
+| `evidence-invalid` | Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
 | `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
 
-An unknown outcome stays for the life of the launcher process, even if a later
-read is good. Nothing here clears a lock or a saved request.
+**An unknown outcome is not remembered.** The adapter keeps it only in memory, and
+any refusal ends the launcher process, so in practice that protects nothing. The next
+start forgets it, and may accept a good read after a failed sync. Only a leftover lock
+or a saved stop request persists, because it is on disk and nothing here clears it.
+This is safe only while the slot is empty.
 
 **Project changes it can't see:**
 - a directory deleted and recreated that gets the same inode number at the same path;
@@ -320,23 +323,31 @@ read is good. Nothing here clears a lock or a saved request.
 
 It can also refuse an unchanged project, because device numbers may change across a reboot.
 
-**Questions for Codex:**
-1. Where do the enrollment pin and the project identity live, who writes them at
-   enrollment, and who updates the selection after each commit?
-2. `withProtectedHistory` answers `history-reconciliation-required` for both a definite
-   refusal and a storage error, and `history-refused` can hide a failed sync. This phase
-   calls both unknown. The mount and filesystem checks also hide read errors, which
-   show up here as a missing policy or `evidence-invalid`. Can the library tell them apart?
-3. A new launcher process has no memory of an unknown outcome. Where is it recorded?
-4. How does the host learn of an earlier saved stop without being told? This phase
-   can only see requests beside its own history.
-5. A receipt matches only a revoked session, and only a live one can be reopened. So any
-   saved request beside a live history refuses. Is that right?
-6. Who does the first enrollment, and in which phase?
-7. Who keeps other writers out between this check and the authority opening the store?
-8. `bind_stop_reconciliation` runs Node by path, not through `run_pinned_helper`. Should it change?
-9. `stage_generation` starts the authority and the console in one call. Which phase owns it?
-10. Should the project identity leave out the device number, as the mount approval does?
+**Questions for Codex.** The numbers are fixed, because #75 refers to them.
+
+Blocks attaching this slot:
+- **1.** Where do the enrollment pin and the project identity live, who writes them at
+  enrollment, and who updates the selection after each commit?
+- **3.** A new launcher process has no memory of an unknown outcome. Where is it recorded?
+- **4.** How does the host learn of an earlier saved stop without being told? This phase
+  can only see requests beside its own history.
+- **6.** Who does the first enrollment, and in which phase?
+- **7.** Who keeps other writers out between this check and the authority opening the store?
+
+Blocks `restart`:
+- **5.** A receipt matches only a revoked session, and only a live one can be reopened. So any
+  saved request beside a live history refuses. Is that right?
+
+Blocks the `authority` and `console` slots:
+- **9.** `stage_generation` starts the authority and the console in one call. Which phase owns it?
+
+Can wait:
+- **2.** `withProtectedHistory` answers `history-reconciliation-required` for both a definite
+  refusal and a storage error, and `history-refused` can hide a failed sync. This phase
+  calls both unknown. The mount and filesystem checks also hide read errors, which
+  show up here as a missing policy or `evidence-invalid`. Can the library tell them apart?
+- **8.** `bind_stop_reconciliation` runs Node by path, not through `run_pinned_helper`. Should it change?
+- **10.** Should the project identity leave out the device number, as the mount approval does?
 
 ## Listener phase
 
