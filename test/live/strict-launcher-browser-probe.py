@@ -221,7 +221,8 @@ class Probe:
 
     def visit(self, context, url, done):
         """One browser through the same scope, until done(new requests) or 15 seconds."""
-        start, profile, kind = len(self.requests()), self.browser["_Profile"](self.private), self.browser["_Scope"]
+        start, kind = len(self.requests()), self.browser["_Scope"]
+        profile = self.browser["_Profile"](tempfile.mkdtemp(prefix="b-", dir=self.private))
         scope = context.own_child(lambda: kind(self.chrome, profile), kind.stop, kind.exited, lasting=False)
         scope.open(url)
         until = time.monotonic() + 15
