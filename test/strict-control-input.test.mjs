@@ -217,9 +217,10 @@ test("options are exact: no getters, extra keys or coercion", () => {
   createControlInput({}); createControlInput({ maxLine: 10 }); createControlInput();
 });
 
-test("prototype: imports nothing, and nothing in lib/bin loads it", () => {
+test("input imports nothing and is loaded only by the disabled control session", () => {
   const src = readFileSync(new URL("../lib/strict-control-input.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(src.replace(/^\s*\/\/.*$/gm, ""), /^import /m);
   for (const dir of ["lib", "bin"]) for (const f of readdirSync(new URL(`../${dir}/`, import.meta.url)))
-    if (f !== "strict-control-input.mjs") assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-control-input/, f);
+    if (dir !== "lib" || !["strict-control-input.mjs", "strict-control-session.mjs"].includes(f))
+      assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-control-(input|session)/, f);
 });
