@@ -1,5 +1,6 @@
 """Deterministic checks for the supervisor stop and restart boundary."""
 from pathlib import Path
+from hashlib import sha256
 import json
 import os
 import runpy
@@ -1460,7 +1461,80 @@ def check():
     print('strict supervisor handoff checks passed')
 
 
+def check_lost_reply(node):
+    bind = handoff['bind_stop_reconciliation']
+    target = object()
+    context = dict(projectId='project', sessionId='session', reviewRoundId='round')
+    slot = sha256(b'{"projectId":"project","reviewRoundId":"round","sessionId":"session"}').hexdigest()
+    previous = handoff['FinalizationEnrollment'](node, '/private/stop-v1/' + slot,
+                                                 'project', 'session', 'round', 2)
+    lost = handoff['LostStopReply'](previous, 'a' * 64, 'b' * 64)
+    plan = dict(storeParent='/private', project='/project', scratch='/scratch',
+                agentHome='fresh-tmpfs', writableBinds=['/scratch'])
+    expected = dict(plan=plan, pins=dict(**context, generationSequence=2,
+                                        instanceId='a' * 64, requestSha256='b' * 64))
+    events = []
+    valid = True
+
+    def current(candidate, pins):
+        assert candidate is target and pins is lost
+        events.append('current')
+        return valid
+
+    def make(**changes):
+        return bind(**dict(dict(enrollment=target, plan=plan, lost=lost, current=current,
+                                node_path=node), **changes))
+
+    for invalid in (dict(lost=None), dict(node_path='/different'), dict(plan=dict(plan, storeParent='/other')),
+                    dict(plan=dict(plan, scratch='a' * 42000)),
+                    dict(lost=handoff['LostStopReply'](previous, None, 'b' * 64))):
+        expect_unproven(lambda: make(**invalid), 'store-outcome-unknown')
+
+    def check(path, worker, args, request):
+        assert path == node and worker == handoff['_CHECKER'] and args == []
+        assert json.loads(request) == expected
+        events.append('check')
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    with patch.dict(handoff_globals, _host_reply=check):
+        reply = 'history-checked'
+        gate = make()
+        assert gate(target) and gate(target)
+        assert events == ['current', 'check', 'current'] * 2
+        events.clear()
+        assert not gate(object()) and not gate(target) and not events
+        for valid in (False, None, 1, 'settled'):
+            assert not make()(target)
+        assert events == ['current'] * 4
+        valid = True
+        gate = make()
+        plan['writableBinds'].append('/private')
+        assert not gate(target)
+        plan['writableBinds'].pop()
+        assert not gate(target)
+        observations = iter([True, False])
+        gate = make(current=lambda *_: next(observations))
+        assert not gate(target) and not gate(target)
+        for reply in ('history-refused', 'history-reconciliation-required', 'history-checked\n',
+                      '', TimeoutError(), KeyboardInterrupt()):
+            gate = make()
+            try:
+                assert not gate(target) and not isinstance(reply, BaseException)
+            except (KeyboardInterrupt, TimeoutError) as exc:
+                assert exc is reply
+            reply = 'history-checked'
+            assert not gate(target), 'a later read cannot repair an uncertain outcome'
+
+    # Real bounded host child with no usable mount plan. Never invoke the writer.
+    if node != '/fixture/node':
+        with patch.dict(handoff_globals, time=real_time):
+            assert not make()(target)
+
+
 if __name__ == '__main__':
     if sys.flags.optimize:
         raise SystemExit(2)
+    check_lost_reply(sys.argv[1] if len(sys.argv) == 2 else '/fixture/node')
     check()

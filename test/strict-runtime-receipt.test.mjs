@@ -338,7 +338,7 @@ test('host launch admission binds and consumes ready state before spawning', { s
 test('supervisor handoff requires an exact, fresh, one-use stop receipt', { skip: process.platform !== 'linux' }, () => {
   const run = runPythonCheck(
     'strict-supervisor-handoff-check',
-    [fileURLToPath(new URL('./live/strict-supervisor-handoff-check.py', import.meta.url))],
+    [fileURLToPath(new URL('./live/strict-supervisor-handoff-check.py', import.meta.url)), process.execPath],
     { maxBuffer: 16384 },
   );
   assert.match(run.stdout, /strict supervisor handoff checks passed/);

@@ -146,6 +146,27 @@ A later receipt for another namespace cannot clear the doubt. The supervisor
 also tracks uncertain admission closure, capture retention and retirement.
 These checks are local to the running process.
 
+For a replacement supervisor with **only a lost stop receipt reply**,
+`bind_stop_reconciliation` builds the `reconcile_history` callback for
+staging and admission. Bind it to the new enrollment object, the complete
+host mount plan, the current verified Node path and a `LostStopReply`
+containing the prior enrollment, stop store instance ID and original
+request digest. The prior directory must match that plan and round.
+The checker sends the plan and pins over a private socket to a one-shot
+Node child, with the stop writer's existing size and time limits. It
+requires exactly `history-checked`, EOF and successful exit. It never
+sends another stop request or changes the old supervisor's ledger.
+
+Hold writer exclusion throughout use. The host's bounded
+`current(candidate, lost)` must independently confirm those pins still
+belong to this enrollment, verified shutdown, healthy storage, no rollback
+and no other unsettled operations. It must return literal `True` before
+and after each comparison. Any refusal or interruption disables this
+callback. Preserve that uncertainty outside the process too. Never rebuild
+it to clear a failed check, assume an empty ledger after a crash, or use
+it for a storage error. A matching revoked round does not itself admit a
+fill. The independent durable provider and production wiring remain open.
+
 On the host, [check an uncertain stop receipt](strict-filesystem-boundary.md#checking-an-uncertain-stop-receipt)
 against the enrolled sibling store, revoked authority and retained final
 capture. The instance ID and latest receipt must match in one verified
