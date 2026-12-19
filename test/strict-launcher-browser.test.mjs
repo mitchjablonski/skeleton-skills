@@ -43,7 +43,7 @@ time.sleep(60)
 function setup(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-browser-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-  for (const name of ["root", "private", "bin"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
+  for (const name of ["root", "private", "bin", "scratch", "bound"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
   fs.writeFileSync(path.join(base, "bin/browser"), FAKE, { mode: 0o755 });
   fs.writeFileSync(path.join(base, "bin/mode"), "good");
   fs.writeFileSync(path.join(base, "root/a.js"), "const a = 1;\n");
@@ -62,7 +62,11 @@ b = runpy.run_path("lib/strict-launcher-browser.py")
 Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
 given = json.loads(${JSON.stringify(JSON.stringify(given))})
 base, state, generation = given["base"], given["state"], object()
-private, profile = base + "/private", base + "/private/browser"
+private = base + "/private"
+plan = {"storeParent": base + "/captures", "project": base + "/root", "scratch": base + "/scratch", "writableBinds": [base + "/scratch", base + "/bound"]}
+def profile():
+    (name,) = os.listdir(private)
+    return private + "/" + name
 updates, commits = os.pipe()
 listening = runpy.run_path("lib/strict-launcher-listener.py")["make_adapter"](lambda c: {
     "node": given["node"], "captures": base + "/captures", "state": state, "generation": generation, "updates": updates,
@@ -98,7 +102,7 @@ def shown(adapter):  # The launcher hides details, and a failing test needs them
             raise
     return call
 def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
-    chosen = {"browser": base + "/bin/browser", "private": private, **changes}
+    chosen = {"browser": base + "/bin/browser", "private": private, "plan": plan, **changes}
     steps = {**{p: ok for p in m["PHASES"]}, "listener": listener, "browser": b["make_adapter"](lambda c: chosen), "agent": shown(agent)}
     return m["rehearse_launcher"](steps, {"browser": seconds}, exit_seconds=exit_seconds)
 def check(refusal, phase, code, cleanup="stopped"):
@@ -106,7 +110,7 @@ def check(refusal, phase, code, cleanup="stopped"):
 def passes():
     """The control: the same launch gets past the browser phase and leaves nothing."""
     check(launch(), "agent", "prerequisite-unavailable")
-    assert not os.path.lexists(profile) and not any(map(alive, pids()))
+    assert os.listdir(private) == [] and not any(map(alive, pids()))
 `;
 const args = (given, code) => ["-I", "-S", "-B", "-c", `${prelude(given)}\n${code}`];
 const python = (given, code) => {
@@ -144,11 +148,11 @@ def agent(c):
         for name in ("cmdline", "environ"):
             assert nonce not in open("/proc/%d/%s" % (pid, name), "rb").read(), (pid, name)
     argv = open("/proc/%d/cmdline" % main).read().split("\0")[:-1]
-    assert "--headless=new" in argv and "--user-data-dir=" + profile + "/data" in argv
+    assert "--headless=new" in argv and "--user-data-dir=" + profile() + "/data" in argv
     assert not [a for a in argv if "debug" in a or "sandbox" in a or "http" in a], argv
     names = {row.partition("=")[0] for row in open("/proc/%d/environ" % main).read().split("\0") if row}
-    assert names == {"HOME", "PATH", "DBUS_SESSION_BUS_ADDRESS"}, names
-    modes = [os.stat(profile + name).st_mode & 0o777 for name in ("", "/data", "/data/Default", "/data/Default/Preferences")]
+    assert names == {"HOME", "TMPDIR", "PATH", "DBUS_SESSION_BUS_ADDRESS"}, names
+    modes = [os.stat(profile() + name).st_mode & 0o777 for name in ("", "/data", "/data/Default", "/data/Default/Preferences")]
     assert modes == [0o700, 0o700, 0o700, 0o600], modes
     held = [os.readlink("/proc/%d/fd/%d" % (main, fd)) for fd in (0, 1, 2)]
     assert held == ["/dev/null"] * 3
@@ -175,15 +179,22 @@ os.chmod(private, 0o750)
 refused("evidence-invalid", lambda: os.chmod(private, 0o700))
 os.symlink(private, base + "/link")
 refused("evidence-invalid", private=base + "/link")
-# Anything already at the profile path is refused and left alone.
-os.mkdir(profile)
-def undo():
-    assert os.listdir(private) == ["browser"]
-    os.rmdir(profile)
-refused("step-failed", undo)
-os.symlink(base + "/root", profile)
-refused("step-failed", lambda: os.unlink(profile))
-assert os.listdir(base + "/root") == ["a.js"]
+for key in ("scratch", "project", "storeParent"):
+    for path in (private, private + "/inner", base, "/", base + "/link"):  # Same, inside, around, and by symlink.
+        refused("evidence-invalid", plan={**plan, key: path})
+    refused("evidence-invalid", plan={k: v for k, v in plan.items() if k != key})
+for binds in ([base + "/bound", private], [base], None, [3], ["bound"]):
+    refused("evidence-invalid", plan={**plan, "writableBinds": binds})
+refused("evidence-invalid", plan=None)
+# The longest path that Chrome's socket allows, and one byte more.
+limit = b["_MAX_PRIVATE"]
+for length in (limit, limit + 1):
+    long = base + "/" + "x" * (length - len(base) - 1)
+    os.mkdir(long, 0o700)
+    refusal = launch(private=long)
+    assert (refusal["phase"], refusal["code"]) == (("agent", "prerequisite-unavailable") if length == limit else ("browser", "evidence-invalid")), refusal
+root = "/b-" + "x" * 8
+assert limit + len(root + "/.org.chromium.Chromium.XXXXXX/SingletonSocket") == 107
 `);
 });
 
@@ -194,7 +205,7 @@ for name, code in {"silent": "deadline-exceeded", "no view": "deadline-exceeded"
     started = time.monotonic()
     check(launch(seconds=3), "browser", code)
     assert code == "step-failed" or time.monotonic() - started >= 3
-    assert not any(map(alive, pids())) and not os.path.lexists(profile), name
+    assert not any(map(alive, pids())) and os.listdir(private) == [], name
     mode("good")
     passes()
 `);
@@ -208,7 +219,7 @@ def agent(c):
     return ok(c)
 steps = launch(agent)
 assert (steps["phase"], steps["code"], steps["cleanup"]) == ("agent", "evidence-invalid", "stopped"), steps
-assert not any(map(alive, pids())) and not os.path.lexists(profile)
+assert not any(map(alive, pids())) and os.listdir(private) == []
 def agent(c):
     c.published("browser").process.kill()
     return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
@@ -218,10 +229,10 @@ deadline = time.monotonic() + 5
 while alive(main) and time.monotonic() < deadline:
     time.sleep(0.02)
 assert not alive(main), "the kernel kills the browser with its scope"
-assert os.path.isdir(profile), "kept, because a helper may still use it"
+assert os.path.isdir(profile()), "kept, because a helper may still use it"
 assert alive(helper)
 os.kill(helper, signal.SIGKILL)  # Started by this test.
-shutil.rmtree(profile)
+shutil.rmtree(profile())
 passes()
 `);
 });
@@ -229,13 +240,14 @@ passes()
 test("cleanup never removes a directory it didn't make, and a scope that can't clear says so", linux, (t) => {
   python(setup(t), String.raw`
 def agent(c):
-    os.rename(profile, base + "/moved")
-    os.mkdir(profile)
-    open(profile + "/other", "w").close()
+    path = profile()
+    os.rename(path, base + "/moved")
+    os.mkdir(path)
+    open(path + "/other", "w").close()
     return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
 check(launch(agent), "agent", "prerequisite-unavailable", "retained")
-assert os.listdir(profile) == ["other"]
-shutil.rmtree(profile)
+assert os.listdir(profile()) == ["other"]
+shutil.rmtree(profile())
 passes()
 mode("exits")
 code = """
@@ -246,10 +258,13 @@ sys.exit(b["_scope"](*sys.argv[2:]))
 """
 for seconds, status in (("5", 0), ("-1", 1)):
     os.unlink(base + "/bin/pids")
-    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", private], stdin=subprocess.PIPE)
+    own = private + "/own"
+    os.mkdir(own, 0o700)
+    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", own], stdin=subprocess.PIPE, bufsize=0)
+    scope.stdin.write(b"http://127.0.0.1:1/#n=x\n")
     ended = scope.wait(timeout=20)
     main, helper = pids()
-    assert ended == status and alive(helper) is bool(status), (seconds, ended)
+    assert ended == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, ended)
 os.kill(helper, signal.SIGKILL)  # Started by this test.
 `);
 });
@@ -273,4 +288,6 @@ launch(agent)`), { cwd: ROOT, env: {}, stdio: ["ignore", "pipe", "inherit"] });
   const left = running();
   for (const pid of left) process.kill(pid, "SIGKILL"); // started by this test
   assert.deepEqual(left, []);
+  while (fs.readdirSync(path.join(given.base, "private")).length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(fs.readdirSync(path.join(given.base, "private")), [], "the URL file is gone too");
 });
