@@ -39,7 +39,9 @@ a refused pin or an unsupported host.
    stage through the descriptor it opened before the generation started.
 6. The stop receipt, completion record, final-output authority and publication
    follow in that order.
-7. `strict-chained-run-check.mjs` reopens every store in a new process and compares
+7. After the stop and before the capture, the host takes its runtime receipt again
+   and refuses if any field differs from the one taken before the launch.
+8. `strict-chained-run-check.mjs` reopens every store in a new process and compares
    the approved, final and published bytes with the expected text.
 
 ## Checks before the CLI starts
@@ -200,12 +202,52 @@ it remove the lock, in this disposable copy. Removing only the lock was enough t
 continue, so nothing else was refusing. **This is not a recovery procedure.** A real
 host must leave the lock for an operator.
 
-Observed on 2026-12-18 with the versions above: three runs passed, in 8.1 to 8.2 seconds.
-Nine deliberate breaks each made the run fail, as did giving the control a different
+Observed on 2026-12-18 with the versions above: three runs passed, in 8.2 to 8.5 seconds.
+Ten deliberate breaks each made the run fail, as did giving the control a different
 output version, tried for each of the other eight cases.
 
 These are process kills, not power loss: a killed process loses no data the kernel
 already has. The first publication of one session is covered, not replacing an earlier one.
+
+## Runtime receipt and an outside MCP server
+
+`test/live/strict-chained-evidence-probe.py` takes the same arguments.
+
+**Runtime receipt.** Every chained run now prints a [runtime receipt](strict-runtime-receipt.md)
+for the client, Node, Bubblewrap, kernel and the stage's filesystem. The client version and filesystem
+type must match what was seen inside the namespace. This is evidence only: nothing is
+added to the supported-profile list (#79), and no receipt is compared with an approved one.
+
+| Case | Expected and observed |
+| --- | --- |
+| `runtime-same`: a disposable copy of Node is replaced with the same bytes after the fill | `published`, with the usual output version |
+| `runtime-changed`: the same, with one byte added | refused, naming `node_sha256`; admissions revoked, no capture, receipt or publication |
+
+The kernel and filesystem can't be changed during a run here, so the probe also substitutes
+each of the 19 fields in turn and checks that the host refuses. A change that is undone
+before the second receipt is not seen.
+
+**Outside MCP server.** `strict-mcp-writer.py` is a disposable server that the probe starts on
+host loopback. Its one tool writes a file into the run's stage. The CLI gets a config
+naming three servers:
+
+| Server | Expected and observed |
+| --- | --- |
+| `outside`: the host server's address | `failed`; a direct connection from the CLI's shell is refused |
+| `command`: the same server as a host command | `failed`; its script is not visible inside |
+| `inside`: a copy started in the namespace, the control | `connected`, and its tool is offered to the model |
+
+The host server ran throughout and accepted no connection, and the run published the usual
+output. Called from the host afterwards, the same server process did write into that stage.
+
+This covers loopback and a host command, not an MCP server given a socket or a
+writable mount. The mount and descriptor checks above refuse those. It also does not stop a host
+process that already has access from writing to the stage: the server could, and a write before
+the capture is judged like any other edit.
+
+Observed on 2026-12-18 with the versions above: three runs passed, in 9.9 to 10.1 seconds. Eight
+deliberate breaks each made the run fail. The times given above for the six cases and the two
+kill fixtures are from before the receipt was added. One later run of each took 18.8, 19.8 and 8.8 seconds.
 
 ## What it does not show
 

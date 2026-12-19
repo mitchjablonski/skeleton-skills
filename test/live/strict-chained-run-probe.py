@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 admission = runpy.run_path(str(HERE / 'strict-namespace-admission-probe.py'))
 actual = runpy.run_path(str(HERE / 'strict-actual-fill-probe.py'))
 checkpoint = actual['load']('chained_candidate', 'strict-candidate-probe.py').load_checkpoint()
+runtime_receipt = runpy.run_path(str(HERE / 'strict-runtime-receipt.py'))['capture_runtime_receipt']
 seccomp_program = runpy.run_path(str(HERE / 'strict-desktop-seccomp.py'))['seccomp_program']
 capture, lifecycle, terminal_host = (admission[name] for name in ('capture', 'lifecycle', 'terminal_host'))
 PENDING, FILLED = 'throw Error("SKEL_TODO");', 'return 2;'
@@ -196,6 +197,9 @@ class ChainedLauncher(admission['NamespaceLauncher']):
 
     def launch_namespace(self, label, stage, workspace):
         check(stage is not None and workspace.capture_ready(), 'stage unavailable')
+        # Evidence of what this run used. It is compared with nothing but itself and supports no profile (#79).
+        self.receipt = runtime_receipt(self.client, self.node, stage)
+        self.stage_path = stage
         host = self.scratch / (self.case + '-cli')
         host.mkdir(mode=0o700)
         pins = {}
@@ -239,6 +243,14 @@ class ChainedLauncher(admission['NamespaceLauncher']):
         self.pin(active.namespace, 'worker', done.writer_pid, self.run.fd(os.pidfd_open(done.writer_pid)))
         return done
 
+    def finalization_worker(self, generation, role, *args, **options):
+        if role == 'retain-finalization-capture':
+            # The stop is proven and nothing has been captured yet.
+            found, expected = (item['descriptor'] for item in (runtime_receipt(self.client, self.node, self.stage_path), self.receipt))
+            changed = sorted(name for name in expected if found[name] != expected[name])
+            check(not changed, 'runtime changed between start and stop: ' + ', '.join(changed))
+        return super().finalization_worker(generation, role, *args, **options)
+
     def cleanup(self):
         try:
             self.owned.close()
@@ -273,6 +285,9 @@ def exercise(client, node, scratch, case, check_pins):
         active = launcher.active
         done = launcher.run_client(active)
         check(capture['snapshot']((selected,)) == before and launcher.peers_live(active.generation), 'host state changed during the fill')
+        used = launcher.receipt['descriptor']
+        check(used['client_version'] == done.client['clientVersion'] and used['filesystem_type'] == launcher.isolation['mounts']['/work'].split()[3],
+              'the receipt does not describe the client or filesystem inside the namespace')
         refused = None
         try:
             receipt = launcher.finalize_active(active)
@@ -300,7 +315,7 @@ def exercise(client, node, scratch, case, check_pins):
         else:
             check(stores['refusal'] is None and stores['completion'] and stores['published']['files'] == final
                   and stores['finalCaptureVersion'] == receipt['finalCaptureVersion'], 'publication')
-        return {'case': case, 'client': done.client, 'isolation': launcher.isolation,
+        return {'case': case, 'client': done.client, 'isolation': launcher.isolation, 'runtimeReceipt': launcher.receipt,
                 'writerLogBytesAfterClientExit': done.log_bytes, 'outcome': 'refused' if refused else 'published',
                 **{key: stores[key] for key in ('approvedCaptureVersion', 'finalCaptureVersion', 'stopKind', 'wrapperExit', 'refusal')},
                 'outputVersion': None if refused else stores['published']['outputVersion']}
