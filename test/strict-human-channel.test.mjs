@@ -29,6 +29,18 @@ test('state failures have fixed local reasons without changing replies or replay
   server.close();
   a.destroy();
 
+  const [decision,peer] = pair();
+  let attempts = 0;
+  const refusing = createHumanCommandServer(peer, authority(() => {
+    attempts++;
+    throw Error('private');
+  }));
+  const commands = createHumanCommandClient(decision);
+  check(await commands.verifyAndCommit({action:'approve',code:'0000-1111',requestId:'r1'}), undefined);
+  assert.equal(attempts, 1);
+  refusing.close();
+  decision.destroy();
+
   const [c,d] = pair();
   const malformed = createHumanCommandClient(c).state();
   d.write(frame({version:1,sequence:1,result:{...unavailable,reason:'client-timeout'}}));
@@ -41,7 +53,8 @@ test('state failures have fixed local reasons without changing replies or replay
   const pending = stalled.state();
   const [expire, ms] = schedule.mock.calls[0].arguments;
   schedule.mock.restore();
-  assert.equal(ms, HUMAN_CHANNEL_CAPS.timeoutMs);
+  assert.equal(ms, 1000);
+  check(await stalled.state(), undefined);
   expire();
   check(await pending, 'client-timeout');
   check(await stalled.state(), undefined);
