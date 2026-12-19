@@ -24,7 +24,7 @@ chained = runpy.run_path(str(HERE / 'strict-chained-run-probe.py'))
 check, lifecycle = chained['check'], chained['lifecycle']
 FILES = {'plan.js': '// fixture exterior\n// SKEL[1] selected\ninitial\n// /SKEL[1]\n', 'context.txt': 'controlled fixture context\n'}
 # How many bad proofs each case refuses before the same request succeeds with the real one.
-CASES = {'missing': 1, 'other-generation': 2, 'uncertain': 1, 'lost-reply': 0}
+CASES = {'missing': 1, 'other-generation': 2, 'uncertain': 1, 'approved-before': 0, 'lost-reply': 0}
 stopped = []  # (context, proof, wrapper status) of the generations earlier cases stopped
 
 
@@ -100,11 +100,12 @@ def exercise(client, node, scratch, case, check_pins):
                 for file in sorted((directory / name).rglob('*')) if file.is_file()}
 
     try:
-        prepared = host.ask('prepare')
-        context, reviewed = prepared['context'], prepared['pair']
+        prepared = host.ask('prepare', approvedBefore=case == 'approved-before')
+        context, reviewed, revision = (prepared[key] for key in ('context', 'pair', 'revision'))
+        check(revision == (2 if case == 'approved-before' else 0), 'earlier approval')
 
-        def intent(action, pair, revision, request_id):
-            return {**context, 'protocolVersion': 2, 'requestId': request_id, 'action': action, 'expectedRevision': revision,
+        def intent(action, pair, expected, request_id):
+            return {**context, 'protocolVersion': 2, 'requestId': request_id, 'action': action, 'expectedRevision': expected,
                     **{key: pair[key] for key in ('reviewVersion', 'captureVersion')}}
 
         check_pins()
@@ -113,7 +114,7 @@ def exercise(client, node, scratch, case, check_pins):
         done = launcher.run_client(SimpleNamespace(namespace=namespace))
         pinned = namespace['pinned']
         members = [member for member, _ in pinned.member_handles]
-        wanted = intent('recapture', reviewed, 0, 'recapture')
+        wanted = intent('recapture', reviewed, revision, 'recapture')
         request = {'intent': wanted, 'retirement': {'format': 1, **identity(context, pinned, members), 'retirementKind': 'checkpoint-restart'}}
         before, refusals, holders = stores(), [], host.ask('holders')
         # Init's working directory is the stage, and the writer has plan.js open.
@@ -154,7 +155,7 @@ def exercise(client, node, scratch, case, check_pins):
             host = Host(node, directory, case)  # A new process with no stage.
             result = host.ask('retry', intent=wanted)
             check(stores() == before, 'the retry changed the stores')
-        check(result['kind'] == 'recaptured' and result['changed'] and result['revision'] == 1
+        check(result['kind'] == 'recaptured' and result['changed'] and result['revision'] == revision + 1
               and result['captureVersion'] != reviewed['captureVersion'], f'not recaptured: {result}')
         edited = {**FILES, 'plan.js': FILES['plan.js'].replace('initial', 'filled!')}
         for pair, files in ((reviewed, FILES), (result, edited)):
@@ -165,12 +166,14 @@ def exercise(client, node, scratch, case, check_pins):
         check(stop['activeGeneration'] is None and retired['pidNs'] == pinned.pid_namespace
               and [m['role'] for m in retired['members']] == ['init', 'worker'], 'stored stop proof')
 
-        # Nothing can be finalized until the new pair has its own approval.
+        # Nothing can be finalized until the new pair has its own approval, even if the old pair had one.
         mixed = {**reviewed, 'reviewVersion': result['reviewVersion']}
-        decisions = (('finalize', result, 1), ('approve', reviewed, 1), ('approve', mixed, 1), ('approve', result, 1), ('finalize', result, 2))
+        now = result['revision']
+        decisions = (('finalize', result, now), ('finalize', reviewed, now), ('approve', reviewed, now), ('approve', mixed, now),
+                     ('approve', result, now), ('finalize', result, now + 1))
         answers = [host.ask('submit', intent=intent(*decision, f'decision-{index}')) for index, decision in enumerate(decisions)]
         outcomes = [answer.get('code', answer['kind']) for answer in answers]
-        check(outcomes == ['stale-review', 'stale-review', 'stale-review', 'committed', 'committed'], f'decisions: {outcomes}')
+        check(outcomes == ['stale-review'] * 4 + ['committed'] * 2, f'decisions: {outcomes}')
         return {'case': case, 'client': done.client, 'isolation': launcher.isolation, 'refusals': refusals,
                 'wrapperExit': retired['wrapperExit'], 'reviewed': reviewed, 'recaptured': result, 'decisions': outcomes}
     finally:

@@ -20,14 +20,23 @@ const stageHandle = fd === null ? null : bindStage(fd, { ...context, generationS
 const stores = () => ({ authorityStore: openAuthorityStore(authority), captureStore: openCaptureStore(captures) });
 
 const operations = {
-  prepare() {
+  prepare({ approvedBefore }) {
     const reviewed = captureStrictManifest(fd, enumerateStrictManifest(fd).manifest);
     createCaptureStore(captures).put(reviewed);
     const pair = { reviewVersion: reviewed.shapeVersion, captureVersion: reviewed.captureVersion };
-    createAuthorityStore(authority, { ...context, protocolVersion: 2, phase: 'skeleton', revision: 0, ...pair,
+    const first = { ...context, reviewRoundId: approvedBefore ? 'earlier-round' : context.reviewRoundId };
+    createAuthorityStore(authority, { ...first, protocolVersion: 2, phase: 'skeleton', revision: 0, ...pair,
       approvedVersion: null, approvedCaptureVersion: null });
+    let revision = 0;
+    for (const action of approvedBefore ? ['approve', 'reshape'] : []) {
+      const result = stores().authorityStore.submit({ ...first, protocolVersion: 2, requestId: `earlier-${action}`, action,
+        expectedRevision: revision, ...pair }, { contentVersion: pair.reviewVersion, captureVersion: pair.captureVersion,
+        nextReviewRoundId: action === 'reshape' ? context.reviewRoundId : null, completionVerified: false });
+      if (result.kind !== 'committed') throw Error(`earlier ${action} refused`);
+      revision = result.revision;
+    }
     createStrictStopReceiptStore(stopDirectory, context).registerGeneration(1);
-    return { context, pair };
+    return { context, pair, revision };
   },
   holders: () => stageHolders(fs.readlinkSync(`/proc/self/fd/${fd}`)),
   recapture({ intent, retirement, observation, loseReply }) {

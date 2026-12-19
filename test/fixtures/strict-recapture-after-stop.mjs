@@ -39,7 +39,8 @@ export function processStartTime(pid) {
 /**
  * Other processes whose cwd or open files are inside the stage. Paths seen from another mount namespace
  * don't match, so files are compared by device and inode too. Processes this
- * user can't inspect are skipped, so an empty list doesn't replace the stop proof.
+ * user can't inspect are skipped, as are a writable mapping whose descriptor is closed and a thread with
+ * its own descriptor table. So an empty list doesn't replace the stop proof.
  */
 export function stageHolders(stage) {
   const object = (file, stat = fs.statSync) => { const { dev, ino } = stat(file, { bigint: true }); return `${dev}:${ino}`; };

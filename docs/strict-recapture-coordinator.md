@@ -59,9 +59,15 @@ own approval.
 writer processes, but no PID namespace. The member exits are read from `/proc`;
 the namespace identity, wrapper exit and empty-namespace fields are stand-ins.
 The stage check compares paths, and device and inode, because a process in another
-mount namespace shows other paths. It skips processes the user cannot inspect and
-cannot see a process that opens the stage later. It adds to the stop proof and does
-not replace it. Only the opt-in fixture below uses this path with a real namespace.
+mount namespace shows other paths. It still misses:
+
+- a process the user cannot inspect, or one that opens the stage later;
+- a writable mapping of a stage file whose descriptor has been closed;
+- a thread with its own descriptor table, because only the process's main table is read.
+
+The review reproduced the last two. The stop proof covers both inside the namespace,
+because it requires every process there to have exited. So this check adds to the
+stop proof and does not replace it. Only the opt-in fixture below uses this path with a real namespace.
 
 ## Recapture over a live stopped stage (#99)
 
@@ -80,20 +86,25 @@ script's name. Each case is a new session with its own namespace:
 | `missing`: no proof after a real stop | `teardown-unproven`, then `recaptured` with the real proof |
 | `other-generation`: the previous case's real proof, as is and relabelled as this generation | `teardown-unproven` twice, then `recaptured` |
 | `uncertain`: the proof is tried while the namespace runs, and what it could not prove is sent | `teardown-unproven`, then `recaptured` after the stop |
+| `approved-before`: the old capture was approved in an earlier round, then a reshape opened this one | `recaptured`; the old approval finalizes neither capture |
 | `lost-reply`: the authority commits but its reply is lost, and the stage is deleted | `unavailable`, then a new worker with no stage gets `recaptured` from `retry` |
 
 Each refusal left every store file unchanged, and so did the retry. In every case:
 
 - before the stop, the stage check found exactly the namespace's init and the writer;
 - the new capture held the CLI's edit, and the reviewed capture was unchanged;
-- finalizing the new pair was refused, as was approving the old pair or a mix of the
-  two. Approving the new pair was accepted, and then so was finalizing it.
+- finalizing the new or the old pair was refused, as was approving the old pair or a
+  mix of the two. Approving the new pair was accepted, and then so was finalizing it.
+
+While an approval still stands, the session is in the fill phase and a recapture is
+refused. An offline test shows that the standing approval can't finalize the new
+capture either. It takes a reshape and a new approval.
 
 Observed on 2026-12-18 with Claude Code 2.1.353, Node 20.20.0, Bubblewrap 0.9.0,
 Python 3.12.3 and kernel 6.6.87.2-microsoft-standard-WSL2. Three runs passed in about
-4 seconds each, removed their scratch and left no process. Each reviewed capture was
+5 seconds each, removed their scratch and left no process. Each reviewed capture was
 `2b3a268c16be42b1a395b3759ad8a66305cea82ab3ad5d72b372c8487bbfc428` and each new one
-`48de4b5bf1f08355f635263658a64c104b99edde449b202813c757b6b6cd55ff`. Nine
+`48de4b5bf1f08355f635263658a64c104b99edde449b202813c757b6b6cd55ff`. Ten
 deliberate breaks each made the run fail.
 
 Limits:
