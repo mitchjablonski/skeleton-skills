@@ -9,9 +9,13 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import path from "node:path";
+import { Duplex } from "node:stream";
+import { serveSelectedAuthority } from "../lib/strict-authority-child.mjs";
+import { createHumanCommandClient } from "../lib/strict-human-channel.mjs";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
 import {
+  reopenSelectedHistory,
   checkProtectedFillHistory, checkProtectedStopReceipt, checkRetainedStopReceipt,
   receiveStopHistoryCheck, retainProtectedStopRequest, withProtectedHistory,
 } from "../lib/strict-protected-history.mjs";
@@ -306,6 +310,95 @@ function checkLockedReads(t, check, record, blob, receipt) {
     ["open", record, true], ["sync", record, true],
   ], "authority lock spans the reads and successful reopen's fsyncs");
 }
+
+linux("F5 binds the authority endpoint to a freshly checked skeleton or approved fill", async t => {
+  const f = operatorFixture(t);
+  if (!f) return;
+  const { plan, run } = f;
+  const source = path.join(plan.project, "plan.js");
+  fs.writeFileSync(source, "// SKEL[1] body\ninitial\n// /SKEL[1]\n");
+  const observe = () => {
+    const fd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try { return captureStrictManifest(fd, [{ path: "plan.js", mode: "fenced" }]); }
+    finally { fs.closeSync(fd); }
+  };
+  const capture = observe(), key = Buffer.alloc(32, 7);
+  const pin = { projectId: "project", sessionId: "session", reviewRoundId: "round",
+    phase: "skeleton", revision: 0, reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion };
+  const state = { ...pin, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null };
+  const policy = { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4,
+    commandCap: 20, authorityCap: 10 };
+  const open = (selected = pin) => reopenSelectedHistory(plan, selected);
+  assert.deepEqual(open(), { status: "history-refused" });
+  assert.equal(fs.existsSync(f.root), false);
+  let authority, blob;
+  assert.equal(run("enroll", approve, layout => {
+    const captureStore = createCaptureStore(layout.captures);
+    captureStore.put(capture);
+    authority = layout.authority;
+    blob = path.join(layout.captures, pin.captureVersion + ".json");
+    createHumanAuthorityStore(authority, { state, policy }, { captureStore,
+      observeUnderLock: observe, keyBytes: () => key });
+    return true;
+  }), "history-checked");
+  assert.equal(open().status, "history-checked");
+  assert.equal(checkProtectedFillHistory(plan, pin), "history-refused");
+  for (const change of [{ phase: "fill" }, { revision: 1 }, { reviewRoundId: "other" },
+    { sessionId: "other" }, { projectId: "other" }, { captureVersion: "0".repeat(64) },
+    { reviewVersion: "0".repeat(64) }]) {
+    assert.deepEqual(open({ ...pin, ...change }), { status: "history-reconciliation-required" });
+  }
+  for (const selected of [{ ...pin, phase: "finalized" }, { ...pin, authorityDirectory: authority },
+    { ...pin, get phase() { throw Error("getter"); } }, Object.create(pin)]) {
+    assert.deepEqual(open(selected), { status: "history-refused" });
+  }
+  let observations = 0;
+  const observer = () => { observations++; return observe(); };
+  function refuses(selected, effect = observer) {
+    const endpoint = new Duplex({ read() {} });
+    assert.throws(() => serveSelectedAuthority(endpoint, plan, selected, effect),
+      { message: "authority child unavailable" });
+    assert.equal(endpoint.destroyed, true);
+    assert.equal(endpoint.listenerCount("data"), 0);
+  }
+  refuses(pin, null);
+  refuses(pin, async () => capture);
+  const lock = path.join(authority, ".authority-lock");
+  fs.mkdirSync(lock, { mode: 0o700 });
+  try { refuses(pin); } finally { fs.rmdirSync(lock); }
+  f.state.source = f.state.observed = "/dev/changed";
+  refuses(pin);
+  f.state.source = f.state.observed = "/dev/test";
+  const bytes = fs.readFileSync(blob);
+  fs.writeFileSync(blob, "{}");
+  try { refuses(pin); } finally { fs.writeFileSync(blob, bytes); }
+  const connect = selected => {
+    const left = new Duplex({ read() {}, write(b, _, done) { right.push(b); done(); } });
+    const right = new Duplex({ read() {}, write(b, _, done) { left.push(b); done(); } });
+    const server = serveSelectedAuthority(right, plan, selected, observer);
+    return { client: createHumanCommandClient(left), close() {
+      server.close();
+      assert.equal(right.destroyed, true);
+      left.destroy();
+    } };
+  };
+  const before = connect(pin);
+  assert.equal((await before.client.state()).phase, "skeleton");
+  assert.equal(observations, 0);
+  const result = await before.client.verifyAndCommit({ action: "approve", requestId: "approve",
+    code: deriveHumanCode(state, "approve", key) });
+  assert.equal(result.kind, "committed");
+  before.close();
+  refuses(pin);
+  fs.unlinkSync(source);
+  const fill = { ...pin, phase: "fill", revision: 1 };
+  const after = connect(fill);
+  assert.equal((await after.client.state()).phase, "fill");
+  assert.equal((await after.client.endSession({ requestId: "end" })).kind, "admissions-revoked");
+  after.close();
+  refuses(fill);
+  assert.equal(observations, 1);
+});
 
 linux("F5 fill reopen checks the pinned live authority and stored bytes without enrollment", t => {
   const f = operatorFixture(t);

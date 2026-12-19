@@ -1,5 +1,30 @@
 # Authority-child adapter fixture (#186)
 
+## Reopen an existing selection (#75)
+
+The host can call `reopenSelectedHistory(plan, selection)` during the
+history phase. Pin the project, session, review round, revision, review
+version, capture version and phase independently. Only a live `skeleton`
+with no approved pair or a live `fill` with its matching approved pair is
+eligible. The check replays the authority and verifies the stored capture
+under lock. It returns the server enrollment only after the mount approval
+check and lock release succeed. No missing history is created.
+
+At authority startup, `serveSelectedAuthority(endpoint, plan, selection,
+observeUnderLock)` repeats that check. It derives both directories from
+the verified layout and attaches the four-method server only on success.
+Keep other writers excluded throughout startup. The observer must be
+synchronous and must independently establish that the observed workspace
+is quiescent. Reopening and reading state do not call it. A rejected
+startup closes the endpoint. A returned handle owns transport close only.
+
+These host adapters do not establish peer identity or settle a lost write.
+The supervisor still owns prior-write reconciliation, runtime and descriptor
+checks, deadlines, fresh console readiness, lifecycle and teardown. The
+launcher remains disabled.
+
+## Serving and recovery
+
 The disabled adapter uses existing capture and authority stores in two separate
 child modes. The launcher selects the expected project and session, supplies
 the pre-enrolled authority and capture directories, and owns the inherited
