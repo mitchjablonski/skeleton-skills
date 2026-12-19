@@ -112,10 +112,14 @@ def descriptors(pid):
 
 
 class ClientDescriptors:
-    """Samples what the running CLI holds. Anything not explained as the namespace's own in two samples refuses."""
+    """Samples what running CLI processes hold. Anything not explained as the namespace's own in two samples refuses.
+
+    The report covers one process, the fill itself: the first CLI process run with -p.
+    The earlier --version process and any CLI helper are checked but not counted.
+    """
 
     def __init__(self, client):
-        self.client, self.seen, self.unexplained, self.samples = os.stat(client), set(), set(), 0
+        self.client, self.main, self.seen, self.unexplained, self.samples = os.stat(client), None, set(), set(), 0
 
     @staticmethod
     def explain(pid, name, link):
@@ -138,9 +142,12 @@ class ClientDescriptors:
             try:
                 if not os.path.samestat(os.stat(proc / 'exe'), self.client):
                     continue
+                arguments = (proc / 'cmdline').read_bytes().split(b'\0')
                 names = os.listdir(proc / 'fd')
             except OSError:
                 continue  # exited, or not a process this user may inspect
+            if self.main is None and arguments[1:2] == [b'-p']:
+                self.main = pid
             for name in names:
                 try:
                     link = os.readlink(proc / 'fd' / name)
@@ -152,11 +159,11 @@ class ClientDescriptors:
                     kind = None
                 if kind is None:
                     unexplained.add((pid, name, link))
-                else:
+                elif pid == self.main:
                     self.seen.add((int(name), kind))
             check(not unexplained & self.unexplained, 'unexpected client descriptors: ' + json.dumps(sorted(unexplained)))
             self.unexplained |= unexplained
-            self.samples += 1
+            self.samples += pid == self.main
 
     def report(self):
         check(self.samples >= 2 and {(0, '/dev/null'), (1, 'unix socket'), (2, 'unix socket')} <= self.seen, 'client descriptors not observed')
