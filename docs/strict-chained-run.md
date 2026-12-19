@@ -230,9 +230,10 @@ substitution: the probe replaces each of the 19 fields of a later receipt in tur
 that the host refuses.
 
 The refusal comes before admissions are revoked, because revoking runs Node on the host. The
-cleanup still kills the namespace, but the session stays live on disk and only an operator
-can close it. A change that is undone before the next check, or made between a check and the worker
-it precedes, is not seen. The checks cover the finalization workers, not every host process.
+cleanup still kills the namespace, but the session stays live on disk. It can't be finalized
+or published, and only an operator can close it. A change that is undone before the next check, or made between a check and the worker
+it precedes, is not seen. The checks cover the finalization workers, not every host process:
+the stop-receipt writer also runs Node, without a pin check.
 
 **Outside MCP server.** `strict-mcp-writer.py` is a disposable server that the probe starts on
 host loopback. Its one tool writes a file into the run's stage. The CLI gets a config
