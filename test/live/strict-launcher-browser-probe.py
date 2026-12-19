@@ -107,6 +107,12 @@ def scanner_works():
     return found == [["cmdline"], ["environ"]]
 
 
+def files_with(directory, needle):
+    """(files holding the bytes, files that couldn't be read), by path in the directory."""
+    data = {str(p.relative_to(directory)): read(p) for p in sorted(Path(directory).rglob("*")) if p.is_file() and not p.is_symlink()}
+    return [name for name, value in data.items() if needle in (value or b"")], [name for name, value in data.items() if value is None]
+
+
 def leftovers():
     return {"/tmp/" + n for n in os.listdir("/tmp") if LEFTOVER.search(n)}
 
@@ -338,7 +344,14 @@ def main(node, *rest):
         while (running := set(forced) & set(processes())) and time.monotonic() < until:
             time.sleep(0.05)
         kept = [p for p in Path(probe.private).rglob("*") if p.is_file() and not p.is_symlink()]
-        out["scopeKilled"]["filesWithToken"] = [str(p.relative_to(probe.private)).partition("/")[2] for p in kept if probe.nonce in (read(p) or b"")]
+        held, unread = files_with(probe.private, probe.nonce)
+        out["scopeKilled"].update(filesWithToken=held, unreadableFiles=unread)
+        checks["lost scope: no file left holds the token"] = bool(probe.nonce) and held == unread == []
+        # The control: the same search finds the token once it is planted beside Chrome's own files.
+        (profile,) = os.listdir(probe.private)
+        planted = f"{profile}/data/Default/planted"
+        Path(probe.private, planted).write_bytes(b"before" + probe.nonce + b"after")
+        checks["the file search finds a planted token"] = files_with(probe.private, probe.nonce) == ([planted], [])
         checks["lost scope: unproven, nothing runs on, URL file gone"] = (
             out["scopeKilled"]["cleanup"] == "unproven" and len(forced) > 2 and not running and bool(kept)
             and not any(p.name == "Preferences" for p in kept))
