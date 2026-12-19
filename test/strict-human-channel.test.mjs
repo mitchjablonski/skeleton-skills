@@ -1,12 +1,52 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Duplex} from 'node:stream';
-import {createHumanCommandClient,createHumanCommandServer,HUMAN_CHANNEL_CAPS} from '../lib/strict-human-channel.mjs';
+import {createHumanCommandClient,createHumanCommandServer,HUMAN_CHANNEL_CAPS,stateReadFailure} from '../lib/strict-human-channel.mjs';
 function pair(){let a,b;a=new Duplex({read(){},write(c,e,cb){b.push(Buffer.from(c));cb();}});b=new Duplex({read(){},write(c,e,cb){a.push(Buffer.from(c));cb();}});return [a,b];}
 const state={phase:'skeleton',revision:0,reviewVersion:'a'.repeat(64),captureVersion:'b'.repeat(64),admissions:'live'};
 function authority(onCall=()=>{}){return {verifyAndCommit(a){onCall(a);return {kind:'mismatch',requestId:a.requestId,revision:0,reviewVersion:state.reviewVersion,captureVersion:state.captureVersion,attemptsLeft:2};},recapture(a){onCall(a);return {kind:'refused',requestId:a.requestId,reason:'fill-phase'};},endSession(a){onCall(a);return {kind:'admissions-revoked',requestId:a.requestId,at:'2026-11-14T00:00:00.000Z'};},state(){onCall();return state;}};}
 function frame(v){const body=Buffer.from(typeof v==='string'?v:JSON.stringify(v)),h=Buffer.alloc(4);h.writeUInt32BE(body.length);return Buffer.concat([h,body]);}
 const req=(sequence=1)=>({version:1,sequence,operation:'recapture',args:{requestId:'r1'}});
+
+test('state failures have fixed local reasons without changing replies or replaying calls', async t => {
+  const unavailable = {kind:'rejected',code:'unavailable'};
+  function check(result, reason) {
+    assert.deepEqual(result, unavailable);
+    assert.equal(stateReadFailure(result), reason);
+    assert.equal(stateReadFailure({...result}), undefined);
+  }
+  const [a,b] = pair();
+  let calls = 0;
+  const server = createHumanCommandServer(b, authority(() => {
+    if (++calls === 1) throw Error('private');
+  }));
+  const client = createHumanCommandClient(a);
+  check(await client.state(), 'authority-unavailable');
+  const healthy = await client.state();
+  assert.deepEqual(healthy, state);
+  assert.equal(stateReadFailure(healthy), undefined);
+  assert.equal(calls, 2);
+  server.close();
+  a.destroy();
+
+  const [c,d] = pair();
+  const malformed = createHumanCommandClient(c).state();
+  d.write(frame({version:1,sequence:1,result:{...unavailable,reason:'client-timeout'}}));
+  check(await malformed, 'channel-closed');
+  d.destroy();
+
+  const [e,f] = pair();
+  const stalled = createHumanCommandClient(e);
+  const schedule = t.mock.method(globalThis, 'setTimeout', () => ({}));
+  const pending = stalled.state();
+  const [expire, ms] = schedule.mock.calls[0].arguments;
+  schedule.mock.restore();
+  assert.equal(ms, HUMAN_CHANNEL_CAPS.timeoutMs);
+  expire();
+  check(await pending, 'client-timeout');
+  check(await stalled.state(), undefined);
+  f.destroy();
+});
 test('four-method client normalizes command and exposes only public results',async()=>{const [a,b]=pair();let got;const s=createHumanCommandServer(b,authority(v=>got=v));const c=createHumanCommandClient(a);assert.deepEqual(Object.keys(c),['verifyAndCommit','recapture','endSession','state']);assert.equal((await c.verifyAndCommit({action:'approve',code:'oooo iiii',requestId:'r1'})).kind,'mismatch');assert.equal(got.code,'0000-1111');assert.deepEqual(await c.state(),state);s.close();});
 test('fragmented frames dispatch once',async()=>{const [a,b]=pair();let calls=0;const s=createHumanCommandServer(b,authority(()=>calls++));const f=frame(req());for(const byte of f)a.write(Buffer.from([byte]));await new Promise(r=>setImmediate(r));assert.equal(calls,1);s.close();a.destroy();});
 test('malformed frames never dispatch',async()=>{const header=Buffer.alloc(4);header.writeUInt32BE(0xffffffff);const malformed=[header,frame({...req(),extra:1}),frame({...req(),operation:'submit'}),frame({...req(),args:{requestId:'r',intent:{}}}),Buffer.concat([frame(req()),frame(req(2))]),frame('{"version":1} trailing'),Buffer.from([0,0,0,1,255])];for(const bytes of malformed){const [a,b]=pair();let calls=0;createHumanCommandServer(b,authority(()=>calls++));a.write(bytes);await new Promise(r=>setImmediate(r));assert.equal(calls,0);assert.equal(b.destroyed,true);a.destroy();}});

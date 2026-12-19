@@ -332,6 +332,14 @@ means the scope had no observed exit at that point. It says nothing about
 which child was slow. No report contents are included. The timeout still
 fails the run and retains scratch.
 
+For the initial console state read, the private fixture report distinguishes
+`console-state-client-timeout` (the client timer fired),
+`console-state-channel-closed` (the channel closed without a valid reply)
+and `console-state-authority-unavailable` (a valid unavailable reply).
+The timer can fire while a reply waits to be read. It does not identify
+which process was slow. These labels never change a decision, the public
+channel result, or the timeout. No raw error or terminal input is reported.
+
 The protected fixture also watches the owned control-console pidfd while
 it reads the terminal. A console that exits with the fixture watchdog
 status reports `terminal-watchdog-expired`; an owned console still running

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import tty from 'node:tty';
 import {createControlSession} from '../../lib/strict-control-session.mjs';
-import {createHumanCommandClient} from '../../lib/strict-human-channel.mjs';
+import {createHumanCommandClient, stateReadFailure} from '../../lib/strict-human-channel.mjs';
 
 const [mode, ...fdArgs] = process.argv.slice(2);
 if (!['standalone', 'decision', 'restart', 'operator-restart', 'launch-stale',
@@ -65,7 +65,9 @@ function finish(status = 0) {
 process.on('SIGHUP', () => finish());
 
 try {
-  fs.writeFileSync(reportFd, JSON.stringify(await client.state()));
+  const initial = await client.state();
+  const reason = stateReadFailure(initial);
+  fs.writeFileSync(reportFd, JSON.stringify(reason ? {...initial, reason} : initial));
 } catch (error) {
   closeReports();
   throw error;

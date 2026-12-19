@@ -843,6 +843,12 @@ def check_initial_console_report_refusals():
             (raise_error(ValueError('json')), 'console-report-invalid'),
             (raise_error(RecursionError('deep')), 'console-report-invalid'),
             (lambda: SimpleNamespace(state=UNAVAILABLE), 'console-state-unavailable'),
+            (lambda: SimpleNamespace(state={**UNAVAILABLE, 'reason': 'client-timeout'}), 'console-state-client-timeout'),
+            (lambda: SimpleNamespace(state={**UNAVAILABLE, 'reason': 'channel-closed'}), 'console-state-channel-closed'),
+            (lambda: SimpleNamespace(state={**UNAVAILABLE, 'reason': 'authority-unavailable'}),
+             'console-state-authority-unavailable'),
+            (lambda: SimpleNamespace(state={**UNAVAILABLE, 'reason': 'private'}), 'console-state-mismatch'),
+            (lambda: SimpleNamespace(state={**state, 'reason': 'client-timeout'}), 'console-state-mismatch'),
             (lambda: SimpleNamespace(state={**state, 'revision': True}), 'console-state-mismatch'),
             (lambda: SimpleNamespace(state={**state, 'admissions': 'closed'}), 'console-state-mismatch'),
         ):
