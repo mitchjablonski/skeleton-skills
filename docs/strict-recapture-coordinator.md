@@ -35,8 +35,8 @@ service routing, enrollment, anti-rollback or live evidence. Strict stays disabl
 the stop store has retired the exact generation. It then holds the stop lock until
 the authority answers, so no new generation can register in between. The fixture
 captures the stage itself, so a caller cannot pass in an earlier capture. The
-host binds the stage to the generation as an open descriptor before that
-generation starts, and the path is not resolved again. It
+host binds the stage to the generation as an open descriptor, its own or an
+inherited one, before that generation starts, and the path is not resolved again. It
 refuses, without publishing or changing the authority, when:
 
 - the stop store will not retire the generation (`teardown-unproven`);
@@ -58,6 +58,50 @@ own approval.
 `test/strict-recapture-after-stop.test.mjs` uses real stores and real detached
 writer processes, but no PID namespace. The member exits are read from `/proc`;
 the namespace identity, wrapper exit and empty-namespace fields are stand-ins.
-The stage check skips processes the user cannot inspect and cannot see a process
-that opens the stage later. It adds to the stop proof and does not replace it.
-No launcher or live worker calls this path.
+The stage check compares paths, and device and inode, because a process in another
+mount namespace shows other paths. It skips processes the user cannot inspect and
+cannot see a process that opens the stage later. It adds to the stop proof and does
+not replace it. Only the opt-in fixture below uses this path with a real namespace.
+
+## Recapture over a live stopped stage (#99)
+
+`test/live/strict-live-recapture-probe.py` runs that fixture against a real stopped
+namespace. Python owns the namespace and the stop proof, and a Node worker owns the
+stores. The worker inherits the stage descriptor before the namespace starts, and
+Python closes its copy. The pinned CLI then edits the stage under the same isolation
+checks as the [chained run](strict-chained-run.md), leaving a detached writer. The
+host kills the namespace, proves the stop and sends the proof to the worker as JSON.
+
+The command, requirements and exit codes are those of the chained run, with this
+script's name. Each case is a new session with its own namespace:
+
+| Case | Expected and observed |
+| --- | --- |
+| `missing`: no proof after a real stop | `teardown-unproven`, then `recaptured` with the real proof |
+| `other-generation`: the previous case's real proof, as is and relabelled as this generation | `teardown-unproven` twice, then `recaptured` |
+| `uncertain`: the proof is tried while the namespace runs, and what it could not prove is sent | `teardown-unproven`, then `recaptured` after the stop |
+| `lost-reply`: the authority commits but its reply is lost, and the stage is deleted | `unavailable`, then a new worker with no stage gets `recaptured` from `retry` |
+
+Each refusal left every store file unchanged, and so did the retry. In every case:
+
+- before the stop, the stage check found exactly the namespace's init and the writer;
+- the new capture held the CLI's edit, and the reviewed capture was unchanged;
+- finalizing the new pair was refused, as was approving the old pair or a mix of the
+  two. Approving the new pair was accepted, and then so was finalizing it.
+
+Observed on 2026-12-18 with Claude Code 2.1.353, Node 20.20.0, Bubblewrap 0.9.0,
+Python 3.12.3 and kernel 6.6.87.2-microsoft-standard-WSL2. Three runs passed in about
+4 seconds each, removed their scratch and left no process. Each reviewed capture was
+`2b3a268c16be42b1a395b3759ad8a66305cea82ab3ad5d72b372c8487bbfc428` and each new one
+`48de4b5bf1f08355f635263658a64c104b99edde449b202813c757b6b6cd55ff`. Nine
+deliberate breaks each made the run fail.
+
+Limits:
+
+- The approvals and completion facts are mocks. The authority store here is not
+  connected to a publication store, so "not published" is shown only as the
+  authority refusing to finalize.
+- The stop store checks a proof against the identity the host recorded at launch. It
+  cannot tell if the host recorded the wrong one.
+- Every stop was forced. The protected launcher, console and listener are not part of
+  this run. Strict stays `unverified`.

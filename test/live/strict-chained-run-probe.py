@@ -308,8 +308,8 @@ def exercise(client, node, scratch, case, check_pins):
         launcher.cleanup()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(description=__doc__, prefix='strict-chained-run-', exercise=exercise, cases=CASES):
+    parser = argparse.ArgumentParser(description=description)
     for name in ('client', 'node'):
         parser.add_argument('--' + name, required=True)
         parser.add_argument(f'--{name}-sha256', required=True)
@@ -335,10 +335,10 @@ def main():
         executables = check_pins()
     except RuntimeError as exc:
         parser.error(str(exc))
-    scratch = Path(tempfile.mkdtemp(prefix='strict-chained-run-')).resolve()
+    scratch = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     started = time.monotonic()
     try:
-        runs = [exercise(executables['client'], executables['node'], scratch, case, check_pins) for case in CASES]
+        runs = [exercise(executables['client'], executables['node'], scratch, case, check_pins) for case in cases]
     except BaseException:
         print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
         raise

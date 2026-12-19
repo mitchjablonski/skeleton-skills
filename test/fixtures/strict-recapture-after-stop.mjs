@@ -37,12 +37,15 @@ export function processStartTime(pid) {
 }
 
 /**
- * Other processes whose cwd or open files are inside the stage. Processes this
+ * Other processes whose cwd or open files are inside the stage. Paths seen from another mount namespace
+ * don't match, so files are compared by device and inode too. Processes this
  * user can't inspect are skipped, so an empty list doesn't replace the stop proof.
  */
 export function stageHolders(stage) {
+  const object = (file, stat = fs.statSync) => { const { dev, ino } = stat(file, { bigint: true }); return `${dev}:${ino}`; };
+  const objects = new Set([object(stage), ...fs.readdirSync(stage, { recursive: true }).map(name => object(path.join(stage, name), fs.lstatSync))]);
   const inside = link => {
-    try { const target = fs.readlinkSync(link); return target === stage || target.startsWith(stage + path.sep); }
+    try { const target = fs.readlinkSync(link); return target === stage || target.startsWith(stage + path.sep) || objects.has(object(link)); }
     catch { return false; }
   };
   return fs.readdirSync('/proc').filter(name => /^\d+$/.test(name) && Number(name) !== process.pid).filter(pid => {
@@ -56,9 +59,14 @@ export function stageHolders(stage) {
 const GENERATION_KEYS = [...CONTEXT_KEYS, 'generationSequence'];
 const stages = new WeakMap();
 
-/** Open the stage for one generation, before that generation starts. The host keeps the handle and closes it. */
+/**
+ * Bind the stage to one generation, before that generation starts: a path to open here, or a directory
+ * descriptor this process inherited. The host keeps the handle and closes it.
+ */
 export function bindStage(stage, generation) {
-  const fd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  const inherited = typeof stage === 'number';
+  if (inherited && !fs.fstatSync(stage).isDirectory()) throw Error('stage descriptor is not a directory');
+  const fd = inherited ? stage : fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   const handle = Object.freeze({ close() { if (stages.delete(handle)) fs.closeSync(fd); } });
   stages.set(handle, { fd, generation: Object.fromEntries(GENERATION_KEYS.map(key => [key, generation[key]])) });
   return handle;

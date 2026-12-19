@@ -129,6 +129,6 @@ was not the fill.
   a hostile process, and the checks before the CLI starts cover only what they list, at that
   moment.
 - The stop was forced. This run has no graceful stop or recapture. Recapture has its
-  own [offline fixture](strict-recapture-coordinator.md#recapture-after-a-stop-99-fixture).
+  own [live fixture](strict-recapture-coordinator.md#recapture-over-a-live-stopped-stage-99).
 - Stores, pins and request custody are disposable. Crash recovery, rollback
   protection and the real launcher are not exercised.

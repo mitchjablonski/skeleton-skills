@@ -205,6 +205,29 @@ test('a live writer is found after the stage is renamed', async t => {
   assert.equal(f.recapture().kind, 'recaptured');
 });
 
+test('a live writer is found by file, even through a path outside the stage', async t => {
+  const f = await fixture(t);
+  const link = path.join(f.root, 'outside.js');
+  fs.linkSync(f.plan, link);
+  const extra = await startWriter(t, link);
+  await f.stop();
+  refusesUnchanged(f, 'writer-alive');
+  await extra.stop();
+  fs.unlinkSync(link);
+  assert.equal(f.recapture().kind, 'recaptured');
+});
+
+test('an inherited stage descriptor is bound like a path, and only if it is a directory', async t => {
+  const f = await fixture(t);
+  await f.stop();
+  const file = fs.openSync(f.plan, 'r');
+  t.after(() => fs.closeSync(file));
+  assert.throws(() => bindStage(file, f.retirement), /not a directory/);
+  const stageHandle = bindStage(fs.openSync(f.stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY), f.retirement);
+  t.after(() => stageHandle.close());
+  assert.equal(f.recapture({ stageHandle }).kind, 'recaptured');
+});
+
 test('a lost acknowledgment is answered by retry after the stage is gone', async t => {
   const f = await fixture(t);
   await f.stop();
