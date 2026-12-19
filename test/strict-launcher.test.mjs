@@ -37,12 +37,12 @@ def start(c, name, *, stop=None, exited=None, **options):
         return True
     return c.own_child(sleeper, stop or kill, exited or gone, **options)
 def keep(c, name, release=None):
-    return c.own(lambda: log.append("make:" + name) or name, release or (lambda value: log.append("remove:" + value)))
+    return c.own(lambda: log.append("make:" + name) or name, release or (lambda value: log.append("remove:" + value) or True))
 def directories(c):
     keep(c, "scratch")
     return ok(c)
 def authority(c):
-    c.own_admission(lambda: log.append("close-admission"))
+    c.own_admission(lambda: log.append("close-admission") or True)
     start(c, "authority")
     return ok(c)
 def agent(c):
@@ -155,12 +155,57 @@ assert rehearse(plan, restarts=2) is None
 assert [p for p in log if p in PHASES] == [*PHASES, *PHASES, *PHASES[:10]], log
 assert seen == [None, "proof-1", "proof-2"]
 check(rehearse({**plan, "restart": None}, restarts=1), "restart", "prerequisite-unavailable", "stopped")
+# No proof, no second launch.
+for missing in (ok, lambda c: c.publish(None) or ok(c)):
+    seen.clear()
+    check(rehearse({**plan, "restart": missing}, restarts=1), "restart", "evidence-invalid", "stopped")
+    assert seen == [None], "preflight ran again"
 check(rehearse({**plan, "stop": None}), "stop", "prerequisite-unavailable", "unproven")
 assert "remove:scratch" not in log[log.index("agent", -8):], "a failed stop keeps scratch"
 # A stop adapter's word is not proof.
 check(rehearse({**plan, "agent": lambda c: (start(c, "agent", exited=lambda child: child.poll() is not None and None).kill(), ok(c))[1]}, exit_seconds=0.2),
       "stop", "step-failed", "unproven")
 check(rehearse(steps(agent=ok)), "agent", "evidence-invalid", "stopped")
+`);
+});
+
+test("an admission that isn't provably closed skips stop and restart, and forces teardown", linux, () => {
+  python(String.raw`
+def stop(c):
+    with c.mutation():
+        log.append("stop-write")
+    return ok(c)
+for close in (lambda: False, lambda: None, lambda: 1, lambda: fail(None), lambda: time.sleep(30)):
+    def gated(c):
+        c.own_admission(lambda: log.append("other-admission") or True)
+        c.own_admission(close)
+        start(c, "authority")
+        return ok(c)
+    def short_agent(c):
+        start(c, "agent").kill()
+        return ok(c)
+    log.clear()
+    check(rehearse(steps(authority=gated, agent=short_agent, stop=stop), restarts=1), "stop", "step-failed", "unproven")
+    assert log.count("preflight") == 1 and not {"stop", "stop-write", "restart", "remove:scratch"} & set(log), log
+    assert log[-3:] == ["other-admission", "stop:authority", "exit:authority"], log
+`);
+});
+
+test("one proof deadline covers the first sweep, and every child still gets a forced stop", linux, () => {
+  python(String.raw`
+def hang(child):
+    log.append("proof")
+    time.sleep(30)
+def three(c):
+    for i in range(3):
+        start(c, "console%d" % i, exited=hang, lasting=False)
+    return ok(c)
+began = time.monotonic()
+check(rehearse(steps(authority=ok, console=three, readiness=None), exit_seconds=0.5), "readiness", "prerequisite-unavailable", "unproven")
+assert time.monotonic() - began < 1.5, "proofs went past their shared deadline"
+assert log.count("proof") == 1 and [e for e in log if e.startswith("stop:")] == ["stop:console2", "stop:console1", "stop:console0"], log
+for pid in pids[-3:]:
+    os.waitpid(pid, 0)
 `);
 });
 
@@ -268,7 +313,7 @@ cases = {
     "never proven": dict(authority=lambda c: start(c, "authority", exited=lambda child: child.kill() or child.wait() and False) and ok(c)),
     "proof raises": dict(authority=lambda c: start(c, "authority", exited=lambda child: child.kill() or child.wait() and fail(c)) and ok(c), console=None),
     "truthy proof": dict(authority=lambda c: start(c, "authority", exited=lambda child: (child.kill(), child.wait(), 1)[2]) and ok(c), console=None),
-    "admission": dict(authority=lambda c: c.own_admission(lambda: fail(c)) or start(c, "authority") and ok(c)),
+    "admission": dict(authority=lambda c: c.own_admission(lambda: False) or start(c, "authority") and ok(c)),
     "failed acquire": dict(console=lambda c: c.own(lambda: fail(c), print)),
 }
 for name, change in cases.items():
@@ -281,7 +326,8 @@ check(rehearse(steps(authority=lambda c: start(c, "authority", stop=stuck) and o
 def collide(c):
     c.own(lambda: (_ for _ in ()).throw(c.NotAcquired()), print)
 check(rehearse(steps(directories=collide)), "directories", "step-failed", "not-started")
-check(rehearse(steps(directories=lambda c: keep(c, "scratch", release=lambda v: fail(c)) and ok(c), console=fail)), "console", "step-failed", "retained")
+for release in (lambda v: fail(None), lambda v: False, lambda v: None, lambda v: 1):
+    check(rehearse(steps(directories=lambda c: keep(c, "scratch", release=release) and ok(c), console=fail)), "console", "step-failed", "retained")
 for use in (lambda c: start(c, "x"), lambda c: keep(c, "x"), lambda c: c.own_admission(print)):
     check(rehearse(steps(preflight=use)), "preflight", "step-failed", "not-started")
 check(rehearse(steps(preflight=lambda c: start(c, "probe", lasting=False).kill() or fail(c))), "preflight", "step-failed", "not-started")

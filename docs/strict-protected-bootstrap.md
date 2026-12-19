@@ -220,7 +220,10 @@ only refuses:** every adapter slot is empty, so it stops at `preflight` with
 owned lasting child exits, or a signal arrives once the session is running, the
 launcher closes admission and runs `stop`. It then proves every owned exit
 itself. `restart` runs only after that proof, and is followed by a new startup
-trace from `preflight`. Nothing can request a restart yet, so the command never
+trace from `preflight`. If `restart` publishes no proof, it refuses with
+`evidence-invalid` before that. The proof will be a fresh, single-use
+`StopHandoff` binding. This replaces the whole generation, unlike the older
+in-session checkpoint (#99), which kept the console and authority running. Nothing can request a restart yet, so the command never
 runs that slot. A signal during startup refuses instead.
 
 **Attaching an adapter.** Put the function in `lib/strict-launcher-<phase>.py`,
@@ -234,11 +237,12 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Reply | Exactly `{"phase": context.phase, "ok": True}`, or `{"phase": ..., "ok": False, "code": ...}` with a code from `strict-bootstrap-plan.py`. Anything else is `evidence-invalid`. Put no details in it. |
 | Earlier results | `context.publish(value)` once; later phases read `context.published(phase)`. After a restart only `context.reopen_proof()` remains. |
 | Children | `context.own_child(start, stop, exited, lasting=True)`. `stop` must force the exit. `exited` returns exactly `True` only for a proven exit, descendants included, and `False` while running. Use `lasting=False` for a helper that should finish. |
-| Admission | `context.own_admission(close)`, registered before it opens. |
-| Scratch, mounts, descriptors | `context.own(acquire, release)`. |
+| Admission | `context.own_admission(close)`, registered before it opens. `close` invalidates local admission synchronously and returns exactly `True`. It must not wait on a durable `endSession`. After any other answer, error or timeout the launcher skips `stop` and `restart`, forces teardown and keeps scratch as `unproven`. |
+| Stop | The `stop` adapter starts the physical stop itself, and never waits for revocation to do it. |
+| Scratch, mounts, descriptors | `context.own(acquire, release)`. `release` returns exactly `True` once the resource is gone; anything else is `retained`. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
-| Deadline | `context.remaining()` gives the seconds left. The provisional limits are in `_DEADLINES`. |
+| Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
 | Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
 
 `preflight` may only observe: it can own a short helper, and nothing else. The
@@ -252,14 +256,16 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 
 **Teardown.** Every refusal, exception and signal takes the same route: close
 admission, stop children newest first, prove every exit, then release the rest
-newest first. If any exit, admission or acquire is unproven, nothing is released
+newest first. All exit proofs share one deadline. Every unproven child still gets
+its own forced stop, even if that deadline has passed. If any exit, admission or acquire is unproven, nothing is released
 and the report says `unproven`. A SIGKILL of the launcher runs none of this, so
 each child still needs its own parent-death handling.
 
 **Refusal text.** Node renders it, from `/usr/bin/node` or `/usr/local/bin/node`
 only. `PATH` could name a program from the workspace, which would run with the
-launcher's rights. Without a usable Node the fixed Python text is printed. How to
-pin another Node is open.
+launcher's rights. Without a usable Node the fixed Python text is printed. That
+stays so until host configuration supplies a verified Node path and digest. It
+will never come from `PATH`, the workspace or an operator-supplied executable.
 
 **Not shown yet:** any real phase, namespace or client. The tests use injected
 adapters and plain child processes.

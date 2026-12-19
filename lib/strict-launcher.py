@@ -45,8 +45,8 @@ _ADAPTERS = {
 _DEADLINES = {"preflight": 30, "directories": 30, "history": 30, "authority": 15, "console": 15,
               "readiness": 5, "listener": 15, "browser": 30, "agent": 30, "stop": 30, "restart": 15}
 _HUMAN_SECONDS = 600
-_CALL_SECONDS = 2  # Each admission, stop, proof or release call during teardown.
-_EXIT_SECONDS = 10  # All exit proofs together.
+_CALL_SECONDS = 2  # At most, for each admission, stop, proof or release call.
+_EXIT_SECONDS = 10  # One teardown, from its first exit proof to its last.
 _POLL_SECONDS = 0.05
 # Not PATH: that could run a program from the workspace with the launcher's rights.
 _NODES = ("/usr/bin/node", "/usr/local/bin/node")
@@ -107,7 +107,9 @@ class _Context:
         return self._live().published[phase]
 
     def own_admission(self, close):
-        """Register before admission opens. close() runs first in any teardown."""
+        """Register before admission opens. close() runs first in any teardown. It
+        invalidates local admission before returning exactly True, and never waits
+        on a durable write. Any other answer skips the stop adapter and restart."""
         supervisor = self._live()
         if self.phase == "preflight":
             raise RuntimeError("preflight only observes")
@@ -124,7 +126,8 @@ class _Context:
             _Child(self.phase, handle, stop, exited, lasting)))
 
     def own(self, acquire, release):
-        """Scratch, mounts, descriptors. release(value) runs only after every exit is proven."""
+        """Scratch, mounts, descriptors. release(value) runs only after every exit
+        is proven, and returns exactly True once it is gone."""
         supervisor = self._live()
         if self.phase == "preflight":
             raise RuntimeError("preflight only observes")
@@ -272,10 +275,11 @@ class _Supervisor:
             code = self.step(phase)
             if code is not None:
                 return self.refuse(code)
-        while not self.pending and self.attempt(self.lost_child)[1] is False:
+        while not self.pending and self.attempt(self.lost_child) is False:
             time.sleep(_POLL_SECONDS)
         self.phase = "stop"
-        self.close_admissions()
+        if not self.close_admissions():
+            return self.refuse("step-failed")  # No stop writes while work may still be admitted.
         code = self.step("stop")
         if code is not None:
             return self.refuse(code)
@@ -293,13 +297,15 @@ class _Supervisor:
                     return refusal
                 restarts -= 1
                 code = self.step("restart")
+                # A restart is a reopen: only what `restart` published carries over.
+                self.reopen = self.published.get("restart")
+                if code is None and self.reopen is None:
+                    code = "evidence-invalid"
                 if code is not None:
                     return self.refuse(code)
                 cleanup = self.teardown(False)
                 if cleanup != "stopped":
                     return self.refuse("step-failed", cleanup)
-                # A restart is a reopen: only what `restart` published carries over.
-                self.reopen = self.published.get("restart")
                 self.reset()
         except BaseException:
             return self.refuse("step-failed")
@@ -309,29 +315,34 @@ class _Supervisor:
 
     # --- Teardown: admission, then proven exits, then files ---
 
-    def attempt(self, call, *args):
+    # Callers accept exactly True: None, False and merely truthy answers prove nothing.
+
+    def attempt(self, call, *args, seconds=_CALL_SECONDS):
+        """The call's answer, or None if it raised or ran out of time."""
         try:
-            return True, self.bounded(_CALL_SECONDS, lambda: call(*args), hold=True)
+            return self.bounded(seconds, lambda: call(*args), hold=True)
         except BaseException:
-            return False, None
+            return None
 
     def close_admissions(self):
         while self.admissions:
-            if not self.attempt(self.admissions.pop())[0]:
+            if self.attempt(self.admissions.pop()) is not True:
                 self.unproven = True
+        return not self.unproven
 
-    def prove(self, child):
-        # Exactly True: 1 == True in Python, and a merely truthy answer proves nothing.
-        child.proven = child.proven or self.attempt(child.exited, child.handle)[1] is True
+    def prove(self, child, until):
+        left = until - _now()
+        if not child.proven and left > 0:
+            child.proven = self.attempt(child.exited, child.handle, seconds=min(left, _CALL_SECONDS)) is True
         return child.proven
 
     def teardown(self, keep):
         self.close_admissions()
-        running = [child for child in reversed(self.children) if not self.prove(child)]
-        for child in running:
-            self.attempt(child.stop, child.handle)
         until = _now() + self.exit_seconds
-        while running := [child for child in running if not self.prove(child)]:
+        running = [child for child in reversed(self.children) if not self.prove(child, until)]
+        for child in running:  # Always tried, even if the proofs used up the time.
+            self.attempt(child.stop, child.handle)
+        while running := [child for child in running if not self.prove(child, until)]:
             if _now() >= until:
                 break
             time.sleep(_POLL_SECONDS)
@@ -341,7 +352,7 @@ class _Supervisor:
         if not self.held and not any(child.lasting for child in self.children):
             return "not-started"
         if not keep:
-            kept = [entry for entry in reversed(self.held) if not self.attempt(entry[1], entry[0])[0]]
+            kept = [entry for entry in reversed(self.held) if self.attempt(entry[1], entry[0]) is not True]
             self.held = kept[::-1]
             return "retained" if kept else "stopped"
         return "retained" if self.held else "stopped"
