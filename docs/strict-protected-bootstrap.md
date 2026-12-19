@@ -517,8 +517,6 @@ refuses without the injected phases.
   them or picks new names.
 - Preflight publishes a path and digest for Node but nothing for the browser, so the
   browser phase takes a path that no phase has checked.
-- Each phase has its own limit, but a whole launch has none. Startup can take up to
-  200 seconds, plus any wait for a person.
 
 ## Connection lifetime
 
