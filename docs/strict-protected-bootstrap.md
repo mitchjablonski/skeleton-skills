@@ -245,7 +245,8 @@ only source of adapters. Update the test that expects every slot to be empty.
 `agent` phase must own a lasting child.
 
 **Deadlines.** The clock is steady and counts suspend. A deadline or signal
-raises inside the adapter, so don't catch `BaseException`. It can't interrupt an
+raises once inside the adapter. Never catch `BaseException`: an adapter that does
+and carries on can't be stopped from here. It also can't interrupt an
 `acquire` or `start` in progress, a system call the kernel won't interrupt, or C
 code that doesn't return. Those refuse once they finish, so keep them short.
 

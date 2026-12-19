@@ -67,13 +67,13 @@ for pid in pids:
     except ProcessLookupError:
         continue
     raise AssertionError("a child was left behind")
-print("done")`], { cwd: ROOT, encoding: "utf8", env: {}, timeout: 60_000, ...options });
+print("done")`], { cwd: ROOT, encoding: "utf8", env: {}, timeout: 60_000, killSignal: "SIGKILL", ...options });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.ok(result.stdout.endsWith("done\n"));
   return result;
 };
-const launch = (args, options) => spawnSync("/usr/bin/python3", args, { cwd: ROOT, encoding: "utf8", env: {}, timeout: 30_000, ...options });
+const launch = (args, options) => spawnSync("/usr/bin/python3", args, { cwd: ROOT, encoding: "utf8", env: {}, timeout: 30_000, killSignal: "SIGKILL", ...options });
 
 test("the launcher refuses at preflight, whatever the environment or directory offers", linux, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-"));
@@ -87,7 +87,7 @@ test("the launcher refuses at preflight, whatever the environment or directory o
     assert.match(result.stderr, /Strict status remains unverified/);
     assert.doesNotMatch(result.stderr, /active|default mode|Traceback/i);
     assert.ok(!fs.existsSync(path.join(dir, "hijacked")));
-    for (const args of [["-I", "-S", "-B", LAUNCHER, "--adapter=x"], ["-B", LAUNCHER], ["-I", "-B", LAUNCHER]]) {
+    for (const args of [["-I", "-S", "-B", LAUNCHER, "--adapter=x"], ["-B", LAUNCHER], ["-I", "-B", LAUNCHER], ["-S", "-B", LAUNCHER]]) {
       const refused = launch(args);
       assert.equal(refused.status, 2, args.join(" "));
       assert.match(refused.stderr, /^usage: .*\nNothing was started\. Strict status remains unverified\.\n$/);
@@ -99,6 +99,7 @@ test("one slot per phase, all empty, and nothing in skel reaches the launcher", 
   python(String.raw`
 assert tuple(m["_ADAPTERS"]) == PHASES and set(m["_ADAPTERS"].values()) == {None}
 assert tuple(m["_DEADLINES"]) == PHASES and all(0 < s <= 60 for s in m["_DEADLINES"].values())
+assert m["_NODES"] == ("/usr/bin/node", "/usr/local/bin/node"), "never looked up in PATH"
 assert "rehearse_launcher" not in m["main"].__code__.co_names
 `);
   const source = fs.readFileSync(LAUNCHER, "utf8");
@@ -313,8 +314,8 @@ def human(c, seconds=5, delay=0.4):
     return ok(c)
 check(rehearse(steps(history=human, authority=None), {"history": 0.2}), "authority", "prerequisite-unavailable", "stopped")
 check(rehearse(steps(history=lambda c: human(c, 0.2, 30))), "history", "deadline-exceeded", "stopped")
-check(rehearse(steps(history=lambda c: write(c, lambda: human(c)))), "history", "store-outcome-unknown", "retained")
-check(rehearse(steps(history=lambda c: human(c, 601))), "history", "step-failed", "stopped")
+check(rehearse(steps(history=lambda c: write(c, lambda: human(c)), authority=None), {"history": 0.2}), "history", "store-outcome-unknown", "retained")
+check(rehearse(steps(history=lambda c: human(c, 601), authority=None), {"history": 0.2}), "history", "step-failed", "stopped")
 def dead_peer(c):
     start(c, "console").kill()
     c.wait_for_human(lambda: None, 20)

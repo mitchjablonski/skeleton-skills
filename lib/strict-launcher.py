@@ -7,9 +7,9 @@ no path starts an agent in default mode.
 
 One thread, Linux only. A deadline or signal interrupts an adapter by raising in
 it. It can't interrupt an acquire() in progress, a system call the kernel won't
-interrupt, or C code that doesn't return; those are caught once they finish. A
-SIGKILL of this process runs no teardown: children need their own parent-death
-handling.
+interrupt, C code that doesn't return, or an adapter that catches BaseException
+and carries on; those are refused once they finish. A SIGKILL of this process
+runs no teardown: children need their own parent-death handling.
 """
 from contextlib import contextmanager
 import json
