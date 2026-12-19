@@ -9,9 +9,9 @@ runtime verdict.**
   into the control window. It does not prove that a human typed a decision.
 - **Nothing here is current evidence.** Every lifecycle fault and every
   negative control below is a **requirement for tests still to be written**.
-- **No launcher yet.** Implementing the launcher is a separate, bounded
-  follow-up after this contract is reviewed. Codex cross-reviews this
-  document.
+- **No working launcher yet.** The [entry point](#launcher-entry-point-and-phase-adapters)
+  exists, but it refuses because no phase has an adapter. Codex cross-reviews
+  this document.
 
 It builds on:
 - the inherited command channel ([strict-human-channel-transport.md](strict-human-channel-transport.md), #145);
@@ -208,6 +208,60 @@ Each step either succeeds or refuses the whole launch.
   never touches durable history;
 - it **never** starts the agent in default or unconstrained mode as a
   fallback.
+
+## Launcher entry point and phase adapters
+
+`lib/strict-launcher.py` is the opt-in supervisor for the sequence above. **It
+only refuses:** every adapter slot is empty, so it stops at `preflight` with
+`prerequisite-unavailable`. It is not a supported launcher, and nothing in
+`skel` starts it. Run it as `/usr/bin/python3 -I -S lib/strict-launcher.py`.
+
+**Lifecycle.** The first nine phases of `PHASES` are the startup trace. When an
+owned lasting child exits, or a signal arrives once the session is running, the
+launcher closes admission and runs `stop`. It then proves every owned exit
+itself. `restart` runs only after that proof, and is followed by a new startup
+trace from `preflight`. Nothing can request a restart yet, so the command never
+runs that slot. A signal during startup refuses instead.
+
+**Attaching an adapter.** Put the function in `lib/strict-launcher-<phase>.py`,
+load it there with `runpy.run_path(str(_LIB / "strict-launcher-<phase>.py"))`,
+and set its slot in the `_ADAPTERS` table, in a reviewed change. The table is the
+only source of adapters. Update the test that expects every slot to be empty.
+
+| Part | Contract |
+| --- | --- |
+| Call | `adapter(context)`, on the main thread. No threads, no fork without exec, no signal handlers or timers. |
+| Reply | Exactly `{"phase": context.phase, "ok": True}`, or `{"phase": ..., "ok": False, "code": ...}` with a code from `strict-bootstrap-plan.py`. Anything else is `evidence-invalid`. Put no details in it. |
+| Earlier results | `context.publish(value)` once; later phases read `context.published(phase)`. After a restart only `context.reopen_proof()` remains. |
+| Children | `context.own_child(start, stop, exited, lasting=True)`. `stop` must force the exit. `exited` returns exactly `True` only for a proven exit, descendants included, and `False` while running. Use `lasting=False` for a helper that should finish. |
+| Admission | `context.own_admission(close)`, registered before it opens. |
+| Scratch, mounts, descriptors | `context.own(acquire, release)`. |
+| Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
+| Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
+| Deadline | `context.remaining()` gives the seconds left. The provisional limits are in `_DEADLINES`. |
+| Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
+
+`preflight` may only observe: it can own a short helper, and nothing else. The
+`agent` phase must own a lasting child.
+
+**Deadlines.** The clock is steady and counts suspend. A deadline or signal
+raises inside the adapter, so don't catch `BaseException`. It can't interrupt an
+`acquire` or `start` in progress, a system call the kernel won't interrupt, or C
+code that doesn't return. Those refuse once they finish, so keep them short.
+
+**Teardown.** Every refusal, exception and signal takes the same route: close
+admission, stop children newest first, prove every exit, then release the rest
+newest first. If any exit, admission or acquire is unproven, nothing is released
+and the report says `unproven`. A SIGKILL of the launcher runs none of this, so
+each child still needs its own parent-death handling.
+
+**Refusal text.** Node renders it, from `/usr/bin/node` or `/usr/local/bin/node`
+only. `PATH` could name a program from the workspace, which would run with the
+launcher's rights. Without a usable Node the fixed Python text is printed. How to
+pin another Node is open.
+
+**Not shown yet:** any real phase, namespace or client. The tests use injected
+adapters and plain child processes.
 
 ## Connection lifetime
 

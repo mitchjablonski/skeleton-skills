@@ -1,0 +1,353 @@
+// #75: the refusing launcher entry point. Injected adapters and plain children
+// only: no real phase, client or desktop. Strict stays unverified.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseBootstrapRefusal, renderBootstrapRefusal } from "../lib/strict-bootstrap-status.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const LAUNCHER = path.join(ROOT, "lib/strict-launcher.py");
+const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
+const PRELUDE = String.raw`
+import json, os, runpy, signal, subprocess, sys, time
+m = runpy.run_path("lib/strict-launcher.py")
+PHASES, rehearse = m["PHASES"], m["rehearse_launcher"]
+log, pids = [], []
+def ok(c):
+    log.append(c.phase)
+    return {"phase": c.phase, "ok": True}
+def sleeper():
+    child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pids.append(child.pid)
+    return child
+def start(c, name, *, stop=None, exited=None, **options):
+    def kill(child):
+        log.append("stop:" + name)
+        child.kill()
+    def gone(child):
+        if child.poll() is None:
+            return False
+        if "exit:" + name not in log:
+            log.append("exit:" + name)
+        return True
+    return c.own_child(sleeper, stop or kill, exited or gone, **options)
+def keep(c, name, release=None):
+    return c.own(lambda: log.append("make:" + name) or name, release or (lambda value: log.append("remove:" + value)))
+def directories(c):
+    keep(c, "scratch")
+    return ok(c)
+def authority(c):
+    c.own_admission(lambda: log.append("close-admission"))
+    start(c, "authority")
+    return ok(c)
+def agent(c):
+    start(c, "agent")
+    return ok(c)
+def steps(**changes):
+    return {**{p: ok for p in PHASES}, "directories": directories, "authority": authority, "agent": agent, **changes}
+def refusal(phase, code, cleanup):
+    return {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}
+def check(actual, *expected):
+    assert actual == refusal(*expected), (actual, log)
+def fail(c):
+    raise RuntimeError("private detail")
+def signal_self(number=signal.SIGTERM):
+    os.kill(os.getpid(), number)
+`;
+const python = (code, options = {}) => {
+  const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `${PRELUDE}\n${code}
+for pid in pids:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        continue
+    raise AssertionError("a child was left behind")
+print("done")`], { cwd: ROOT, encoding: "utf8", env: {}, timeout: 60_000, ...options });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.endsWith("done\n"));
+  return result;
+};
+const launch = (args, options) => spawnSync("/usr/bin/python3", args, { cwd: ROOT, encoding: "utf8", env: {}, timeout: 30_000, ...options });
+
+test("the launcher refuses at preflight, whatever the environment or directory offers", linux, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-"));
+  try {
+    for (const name of ["node", "strict-launcher.json", "json.py"]) fs.writeFileSync(path.join(dir, name), "#!/bin/sh\necho active > hijacked\necho active\n", { mode: 0o755 });
+    const env = { PATH: dir, PYTHONPATH: dir, HOME: dir, SKEL_STRICT_ADAPTERS: dir, STRICT_LAUNCHER_ADAPTERS: dir };
+    const result = launch(["-I", "-S", "-B", LAUNCHER], { cwd: dir, env });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /checking launch requirements\. A required resource is unavailable|^Launcher status unavailable during preflight/);
+    assert.match(result.stderr, /Strict status remains unverified/);
+    assert.doesNotMatch(result.stderr, /active|default mode|Traceback/i);
+    assert.ok(!fs.existsSync(path.join(dir, "hijacked")));
+    for (const args of [["-I", "-S", "-B", LAUNCHER, "--adapter=x"], ["-B", LAUNCHER], ["-I", "-B", LAUNCHER]]) {
+      const refused = launch(args);
+      assert.equal(refused.status, 2, args.join(" "));
+      assert.match(refused.stderr, /^usage: .*\nNothing was started\. Strict status remains unverified\.\n$/);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("one slot per phase, all empty, and nothing in skel reaches the launcher", linux, () => {
+  python(String.raw`
+assert tuple(m["_ADAPTERS"]) == PHASES and set(m["_ADAPTERS"].values()) == {None}
+assert tuple(m["_DEADLINES"]) == PHASES and all(0 < s <= 60 for s in m["_DEADLINES"].values())
+assert "rehearse_launcher" not in m["main"].__code__.co_names
+`);
+  const source = fs.readFileSync(LAUNCHER, "utf8");
+  assert.doesNotMatch(source, /environ|getenv|importlib|__import__|\beval\(|\bexec\(/);
+  assert.equal(source.match(/_ADAPTERS\b/g).length, 2, "the table is defined once and read once");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).bin, { skel: "bin/skel.mjs" });
+  for (const dir of ["bin", "hooks", "skills", "agents", ".claude-plugin"]) for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").includes("strict-launcher.py"), entry.name);
+  }
+});
+
+test("an empty slot refuses at its own phase, after tearing down what came before", linux, () => {
+  python(String.raw`
+for i, phase in enumerate(PHASES[:9]):
+    log.clear()
+    result = rehearse(steps(**{phase: None}))
+    check(result, phase, "prerequisite-unavailable", "not-started" if i < 2 else "stopped")
+    started = [entry for entry in log if entry in PHASES]
+    assert started == list(PHASES[:i]), (phase, log)
+    if i > 3:
+        assert log[-4:] == ["close-admission", "stop:authority", "exit:authority", "remove:scratch"], log
+check(rehearse({}), "preflight", "prerequisite-unavailable", "not-started")
+`);
+});
+
+test("the whole lifecycle: startup, session, stop, and a restart that carries over only its proof", linux, () => {
+  python(String.raw`
+seen = []
+def preflight(c):
+    seen.append(c.reopen_proof())
+    return ok(c)
+def history(c):
+    assert c.published("directories") == "private"
+    return ok(c)
+def make(c):
+    c.publish("private")
+    return directories(c)
+def short_agent(c):
+    start(c, "agent").kill()
+    return ok(c)
+def stop(c):
+    assert "close-admission" in log, "admission closes before the stop adapter runs"
+    return ok(c)
+def restart(c):
+    c.publish("proof-%d" % len(seen))
+    return ok(c)
+plan = steps(preflight=preflight, directories=make, history=history, agent=short_agent, stop=stop, restart=restart)
+assert rehearse(plan) is None
+assert [p for p in log if p in PHASES] == list(PHASES[:10]), log
+assert log[-3:] == ["stop:authority", "exit:authority", "remove:scratch"], log
+log.clear(); seen.clear()
+assert rehearse(plan, restarts=2) is None
+assert [p for p in log if p in PHASES] == [*PHASES, *PHASES, *PHASES[:10]], log
+assert seen == [None, "proof-1", "proof-2"]
+check(rehearse({**plan, "restart": None}, restarts=1), "restart", "prerequisite-unavailable", "stopped")
+check(rehearse({**plan, "stop": None}), "stop", "prerequisite-unavailable", "unproven")
+assert "remove:scratch" not in log[log.index("agent", -8):], "a failed stop keeps scratch"
+# A stop adapter's word is not proof.
+check(rehearse({**plan, "agent": lambda c: (start(c, "agent", exited=lambda child: child.poll() is not None and None).kill(), ok(c))[1]}, exit_seconds=0.2),
+      "stop", "step-failed", "unproven")
+check(rehearse(steps(agent=ok)), "agent", "evidence-invalid", "stopped")
+`);
+});
+
+test("a deadline interrupts an adapter, even one that hides exceptions or finishes late", linux, () => {
+  python(String.raw`
+def slow(c):
+    try:
+        time.sleep(30)
+    except Exception:
+        pass
+    return ok(c)
+def swallow(c):
+    try:
+        time.sleep(30)
+    except BaseException:
+        pass
+    return ok(c)
+def late_acquire(c):
+    start(c, "console") and None
+    c.own_child(lambda: time.sleep(0.4) or sleeper(), lambda child: child.kill(), lambda child: child.poll() is not None)
+    raise AssertionError("not interrupted")
+for adapter in (slow, swallow, late_acquire, lambda c: (_ for _ in ()).throw(TimeoutError())):
+    began = time.monotonic()
+    check(rehearse(steps(console=adapter), {"console": 0.2}), "console", "deadline-exceeded", "stopped")
+    assert time.monotonic() - began < 10
+assert "readiness" not in log
+def budget(c):
+    assert 0 < c.remaining() <= 15
+    return ok(c)
+check(rehearse(steps(console=budget, readiness=None)), "readiness", "prerequisite-unavailable", "stopped")
+`);
+});
+
+test("exceptions, bad replies, a lost peer and signals refuse and tear down", linux, () => {
+  python(String.raw`
+for adapter, code in ((fail, "step-failed"), (lambda c: sys.exit(0), "step-failed"), (lambda c: None, "evidence-invalid"),
+                      (lambda c: {"phase": "agent", "ok": True}, "evidence-invalid"), (lambda c: {"phase": c.phase, "ok": False, "code": "store-outcome-unknown"}, "evidence-invalid")):
+    check(rehearse(steps(listener=adapter)), "listener", code, "stopped")
+def dying(c):
+    start(c, "console").kill()
+    return ok(c)
+def settle(c):
+    time.sleep(0.2)
+    return ok(c)
+check(rehearse(steps(console=dying, readiness=settle)), *(("listener" if "readiness" in log[-9:] else "readiness"), "step-failed", "stopped"))
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    def interrupted(c):
+        signal_self(number)
+        time.sleep(30)
+    log.clear()
+    check(rehearse(steps(browser=interrupted)), "browser", "step-failed", "stopped")
+    assert log[-4:] == ["close-admission", "stop:authority", "exit:authority", "remove:scratch"], log
+# In the middle of acquiring: the child is recorded first, so it is stopped.
+def racing(c):
+    c.own_child(lambda: (signal_self(), sleeper())[1], lambda child: child.kill(), lambda child: child.poll() is not None)
+    raise AssertionError("not interrupted")
+check(rehearse(steps(browser=racing)), "browser", "step-failed", "stopped")
+# During the session: the ordinary stop phase. During stop and teardown: no effect.
+def agent_then_signal(c):
+    agent(c)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    subprocess.Popen(["/bin/sh", "-c", "sleep 0.3; kill -TERM %d" % os.getpid()])
+    return {"phase": "agent", "ok": True}
+def stubborn_stop(c):
+    signal_self()
+    time.sleep(0.1)
+    return ok(c)
+log.clear()
+assert rehearse(steps(agent=agent_then_signal, stop=stubborn_stop)) is None, log
+assert "stop" in log and log[-1] == "remove:scratch"
+`);
+});
+
+test("teardown order, and anything unproven keeps scratch", linux, () => {
+  python(String.raw`
+def two(c):
+    start(c, "console")
+    keep(c, "mount")
+    return ok(c)
+log.clear()
+check(rehearse(steps(console=two, readiness=fail)), "readiness", "step-failed", "stopped")
+tail = log[log.index("close-admission"):]
+assert tail[:3] == ["close-admission", "stop:console", "stop:authority"], log
+assert sorted(tail[3:5]) == ["exit:authority", "exit:console"] and tail[5:] == ["remove:mount", "remove:scratch"], log
+
+def stuck(child):
+    child.kill(); child.wait()
+    time.sleep(30)
+cases = {
+    "never proven": dict(authority=lambda c: start(c, "authority", exited=lambda child: child.kill() or child.wait() and False) and ok(c)),
+    "proof raises": dict(authority=lambda c: start(c, "authority", exited=lambda child: child.kill() or child.wait() and fail(c)) and ok(c), console=None),
+    "truthy proof": dict(authority=lambda c: start(c, "authority", exited=lambda child: (child.kill(), child.wait(), 1)[2]) and ok(c), console=None),
+    "admission": dict(authority=lambda c: c.own_admission(lambda: fail(c)) or start(c, "authority") and ok(c)),
+    "failed acquire": dict(console=lambda c: c.own(lambda: fail(c), print)),
+}
+for name, change in cases.items():
+    log.clear()
+    result = rehearse(steps(**{"console": fail, **change}), exit_seconds=0.3)
+    assert result["cleanup"] == "unproven" and "remove:scratch" not in log, (name, result, log)
+log.clear()
+check(rehearse(steps(authority=lambda c: start(c, "authority", stop=stuck) and ok(c), console=fail)), "console", "step-failed", "stopped")
+
+def collide(c):
+    c.own(lambda: (_ for _ in ()).throw(c.NotAcquired()), print)
+check(rehearse(steps(directories=collide)), "directories", "step-failed", "not-started")
+check(rehearse(steps(directories=lambda c: keep(c, "scratch", release=lambda v: fail(c)) and ok(c), console=fail)), "console", "step-failed", "retained")
+for use in (lambda c: start(c, "x"), lambda c: keep(c, "x"), lambda c: c.own_admission(print)):
+    check(rehearse(steps(preflight=use)), "preflight", "step-failed", "not-started")
+check(rehearse(steps(preflight=lambda c: start(c, "probe", lasting=False).kill() or fail(c))), "preflight", "step-failed", "not-started")
+`);
+});
+
+test("unacknowledged writes, human waits and stale contexts", linux, () => {
+  python(String.raw`
+def write(c, inside):
+    with c.mutation():
+        inside()
+    return ok(c)
+def hidden(c):
+    try:
+        write(c, lambda: fail(c))
+    except Exception:
+        pass
+    return ok(c)
+for adapter in (hidden, lambda c: write(c, lambda: fail(c)), lambda c: write(c, lambda: time.sleep(30)), lambda c: write(c, signal_self)):
+    log.clear()
+    check(rehearse(steps(history=adapter), {"history": 0.3}), "history", "store-outcome-unknown", "retained")
+    assert "remove:scratch" not in log and "authority" not in log
+assert rehearse(steps(history=lambda c: write(c, lambda: None), console=None))["phase"] == "console"
+check(rehearse(steps(console=lambda c: write(c, lambda: None))), "console", "step-failed", "stopped")
+
+def human(c, seconds=5, delay=0.4):
+    until = time.monotonic() + delay
+    assert c.wait_for_human(lambda: "yes" if time.monotonic() > until else None, seconds) == "yes"
+    assert c.remaining() <= 0.2, "the phase gets back only what it had left"
+    return ok(c)
+check(rehearse(steps(history=human, authority=None), {"history": 0.2}), "authority", "prerequisite-unavailable", "stopped")
+check(rehearse(steps(history=lambda c: human(c, 0.2, 30))), "history", "deadline-exceeded", "stopped")
+check(rehearse(steps(history=lambda c: write(c, lambda: human(c)))), "history", "store-outcome-unknown", "retained")
+check(rehearse(steps(history=lambda c: human(c, 601))), "history", "step-failed", "stopped")
+def dead_peer(c):
+    start(c, "console").kill()
+    c.wait_for_human(lambda: None, 20)
+began = time.monotonic()
+check(rehearse(steps(console=dead_peer)), "console", "step-failed", "stopped")
+assert time.monotonic() - began < 10
+
+saved = []
+check(rehearse(steps(directories=lambda c: saved.append(c) or directories(c), history=lambda c: keep(saved[0], "late") and ok(c))), "history", "step-failed", "stopped")
+assert "make:late" not in log
+`);
+});
+
+test("refusals go through the Node renderer, and the fixed fallback when it fails", linux, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-"));
+  try {
+    const script = (name, body) => { const file = path.join(dir, name); fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); return file; };
+    const bad = [path.join(dir, "missing"), script("claims", "echo 'Strict is active.'"), script("fails", "echo 'The launcher could not finish x'; exit 3"),
+      script("control", "printf 'The launcher could not finish \\033[2J'"), script("long", "echo \"The launcher could not finish $(head -c 4000 /dev/zero | tr '\\0' x)\""), script("silent", "exit 0")];
+    const run = (nodes, report) => {
+      const { stdout, stderr } = python(`assert m["_finish"](json.loads(${JSON.stringify(JSON.stringify(report))}), ${JSON.stringify(nodes)}) == 1`);
+      assert.equal(stdout, "done\n");
+      return stderr;
+    };
+    for (const report of [{ phase: "preflight", code: "prerequisite-unavailable", cleanup: "not-started" }, { phase: "history", code: "store-outcome-unknown", cleanup: "retained" }]) {
+      const full = { version: 1, strictState: "unverified", ...report };
+      assert.ok(parseBootstrapRefusal(full));
+      assert.equal(run([process.execPath], full), `${renderBootstrapRefusal(full)}\n`);
+      assert.equal(run([...bad, process.execPath], full), `${renderBootstrapRefusal(full)}\n`);
+      for (const node of bad) assert.match(run([node], full), new RegExp(`^Launcher status unavailable during ${report.phase}\\. Strict status remains unverified\\.\n`));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a signal to a running launcher stops its child and exits", linux, async (t) => {
+  const child = spawn("/usr/bin/python3", ["-I", "-S", "-B", "-c", `${PRELUDE}
+def waiting(c):
+    start(c, "console")
+    print(pids[-1], flush=True)
+    time.sleep(60)
+sys.exit(m["_finish"](rehearse({**steps(), "authority": ok, "console": waiting}, {"console": 60}), ()))`], { cwd: ROOT, env: {}, stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const pid = Number(String((await once(child.stdout, "data"))[0]));
+  assert.ok(fs.existsSync(`/proc/${pid}`));
+  child.kill("SIGTERM");
+  assert.deepEqual(await once(child, "close"), [1, null]);
+  assert.ok(!fs.existsSync(`/proc/${pid}`));
+  assert.match(stderr, /^Launcher status unavailable during console\./);
+});

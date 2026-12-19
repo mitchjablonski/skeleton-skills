@@ -1,0 +1,390 @@
+"""Opt-in #75 strict launcher. It only refuses: every adapter slot is empty.
+
+Run it as `/usr/bin/python3 -I -S lib/strict-launcher.py`. Nothing in skel does.
+The adapter contract is in docs/strict-protected-bootstrap.md ("Launcher entry
+point and phase adapters"). Strict stays unverified whatever happens here, and
+no path starts an agent in default mode.
+
+One thread, Linux only. A deadline or signal interrupts an adapter by raising in
+it. It can't interrupt an acquire() in progress, a system call the kernel won't
+interrupt, or C code that doesn't return; those are caught once they finish. A
+SIGKILL of this process runs no teardown: children need their own parent-death
+handling.
+"""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import runpy
+import signal
+import subprocess
+import sys
+import time
+
+_LIB = Path(__file__).resolve().parent
+_PLAN = runpy.run_path(str(_LIB / "strict-bootstrap-plan.py"))
+PHASES, _outcome, _cleanup = _PLAN["PHASES"], _PLAN["_outcome"], _PLAN["_cleanup"]
+_STORE_PHASES, render_host_fallback = _PLAN["_STORE_PHASES"], _PLAN["render_host_fallback"]
+STARTUP = PHASES[:PHASES.index("stop")]
+
+# The only place an adapter can come from. Attach one by editing this table in a
+# reviewed change; None refuses. Never fill it from argv, env, a project or a file.
+_ADAPTERS = {
+    "preflight": None,
+    "directories": None,
+    "history": None,
+    "authority": None,
+    "console": None,
+    "readiness": None,
+    "listener": None,
+    "browser": None,
+    "agent": None,
+    "stop": None,
+    "restart": None,
+}
+# Provisional seconds per phase. Human waits have their own limit.
+_DEADLINES = {"preflight": 30, "directories": 30, "history": 30, "authority": 15, "console": 15,
+              "readiness": 5, "listener": 15, "browser": 30, "agent": 30, "stop": 30, "restart": 15}
+_HUMAN_SECONDS = 600
+_CALL_SECONDS = 2  # Each admission, stop, proof or release call during teardown.
+_EXIT_SECONDS = 10  # All exit proofs together.
+_POLL_SECONDS = 0.05
+# Not PATH: that could run a program from the workspace with the launcher's rights.
+_NODES = ("/usr/bin/node", "/usr/local/bin/node")
+_RENDER = ("import { readFileSync } from 'node:fs'; const m = await import(process.argv[1]);"
+           "process.stdout.write(m.renderBootstrapRefusal(JSON.parse(readFileSync(0, 'utf8'))));")
+_USAGE = ("usage: /usr/bin/python3 -I -S lib/strict-launcher.py (no arguments)\n"
+          "Nothing was started. Strict status remains unverified.")
+
+
+class _Expired(BaseException):
+    """The deadline passed. Not an Exception, so `except Exception` can't hide it."""
+
+
+class _Interrupted(BaseException):
+    """SIGINT, SIGTERM or SIGHUP arrived."""
+
+
+class NotAcquired(Exception):
+    """Raised by acquire() to state that it created nothing."""
+
+
+def _now():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)  # Steady, and counts suspend.
+
+
+class _Child:
+    def __init__(self, phase, handle, stop, exited, lasting):
+        self.phase, self.handle, self.lasting = phase, handle, lasting
+        self.stop, self.exited, self.proven = stop, exited, False
+
+
+class _Context:
+    """What one adapter call receives. It stops working when the call ends."""
+    NotAcquired = NotAcquired
+
+    def __init__(self, supervisor, phase):
+        self._supervisor, self.phase = supervisor, phase
+
+    def _live(self):
+        if self._supervisor.context is not self:
+            raise RuntimeError("adapter context is no longer current")
+        return self._supervisor
+
+    def remaining(self):
+        return max(0.0, self._live().deadline - _now())
+
+    def reopen_proof(self):
+        """What `restart` published, in the launch after it; None on a first launch."""
+        return self._live().reopen
+
+    def publish(self, value):
+        published = self._live().published
+        if self.phase in published:
+            raise RuntimeError("already published")
+        published[self.phase] = value
+
+    def published(self, phase):
+        return self._live().published[phase]
+
+    def own_admission(self, close):
+        """Register before admission opens. close() runs first in any teardown."""
+        supervisor = self._live()
+        if self.phase == "preflight":
+            raise RuntimeError("preflight only observes")
+        supervisor.admissions.append(close)
+
+    def own_child(self, start, stop, exited, *, lasting=True):
+        """start() returns a handle. exited(handle) is True only for proven exit,
+        descendants included, and False while it runs. stop(handle) must not rely
+        on cooperation. A lasting child's exit refuses the launch or ends the session."""
+        supervisor = self._live()
+        if lasting and self.phase == "preflight":
+            raise RuntimeError("preflight only observes")
+        return supervisor.acquire(start, lambda handle: supervisor.children.append(
+            _Child(self.phase, handle, stop, exited, lasting)))
+
+    def own(self, acquire, release):
+        """Scratch, mounts, descriptors. release(value) runs only after every exit is proven."""
+        supervisor = self._live()
+        if self.phase == "preflight":
+            raise RuntimeError("preflight only observes")
+        return supervisor.acquire(acquire, lambda value: supervisor.held.append((value, release)))
+
+    @contextmanager
+    def mutation(self):
+        """Wrap a durable write up to its acknowledgement. Leaving any other way
+        makes the refusal store-outcome-unknown."""
+        supervisor = self._live()
+        if self.phase not in _STORE_PHASES or supervisor.writing:
+            raise RuntimeError("durable write not allowed here")
+        supervisor.writing = True
+        yield
+        supervisor.writing = False
+
+    def wait_for_human(self, poll, seconds=_HUMAN_SECONDS):
+        """Call poll() until it returns a value, off the phase deadline. Recheck
+        anything the answer depends on afterwards."""
+        supervisor = self._live()
+        if supervisor.writing or not 0 < seconds <= _HUMAN_SECONDS:
+            raise RuntimeError("human wait not allowed here")
+        left = self.remaining()
+        supervisor.arm(seconds)
+        try:
+            while (answer := poll()) is None:
+                if supervisor.lost_child():
+                    raise RuntimeError("an owned child exited")
+                time.sleep(_POLL_SECONDS)
+            return answer
+        finally:
+            supervisor.arm(left)
+
+
+class _Supervisor:
+    def __init__(self, adapters, deadlines, exit_seconds=_EXIT_SECONDS):
+        self.adapters, self.deadlines, self.exit_seconds = adapters, deadlines, exit_seconds
+        self.pending = self.expired = self.armed = self.deferred = self.hold = self.writing = False
+        self.context, self.phase, self.deadline, self.reopen = None, PHASES[0], 0.0, None
+        self.reset()
+
+    def reset(self):
+        self.published, self.admissions, self.children, self.held = {}, [], [], []
+        self.unproven = False
+
+    # --- Deadlines and signals ---
+
+    def on_signal(self, signum, _frame):
+        alarm = signum == signal.SIGALRM
+        if alarm:
+            self.expired = self.expired or self.armed
+        else:
+            self.pending = True
+        if self.armed and not self.deferred and (alarm or not self.hold):
+            self.armed = False
+            raise _Expired() if alarm else _Interrupted()
+
+    def arm(self, seconds):
+        self.deadline, self.armed = _now() + seconds, True
+        signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
+
+    def check(self):
+        if self.expired or _now() >= self.deadline:
+            raise _Expired()
+        if self.pending and not self.hold:
+            raise _Interrupted()
+
+    def bounded(self, seconds, call, *, hold):
+        self.hold, self.expired = hold, False
+        self.arm(seconds)
+        try:
+            value = call()
+        finally:
+            self.armed = False
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        self.check()
+        return value
+
+    def acquire(self, acquire, record):
+        """Never interrupted between acquiring and recording."""
+        self.check()
+        self.deferred = True
+        try:
+            value = acquire()
+            record(value)
+        except NotAcquired:
+            raise
+        except BaseException:
+            self.unproven = True  # It may have created something we can't name.
+            raise
+        finally:
+            self.deferred = False
+        self.check()
+        return value
+
+    # --- Phases ---
+
+    def lost_child(self):
+        for child in self.children:
+            try:
+                if child.lasting and child.exited(child.handle) is not False:
+                    return True
+            except Exception:
+                return True
+        return False
+
+    def step(self, phase):
+        """One phase: None when it completed, else a refusal code."""
+        self.phase, self.writing = phase, False
+        adapter = self.adapters.get(phase)
+        if adapter is None:
+            return "prerequisite-unavailable"
+        stopping = phase == "stop"
+        self.context = _Context(self, phase)
+
+        def call():
+            if phase in STARTUP and self.lost_child():  # Later, every child has been stopped.
+                return "step-failed"
+            return _outcome(phase, adapter(self.context))
+        try:
+            code = "step-failed" if self.pending and not stopping else self.bounded(
+                self.deadlines[phase], call, hold=stopping)
+        except (_Expired, TimeoutError):
+            code = "deadline-exceeded"
+        except BaseException:
+            code = "step-failed"
+        finally:
+            self.context = None
+        if self.writing:
+            return "store-outcome-unknown"
+        if code is None and phase == "agent" and not any(c.lasting and c.phase == "agent" for c in self.children):
+            return "evidence-invalid"  # An agent nobody can stop was never started properly.
+        return code
+
+    def refuse(self, code, cleanup=None):
+        phase = self.phase
+        # A failed stop or an unsettled write keeps the files whatever exited.
+        keep = phase == "stop" or code == "store-outcome-unknown"
+        return {"version": 1, "strictState": "unverified", "phase": phase, "code": code,
+                "cleanup": _cleanup(lambda _phase: cleanup or self.teardown(keep), phase, code)}
+
+    def generation(self):
+        """Startup, session, stop. Returns a refusal, or None after a proven stop."""
+        for phase in STARTUP:
+            code = self.step(phase)
+            if code is not None:
+                return self.refuse(code)
+        while not self.pending and self.attempt(self.lost_child)[1] is False:
+            time.sleep(_POLL_SECONDS)
+        self.phase = "stop"
+        self.close_admissions()
+        code = self.step("stop")
+        if code is not None:
+            return self.refuse(code)
+        # The adapter's word isn't enough: every owned exit is proven here too.
+        cleanup = self.teardown(False)
+        return None if cleanup == "stopped" else self.refuse("step-failed", cleanup)
+
+    def run(self, restarts=0):
+        signals = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        previous = {number: signal.signal(number, self.on_signal) for number in signals}
+        try:
+            while True:
+                refusal = self.generation()
+                if refusal is not None or restarts == 0 or self.pending:
+                    return refusal
+                restarts -= 1
+                code = self.step("restart")
+                if code is not None:
+                    return self.refuse(code)
+                cleanup = self.teardown(False)
+                if cleanup != "stopped":
+                    return self.refuse("step-failed", cleanup)
+                # A restart is a reopen: only what `restart` published carries over.
+                self.reopen = self.published.get("restart")
+                self.reset()
+        except BaseException:
+            return self.refuse("step-failed")
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+    # --- Teardown: admission, then proven exits, then files ---
+
+    def attempt(self, call, *args):
+        try:
+            return True, self.bounded(_CALL_SECONDS, lambda: call(*args), hold=True)
+        except BaseException:
+            return False, None
+
+    def close_admissions(self):
+        while self.admissions:
+            if not self.attempt(self.admissions.pop())[0]:
+                self.unproven = True
+
+    def prove(self, child):
+        # Exactly True: 1 == True in Python, and a merely truthy answer proves nothing.
+        child.proven = child.proven or self.attempt(child.exited, child.handle)[1] is True
+        return child.proven
+
+    def teardown(self, keep):
+        self.close_admissions()
+        running = [child for child in reversed(self.children) if not self.prove(child)]
+        for child in running:
+            self.attempt(child.stop, child.handle)
+        until = _now() + self.exit_seconds
+        while running := [child for child in running if not self.prove(child)]:
+            if _now() >= until:
+                break
+            time.sleep(_POLL_SECONDS)
+        if running or self.unproven:
+            self.unproven = True
+            return "unproven"
+        if not self.held and not any(child.lasting for child in self.children):
+            return "not-started"
+        if not keep:
+            kept = [entry for entry in reversed(self.held) if not self.attempt(entry[1], entry[0])[0]]
+            self.held = kept[::-1]
+            return "retained" if kept else "stopped"
+        return "retained" if self.held else "stopped"
+
+
+def _render(refusal, nodes):
+    """The Node renderer's text, or the fixed fallback if it can't be had."""
+    for node in nodes:
+        try:
+            done = subprocess.run(
+                [node, "--input-type=module", "-e", _RENDER, (_LIB / "strict-bootstrap-status.mjs").as_uri()],
+                input=json.dumps(refusal).encode(), capture_output=True, cwd="/", env={}, timeout=5)
+            text = done.stdout.decode("utf-8")
+        except Exception:
+            continue
+        if (done.returncode == 0 and text.startswith("The launcher could not finish ") and len(text) < 2048
+                and all(char == "\n" or char.isprintable() for char in text)):
+            return text
+    return render_host_fallback(refusal["phase"])
+
+
+def _finish(refusal, nodes=_NODES):
+    if refusal is None:
+        return 0
+    try:
+        print(_render(refusal, nodes), file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    return 1
+
+
+def rehearse_launcher(adapters, deadlines=None, *, restarts=0, exit_seconds=_EXIT_SECONDS):
+    """Test only: run injected adapters and return the refusal. main() never calls this."""
+    return _Supervisor(adapters, {**_DEADLINES, **(deadlines or {})}, exit_seconds).run(restarts)
+
+
+def main(argv):
+    # Isolated mode keeps PYTHONPATH and user site code out of the launcher.
+    if argv or not sys.flags.isolated or not sys.flags.no_site or sys.platform != "linux":
+        print(_USAGE, file=sys.stderr)
+        return 2
+    return _finish(_Supervisor(_ADAPTERS, _DEADLINES).run())
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
