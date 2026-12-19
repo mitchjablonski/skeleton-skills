@@ -710,6 +710,11 @@ for (const phase of ["skeleton", "fill", "custody"]) linux(phase === "custody"
     assert.equal(await receiveStopHistoryCheck(chunks), refused, "missing receipt");
     store.recordStopReceipt(sent);
     assert.equal(await receiveStopHistoryCheck(chunks), "history-checked");
+    const padded = padding => Buffer.from(JSON.stringify({ plan: { ...plan, padding }, pins }));
+    const full = padded("x".repeat(41 * 1024 - padded("").length));
+    assert.equal(full.length, 41 * 1024);
+    assert.equal(await receiveStopHistoryCheck([full]), "history-checked");
+    assert.equal(await receiveStopHistoryCheck([full, Buffer.from("x")]), "history-refused");
     const probe = fileURLToPath(new URL("./live/strict-stop-check-roundtrip.py", import.meta.url));
     const result = spawnSync("/usr/bin/python3", ["-I", probe, process.execPath], {
       env: {}, encoding: "utf8", input: JSON.stringify([plan, pins, dir]), timeout: 30_000,

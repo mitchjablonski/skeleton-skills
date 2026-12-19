@@ -572,22 +572,32 @@ def bind_stop_reconciliation(enrollment, plan, lost, current, *, node_path):
     request = frame()
     if len(request) > _MAX_REQUEST:
         raise StopUnproven('store-outcome-unknown')
-    available = True
+    state = 'ready'
+
+    def confirmed():
+        return current(enrollment, lost) is True and frame() == request and state == 'checking'
 
     def reconcile_history(candidate):
-        nonlocal available
-        if not available:
+        nonlocal state
+        if state != 'ready':
+            # An overlapping check must also invalidate the outer call,
+            # even if the evidence provider ignores the nested refusal.
+            state = 'failed'
             return False
         # Poison before I/O. Even an interruption or a lost child reply
         # must prevent a later successful sync from clearing this refusal.
-        available = False
-        if candidate is not enrollment or current(candidate, lost) is not True or frame() != request:
-            return False
-        reply = _host_reply(node_path, _CHECKER, [], request)
-        if reply != 'history-checked' or current(candidate, lost) is not True or frame() != request:
-            return False
-        available = True
-        return True
+        state = 'checking'
+        try:
+            if candidate is not enrollment or not confirmed():
+                return False
+            reply = _host_reply(node_path, _CHECKER, [], request)
+            if state != 'checking' or reply != 'history-checked' or not confirmed():
+                return False
+            state = 'ready'
+            return True
+        finally:
+            if state == 'checking':
+                state = 'failed'
 
     return reconcile_history
 

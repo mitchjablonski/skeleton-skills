@@ -1487,7 +1487,9 @@ def check_lost_reply(node):
 
     for invalid in (dict(lost=None), dict(node_path='/different'), dict(plan=dict(plan, storeParent='/other')),
                     dict(plan=dict(plan, scratch='a' * 42000)),
-                    dict(lost=handoff['LostStopReply'](previous, None, 'b' * 64))):
+                    dict(lost=handoff['LostStopReply'](previous, None, 'b' * 64)),
+                    dict(lost=handoff['LostStopReply'](previous, 'A' * 64, 'b' * 64)),
+                    dict(lost=handoff['LostStopReply'](previous, 'a' * 64, 'b' * 63))):
         expect_unproven(lambda: make(**invalid), 'store-outcome-unknown')
 
     def check(path, worker, args, request):
@@ -1517,6 +1519,31 @@ def check_lost_reply(node):
         observations = iter([True, False])
         gate = make(current=lambda *_: next(observations))
         assert not gate(target) and not gate(target)
+        for when in (1, 2):
+            events.clear()
+
+            def nested(candidate, prior):
+                current(candidate, prior)
+                if events.count('current') == when:
+                    assert gate(candidate) is False
+                return True
+
+            gate = make(current=nested)
+            assert gate(target) is False and gate(target) is False
+            assert events == (['current'] if when == 1 else ['current', 'check', 'current'])
+
+        events.clear()
+
+        def change_plan(candidate, prior):
+            current(candidate, prior)
+            if events.count('current') == 2:
+                plan['writableBinds'].append('/private')
+            return True
+
+        gate = make(current=change_plan)
+        assert not gate(target)
+        plan['writableBinds'].pop()
+        assert not gate(target)
         for reply in ('history-refused', 'history-reconciliation-required', 'history-checked\n',
                       '', TimeoutError(), KeyboardInterrupt()):
             gate = make()
@@ -1531,6 +1558,23 @@ def check_lost_reply(node):
     if node != '/fixture/node':
         with patch.dict(handoff_globals, time=real_time):
             assert not make()(target)
+
+    # Simulate the parent being descheduled between reaping a successful
+    # child and consuming its complete reply. No real-time sleep required.
+    with tempfile.TemporaryDirectory() as tmp:
+        checker = Path(tmp) / 'check.py'
+        checker.write_text("import sys; sys.stdin.buffer.read(); print('history-checked', end='')", encoding='ascii')
+        wait = subprocess.Popen.wait
+
+        def late_exit(child, *args, **kwargs):
+            status = wait(child, *args, **kwargs)
+            assert status == 0
+            clock.now += handoff['_WRITER_SECONDS']
+            return status
+
+        with patch.object(subprocess.Popen, 'wait', late_exit):
+            expect_unproven(lambda: handoff['_host_reply'](sys.executable, checker, [], b'check'),
+                            'stop-writer-unavailable')
 
 
 if __name__ == '__main__':

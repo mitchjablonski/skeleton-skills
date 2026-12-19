@@ -162,10 +162,15 @@ Hold writer exclusion throughout use. The host's bounded
 belong to this enrollment, verified shutdown, healthy storage, no rollback
 and no other unsettled operations. It must return literal `True` before
 and after each comparison. Any refusal or interruption disables this
-callback. Preserve that uncertainty outside the process too. Never rebuild
+callback. Calling the checker from inside an evidence check also refuses
+both calls and disables the callback. Preserve that uncertainty outside
+the process too. Never rebuild
 it to clear a failed check, assume an empty ledger after a crash, or use
 it for a storage error. A matching revoked round does not itself admit a
-fill. The independent durable provider and production wiring remain open.
+fill. Here the mount plan and stop pins refer to the **prior revoked
+session**. The new enrollment needs its own live history selection and
+mount check. The host must independently bind the two sessions. The
+independent durable provider and production wiring remain open.
 
 On the host, [check an uncertain stop receipt](strict-filesystem-boundary.md#checking-an-uncertain-stop-receipt)
 against the enrolled sibling store, revoked authority and retained final
