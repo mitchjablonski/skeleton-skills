@@ -86,7 +86,7 @@ script's name. Each case is a new session with its own namespace:
 | `missing`: no proof after a real stop | `teardown-unproven`, then `recaptured` with the real proof |
 | `other-generation`: the previous case's real proof, as is and relabelled as this generation | `teardown-unproven` twice, then `recaptured` |
 | `uncertain`: the proof is tried while the namespace runs, and what it could not prove is sent | `teardown-unproven`, then `recaptured` after the stop |
-| `approved-before`: the old capture was approved in an earlier round, then a reshape opened this one | `recaptured`; the old approval finalizes neither capture |
+| `approved-before`: the old capture was approved in an earlier round, then a reshape cleared that approval and opened this one | `recaptured`; neither capture can be finalized without a new approval |
 | `lost-reply`: the authority commits but its reply is lost, and the stage is deleted | `unavailable`, then a new worker with no stage gets `recaptured` from `retry` |
 
 Each refusal left every store file unchanged, and so did the retry. In every case:
@@ -98,7 +98,8 @@ Each refusal left every store file unchanged, and so did the retry. In every cas
 
 While an approval still stands, the session is in the fill phase and a recapture is
 refused. An offline test shows that the standing approval can't finalize the new
-capture either. It takes a reshape and a new approval.
+capture either. It takes a reshape, which clears the old approval, and a new
+approval. The recapture itself clears nothing.
 
 Observed on 2026-12-18 with Claude Code 2.1.353, Node 20.20.0, Bubblewrap 0.9.0,
 Python 3.12.3 and kernel 6.6.87.2-microsoft-standard-WSL2. Three runs passed in about
