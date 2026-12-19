@@ -1,0 +1,88 @@
+// #99: recapture a stopped stage through the real coordinator. Test fixture
+// only: no production code imports it, and it starts and stops nothing.
+//
+// Order, each step required before the next:
+//   1. The stop store retires the exact generation. On first use it calls the
+//      host's readQuiescence; later calls find the stored retirement.
+//   2. The stop lock is held from here to the authority's answer. The retired
+//      generation must still be the latest, and no new one can register while
+//      the stage is being read.
+//   3. No other process may hold the stage open when the capture starts.
+//   4. The fixture captures the stage itself. Callers can't supply a capture.
+//   5. The recapture coordinator publishes the capture, then asks the authority.
+//
+// A `recaptured` answer is never an approval.
+import fs from 'node:fs';
+import path from 'node:path';
+import { stopReceiptFile } from '../../lib/strict-authority-file.mjs';
+import { captureStrictManifest } from '../../lib/strict-capture.mjs';
+import { enumerateStrictManifest } from '../../lib/strict-enumeration.mjs';
+import { createRecaptureCoordinator } from '../../lib/strict-recapture-coordinator.mjs';
+import { openStrictStopReceiptRetirement } from '../../lib/strict-stop-receipt-store.mjs';
+
+const CONTEXT_KEYS = ['projectId', 'sessionId', 'reviewRoundId'];
+const refused = code => Object.freeze({ kind: 'refused', code });
+
+/** Field 22 of /proc/PID/stat, or null once the process is gone or a zombie. Other errors throw. */
+export function processStartTime(pid) {
+  let stat;
+  try { stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return null; throw error; }
+  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  return fields[0] === 'Z' ? null : fields[19];
+}
+
+/**
+ * Other processes whose cwd or open files are inside the stage. Processes this
+ * user can't inspect are skipped, so an empty list doesn't replace the stop proof.
+ */
+export function stageHolders(stage) {
+  const inside = link => {
+    try { const target = fs.readlinkSync(link); return target === stage || target.startsWith(stage + path.sep); }
+    catch { return false; }
+  };
+  return fs.readdirSync('/proc').filter(name => /^\d+$/.test(name) && Number(name) !== process.pid).filter(pid => {
+    if (inside(`/proc/${pid}/cwd`)) return true;
+    let fds;
+    try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch { return false; }
+    return fds.some(fd => inside(`/proc/${pid}/fd/${fd}`));
+  }).map(Number);
+}
+
+function captureStage(stage) {
+  const fd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try { return captureStrictManifest(fd, enumerateStrictManifest(fd).manifest); } finally { fs.closeSync(fd); }
+}
+
+/**
+ * -> the coordinator's answer, or { kind: 'refused', code }:
+ *   context           the intent and the stopped generation name different sessions or rounds
+ *   teardown-unproven the stop store would not retire the generation
+ *   generation        another generation has been registered since, or the store is locked or unreadable
+ *   writer-alive      another process holds the stage open
+ *   capture           the stage could not be captured
+ */
+export function recaptureAfterStop({ stopDirectory, retirement, readQuiescence, stage, authorityStore, captureStore, intent }) {
+  if (CONTEXT_KEYS.some(key => typeof intent?.[key] !== 'string' || intent[key] !== retirement?.[key])) return refused('context');
+  const context = Object.fromEntries(CONTEXT_KEYS.map(key => [key, retirement[key]]));
+  let retired;
+  try { retired = openStrictStopReceiptRetirement(stopDirectory, context, { readQuiescence }).retireGeneration(retirement); }
+  catch { return refused('teardown-unproven'); }
+
+  const file = stopReceiptFile(stopDirectory, record => record);
+  let release;
+  try { release = file.acquireLock(); } catch { return refused('generation'); }
+  try {
+    try {
+      // A retired generation that is still the highest can't be active.
+      if (file.read().highestGeneration !== retired.generationSequence) return refused('generation');
+    } catch { return refused('generation'); }
+    let capture;
+    try {
+      const root = fs.realpathSync(stage);
+      if (stageHolders(root).length) return refused('writer-alive');
+      capture = captureStage(root);
+    } catch { return refused('capture'); }
+    return createRecaptureCoordinator({ authorityStore, captureStore }).recapture(intent, capture);
+  } finally { release(); }
+}
