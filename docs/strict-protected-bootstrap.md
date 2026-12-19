@@ -307,10 +307,11 @@ state answer against the selected binding, and revokes that tab.
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
 | `authority` | `updates`, the read end of the update pipe, as an unbuffered file object | See "Updates" below. The phase refuses anything else, and closes the launcher's copy once the worker has its own. Then a write after the listener dies fails at once |
-| `readiness` | That generation's latest `Report`, answering a challenge | The binding is a startup snapshot and can already be stale. The phase refuses unless phase, revision and both selected versions match and admissions are `live` |
+| `readiness` | The `Report` it publishes, read directly and never selected | The binding is a startup snapshot and can already be stale. The phase refuses unless phase, revision and both selected versions match and admissions are `live` |
 
-The report's age isn't checked, so the selector must pass the latest one. The phase
-does refuse a generation's first answer once its second challenge was used.
+Only the report that `readiness` made is accepted, by its sequence `-1`. One from
+`launch_report()` is refused: that challenge belongs to the agent phase. The report's
+age isn't checked.
 The report has no round or approved pair. Those come only from the binding, and
 are trusted because the revision matches within the pinned authority. A commit
 after the report isn't caught here. The agent phase rechecks before the agent

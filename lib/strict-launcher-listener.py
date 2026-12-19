@@ -32,6 +32,7 @@ _MAX_REPLY = 8192
 _PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
 _STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
                "captureVersion", "approvedVersion", "approvedCaptureVersion", "revision"}
+_READINESS_SEQUENCE = -1  # Its _NOT_FOR_ADMISSION. A test compares them.
 _SEEN_KEYS = ("phase", "revision", "reviewVersion", "captureVersion")
 
 
@@ -160,15 +161,12 @@ def _page_binding(state):
 
 
 def _confirmed(state, report, generation):
-    """Whether this console generation's challenged report still shows the state
-    the authority attached with. Only the report carries admissions. A generation
-    answers two challenges, once each. Answering the second closes it, and the first
-    answer is then too old."""
-    seen, sequence = getattr(report, "state", None), getattr(report, "sequence", None)
-    second = getattr(generation, "restart", None)
-    if type(sequence) is not int or (sequence == 0 and second is not None and second.request.closed):
-        return False
+    """Whether the report that `readiness` published still shows the state the
+    authority attached with, for this console generation. Only it carries admissions.
+    launch_report() belongs to the agent phase, and its sequence is refused."""
+    seen = getattr(report, "state", None)
     return (generation is not None and getattr(report, "origin", None) is generation
+            and getattr(report, "sequence", None) == _READINESS_SEQUENCE
             and type(getattr(report, "requested_at", None)) is int  # None: not an answer to a challenge.
             and type(seen) is dict and type(seen.get("revision")) is int
             and seen == {**{key: state[key] for key in _SEEN_KEYS}, "admissions": "live"})
@@ -185,27 +183,27 @@ def _one_way(updates):
 
 
 def make_adapter(select):
-    """select(context) returns exactly node, captures, state, generation, report and
+    """select(context) returns exactly node, captures, state, generation and
     updates: a verified absolute Node path, the absolute capture store directory, the
-    binding the authority attachment returned, the console's generation, the latest
-    Report that generation gave to a challenge (its age isn't checked), and the read end of the
+    binding the authority attachment returned, the console's generation, and the read end of the
     pipe on which the authority sends its full binding after each commit. That is an
     unbuffered file object, not a number: this phase closes it once the worker has its
     copy, and the phase that made it can still close it safely. Only the authority may
-    hold the write end: the listener takes end of file as a lost authority."""
+    hold the write end: the listener takes end of file as a lost authority.
+    The console's report isn't selected: it is always the one `readiness` published."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
         chosen = select(context)
-        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "report", "updates"}:
+        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "updates"}:
             return refuse("evidence-invalid")
         node, captures, binding = chosen["node"], chosen["captures"], _page_binding(chosen["state"])
         updates = chosen["updates"]
         if node is None:
             return refuse("prerequisite-unavailable")
         if (not _is_canonical_abs(node) or not _is_canonical_abs(captures)
-                or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])
+                or binding is None or not _confirmed(chosen["state"], context.published("readiness"), chosen["generation"])
                 or not _one_way(updates)):
             return refuse("evidence-invalid")
         if not os.path.exists(node):
