@@ -179,6 +179,7 @@ def agent(c):
         for name in ("cmdline", "environ"):
             assert nonce not in open("/proc/%d/%s" % (pid, name), "rb").read(), (pid, name)
     argv = open("/proc/%d/cmdline" % main).read().split("\0")[:-1]
+    assert "--disable-dev-shm-usage" in argv, "shared memory belongs in the profile"
     assert "--headless=new" in argv and "--user-data-dir=" + profile() + "/data" in argv
     assert not [a for a in argv if "debug" in a or "sandbox" in a or "http" in a], argv
     names = {row.partition("=")[0] for row in open("/proc/%d/environ" % main).read().split("\0") if row}
