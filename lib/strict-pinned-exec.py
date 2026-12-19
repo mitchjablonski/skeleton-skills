@@ -52,6 +52,8 @@ def safe_ancestors(directory, *, require_root=False):
     """Verify every ancestor up to `/` is a real non-symlink safe directory."""
     if not is_canonical_abs(directory):
         return False
+    if type(require_root) is not bool:
+        return False
     allowed_uids = (0,) if require_root else (0, os.geteuid())
     current = directory
     while True:
@@ -121,10 +123,13 @@ def open_pinned_executable(exe_path, expected_sha256, *, excluded_roots=(), allo
             raise PinnedExecError("evidence-invalid", "invalid excluded root")
         if overlaps(exe_path, root):
             raise PinnedExecError("evidence-invalid", "executable overlaps excluded tree")
-    if not safe_ancestors(os.path.dirname(exe_path), require_root=not allow_self_owned):
+    if type(allow_self_owned) is not bool:
+        raise PinnedExecError("evidence-invalid", "invalid allow_self_owned")
+    allow_self = allow_self_owned is True
+    if not safe_ancestors(os.path.dirname(exe_path), require_root=not allow_self):
         raise PinnedExecError("evidence-invalid", "unsafe executable ancestor")
 
-    allowed_uids = (0, os.geteuid()) if allow_self_owned else (0,)
+    allowed_uids = (0, os.geteuid()) if allow_self else (0,)
     fd = None
     try:
         fd = os.open(exe_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -225,6 +230,15 @@ def run_pinned_helper(
                 proc.wait(timeout=0.5)
             except (subprocess.TimeoutExpired, OSError):
                 pass
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    break
+                time.sleep(0.01)
 
         def exited(proc):
             if proc.poll() is None:

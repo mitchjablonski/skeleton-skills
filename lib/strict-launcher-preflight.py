@@ -81,6 +81,8 @@ def make_preflight(
             return _refuse("prerequisite-unavailable")
         if type(excluded_roots) not in (tuple, list) or any(not _is_canonical_abs(r) for r in excluded_roots):
             return _refuse("evidence-invalid")
+        if type(allow_self_owned_node) is not bool:
+            return _refuse("evidence-invalid")
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
 
@@ -157,7 +159,7 @@ def make_preflight(
                 node_path,
                 desc["node_sha256"],
                 excluded_roots=excluded_roots,
-                allow_self_owned=bool(allow_self_owned_node),
+                allow_self_owned=allow_self_owned_node is True,
             )
         except _PinnedExecError as err:
             return _refuse(err.code if err.code in _REFUSAL_CODES else "evidence-invalid")
@@ -173,7 +175,7 @@ def make_preflight(
                 "path": node_path,
                 "sha256": desc["node_sha256"],
                 "version": desc["node_version"],
-                "allowSelfOwned": bool(allow_self_owned_node),
+                "allowSelfOwned": allow_self_owned_node is True,
             },
             "pins": {
                 "clientSha256": desc["client_sha256"],

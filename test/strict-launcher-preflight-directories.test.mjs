@@ -17,17 +17,6 @@ const NODE_BIN_RAW = fs.realpathSync(process.execPath);
 let cachedNode = null;
 function resolveTestNode() {
   if (cachedNode) return cachedNode;
-  const st = fs.statSync(NODE_BIN_RAW);
-  const badOwner = st.uid !== 0 && (!process.geteuid || st.uid !== process.geteuid());
-  const badMode = (st.mode & 0o022) !== 0;
-  if (!badOwner && !badMode) {
-    cachedNode = {
-      bin: NODE_BIN_RAW,
-      sha: createHash("sha256").update(fs.readFileSync(NODE_BIN_RAW)).digest("hex"),
-      cleanup: null,
-    };
-    return cachedNode;
-  }
   const base = fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir();
   const dir = fs.mkdtempSync(path.join(base, "strict-node-pin-"));
   fs.chmodSync(dir, 0o700);
@@ -165,6 +154,13 @@ plainTest("preflight default slot, X13, isolation, runtime, and pinned-node refu
     const projNode = path.join(projDir, "node");
     fs.writeFileSync(projNode, "#!/bin/sh\n", { mode: 0o755 });
     const projNodeSha = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+    const groupDir = path.join(tmp, "group-writable-dir");
+    fs.mkdirSync(groupDir, { mode: 0o775 });
+    fs.chmodSync(groupDir, 0o775);
+    const groupDirNode = path.join(groupDir, "node");
+    fs.writeFileSync(groupDirNode, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.chmodSync(groupDirNode, 0o755);
+    const groupDirNodeSha = createHash("sha256").update("#!/bin/sh\nexit 0\n").digest("hex");
 
     runPy(String.raw`
 # Default unconfigured slot refuses cleanly.
@@ -236,10 +232,22 @@ for label, npath, nsha, expected_code, extra in [
     ("double-slash", "/" + DATA["nodeBin"], DATA["nodeSha"], "evidence-invalid", {}),
     ("double-slash-mnt", "//mnt/c/node", DATA["nodeSha"], "evidence-invalid", {}),
     ("project-overlap", DATA["projNode"], DATA["projNodeSha"], "evidence-invalid", {"excluded_roots": (DATA["projDir"],)}),
+    ("group-writable-parent", DATA["groupDirNode"], DATA["groupDirNodeSha"], "evidence-invalid", {}),
 ]:
     r = valid_receipt(nsha)
     pf = make_ok_preflight(expected_receipt=r, observe_runtime=lambda p, c, obs=r: obs, node_path=npath, **extra)
     assert run_with({"preflight": pf}) == refusal("preflight", expected_code, "not-started"), label
+
+# allow_self_owned_node / allow_self_owned must be exact bool (never truthy strings/ints/None).
+for bad_bool in ("no", "true", 1, 0, None):
+    assert run_with({"preflight": make_ok_preflight(allow_self_owned_node=bad_bool)}) == refusal("preflight", "evidence-invalid", "not-started"), bad_bool
+for bad_bool in ("no", 1, None):
+    try:
+        exec_mod["open_pinned_executable"](DATA["nodeBin"], DATA["nodeSha"], allow_self_owned=bad_bool)
+    except exec_mod["PinnedExecError"] as err:
+        assert err.code == "evidence-invalid", (bad_bool, err.code)
+    else:
+        raise AssertionError(f"expected PinnedExecError for allow_self_owned={bad_bool!r}")
 
 # Default allow_self_owned_node=False refuses non-root binaries even under root-owned ancestors.
 if os.geteuid() != 0:
@@ -281,7 +289,7 @@ assert pub["runtimeReceipt"] == expected_r
 assert pub["node"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "version": DATA["nodeVersion"], "allowSelfOwned": True}
 assert pub["isolation"] == {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}
 assert pub["seccomp"] == {"check": "x13-seccomp", "arch": "x86_64", "programSha256": EXPECTED_BPF_SHA}
-`, { writableNode, writableSha, symNode, missingNode, projDir, projNode, projNodeSha });
+`, { writableNode, writableSha, symNode, missingNode, projDir, projNode, projNodeSha, groupDirNode, groupDirNodeSha });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -307,6 +315,14 @@ time.sleep(30)
 `;
     fs.writeFileSync(slowExe, slowScript, { mode: 0o755 });
     const slowSha = createHash("sha256").update(slowScript).digest("hex");
+    const groupExe = path.join(tmp, "group-exit-helper");
+    const groupScript = `#!/usr/bin/python3
+import json, os, subprocess
+child = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(json.dumps({"leader": os.getpid(), "child": child.pid}), flush=True)
+`;
+    fs.writeFileSync(groupExe, groupScript, { mode: 0o755 });
+    const groupSha = createHash("sha256").update(groupScript).digest("hex");
 
     const storeParent = path.join(tmp, "store");
     const project = path.join(tmp, "project");
@@ -328,23 +344,121 @@ pf_swap = make_ok_preflight(expected_receipt=r_swap, observe_runtime=lambda p, c
 assert run_with({"preflight": pf_swap, "directories": swap_node}) == refusal("directories", "evidence-invalid", "not-started")
 assert not os.path.exists(DATA["marker"])
 
-# 2. Unlinking/replacing right after open_pinned_executable still executes the verified open fd.
+# 2. run_pinned_helper executes the verified open descriptor even if exe_path is swapped before spawn,
+# and registers the child via context.own_child(..., lasting=False).
 good_exe = os.path.join(DATA["tmp"], "good-exe")
 body = "#!/bin/sh\necho FROM_VERIFIED_FD\n"
 with open(good_exe, "w") as f:
     f.write(body)
 os.chmod(good_exe, 0o755)
 good_sha = hashlib.sha256(body.encode()).hexdigest()
-pinned = exec_mod["open_pinned_executable"](good_exe, good_sha, allow_self_owned=True)
-os.unlink(good_exe)
-with open(good_exe, "w") as f:
-    f.write("#!/bin/sh\necho HIJACKED\n")
-os.chmod(good_exe, 0o755)
+
+class SwapBeforeSpawnCtx:
+    def __init__(self, inner, target_path):
+        self._inner = inner
+        self._target = target_path
+        self.swapped = False
+        self.own_child_calls = []
+        self.NotAcquired = inner.NotAcquired
+    def remaining(self):
+        if not self.swapped:
+            os.unlink(self._target)
+            with open(self._target, "w") as f:
+                f.write("#!/bin/sh\necho HIJACKED\n")
+            os.chmod(self._target, 0o755)
+            self.swapped = True
+        return self._inner.remaining()
+    def own_child(self, start, stop, exited, *, lasting=True):
+        self.own_child_calls.append({"lasting": lasting, "stop": stop, "exited": exited})
+        return self._inner.own_child(start, stop, exited, lasting=lasting)
+
+swap_obs = {}
+def run_swapped_helper(c):
+    wrapper = SwapBeforeSpawnCtx(c, good_exe)
+    swap_obs["wrapper"] = wrapper
+    rc, out, err = exec_mod["run_pinned_helper"](wrapper, good_exe, good_sha, [], allow_self_owned=True, timeout_s=5)
+    swap_obs["result"] = (rc, out, err)
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"preflight": make_ok_preflight(), "directories": run_swapped_helper}) == refusal("directories", "prerequisite-unavailable", "not-started")
+swap_w = swap_obs["wrapper"]
+assert swap_w.swapped is True
+assert swap_obs["result"][0] == 0 and swap_obs["result"][1].strip() == b"FROM_VERIFIED_FD", swap_obs["result"]
+assert len(swap_w.own_child_calls) == 1 and swap_w.own_child_calls[0]["lasting"] is False, swap_w.own_child_calls
+
+# 2b. Leader exiting 0 while a descendant stays in its process group: run_pinned_helper registers
+# the child via own_child(lasting=False) and proves the whole process group exited before returning.
+class RecordingCtx:
+    def __init__(self, inner):
+        self._inner = inner
+        self.own_child_calls = []
+        self.NotAcquired = inner.NotAcquired
+    def remaining(self):
+        return self._inner.remaining()
+    def own_child(self, start, stop, exited, *, lasting=True):
+        self.own_child_calls.append({"lasting": lasting, "stop": stop, "exited": exited})
+        return self._inner.own_child(start, stop, exited, lasting=lasting)
+
+grp_obs = {}
+def run_group_helper(c):
+    rec = RecordingCtx(c)
+    grp_obs["rec"] = rec
+    rc, out, err = exec_mod["run_pinned_helper"](rec, DATA["groupExe"], DATA["groupSha"], [], allow_self_owned=True, timeout_s=5)
+    grp_obs["result"] = (rc, out, err)
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"preflight": make_ok_preflight(), "directories": run_group_helper}) == refusal("directories", "prerequisite-unavailable", "not-started")
+grp_rec = grp_obs["rec"]
+grp_rc, grp_out, _grp_err = grp_obs["result"]
+assert grp_rc == 0, grp_obs["result"]
+assert len(grp_rec.own_child_calls) == 1 and grp_rec.own_child_calls[0]["lasting"] is False, grp_rec.own_child_calls
+grp_info = json.loads(grp_out.decode("utf-8"))
+grp_child_pid = grp_info["child"]
 try:
-    done = subprocess.run([f"/proc/self/fd/{pinned.fd}"], pass_fds=(pinned.fd,), capture_output=True, text=True, cwd="/", env={})
-    assert done.returncode == 0 and done.stdout.strip() == "FROM_VERIFIED_FD", done.stdout
+    try:
+        os.kill(grp_child_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"descendant pid {grp_child_pid} still alive after run_pinned_helper returned")
 finally:
-    pinned.close()
+    try:
+        os.kill(grp_child_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+# Also exercise the captured exited/stop callbacks directly with a dead leader and live group member.
+captured_stop = grp_rec.own_child_calls[0]["stop"]
+captured_exited = grp_rec.own_child_calls[0]["exited"]
+leader = subprocess.Popen(
+    ["/usr/bin/python3", "-c", "import subprocess; p = subprocess.Popen(['/bin/sleep', '30'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid, flush=True)"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+    start_new_session=True,
+)
+grandchild_pid = int(leader.stdout.read().strip())
+try:
+    leader.wait(timeout=5)
+    assert leader.poll() == 0
+    assert captured_exited(leader) is False, "exited() ignored surviving process-group member"
+    captured_stop(leader)
+    assert captured_exited(leader) is True
+    try:
+        os.kill(grandchild_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"grandchild pid {grandchild_pid} survived captured stop()")
+finally:
+    try:
+        os.killpg(leader.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.kill(grandchild_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if leader.stdout:
+        leader.stdout.close()
 
 # 3. Hanging owned helper spawning a sleeping descendant is force-killed by process group on timeout.
 def run_slow(c):
@@ -364,7 +478,7 @@ for key, pid in pids.items():
     except ProcessLookupError:
         continue
     raise AssertionError(f"{key} pid {pid} leaked after timeout")
-`, { tmp, swappedNode, swappedSha, marker, pidFile, slowExe, slowSha, storeParent, project, scratch });
+`, { tmp, swappedNode, swappedSha, marker, pidFile, slowExe, slowSha, groupExe, groupSha, storeParent, project, scratch });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -400,6 +514,18 @@ plainTest("directories default slot, // paths, overlaps, umask NotAcquired guard
     const hExit1 = makeHelper("exit1", "#!/bin/sh\necho '{\"ok\":true}'\nexit 1\n");
     const hExtra = makeHelper("extra", "#!/bin/sh\nprintf '{\"ok\":true,\"extra\":1}'\n");
     const hBadJson = makeHelper("badjson", "#!/bin/sh\nprintf 'not-json'\n");
+    const projNodeMarker = path.join(tmp, "proj-node-ran");
+    const projNode = path.join(project, "node");
+    const projNodeSrc = `#!/bin/sh\necho RAN > ${JSON.stringify(projNodeMarker)}\nprintf '{"ok":true}'\n`;
+    fs.writeFileSync(projNode, projNodeSrc, { mode: 0o755 });
+    fs.chmodSync(projNode, 0o755);
+    const projNodeSha = createHash("sha256").update(projNodeSrc).digest("hex");
+    const storeNodeMarker = path.join(tmp, "store-node-ran");
+    const storeNode = path.join(storeParent, "node");
+    const storeNodeSrc = `#!/bin/sh\necho RAN > ${JSON.stringify(storeNodeMarker)}\nprintf '{"ok":true}'\n`;
+    fs.writeFileSync(storeNode, storeNodeSrc, { mode: 0o755 });
+    fs.chmodSync(storeNode, 0o755);
+    const storeNodeSha = createHash("sha256").update(storeNodeSrc).digest("hex");
 
     runPy(String.raw`
 pf_ok = make_ok_preflight()
@@ -449,6 +575,17 @@ for label, hinfo, expected_code in [
     r_h = valid_receipt(hinfo["sha"])
     pf_h = make_ok_preflight(expected_receipt=r_h, observe_runtime=lambda p, c, obs=r_h: obs, node_path=hinfo["path"])
     assert run_with({"preflight": pf_h, "directories": d_real}) == refusal("directories", expected_code, "not-started"), label
+
+# Node inside project or storeParent is refused through directories even with default preflight excluded_roots=().
+r_proj_node = valid_receipt(DATA["projNodeSha"])
+pf_proj_node = make_ok_preflight(expected_receipt=r_proj_node, observe_runtime=lambda p, c: r_proj_node, node_path=DATA["projNode"])
+assert run_with({"preflight": pf_proj_node, "directories": d_real}) == refusal("directories", "evidence-invalid", "not-started")
+assert run_with({"preflight": pf_proj_node, "directories": d_good}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["projNodeMarker"]) and not os.path.exists(DATA["scratch"])
+r_store_node = valid_receipt(DATA["storeNodeSha"])
+pf_store_node = make_ok_preflight(expected_receipt=r_store_node, observe_runtime=lambda p, c: r_store_node, node_path=DATA["storeNode"])
+assert run_with({"preflight": pf_store_node, "directories": d_real}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["storeNodeMarker"]) and not os.path.exists(DATA["scratch"])
 
 # Scratch collisions leave existing entries untouched.
 for label, target in [("dir", DATA["existingDir"]), ("file", DATA["existingFile"]), ("dangling", DATA["danglingLink"])]:
@@ -564,7 +701,7 @@ finally:
     os.close(nfd)
 os.rmdir(nested_root)
 assert os.path.exists(ext_file)
-`, { tmp, storeParent, project, scratch, existingDir, existingFile, danglingLink, symProject, worldScratch, hExit1, hExtra, hBadJson });
+`, { tmp, storeParent, project, scratch, existingDir, existingFile, danglingLink, symProject, worldScratch, hExit1, hExtra, hBadJson, projNode, projNodeSha, projNodeMarker, storeNode, storeNodeSha, storeNodeMarker });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
