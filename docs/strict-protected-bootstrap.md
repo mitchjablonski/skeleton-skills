@@ -262,6 +262,20 @@ and carries on can't be stopped from here. It also can't interrupt an
 `acquire` or `start` in progress, a system call the kernel won't interrupt, or C
 code that doesn't return. Those refuse once they finish, so keep them short.
 
+**The whole launch** has no deadline of its own. These limits bound it:
+- **Startup:** the nine phase limits add up to 200 seconds.
+- **Human waits** are extra, at most 600 seconds each. Nothing limits how many a phase makes.
+- **The session** has no limit.
+- **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
+- **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
+  for each admission closed, each child forced to stop and each thing released. There
+  is no overall limit, because nothing limits how many of those there are.
+
+These aren't hard limits. The launcher stops a call by raising in it, which can't
+interrupt an `acquire()`, a system call the kernel won't interrupt, C code that doesn't
+return, or an adapter that catches `BaseException`. Cleanup that a call runs while it
+is being interrupted isn't timed either.
+
 **Teardown.** Every refusal, exception and signal takes the same route: close
 admission, stop children newest first, prove every exit, then release the rest
 newest first. All exit proofs share one deadline. Every unproven child still gets
