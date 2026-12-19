@@ -136,7 +136,7 @@ class Probe:
         self.report = report(generation, {**seen, "admissions": "live"}, -1, 1)
         self.plan = {"scratch": base + "/scratch", "project": base + "/project", "storeParent": base + "/captures",
                      "writableBinds": (base + "/scratch",)}
-        self.nonce, self.scans = None, {"samples": 0, "processes": 0, "exposed": [], "display": [], "outside": [], "loopback": 0, "shared": [0, 0],
+        self.nonce, self.scans = None, {"samples": 0, "processes": 0, "exposed": [], "display": [], "outside": [], "loopback": 0, "ownFiles": 0, "strayFiles": [],
                                   "unreadableArgv": 0, "unreadableEnviron": [], "unreadableSockets": []}
 
     def requests(self, start=0):
@@ -159,12 +159,11 @@ class Probe:
                 self.unreadable(pid, "unreadableEnviron", kind)
             elif re.search(rb"(^|\0)(WAYLAND_)?DISPLAY=", environ):
                 self.scans["display"].append(pid)
-            maps = read(f"/proc/{pid}/maps") or b""  # Shared memory: in the profile, or left to chance in /dev/shm.
-            self.scans["shared"][0] += maps.count(os.fsencode(self.private) + b"/")
-            self.scans["shared"][1] += maps.count(b"/dev/shm/")
+            self.files(re.findall(rb" (/.*)", read(f"/proc/{pid}/maps") or b""))
             try:
                 for fd in os.listdir(f"/proc/{pid}/fd"):
-                    inodes.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+                    inodes.add(link := os.readlink(f"/proc/{pid}/fd/{fd}"))
+                    self.files([os.fsencode(link)])
             except OSError:
                 self.unreadable(pid, "unreadableSockets", kind)
         for kind in ("tcp", "tcp6"):
@@ -176,6 +175,14 @@ class Probe:
                     self.scans["loopback"] += 1
                 elif not fields[2].startswith(("00000000:", "0" * 32)):
                     self.scans["outside"].append(fields[2])
+
+    def files(self, paths):
+        """Temporary files the browser has open or mapped: in its profile, or stray."""
+        for path in map(os.fsdecode, paths):
+            if path.startswith(self.private + "/"):
+                self.scans["ownFiles"] += 1
+            elif path.startswith(("/tmp/", "/dev/shm/")):
+                self.scans["strayFiles"].append(path)
 
     def unreadable(self, pid, where, kind):
         """Processes the same user can't inspect, by Chrome's process type."""
@@ -354,10 +361,10 @@ def main(node, *rest):
             scans["samples"] and scans["processes"] > 1 and scans["loopback"] for scans in out["scans"])
         checks["no token, display or outside socket"] = not any(
             scans[key] for scans in out["scans"] for key in ("exposed", "display", "outside", "unreadableArgv"))
-        out["leftovers"] = sorted(n for n in leftovers() - before if not n.startswith(base))
-        # Other browsers use /dev/shm too, so a new name there proves nothing. A mapping does.
-        checks["nothing left in /tmp, nothing put in /dev/shm"] = not out["leftovers"] and all(
-            scans["shared"][0] and not scans["shared"][1] for scans in out["scans"])
+        # Not a check: any other browser on this machine adds names here too.
+        out["newInTmp"] = sorted(n for n in leftovers() - before if not n.startswith(base))
+        checks["no temporary file outside the profile"] = all(
+            scans["ownFiles"] and not scans["strayFiles"] for scans in out["scans"])
     finally:
         shutil.rmtree(base, ignore_errors=True)
     passed = all(checks.values())

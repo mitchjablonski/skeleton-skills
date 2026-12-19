@@ -414,11 +414,12 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
 - no process or profile was left after a normal stop or a killed launcher;
 - with the scope killed first, cleanup was `unproven`, no Chrome process ran on, and
   no file left in the profile held the token as plain bytes;
-- Chrome's shared memory was in the profile, not in `/dev/shm`.
+- every temporary file that Chrome was seen to open or map was in the profile, not
+  elsewhere in `/tmp` or in `/dev/shm`.
 
 **What it can't show:**
 - The environments and open sockets of some helper processes couldn't be read, so
-  the token and outside-connection checks don't cover those.
+  the token, outside-connection and temporary-file checks don't fully cover those.
 - It doesn't test a person pressing reload. The page has dropped the token by then.
 
 **Before the slot is filled:**
