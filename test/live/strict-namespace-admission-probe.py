@@ -318,6 +318,9 @@ class NamespaceLauncher(CaptureLauncher):
             refuse('console-report-invalid')
         if report.state == capture['UNAVAILABLE']:
             refuse('console-state-unavailable')
+        for reason in ('client-timeout', 'channel-closed', 'authority-unavailable'):
+            if report.state == {**capture['UNAVAILABLE'], 'reason': reason}:
+                refuse('console-state-' + reason)
         if report.state != generation.enrollment.expected or type(report.state.get('revision')) is not int:
             refuse('console-state-mismatch')
         self.initial = report
