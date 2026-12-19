@@ -50,8 +50,11 @@ def ok(c):
 def refusal(phase, code, cleanup):
     return {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}
 
-def run_with(adapters, *, deadlines=None):
-    return rehearse({**{p: ok for p in PHASES}, **adapters}, deadlines=deadlines)
+def run_with(adapters, *, deadlines=None, exit_seconds=None):
+    kw = {"deadlines": deadlines}
+    if exit_seconds is not None:
+        kw["exit_seconds"] = exit_seconds
+    return rehearse({**{p: ok for p in PHASES}, **adapters}, **kw)
 
 def node_fd_count():
     st = os.stat(DATA["nodeBin"])
@@ -402,7 +405,7 @@ def listener_start(c):
     return ok(c)
 def browser_kill(c):
     os.kill(lost_seen[0].pid, signal.SIGKILL)
-    lost_seen[0].wait(timeout=5)
+    os.waitid(os.P_PID, lost_seen[0].pid, os.WEXITED | os.WNOWAIT)
     return ok(c)
 assert run_with({"listener": listener_start, "browser": browser_kill}) == refusal("agent", "step-failed", "stopped")
 
@@ -446,7 +449,7 @@ def agent_capture(c):
     cc = CaptureCtx(c)
     cap_own["cc"] = cc
     proc = own_pinned_child(cc, DATA["nodeBin"], DATA["nodeSha"], ["-e", "process.exit(0)"], allow_self_owned=True, lasting=True)
-    proc.wait(timeout=5)
+    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
     return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
 assert run_with({"agent": agent_capture}) == refusal("agent", "prerequisite-unavailable", "stopped")
 verify_pgid_reuse(*cap_own["cc"].calls[0])
@@ -466,4 +469,207 @@ def dir_capture(c):
 assert run_with({"directories": dir_capture}) == refusal("directories", "prerequisite-unavailable", "not-started")
 verify_pgid_reuse(*cap_hlp["cc"].calls[0])
 `);
+});
+
+test("own_pinned_child hardening: no start_new_session arg, unreaped leader while descendant lives, external-reap guard, direct stop latch, fstat pass_fds, launcher refusals, non-ELF fd close, and getppid check", linux, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-spawn-h-"));
+  fs.chmodSync(tmp, 0o700);
+  try {
+    const shExe = path.join(tmp, "script.sh");
+    fs.writeFileSync(shExe, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.chmodSync(shExe, 0o755);
+    const shSha = createHash("sha256").update("#!/bin/sh\nexit 0\n").digest("hex");
+    const projDir = path.join(tmp, "proj");
+    fs.mkdirSync(projDir, { mode: 0o700 });
+    const projNode = path.join(projDir, "node");
+    fs.copyFileSync(resolveTestNode().bin, projNode);
+    fs.chmodSync(projNode, 0o755);
+
+    runPy(String.raw`
+class CaptureCtx:
+    def __init__(self, inner):
+        self._inner = inner
+        self.NotAcquired = inner.NotAcquired
+        self.calls = []
+    def remaining(self):
+        return self._inner.remaining()
+    def own_child(self, start, stop, exited, *, lasting=True):
+        proc = self._inner.own_child(start, stop, exited, lasting=lasting)
+        self.calls.append((proc, stop, exited))
+        return proc
+
+def total_fds():
+    return len(os.listdir("/proc/self/fd"))
+
+# 1. own_pinned_child rejects start_new_session param completely and enforces sid == pid == pgrp.
+def reject_sns_arg(c):
+    try:
+        own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "process.exit(0)"], allow_self_owned=True, start_new_session=False)
+    except TypeError:
+        return {"phase": "directories", "ok": False, "code": "evidence-invalid"}
+    raise AssertionError("own_pinned_child must not accept start_new_session")
+assert run_with({"directories": reject_sns_arg}) == refusal("directories", "evidence-invalid", "not-started")
+
+def check_own_session(c):
+    proc = own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "setInterval(() => {}, 1000)"], allow_self_owned=True, lasting=True)
+    fields = open(f"/proc/{proc.pid}/stat").read().rpartition(")")[2].split()
+    assert int(fields[2]) == proc.pid and int(fields[3]) == proc.pid, fields
+    return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"agent": check_own_session}) == refusal("agent", "prerequisite-unavailable", "stopped")
+
+# 2. Descendant outliving leader keeps exited() False and leader unreaped until stop() kills group and latches.
+desc_state = {}
+def check_descendant_unreaped(c):
+    cc = CaptureCtx(c)
+    desc_state["cc"] = cc
+    script = (
+        "const { spawn } = require('node:child_process');"
+        "const ch = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });"
+        "console.log(ch.pid);"
+        "process.exit(0);"
+    )
+    r_fd, w_fd = os.pipe()
+    try:
+        proc = own_pinned_child(cc, DATA["nodeBin"], DATA["nodeSha"], ["-e", script], allow_self_owned=True, stdout=w_fd, lasting=True)
+        os.close(w_fd)
+        w_fd = -1
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        data = b""
+        while b"\n" not in data:
+            chunk = os.read(r_fd, 64)
+            if not chunk:
+                break
+            data += chunk
+        sleep_pid = int(data.decode("utf8").strip())
+        desc_state["sleep_pid"] = sleep_pid
+        stop, exited = cc.calls[0][1], cc.calls[0][2]
+        assert exited(proc) is False, "exited() must be False while descendant sleep lives"
+        assert proc.returncode is None, "leader must stay unreaped while descendant lives"
+        os.kill(sleep_pid, 0)
+        stop(proc)
+        assert exited(proc) is True, "exited() must latch True after stop() clears group"
+        assert proc.returncode is not None
+        assert not os.path.exists(f"/proc/{sleep_pid}")
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        os.close(r_fd)
+    return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"agent": check_descendant_unreaped}) == refusal("agent", "prerequisite-unavailable", "stopped")
+
+# 3. External proc.wait() before stop()/exited() prevents signaling a reused PGID and yields cleanup: "unproven".
+ext_cap = {}
+def check_external_reap(c):
+    cc = CaptureCtx(c)
+    ext_cap["cc"] = cc
+    proc = own_pinned_child(cc, DATA["nodeBin"], DATA["nodeSha"], ["-e", "process.exit(0)"], allow_self_owned=True, lasting=True)
+    proc.wait(timeout=5)
+    return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"agent": check_external_reap}, exit_seconds=0.3) == refusal("agent", "prerequisite-unavailable", "unproven")
+ext_proc, ext_stop, ext_exited = ext_cap["cc"].calls[0]
+decoy = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+orig_pid = ext_proc.pid
+try:
+    ext_proc.pid = decoy.pid
+    assert ext_exited(ext_proc) is False, "externally reaped handle must fail closed"
+    ext_stop(ext_proc)
+    time.sleep(0.05)
+    assert decoy.poll() is None, "stop() must not signal decoy for externally reaped handle"
+    os.killpg(decoy.pid, 0)
+finally:
+    ext_proc.pid = orig_pid
+    try: os.killpg(decoy.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    try: decoy.wait(timeout=5)
+    except Exception: pass
+
+# 4. Direct stop() latch: calling stop() once latches proven exit WITHOUT calling exited() in between.
+direct_cap = {}
+def check_direct_stop_latch(c):
+    cc = CaptureCtx(c)
+    direct_cap["cc"] = cc
+    proc = own_pinned_child(cc, DATA["nodeBin"], DATA["nodeSha"], ["-e", "setInterval(() => {}, 1000)"], allow_self_owned=True, lasting=True)
+    stop, _exited = cc.calls[0][1], cc.calls[0][2]
+    stop(proc)
+    decoy2 = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    saved = proc.pid
+    try:
+        proc.pid = decoy2.pid
+        stop(proc)
+        time.sleep(0.05)
+        assert decoy2.poll() is None, "second stop() must not signal reused PGID"
+        os.killpg(decoy2.pid, 0)
+    finally:
+        proc.pid = saved
+        try: os.killpg(decoy2.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        try: decoy2.wait(timeout=5)
+        except Exception: pass
+    return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"agent": check_direct_stop_latch}) == refusal("agent", "prerequisite-unavailable", "stopped")
+
+# 5. Closed fd (that open_pinned_executable would otherwise reuse) and oversized fd in pass_fds refuse cleanly.
+r_tmp, w_tmp = os.pipe()
+os.close(w_tmp)
+closed_fd = r_tmp
+os.close(r_tmp)
+for bad_fd in (closed_fd, 1 << 40):
+    def bad_pass_fd(c, fd=bad_fd):
+        own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "process.exit(0)"], allow_self_owned=True, pass_fds=(fd,))
+        return ok(c)
+    assert run_with({"directories": bad_pass_fd}) == refusal("directories", "step-failed", "not-started"), bad_fd
+
+# 6. own_pinned_child refusals through real launcher expect cleanup: "not-started".
+for label, exe, sha, kw in [
+    ("excluded-roots", DATA["projNode"], DATA["nodeSha"], {"excluded_roots": (DATA["projDir"],)}),
+    ("missing-exe", DATA["tmp"] + "/does-not-exist", DATA["nodeSha"], {}),
+    ("wrong-sha", DATA["nodeBin"], "0" * 64, {}),
+    ("non-elf", DATA["shExe"], DATA["shSha"], {}),
+    ("spawn-failed-cwd", DATA["nodeBin"], DATA["nodeSha"], {"cwd": DATA["tmp"] + "/missing-cwd"}),
+]:
+    def refuse_case(c, exe=exe, sha=sha, kw=kw):
+        own_pinned_child(c, exe, sha, ["-e", "process.exit(0)"], allow_self_owned=True, **kw)
+        return ok(c)
+    assert run_with({"directories": refuse_case}) == refusal("directories", "step-failed", "not-started"), label
+
+# Direct spawn_pinned_executable spawn-failure maps to PinnedExecError / NotAcquired.
+class MyNA(Exception):
+    pass
+try:
+    spawn_pinned(DATA["nodeBin"], DATA["nodeSha"], ["-e", "process.exit(0)"], allow_self_owned=True, cwd=DATA["tmp"] + "/missing-cwd")
+except PinnedExecError as err:
+    assert err.code == "prerequisite-unavailable", err.code
+else:
+    raise AssertionError("expected PinnedExecError for bad cwd")
+try:
+    spawn_pinned(DATA["nodeBin"], DATA["nodeSha"], ["-e", "process.exit(0)"], allow_self_owned=True, cwd=DATA["tmp"] + "/missing-cwd", not_acquired=MyNA)
+except MyNA as err:
+    assert str(err) == "spawn-failed", str(err)
+else:
+    raise AssertionError("expected MyNA for bad cwd")
+
+# 7. Non-ELF refusal closes parent's copy (total /proc/self/fd count unchanged).
+before_total = total_fds()
+try:
+    spawn_pinned(DATA["shExe"], DATA["shSha"], (), allow_self_owned=True)
+except PinnedExecError as err:
+    assert err.code == "evidence-invalid"
+else:
+    raise AssertionError("expected non-ELF refusal")
+assert total_fds() == before_total, "non-ELF refusal leaked executable descriptor"
+
+# 8. make_pdeathsig_preexec exits 127 when called in a process whose ppid != launcher.
+orig_getppid = os.getppid
+die_check = make_pdeathsig()
+p_chk = os.fork()
+if p_chk == 0:
+    os.getppid = lambda: orig_getppid() + 1
+    die_check()
+    os._exit(0)
+_, st_chk = os.waitpid(p_chk, 0)
+assert os.WIFEXITED(st_chk) and os.WEXITSTATUS(st_chk) == 127, st_chk
+`, { tmp, shExe, shSha, projDir, projNode });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
