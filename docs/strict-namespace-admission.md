@@ -348,6 +348,18 @@ The timer can fire while a reply waits to be read. It does not identify
 which process was slow. These labels never change a decision, the public
 channel result, or the timeout. No raw error or terminal input is reported.
 
+During a later terminal status check, the complete fixed state-unavailable
+line refuses immediately with `terminal-state-unavailable`. The byte count
+alone cannot identify that reply. A partial line still has the original
+deadline. Neither outcome retries the command.
+
+If the finalization worker misses its report deadline, the probe reports
+`finalization-report-timeout` with the worker role, elapsed time since
+setup, exit status at observation, read duration and budget, byte count
+and whether EOF was observed. It keeps the scratch directory and fails.
+Malformed reports and unproven cleanup remain errors. No receipt contents
+are included in the timeout report.
+
 The protected fixture also watches the owned control-console pidfd while
 it reads the terminal. A console that exits with the fixture watchdog
 status reports `terminal-watchdog-expired`; an owned console still running
