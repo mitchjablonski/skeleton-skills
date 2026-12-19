@@ -196,16 +196,18 @@ test("one proof deadline covers the first sweep, and every child still gets a fo
 def hang(child):
     log.append("proof")
     time.sleep(30)
+children = []
 def three(c):
     for i in range(3):
-        start(c, "console%d" % i, exited=hang, lasting=False)
+        children.append(start(c, "console%d" % i, exited=hang, lasting=False))
     return ok(c)
 began = time.monotonic()
 check(rehearse(steps(authority=ok, console=three, readiness=None), exit_seconds=0.5), "readiness", "prerequisite-unavailable", "unproven")
 assert time.monotonic() - began < 1.5, "proofs went past their shared deadline"
 assert log.count("proof") == 1 and [e for e in log if e.startswith("stop:")] == ["stop:console2", "stop:console1", "stop:console0"], log
-for pid in pids[-3:]:
-    os.waitpid(pid, 0)
+assert len(children) == 3
+for child in children:
+    child.wait(timeout=5)
 `);
 });
 
