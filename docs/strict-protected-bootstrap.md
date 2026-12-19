@@ -270,6 +270,43 @@ will never come from `PATH`, the workspace or an operator-supplied executable.
 **Not shown yet:** any real phase, namespace or client. The tests use injected
 adapters and plain child processes.
 
+## Listener phase
+
+`lib/strict-launcher-listener.py` is a draft adapter. **Its slot is still
+empty**, because it needs values that no earlier phase publishes yet.
+
+**What it does.** It starts `lib/strict-launcher-listener-worker.mjs` as an owned
+lasting child in the host network namespace. The worker loads one capture by
+digest and serves the [decision listener](strict-decision-listener.md) on
+127.0.0.1. Before publishing, the adapter binds a tab, checks the authenticated
+state answer against the selected binding, and revokes that tab.
+- **Link:** requests and one-time URLs use a private socketpair. The worker gets
+  no environment, no terminal and no other inherited descriptor, and nothing
+  identifying appears in its arguments.
+- **Parent death:** the kernel kills the worker when the launcher dies, even if
+  the worker is stopped or busy. It also exits when its link closes.
+- **Published:** `process`, `generation`, `port`, `mint(seconds, phrase)` for the
+  browser phase, and `viewed(seconds)`, which is true once after the latest
+  URL's tab loads the capture.
+
+**Proposed inputs, to agree with Codex and Gemini:**
+
+| From | Value | Why |
+| --- | --- | --- |
+| `preflight` | Verified absolute Node path | The worker needs Node, never from `PATH` |
+| `history` | Absolute capture store directory | The capture is read by digest |
+| `authority` | The full ten-field page binding, from one locked read, with its revision | `state()` omits the ids, round, approved pair and `pendingNotes`, and says `skeleton` where the page says `scaffold` |
+| `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
+| `readiness` | A report from that generation that matches the binding's revision, phase, review and capture | Otherwise the page could show a different state from the console |
+
+**Still open:**
+- **Refresh:** nothing tells the listener about a later decision or Recapture, so
+  it would go on showing the launch binding as current. Don't attach it until
+  this is settled.
+- **Code issuance:** none exists, so the page stays read-only.
+- **Listener loss:** a lasting child's exit ends the session, which is stricter
+  than the table below requires.
+
 ## Connection lifetime
 
 **Channel bounds** come from #145, as prototype values rather than adopted

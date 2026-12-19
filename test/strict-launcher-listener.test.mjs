@@ -1,0 +1,259 @@
+// #75: the unattached listener phase adapter, run by the launcher's test seam
+// with stand-ins for every other phase. Loopback only. Strict stays unverified.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const WORKER = path.join(ROOT, "lib/strict-launcher-listener-worker.mjs");
+const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
+
+function selection(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-listener-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, "root");
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, "a.js"), "// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n");
+  const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  let capture;
+  try { capture = captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]); } finally { fs.closeSync(fd); }
+  const captures = path.join(base, "captures");
+  createCaptureStore(captures).put(capture);
+  return { node: process.execPath, captures, binding: { protocolVersion: 2, projectId: "example-project",
+    sessionId: "example-session", reviewRoundId: "example-round", phase: "scaffold", reviewVersion: capture.shapeVersion,
+    captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null, pendingNotes: false } };
+}
+
+const prelude = (chosen) => String.raw`
+import http.client, json, os, runpy, signal, subprocess, sys, time
+m = runpy.run_path("lib/strict-launcher.py")
+a = runpy.run_path("lib/strict-launcher-listener.py")
+chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
+generation = chosen["generation"] = object()
+pids, started = [], a["_start"]
+def start(node, link):
+    child = started(node, link)
+    pids.append(child.pid)
+    return child
+a["make_adapter"].__globals__["_start"] = start
+def ok(c):
+    return {"phase": c.phase, "ok": True}
+def stop_here(c):
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+def launch(browser=ok, listener=None, deadlines=None, **changes):
+    adapter = listener or a["make_adapter"](lambda c: {**chosen, **changes})
+    steps = {**{p: ok for p in m["PHASES"]}, "listener": adapter, "browser": browser, "agent": stop_here}
+    return m["rehearse_launcher"](steps, deadlines)
+def check(refusal, phase, code, cleanup="stopped"):
+    assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
+def gone():
+    for pid in pids:
+        assert not os.path.exists("/proc/%d" % pid), "a listener was left behind"
+def http_call(port, method, path, body=None, **headers):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request(method, path, body, {"Sec-Fetch-Site": "same-origin", **{k.replace("_", "-"): v for k, v in headers.items()}})
+    r = c.getresponse()
+    data = json.loads(r.read())
+    c.close()
+    return r.status, data
+def bind(url):
+    origin, nonce = url.split("/#n=")
+    port = int(origin.rsplit(":", 1)[1])
+    return http_call(port, "POST", "/api/bind", json.dumps({"nonce": nonce}), Origin=origin, Content_Type="application/json")
+def view(port, tab):
+    return http_call(port, "GET", "/api/view", x_skel_tab=tab, x_skel_req="R" * 43)
+`;
+const args = (chosen, code) => ["-I", "-S", "-B", "-c", `${prelude(chosen)}\n${code}`];
+const python = (chosen, code) => {
+  const result = spawnSync("/usr/bin/python3", args(chosen, `${code}\ngone()\nprint("done")`),
+    { cwd: ROOT, encoding: "utf8", env: {}, timeout: 60_000, killSignal: "SIGKILL" });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "done\n");
+};
+
+test("the launcher's listener slot stays empty", linux, () => {
+  assert.match(fs.readFileSync(path.join(ROOT, "lib/strict-launcher.py"), "utf8"), /"listener": None,/);
+});
+
+test("the phase owns a checked listener with one live tab, and teardown proves its exit", linux, (t) => {
+  python(selection(t), String.raw`
+seen, minted, mint = [], [], a["Listener"].mint
+a["Listener"].mint = lambda *args: minted.append(mint(*args)) or minted[-1]
+def browser(c):
+    assert len(minted) == 2, "the check's own tab was revoked"
+    l = c.published("listener")
+    assert l.generation is generation and l.process.pid == pids[0] and l.process.poll() is None
+    assert l.viewed(5) is False
+    first = l.mint(5)
+    second = l.mint(5, "amber river stone")
+    assert bind(first) == (403, {"error": "nonce"})
+    status, tab = bind(second)
+    assert status == 200 and bind(second)[0] == 403
+    status, shown = view(l.port, tab["tab"])
+    assert status == 200 and shown["view"]["binding"] == chosen["binding"]
+    assert shown["windowPhrase"] == "amber river stone" and shown["codes"] == {} and "outcome" not in shown
+    deadline = time.monotonic() + 5
+    while not (viewed := l.viewed(5)) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert viewed and l.viewed(5) is False, "observed once"
+    l.mint(5)
+    assert view(l.port, tab["tab"]) == (403, {"error": "tab-binding"})
+    seen.append(l)
+    return ok(c)
+check(launch(browser), "agent", "prerequisite-unavailable")
+assert len(seen) == 1 and seen[0].process.returncode == -signal.SIGKILL
+assert seen[0]._link.parent.fileno() == -1
+`);
+});
+
+test("the worker gets no terminal, environment, extra descriptor or identifying argument", linux, (t) => {
+  python(selection(t), String.raw`
+read, write = os.pipe()
+os.set_inheritable(write, True)
+secret = os.readlink("/proc/self/fd/%d" % write)
+def browser(c):
+    proc = "/proc/%d/" % pids[0]
+    assert secret not in [os.readlink(proc + "fd/" + fd) for fd in os.listdir(proc + "fd")]
+    assert open(proc + "environ", "rb").read() == b""
+    argv = open(proc + "cmdline", "rb").read()
+    assert argv.count(b"\0") == 2 and b"example-" not in argv and chosen["captures"].encode() not in argv
+    fields = open(proc + "stat").read().rpartition(")")[2].split()
+    assert int(fields[3]) == pids[0] and fields[4] == "0", "own session, no controlling terminal"
+    return ok(c)
+check(launch(browser), "agent", "prerequisite-unavailable")
+`);
+});
+
+test("missing, malformed or mismatched inputs refuse and leave nothing running", linux, (t) => {
+  python(selection(t), String.raw`
+def refused(code, **changes):
+    refusal = launch(**changes)
+    assert (refusal["phase"], refusal["code"]) == ("listener", code), (changes, refusal)
+    gone()
+refused("prerequisite-unavailable", node=None)
+for changes in (dict(node="node"), dict(captures="captures"), dict(binding=None), dict(generation=None), dict(extra=1)):
+    refused("evidence-invalid", **changes)
+assert pids == [], "nothing starts before the inputs are checked"
+check(launch(node="/nonexistent/node"), "listener", "step-failed", "stopped")
+assert pids == []
+good = chosen["binding"]
+for binding in ({**good, "captureVersion": "0" * 64}, {**good, "reviewVersion": "0" * 64}, {**good, "phase": "skeleton"},
+                {**good, "approvedVersion": "0" * 64}, {k: v for k, v in good.items() if k != "pendingNotes"}):
+    refused("step-failed", binding=binding)
+assert len(pids) == 5
+`);
+});
+
+test("a wrong or silent worker is refused and stopped", linux, (t) => {
+  python(selection(t), String.raw`
+g = a["make_adapter"].__globals__
+real = g["_WORKER"]
+def worker(source):
+    path = os.path.join(os.path.dirname(chosen["captures"]), "worker.mjs")
+    with open(path, "w") as f:
+        f.write("import net from 'node:net'; import http from 'node:http'; const c = new net.Socket({ fd: 0, readable: true, writable: true });"
+                "const say = (v) => c.write(JSON.stringify(v) + '\\n');" + source)
+    g["_WORKER"] = path
+def refused(source, code, deadlines=None):
+    worker(source)
+    check(launch(deadlines=deadlines), "listener", code)
+    gone()
+refused("c.on('data', () => {}); setInterval(() => {}, 1000);", "deadline-exceeded", {"listener": 1})
+refused("c.on('data', () => say({ port: '80' }));", "evidence-invalid")
+refused("c.on('data', () => c.write('x'.repeat(9000)));", "step-failed")
+# Right shape, then either a MAC not made with the bound key or another binding.
+fake = """
+import { createHmac } from 'node:crypto';
+const T = 'T'.repeat(43), signs = %s; let port;
+const s = http.createServer((q, r) => { q.resume();
+  const body = JSON.stringify(q.method === 'POST' ? { tab: T, key: T } : { binding: %s });
+  r.setHeader('x-skel-mac', signs ? createHmac('sha256', Buffer.from(T, 'base64url'))
+    .update(['200', q.url, T, q.headers['x-skel-req'], body].join('\\n')).digest('base64url') : T);
+  r.end(body); });
+s.listen(0, '127.0.0.1', () => { port = s.address().port; });
+c.on('data', (d) => { const go = () => port ? say(String(d).includes('"open"') ? { port } : { url: 'http://127.0.0.1:' + port + '/#n=' + T }) : setTimeout(go, 5); go(); });
+"""
+good = chosen["binding"]
+refused(fake % ("false", json.dumps(good)), "step-failed")
+refused(fake % ("true", json.dumps({**good, "reviewRoundId": "other-round"})), "step-failed")
+worker(fake % ("true", json.dumps(good)))
+check(launch(), "agent", "prerequisite-unavailable")  # The stand-in is otherwise sound.
+assert len(pids) == 6
+`);
+});
+
+test("a late reply can't answer a later request", linux, (t) => {
+  python(selection(t), String.raw`
+link = a["_Link"]()
+def raises(kind, call):
+    try:
+        call()
+    except kind:
+        return
+    raise AssertionError("expected a refusal")
+raises(TimeoutError, lambda: link.ask({"op": "viewed"}, 0.05))
+link.child.sendall(b'{"viewed":true}\n')
+raises(RuntimeError, lambda: link.ask({"op": "viewed"}, 1))
+assert link.close() is True
+`);
+});
+
+test("losing the listener after its phase refuses the launch", linux, (t) => {
+  python(selection(t), String.raw`
+def browser(c):
+    child = c.published("listener").process
+    os.kill(child.pid, signal.SIGKILL)
+    child.wait(timeout=5)
+    return ok(c)
+check(launch(browser), "agent", "step-failed")
+`);
+});
+
+test("the listener dies with a killed launcher, even when it can't run", linux, async (t) => {
+  const child = spawn("/usr/bin/python3", args(selection(t), String.raw`
+def browser(c):
+    os.kill(pids[0], signal.SIGSTOP)
+    print(pids[0], flush=True)
+    time.sleep(60)
+launch(browser, deadlines={"browser": 60})`), { cwd: ROOT, env: {}, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  const pid = Number(String((await once(child.stdout, "data"))[0]));
+  assert.ok(fs.existsSync(`/proc/${pid}`));
+  child.kill("SIGKILL");
+  await once(child, "exit");
+  // Its new parent may reap it late, so a zombie counts as dead.
+  const running = () => { try { return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
+  const deadline = Date.now() + 5000;
+  while (running() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  const left = running();
+  if (left) process.kill(pid, "SIGKILL"); // started by this test
+  assert.equal(left, false);
+});
+
+test("the worker also ends when its link closes or a request is out of turn", linux, async (t) => {
+  python(selection(t), String.raw`
+link = a["_Link"]()
+child = start(chosen["node"], link)
+assert type(link.ask({"op": "open", "captures": chosen["captures"], "binding": chosen["binding"]}, 10)["port"]) is int
+link.close()
+assert child.wait(timeout=5) == 0
+`);
+  for (const [input, status] of [["", 0], ["{\"op\":\"mint\",\"phrase\":null}\n", 1], ["not json\n", 1], ["{}\n{}\n", 1]]) {
+    const child = spawn(process.execPath, [WORKER], { env: {}, stdio: ["pipe", "ignore", "ignore"] });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    child.stdin.on("error", () => {});
+    if (input) child.stdin.write(input); else child.stdin.end();
+    const [code] = await once(child, "exit");
+    clearTimeout(timer);
+    assert.equal(code, status, JSON.stringify(input));
+  }
+  assert.doesNotMatch(fs.readFileSync(WORKER, "utf8"), /child_process|worker_threads|cluster/);
+});
