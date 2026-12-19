@@ -20,7 +20,9 @@ MAX=16384
 SUPERVISOR=r'''
 import json,os,pathlib,subprocess,time,sys
 control=pathlib.Path('/control')
-(control/'init').write_text(json.dumps({'pid':os.getpid(),'namespace':os.readlink('/proc/self/ns/pid')}))
+null=os.open('/dev/null',os.O_RDWR);os.dup2(null,2);os.close(null) # drop the host's writable stderr file
+(control/'init.tmp').write_text(json.dumps({'pid':os.getpid(),'namespace':os.readlink('/proc/self/ns/pid')}))
+os.replace(control/'init.tmp',control/'init') # nothing else is open once this name appears
 end=time.monotonic()+30
 while not (control/'go').exists():
  if time.monotonic()>end: sys.exit(1)
@@ -117,7 +119,7 @@ def contained_fill(client,node,stage,tree,case,checkpoint,namespace_fds,seccomp_
 
 def finish_client(inner,control,case,namespace,census):
  expected_keys={'ok','strictState','case','clientExit','clientVersion','toolIds','apiRequestCount','checks'}
- count=4 if case.endswith('exterior') else 3
+ count=3 if case in ('valid','finalize') else 4
  if (set(inner)!=expected_keys or inner['ok'] is not True or inner['strictState']!='unverified' or inner['case']!=case or inner['clientExit']!=0 or set(inner['checks'])!=CHECKS or any(v is not True for v in inner['checks'].values()) or inner['toolIds']!=['toolu_fill_%d'%i for i in range(1,count+1)] or inner['apiRequestCount']!=count+1 or not isinstance(inner['clientVersion'],str)):
   raise RuntimeError('actual client acceptance failed: '+json.dumps(inner)[:2048])
  if read_json(control/'supervisor-complete')!={'innerExit':0}:raise RuntimeError('inner failed')

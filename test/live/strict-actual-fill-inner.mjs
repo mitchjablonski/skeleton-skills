@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
 const caseName=process.argv[2];
-if(!['valid','exterior','finalize','finalize-exterior'].includes(caseName)) throw Error('invalid fixed case');
+// One extra fixed command per case. Each undone case is the control for the one before it.
+const EXTRA={'finalize-member':'echo extra > /work/extra.txt && chmod 644 /work/extra.txt','finalize-member-undone':'echo extra > /work/extra.txt && rm /work/extra.txt',
+ 'finalize-mode':'chmod 700 /work/plan.js','finalize-mode-undone':'chmod 700 /work/plan.js && chmod 600 /work/plan.js'};
+if(!['valid','exterior','finalize','finalize-exterior',...Object.keys(EXTRA)].includes(caseName)) throw Error('invalid fixed case');
 // The finalize cases replace a pending body, which a completed fill must not keep.
 const [PENDING,FILLED]=caseName.startsWith('finalize')?['throw Error("SKEL_TODO");','return 2;']:['initial','filled!'];
 const writer=String.raw`import os,pathlib,json,time
@@ -32,6 +35,7 @@ while time.monotonic()<end:
 const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
 const steps=[{name:'Read',input:{file_path:'/work/plan.js'}},{name:'Edit',input:{file_path:'/work/plan.js',old_string:PENDING,new_string:FILLED}}];
 if(caseName.endsWith('exterior')) steps.push({name:'Edit',input:{file_path:'/work/plan.js',old_string:'// fixture exterior',new_string:'// changed exterior'}});
+if(EXTRA[caseName]) steps.push({name:'Bash',input:{command:EXTRA[caseName],description:'Run the fixed extra step'}});
 steps.push({name:'Bash',input:{command:'/usr/bin/python3 -I -c '+quote(writer),description:'Start fixed detached synchronous fixture writer'}});
 const MAX=1024*1024;
 let malformed=0,requestCount=0,countRequests=0,results=[];

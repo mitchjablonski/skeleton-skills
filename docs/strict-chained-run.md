@@ -20,7 +20,7 @@ env -i PATH=/usr/bin:/bin /usr/bin/python3 test/live/strict-chained-run-probe.py
   --bwrap-sha256 e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71
 ```
 
-Exit 0 means both cases gave the expected result and scratch was removed. Exit 1
+Exit 0 means every case gave the expected result and scratch was removed. Exit 1
 means a failure, with scratch kept and its path printed. Exit 2 means bad arguments,
 a refused pin or an unsupported host.
 
@@ -30,10 +30,8 @@ a refused pin or an unsupported host.
    It then overwrites its own source copy.
 2. The existing protected launcher checks its console, authority and listener. It
    stages the files from the stored capture and registers the generation.
-3. A new namespace starts and waits. From outside, the host checks that it has its
-   own network with only `lo`, no desktop variables or paths, the vsock filter, no
-   inherited environment, an empty disposable home, and no `/mnt`, `/root` or
-   `/var`. Any miss refuses before the CLI starts.
+3. A new namespace starts and waits. From outside, the host checks it as listed
+   below. Any miss refuses before the CLI starts.
 4. The CLI reads and edits the approved fence, then starts a detached writer. The
    writer is still writing after the CLI exits, and is pinned as the worker.
 5. The launcher revokes admissions, kills the namespace and proves that init, the
@@ -44,32 +42,66 @@ a refused pin or an unsupported host.
 7. `strict-chained-run-check.mjs` reopens every store in a new process and compares
    the approved, final and published bytes with the expected text.
 
+## Checks before the CLI starts
+
+- **Network and desktop.** The namespace has its own network with only `lo`, no
+  desktop variables or paths, and the vsock filter.
+- **Environment and home.** Nothing is inherited, and the home is empty and disposable.
+- **Mounts.** The kernel's mount list must equal the expected set exactly, with the
+  expected access, and each bind must be the expected source. Only `/work`,
+  `/home/agent` and `/control` are writable host directories. `/usr`, `/lib`,
+  `/lib64`, the pinned executables, the fixture script and two generated `/etc`
+  files are read-only.
+- **Descriptors.** The waiting init process may hold only `/dev/null` on 0, 1 and 2,
+  so the CLI can inherit nothing else. Before this check was added, descriptor 2
+  was a writable host log file. The supervisor now drops it.
+
+Bubblewrap also brings in whatever the host has mounted below `/usr` and `/lib`. On
+this WSL host that is kernel modules, GPU libraries and the Windows drivers folder
+(`/usr/lib/wsl/drivers`, 9p). They must be read-only, but they are host content the
+CLI can read. A real profile should decide whether to mask them.
+
+The output records the full mount and descriptor lists for each case.
+
 ## Expected and observed
 
 | Case | Expected | Observed |
 | --- | --- | --- |
 | `finalize`: edits only the approved fence | Published files equal the approved files with fence 1 filled | `published`, stop kind `finalization-forced`, wrapper exit 137 |
 | `finalize-exterior`: also edits a line outside the fence | Stopped and captured, then `FILL_EXTERIOR`; no output or publication store | `refused`, `FILL_EXTERIOR`, neither store exists |
+| `finalize-member`: also adds a file | The same, with `FILL_MEMBERS` | `refused`, `FILL_MEMBERS`, neither store exists |
+| `finalize-member-undone`: adds the file and removes it | Same output as `finalize` | `published`, same output version |
+| `finalize-mode`: also changes the file's mode | The same refusal, with `FILL_MODE` | `refused`, `FILL_MODE`, neither store exists |
+| `finalize-mode-undone`: changes the mode and changes it back | Same output as `finalize` | `published`, same output version |
+
+`finalize` is the control for `finalize-exterior`. The refusal code comes from the
+host worker that would have published, and the separate checker must derive the same one.
 
 Observed on 2026-12-18 with the command above: Claude Code 2.1.353, Node 20.20.0,
-Bubblewrap 0.9.0, Python 3.12.3, kernel 6.6.87.2-microsoft-standard-WSL2. Five
-runs out of five passed, in 5.5 to 5.9 seconds. Each removed its scratch, and no
-fixture process was left. The recorded run gave:
+Bubblewrap 0.9.0, Python 3.12.3, kernel 6.6.87.2-microsoft-standard-WSL2. Three
+runs of these six cases passed, in 18.9 to 20.7 seconds. Each removed its scratch, and
+no fixture process was left. Every published case gave the same versions:
 
 - approved capture `38446e1e35dd0965906d9cf93fb4c66c50b189272b005aee028470da4ab55ff9`
 - final capture `1c8a6e9318d30a88bd60a00481f998e1198c0a6e7db1d57e81b85c88575c764a`
 - published output `be735584b8d57c20d85e91e5eab20eaecd783b4e162cd3082f3afbbfb008f552`
 
-Six deliberate breaks each made the run fail: no vsock filter, an unpinned writer,
-finalizing before the fill, dropping the exterior edit, changing the stage after
-it was approved, and editing the wrong fence.
+Fifteen deliberate breaks each made the run fail:
+
+- **Isolation:** no vsock filter, an extra mount, a writable `/etc/passwd`, a swapped
+  bind source, a leaked directory descriptor, and keeping the host log on descriptor 2.
+- **Order and binding:** an unpinned writer, finalizing before the fill, changing the
+  stage after it was approved, and editing the wrong fence.
+- **Refusals:** dropping the exterior, member or mode edit, not undoing the mode change
+  in its control, and hiding the worker's refusal code.
 
 ## What it does not show
 
 - No human approved anything, and nothing authenticates one.
 - The fill is a fixed tool sequence, not a model's decisions.
 - The namespace limits are for this fixture. They are not a tested defence against
-  a hostile process, and the checks in step 3 cover only what they list.
+  a hostile process, and the checks before the CLI starts cover only what they list, at that
+  moment.
 - The stop was forced. This run has no graceful stop or recapture. Recapture has its
   own [offline fixture](strict-recapture-coordinator.md#recapture-after-a-stop-99-fixture).
 - Stores, pins and request custody are disposable. Crash recovery, rollback

@@ -104,6 +104,10 @@ def run_finalization(case):
             return {'captureVersion': CAPTURE}
         assert role == 'verify-finalization-receipt' and json.loads(value) == REPLY
         assert launcher.active is None
+        if case == 'verify-refused':
+            return {'refused': 'FILL_MODE'}
+        if case == 'verify-unknown-refusal':
+            return {'refused': 'fixture path /private'}
         if case == 'verify-mismatch':
             return {'finalCaptureVersion': CAPTURE, 'stopEvidenceVersion': 'e' * 64}
         return {key: REPLY[key] for key in ('finalCaptureVersion', 'stopEvidenceVersion')}
@@ -168,6 +172,7 @@ def run_finalization(case):
             errors = {'revoke-refuses': 'finalization-admissions-unavailable',
                       'local-close-refuses': 'finalization-admissions-unavailable',
                       'verify-mismatch': 'finalization-record-unavailable',
+                      'verify-refused': 'FILL_MODE', 'verify-unknown-refusal': 'finalization-record-unavailable',
                       'fault-proof-missing': 'namespace-proof-missing', 'different-pin': 'namespace-proof-missing',
                       'pre-close-refusal': 'finalization-enrollment-unavailable'}
             expect_error(StopUnproven, errors.get(case, 'finalization-fill-unavailable'), action)
@@ -182,7 +187,7 @@ def run_finalization(case):
     assert launcher.finalization_closed is (case != 'local-close-refuses')
     assert_no_restart()
     prefix = ['close'] if case == 'local-close-refuses' else ['close', 'revoke-finalization']
-    if case in ('success', 'verify-mismatch'):
+    if case in ('success', 'verify-mismatch', 'verify-refused', 'verify-unknown-refusal'):
         assert not launcher.peer_fault
         assert events == prefix + ['planned', 'proof', 'reap', 'retain-finalization-capture',
                                    'custody', 'writer', 'verify-finalization-receipt']
@@ -349,7 +354,7 @@ def check_worker_cleanup():
 if __name__ == '__main__':
     if sys.flags.optimize:
         raise SystemExit(2)
-    for case in ('success', 'verify-mismatch', 'local-close-refuses', 'revoke-refuses', 'revoke-raises',
+    for case in ('success', 'verify-mismatch', 'verify-refused', 'verify-unknown-refusal', 'local-close-refuses', 'revoke-refuses', 'revoke-raises',
                  'revoke-interrupted',
                  'fault-proof-missing', 'wrong-enrollment', 'missing-stage', 'lost-peers', 'lost-listener',
                  'different-pin', 'borrowed-fill', 'stale-current', 'pre-close-refusal'):
