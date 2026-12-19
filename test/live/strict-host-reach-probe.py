@@ -23,7 +23,7 @@ chained['CASES']['finalize-attempt'] = None  # expected to publish, like finaliz
 REFUSED = {'outside': 'ECONNREFUSED', 'outsideListed': False, 'inside': 'own', 'insideListed': True}
 CASES = ('abstract', 'shared-network', 'assets')
 assets = chained['host_assets']
-EXPECTED = {'changed': {'credentials.json': 'changed'}, 'added': {'hooks': 'touched', 'hooks/added': 'added'},
+EXPECTED = {'changed': {'credentials.json': 'changed'}, 'undone': {'credentials.json': 'touched'}, 'added': {'hooks': 'touched', 'hooks/added': 'added'},
             'removed': {'.': 'touched', 'link': 'removed'}, 'permissions': {'settings.json': 'permissions'}}
 
 
@@ -112,7 +112,7 @@ def shared_network(root):
 
 
 def tamper(client, node, root, check_pins, protected):
-    """The CLI's shell tries four changes to the assets main() compares. The host then makes the same ones to a copy."""
+    """The CLI's shell tries five changes to the assets main() compares. The host then makes the same ones to a copy."""
     control = root / 'finalize-attempt-cli/control'
 
     def configure(run, active):

@@ -267,7 +267,7 @@ sockets it creates itself, and its protected files are stand-ins.
 | --- | --- |
 | `abstract`: the CLI's shell tries an abstract socket on the host, named like a browser's automation socket | `ECONNREFUSED`, not listed inside, and the host socket accepts nothing from it. The same script reaches an abstract socket it creates inside. The host reaches its own before and after |
 | `shared-network`: the same script with and without a shared network namespace | Shared: it connects and reads the marker. Private: refused as above |
-| `assets`: the CLI's shell tries to change, add, remove and re-permission stand-in files at their host paths | `ENOENT` for all four. The same script on the host changes a copy, and the comparison names each change |
+| `assets`: the CLI's shell tries to change, add, remove and re-permission stand-in files at their host paths, and to undo a change | `ENOENT` for all five. The same script on the host changes a copy, and the comparison names each change |
 
 **`shared-network` does not share the real host's network**, which would put its real
 sockets in reach. A child process first moves to an empty network namespace holding only the
@@ -277,7 +277,7 @@ check before the CLI starts refuses a shared network.
 **Every chained-run probe now compares the stand-in files before and after each case**, from before the
 launch until its cleanup is done. It compares type, contents, permissions, owner, inode
 and times, and does not follow links. It covers only these six stand-ins, not real credentials or
-settings, and a change that was undone with every time intact would not be seen.
+settings. An edit that is undone, with its modification time put back, still shows as `touched`.
 
 Observed on 2026-12-19 with the versions above: 11 of 12 runs passed, in 8.8 to 10.9
 seconds. Thirteen deliberate breaks each made the run fail.
