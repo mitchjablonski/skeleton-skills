@@ -71,9 +71,25 @@ shared `/` belongs to the supported profile (#79).
 
 While the CLI runs, the host also samples its descriptors, about every 50 ms. Files must resolve to the same file inside the namespace, and sockets must be
 listed in the namespace's own network tables. Only epoll, eventfd and inotify
-objects are otherwise accepted. Anything else seen in two samples refuses. At least
+objects, and the pidfds described next, are otherwise accepted. Anything else seen in two samples refuses. At least
 two samples must come from the CLI process doing the fill, not from its `--version`
-run or a helper. A descriptor held only between samples is not seen.
+run or a helper.
+
+**These are samples, so a pass does not prove that nothing leaked.** A descriptor held only between
+samples is not seen, and one seen in a single sample does not refuse.
+
+**Pidfds.** The CLI holds a pidfd for each shell it runs. One is accepted only with proof that
+its target is in this sandbox: the host reads the target's PID from `fdinfo`, requires that
+process's PID namespace to be the sandbox init's, and then reads the same PID from `fdinfo`
+again. A target that has exited, can't be read or changes in between is not proof, and counts
+towards the two samples that refuse. Such a handle lets the CLI signal only a process that
+shares its sandbox, which it can already do.
+
+The first version of this check refused every pidfd, and so refused some good runs. The
+six-case run passed 6 of 6 times here, but failed in its only run on the branch for #79. A probe
+there with slower shell commands was refused in 6 of 8 runs, and in 1 of 12 once they were
+faster. With the rule above, the six-case run passed 12 of 12 times
+on 2026-12-19, and 40 of those 72 cases recorded a pidfd.
 
 Bubblewrap also brings in whatever the host has mounted below `/usr` and `/lib`. On
 this WSL host that is kernel modules, GPU libraries and the Windows drivers folder
@@ -247,14 +263,25 @@ naming two servers:
 The host server ran throughout and accepted no connection, and the run published the usual
 output. Called from the host afterwards, the same server process did write into that stage.
 
-This covers loopback only. A server that the CLI starts as a command is not tested: a
-working control needs the CLI to hold a pidfd for it, which the descriptor check refuses.
-Nor is a server given a socket or a writable mount, though the mount and descriptor
+This covers loopback only. A server that the CLI starts as a command is not tested: when this
+was written, the descriptor check refused the pidfd the CLI holds for one. Nor is a server given a socket or a writable mount, though the mount and descriptor
 checks above refuse those. It also does not stop a host
 process that already has access from writing to the stage: the server could, and a write before
 the capture is judged like any other edit.
 
-Observed on 2026-12-18 with the versions above: three runs passed, in 10.5 to 11.0 seconds. Ten
+**The pidfd rule.** The `pidfds` case puts a Python stand-in for the CLI in a sandbox, with one
+extra descriptor, and applies the same check. Every process is the probe's own.
+
+| Held | Result |
+| --- | --- |
+| nothing extra, or a pidfd for its own child | passes |
+| a pidfd for a host process, or for a process in another sandbox | refused |
+| a pidfd whose target exited, can't be read, or changes during the check (the last two by substitution) | refused |
+| a pipe from the host | refused, as before |
+
+Seven deliberate breaks of the rule each made this case fail.
+
+Observed on 2026-12-18 with the versions above, before the `pidfds` case was added: three runs passed, in 10.5 to 11.0 seconds. Ten
 deliberate breaks each made the run fail. The times given above for the six cases and the two
 kill fixtures are from before the receipt was added. One later run of each took 24.4, 22.8 and 10.1 seconds.
 

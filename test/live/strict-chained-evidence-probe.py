@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Opt-in chained-run evidence (#99): an MCP server outside the sandbox, and a runtime that changes during the run.
+"""Opt-in chained-run evidence (#99): an outside MCP server, a runtime that changes during the run, and the pidfd check.
 
 The MCP server is a disposable fixture on host loopback that would write to the
 stage. Approvals are mocks, the model is a local mock API, and Strict stays unverified.
@@ -13,13 +13,14 @@ import select
 import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 chained = runpy.run_path(str(HERE / 'strict-chained-run-probe.py'))
 check, Launcher, fill = chained['check'], chained['ChainedLauncher'], chained['exercise']
-CASES = ('mcp', 'runtime-same', 'runtime-changed')
+CASES = ('mcp', 'runtime-same', 'runtime-changed', 'pidfds')
 chained['CASES']['finalize-mcp'] = None  # expected to publish, like finalize
 
 
@@ -118,11 +119,118 @@ def runtime(client, node, root, check_pins, changed):
     return {'outcome': 'refused', 'swappedNodeRan': False, 'admissions': 'live', 'receipts': 0, 'published': False}
 
 
+# Stands in for the CLI. It starts one child and holds a pidfd for it, beside whatever it was handed.
+HOLDER = '''
+import os, subprocess, sys, time
+child = subprocess.Popen(['/usr/bin/sleep', '30'])
+if sys.argv[1] != 'none':
+    held = os.pidfd_open(child.pid)
+if sys.argv[1] == 'exited':
+    child.kill()
+    child.wait()
+open('/control/ready', 'w').close()
+time.sleep(30)
+'''
+
+
+def pidfds(root):
+    """Each descriptor is held by a Python stand-in inside a sandbox. Only this function's own processes are used."""
+    Descriptors, python = chained['ClientDescriptors'], Path('/usr/bin/python3').resolve()
+    running, found = [], {}
+
+    def sandbox(label, *command, held=()):
+        control = root / label
+        control.mkdir(mode=0o700)
+        running.append(subprocess.Popen(
+            ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv', '--ro-bind', '/usr', '/usr',
+             '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev',
+             '--bind', control, '/control', '--info-fd', '1', '--', *command],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=held, env={}))
+        info = b''
+        while not info.rstrip().endswith(b'}'):  # Bubblewrap writes it in pieces.
+            check(select.select([running[-1].stdout], [], [], 10)[0], label + ' did not start')
+            info += (chunk := os.read(running[-1].stdout.fileno(), 4096))
+            check(chunk, label + ' ended early')
+        return json.loads(info)['child-pid'], control / 'ready'
+
+    def verdict(label, mode='none', held=(), wrap=lambda checker: checker):
+        init, ready = sandbox(label, '/usr/bin/python3', '-I', '-c', HOLDER, mode, held=held)
+        until = time.monotonic() + 10
+        while not ready.exists():
+            check(time.monotonic() < until, label + ' not ready')
+            time.sleep(0.01)
+        namespace = os.readlink(f'/proc/{init}/ns/pid')
+        inside = [int(pid) for pid in os.listdir('/proc') if pid.isdigit() and namespace_of(pid) == namespace]
+        checker = wrap(Descriptors(python, namespace))
+        try:
+            for _ in range(2):
+                checker.sample(inside)
+        except RuntimeError as exc:
+            check(str(exc).startswith('unexpected client descriptors: '), f'{label}: {exc}')
+            found[label] = [link for _, _, link in json.loads(str(exc).split(': ', 1)[1])]
+        else:
+            found[label] = 'passed'
+
+    def swapped(checker):
+        # The descriptor names its real target, then another one, as if it was replaced during the check.
+        real, calls = checker.pidfd_target, []
+
+        def target(pid, name):
+            calls.append(name)
+            return real(pid, name) + (len(calls) % 2 == 0)
+        checker.pidfd_target = target
+        return checker
+
+    def unreadable(checker):
+        def target(pid, name):
+            raise PermissionError('fixture')
+        checker.pidfd_target = target
+        return checker
+
+    handles = []
+    try:
+        verdict('nothing-extra')
+        verdict('own-child', 'own')
+        running.append(subprocess.Popen(['/usr/bin/sleep', '30'], stdin=subprocess.DEVNULL, env={}))
+        handles.append(os.pidfd_open(running[-1].pid))
+        verdict('host-process', held=handles[-1:])
+        handles.append(os.pidfd_open(sandbox('other', '/usr/bin/sleep', '30')[0]))
+        verdict('other-sandbox', held=handles[-1:])
+        verdict('exited-child', 'exited')
+        verdict('target-changes', 'own', wrap=swapped)
+        verdict('target-unreadable', 'own', wrap=unreadable)
+        handles.extend(os.pipe())
+        verdict('pipe', held=handles[-1:])
+    finally:
+        for process in running:
+            process.kill()
+            process.wait()
+            if process.stdout:
+                process.stdout.close()
+        for handle in handles:
+            os.close(handle)
+    pipe = found.pop('pipe')
+    check(type(pipe) is list and len(pipe) == 1 and pipe[0].startswith('pipe:['), f'pipe: {pipe}')
+    refused = ['anon_inode:[pidfd]']
+    check(found == {'nothing-extra': 'passed', 'own-child': 'passed', 'host-process': refused, 'other-sandbox': refused,
+                    'exited-child': refused, 'target-changes': refused, 'target-unreadable': refused}, f'pidfds: {found}')
+    return {'passed': ['nothing-extra', 'own-child'], 'refused': [*list(found)[2:], 'pipe']}
+
+
+def namespace_of(pid):
+    try:
+        return os.readlink(f'/proc/{pid}/ns/pid')
+    except OSError:
+        return None
+
+
 def exercise(client, node, scratch, case, check_pins):
     root = scratch / case
     root.mkdir(mode=0o700)
     if case == 'mcp':
         return {'case': case, **mcp(client, node, root, check_pins)}
+    if case == 'pidfds':
+        return {'case': case, **pidfds(root)}
     return {'case': case, **runtime(client, node, root, check_pins, case == 'runtime-changed')}
 
 
