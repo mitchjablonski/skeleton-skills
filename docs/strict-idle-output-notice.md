@@ -144,7 +144,7 @@ Implemented follow-up (option D with exact withheld count):
    without reaping the child. `finish()` returns `(kind, count)` or `None`,
    then reaps the child.
 3. **Relay** (`test/live/strict-interactive-claude-relay.py`): tracks the
-   2 s idle timer (`IDLE_DELAY_SECONDS = 2.0`) after the last PTY bytes while
+   2 s idle timer (`IDLE_NOTICE_SECONDS = 2.0`) after the last PTY bytes while
    `withheld()` is non-null, firing `report_idle` at most once per generation.
 4. **Report records** (`test/live/strict-real-seat-restart.py` and
    `test/live/strict-real-seat-contained.mjs`): `idle <gen> <kind> <count>`
@@ -155,8 +155,8 @@ Implemented follow-up (option D with exact withheld count):
    `requireQuietTerminal()` / `confirmAtTerminal()` in `test/live/strict-real-seat-rehearsal.mjs`):
    after the operator's first `yes`, combines a 50 ms quiet-stdin check
    (`REASK_QUIET_MS = 50`) before printing the idle notice or re-asking (any
-   queued complete line or arriving byte refuses immediately without discarding
-   pending input or re-asking) with a distinct confirmation word
+   queued complete line or arriving byte refuses immediately on any pending
+   input without re-asking; the quiet check consumes the byte it reads) with a distinct confirmation word
    (`REASK_CONFIRM_WORD = "confirm"`, prompting `"Type confirm to continue."`)
    so cooked-TTY partial `yes` + bare Enter and reflexive `yes` answers are
    both refused. The re-ask's timeout is the time left before the
