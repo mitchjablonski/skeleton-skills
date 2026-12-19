@@ -169,7 +169,7 @@ assert seen2["id"]["ino"] != orig_id["ino"], "replacement directory must yield a
 `, { realParent, project, renamed, parentLink, projLink, storeParent, scratch, privateDir });
 });
 
-plainTest("operator mount policy and capture refuse moved, symlinked, hardlinked, and non-canonical project aliases", linux, (t) => {
+plainTest("operator mount policy refuses moved, symlinked, ancestor-linked, and non-canonical project aliases", linux, (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-mount-alias-"));
   fs.chmodSync(base, 0o700);
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -183,9 +183,73 @@ plainTest("operator mount policy and capture refuse moved, symlinked, hardlinked
   fs.symlinkSync(realParent, parentLink);
   fs.symlinkSync(project, projLink);
 
-  // Note: readOperatorMountPolicy also returns null when /etc/skeleton-skills/<uid>/store-mount.json is absent;
-  // positive path controls are exercised in the launcher, evidence, and store tests below.
+  // Inject a valid synthetic /etc/skeleton-skills/1234/store-mount.json policy
+  // (matching test/strict-storage-filesystem.test.mjs) while delegating realpathSync
+  // and lstatSync to the real filesystem for paths outside /etc and /proc.
+  const expected = { mountPoint: "/", type: "ext4", source: "/dev/test" };
+  const canonical = JSON.stringify(expected) + "\n";
+  const location = "/etc/skeleton-skills/1234/store-mount.json";
+  const rootMount = "7 1 8:32 / / rw - ext4 /dev/test rw\n";
+  const realRealpathSync = fs.realpathSync;
+  const realLstatSync = fs.lstatSync;
+  const realOpenSync = fs.openSync;
+  const realCloseSync = fs.closeSync;
+  const realFstatSync = fs.fstatSync;
+  const realReadlinkSync = fs.readlinkSync;
+  const realReadFileSync = fs.readFileSync;
+  const realReadSync = fs.readSync;
+  const mockPaths = new Map();
+  const opened = [];
+  const isMockPath = (p) => typeof p === "string" && (p === "/" || p === "/etc" || p.startsWith("/etc/") || p.startsWith("/proc/"));
+  const stat = (name) => {
+    const file = name === location;
+    return {
+      uid: 0n, gid: 5678n, dev: 0x820n, ino: 9n, nlink: 1n,
+      mode: file ? 0o640n : 0o755n, size: BigInt(Buffer.byteLength(canonical)),
+      isDirectory: () => !file, isFile: () => file,
+    };
+  };
+  t.mock.method(process, "geteuid", () => 1234);
+  t.mock.method(process, "getegid", () => 5678);
+  t.mock.method(fs, "realpathSync", (name, ...rest) => isMockPath(name) ? name : realRealpathSync(name, ...rest));
+  t.mock.method(fs, "lstatSync", (name, ...rest) => isMockPath(name) ? stat(name) : realLstatSync(name, ...rest));
+  t.mock.method(fs, "openSync", (name, flags, ...rest) => {
+    if (!isMockPath(name)) return realOpenSync(name, flags, ...rest);
+    const match = /^\/proc\/self\/fd\/(\d+)\/([^/]+)$/.exec(name);
+    if (match && !mockPaths.has(Number(match[1]))) return realOpenSync(name, flags, ...rest);
+    const resolved = match ? mockPaths.get(Number(match[1])).replace(/\/$/, "") + "/" + match[2] : name;
+    opened.push({ name: resolved, flags });
+    const fd = opened.length + 10000;
+    mockPaths.set(fd, resolved);
+    return fd;
+  });
+  t.mock.method(fs, "closeSync", (fd) => mockPaths.has(fd) ? void mockPaths.delete(fd) : realCloseSync(fd));
+  t.mock.method(fs, "fstatSync", (fd, ...rest) => mockPaths.has(fd) ? stat(mockPaths.get(fd)) : realFstatSync(fd, ...rest));
+  t.mock.method(fs, "readlinkSync", (link, ...rest) => {
+    const match = /^\/proc\/self\/fd\/(\d+)$/.exec(String(link));
+    return match && mockPaths.has(Number(match[1])) ? mockPaths.get(Number(match[1])) : realReadlinkSync(link, ...rest);
+  });
+  t.mock.method(fs, "readFileSync", (name, ...rest) => {
+    const fdMatch = /^\/proc\/self\/fdinfo\/(\d+)$/.exec(String(name));
+    if (fdMatch && mockPaths.has(Number(fdMatch[1]))) return "mnt_id: 7\n";
+    if (name === "/proc/self/mountinfo") return rootMount;
+    return realReadFileSync(name, ...rest);
+  });
+  t.mock.method(fs, "readSync", (fd, buffer, ...rest) => {
+    if (!mockPaths.has(fd)) return realReadSync(fd, buffer, ...rest);
+    if (mockPaths.get(fd) !== location) throw Error("wrong descriptor");
+    return Buffer.from(canonical).copy(buffer);
+  });
+  t.after(() => assert.equal(mockPaths.size, 0, "no mock descriptors retained"));
+
   const plan = (proj) => ({ storeParent, project: proj, scratch, agentHome: "fresh-tmpfs", writableBinds: [scratch] });
+  const good = readOperatorMountPolicy(plan(project));
+  assert.ok(good, "positive control must succeed with injected valid operator policy");
+  assert.deepEqual(good.expected, expected);
+  assert.match(good.sha256, /^[a-f0-9]{64}$/);
+  assert.ok(opened.length > 0, "positive control must open policy file");
+
+  opened.length = 0;
   for (const bad of [
     path.join(base, "missing-project"),
     projLink,
@@ -196,10 +260,16 @@ plainTest("operator mount policy and capture refuse moved, symlinked, hardlinked
     `${project}/`,
   ]) {
     assert.equal(readOperatorMountPolicy(plan(bad)), null, bad);
+    assert.equal(opened.length, 0, `alias ${bad} must be rejected before opening policy file`);
   }
+});
 
-  // captureStrictManifest refuses opening a symlinked project directory and symlink/hardlink source aliases.
-  assert.throws(() => fs.openSync(projLink, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW), e => e && (e.code === "ELOOP" || e.code === "ENOTDIR"));
+plainTest("captureStrictManifest refuses symlinked and hardlinked source aliases independently", linux, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-cap-alias-"));
+  fs.chmodSync(base, 0o700);
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const project = path.join(base, "project");
+  fs.mkdirSync(project, { mode: 0o700 });
   const filePath = path.join(project, "a.js");
   const symFile = path.join(project, "sym.js");
   const hardFile = path.join(project, "hard.js");
@@ -207,11 +277,22 @@ plainTest("operator mount policy and capture refuse moved, symlinked, hardlinked
   fs.symlinkSync(filePath, symFile);
   const fd = fs.openSync(project, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   try {
+    // Positive control and symlink test BEFORE creating hardFile (so a.js still has nlink === 1).
     assert.ok(captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]).captureVersion);
+    assert.throws(
+      () => captureStrictManifest(fd, [{ path: "sym.js", mode: "fenced" }]),
+      (e) => e?.code === "CAPTURE_LINK" && e?.reason === "ELOOP",
+    );
+    // Hardlink test AFTER symlink check.
     fs.linkSync(filePath, hardFile);
-    assert.throws(() => captureStrictManifest(fd, [{ path: "sym.js", mode: "fenced" }]));
-    assert.throws(() => captureStrictManifest(fd, [{ path: "hard.js", mode: "fenced" }]));
-    assert.throws(() => captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]));
+    assert.throws(
+      () => captureStrictManifest(fd, [{ path: "hard.js", mode: "fenced" }]),
+      (e) => e?.code === "CAPTURE_LINK" && e?.reason === undefined,
+    );
+    assert.throws(
+      () => captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]),
+      (e) => e?.code === "CAPTURE_LINK" && e?.reason === undefined,
+    );
   } finally {
     fs.closeSync(fd);
   }
@@ -252,12 +333,21 @@ storeTest("authority, human-authority, publication stores, and history refuse re
   const initState = { projectId: "example-project", sessionId: "s", reviewRoundId: "r1", phase: "skeleton", reviewVersion: "v1", approvedVersion: null, revision: 0 };
   createAuthorityStore(authDir, initState);
   const authBytesBefore = fs.readFileSync(path.join(authDir, "authority.json"), "utf8");
-  for (const alias of ["example-project-renamed", "example-project-alias", "EXAMPLE-PROJECT", "./example-project", "example-project "]) {
+  for (const alias of ["example-project-renamed", "example-project-alias", "EXAMPLE-PROJECT"]) {
     const res = openAuthorityStore(authDir).submit({
       protocolVersion: 1, requestId: `req-${alias.length}-${Math.random().toString(16).slice(2, 6)}`,
       action: "approve", projectId: alias, sessionId: "s", reviewRoundId: "r1", reviewVersion: "v1", expectedRevision: 0,
     }, { contentVersion: "v1", nextReviewRoundId: null, completionVerified: false });
     assert.equal(res.kind, "rejected", alias);
+    assert.equal(res.code, "unauthorized-channel", alias);
+  }
+  for (const malformed of ["./example-project", "example-project "]) {
+    const res = openAuthorityStore(authDir).submit({
+      protocolVersion: 1, requestId: `req-bad-${malformed.length}-${Math.random().toString(16).slice(2, 6)}`,
+      action: "approve", projectId: malformed, sessionId: "s", reviewRoundId: "r1", reviewVersion: "v1", expectedRevision: 0,
+    }, { contentVersion: "v1", nextReviewRoundId: null, completionVerified: false });
+    assert.equal(res.kind, "rejected", malformed);
+    assert.equal(res.code, "invalid-transition", malformed);
   }
   assert.equal(fs.readFileSync(path.join(authDir, "authority.json"), "utf8"), authBytesBefore);
 
@@ -271,6 +361,13 @@ storeTest("authority, human-authority, publication stores, and history refuse re
   assert.throws(() => openAuthorityStore(path.join(baseLink, "auth-moved")).readInstanceIdentity(), /unsafe authority/);
   assert.equal(fs.readFileSync(path.join(authMoved, "authority.json"), "utf8"), authBytesBefore);
   assert.ok(openAuthorityStore(authMoved).readInstanceIdentity());
+  // Positive control: the exact projectId commits on the canonical store path.
+  const committed = openAuthorityStore(authMoved).submit({
+    protocolVersion: 1, requestId: "req-good-project",
+    action: "approve", projectId: "example-project", sessionId: "s", reviewRoundId: "r1", reviewVersion: "v1", expectedRevision: 0,
+  }, { contentVersion: "v1", nextReviewRoundId: null, completionVerified: false });
+  assert.equal(committed.kind, "committed");
+  assert.equal(committed.revision, 1);
 
   // 2. Human-authority store: renamed and alias projectIds + moved/symlinked paths refuse.
   const work = path.join(base, "work");
@@ -296,16 +393,19 @@ storeTest("authority, human-authority, publication stores, and history refuse re
   }, hDeps);
   const hBytesBefore = fs.readFileSync(path.join(hDir, "human-authority.json"), "utf8");
   for (const alias of ["example-project-renamed", "example-project-alias", "EXAMPLE-PROJECT", "./example-project", "example-project "]) {
-    assert.throws(() => openHumanAuthorityStore(hDir, { projectId: alias, sessionId: "s" }, hDeps), alias);
-    assert.throws(() => openHumanAuthorityHistory(hDir, { projectId: alias, sessionId: "s" }, { captureStore: captures }), alias);
+    assert.throws(() => openHumanAuthorityStore(hDir, { projectId: alias, sessionId: "s" }, hDeps), /context mismatch/, alias);
+    assert.throws(() => openHumanAuthorityHistory(hDir, { projectId: alias, sessionId: "s" }, { captureStore: captures }), /context mismatch/, alias);
   }
   const hMoved = path.join(base, "human-auth-moved");
   fs.renameSync(hDir, hMoved);
   fs.symlinkSync(hMoved, hDir);
-  assert.throws(() => openHumanAuthorityStore(hDir, { projectId: "example-project", sessionId: "s" }, hDeps));
-  assert.throws(() => openHumanAuthorityStore(path.join(baseLink, "human-auth-moved"), { projectId: "example-project", sessionId: "s" }, hDeps));
+  assert.throws(() => openHumanAuthorityStore(hDir, { projectId: "example-project", sessionId: "s" }, hDeps), /unsafe authority/);
+  assert.throws(() => openHumanAuthorityStore(path.join(baseLink, "human-auth-moved"), { projectId: "example-project", sessionId: "s" }, hDeps), /unsafe authority/);
+  assert.throws(() => openHumanAuthorityHistory(hDir, { projectId: "example-project", sessionId: "s" }, { captureStore: captures }), /unsafe authority/);
+  assert.throws(() => openHumanAuthorityHistory(path.join(baseLink, "human-auth-moved"), { projectId: "example-project", sessionId: "s" }, { captureStore: captures }), /unsafe authority/);
   assert.equal(fs.readFileSync(path.join(hMoved, "human-authority.json"), "utf8"), hBytesBefore);
   assert.equal(openHumanAuthorityStore(hMoved, { projectId: "example-project", sessionId: "s" }, hDeps).state().revision, 0);
+  assert.equal(typeof openHumanAuthorityHistory(hMoved, { projectId: "example-project", sessionId: "s" }, { captureStore: captures }).lookup, "function");
 
   // 3. Publication store & journal: alias projectIds + moved/symlinked paths refuse.
   const pubDir = path.join(base, "pub");

@@ -20,8 +20,7 @@ function approved(args) {
   return true;
 }
 
-function writer(kind, target, args) {
-  const interrupt = approved(args);
+export function runTracingWriter(kind, target, interrupt) {
   assert.ok(Object.hasOwn(matrix, kind));
   assert.ok(interrupt ? matrix[kind].includes(target) : target === 'done');
   const root = path.resolve('fixture'), dir = path.join(root, 'store');
@@ -84,6 +83,10 @@ function writer(kind, target, args) {
   });
   assert.equal(index, points.length);
   assert.equal(interrupt, false, 'writer survived interruption');
+}
+
+function writer(kind, target, args) {
+  runTracingWriter(kind, target, approved(args));
 }
 
 export function checkExit(child, expected, interrupt) {

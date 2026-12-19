@@ -227,6 +227,12 @@ root there. Each point gets a fresh writer and store. The writer sends
 itself SIGKILL after the named operation. The parent requires the exact
 trace prefix and signal, checks the store before cleanup and removes only
 that trial's scratch tree. It never terminates a distribution or VM.
+While the full multi-store `strict-store-crash.mjs` process mode stays gated
+behind `--approved-disposable-distro`, the publication journal's seven
+`SIGKILL` barrier checks also run in plain `npm test`
+(`test/strict-store-boundaries.test.mjs`). That is safe because each trial
+spawns a fresh child targeting only itself against a disposable temp
+directory under `storeRoot()`, and never terminates a distribution or VM.
 
 | Adapter | Required observation |
 | --- | --- |
