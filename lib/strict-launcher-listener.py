@@ -12,9 +12,11 @@ import fcntl
 import hashlib
 import hmac
 from http.client import HTTPConnection
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import secrets
 import signal
 import socket
@@ -23,12 +25,14 @@ import subprocess
 import time
 
 _WORKER = Path(__file__).resolve().with_name("strict-launcher-listener-worker.mjs")
+_is_canonical_abs = runpy.run_path(str(_WORKER.with_name("strict-pinned-exec.py")))["is_canonical_abs"]
 _LIBC = ctypes.CDLL(None, use_errno=True)  # Loaded here, not between fork and exec.
 _PR_SET_PDEATHSIG = 1
 _MAX_REPLY = 8192
 _PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
 _STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
                "captureVersion", "approvedVersion", "approvedCaptureVersion", "revision"}
+_READINESS_SEQUENCE = -1  # Its _NOT_FOR_ADMISSION. A test compares them.
 _SEEN_KEYS = ("phase", "revision", "reviewVersion", "captureVersion")
 
 
@@ -102,9 +106,10 @@ def _start(node, link, updates):
     # Its own session: no controlling terminal and no terminal signals. Popen closes
     # every descriptor but the link and the update pipe. Ids and paths go over the link, not through argv.
     child = subprocess.Popen([node, str(_WORKER)], stdin=link.child, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True, pass_fds=(updates,),
+                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True, pass_fds=(updates.fileno(),),
                              start_new_session=True, preexec_fn=die_with_launcher)
     link.child.close()
+    updates.close()  # Only the worker has the read end now, so the authority sees a dead listener at once.
     return child
 
 
@@ -156,15 +161,12 @@ def _page_binding(state):
 
 
 def _confirmed(state, report, generation):
-    """Whether this console generation's challenged report still shows the state
-    the authority attached with. Only the report carries admissions. A generation
-    answers two challenges, once each. Answering the second closes it, and the first
-    answer is then too old."""
-    seen, sequence = getattr(report, "state", None), getattr(report, "sequence", None)
-    second = getattr(generation, "restart", None)
-    if type(sequence) is not int or (sequence == 0 and second is not None and second.request.closed):
-        return False
+    """Whether the report that `readiness` published still shows the state the
+    authority attached with, for this console generation. Only it carries admissions.
+    launch_report() belongs to the agent phase, and its sequence is refused."""
+    seen = getattr(report, "state", None)
     return (generation is not None and getattr(report, "origin", None) is generation
+            and getattr(report, "sequence", None) == _READINESS_SEQUENCE
             and type(getattr(report, "requested_at", None)) is int  # None: not an answer to a challenge.
             and type(seen) is dict and type(seen.get("revision")) is int
             and seen == {**{key: state[key] for key in _SEEN_KEYS}, "admissions": "live"})
@@ -173,35 +175,40 @@ def _confirmed(state, report, generation):
 def _one_way(updates):
     """Whether this is the read end of a pipe, so the listener can't answer on it."""
     try:
-        return (type(updates) is int and updates > 2 and stat.S_ISFIFO(os.fstat(updates).st_mode)
-                and fcntl.fcntl(updates, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
-    except OSError:
+        return (type(updates) is io.FileIO and updates.fileno() > 2
+                and stat.S_ISFIFO(os.fstat(updates.fileno()).st_mode)
+                and fcntl.fcntl(updates.fileno(), fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
+    except (OSError, ValueError):  # ValueError: already closed.
         return False
 
 
 def make_adapter(select):
-    """select(context) returns exactly node, captures, state, generation, report and
+    """select(context) returns exactly node, captures, state, generation and
     updates: a verified absolute Node path, the absolute capture store directory, the
-    binding the authority attachment returned, the console's generation, the latest
-    Report that generation gave to a challenge (its age isn't checked), and the read descriptor of the
-    pipe on which the authority sends its full binding after each commit. The phase
-    that made the pipe still owns it. Only the authority may hold the write end: the
-    listener takes end of file as a lost authority."""
+    binding the authority attachment returned, the console's generation, and the read end of the
+    pipe on which the authority sends its full binding after each commit. That is an
+    unbuffered file object, not a number: this phase closes it once the worker has its
+    copy, and the phase that made it can still close it safely. Only the authority may
+    hold the write end: the listener takes end of file as a lost authority.
+    The console's report isn't selected: it is always the one `readiness` published."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
         chosen = select(context)
-        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "report", "updates"}:
+        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "updates"}:
             return refuse("evidence-invalid")
         node, captures, binding = chosen["node"], chosen["captures"], _page_binding(chosen["state"])
         updates = chosen["updates"]
         if node is None:
             return refuse("prerequisite-unavailable")
-        if (any(type(path) is not str or not path.startswith("/") for path in (node, captures))
-                or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])
+        if (not _is_canonical_abs(node) or not _is_canonical_abs(captures)
+                or binding is None or not _confirmed(chosen["state"], context.published("readiness"), chosen["generation"])
                 or not _one_way(updates)):
             return refuse("evidence-invalid")
+        if not os.path.exists(node):
+            return refuse("prerequisite-unavailable")
+        pipe = updates.fileno()  # The worker's copy has the same number.
 
         def start():
             try:
@@ -210,8 +217,13 @@ def make_adapter(select):
                 raise context.NotAcquired() from error  # Popen reaped whatever it forked.
 
         link = context.own(_Link, _Link.close)
-        child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
-        port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": updates},
+        try:
+            child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
+        except context.NotAcquired:
+            if not os.path.exists(node):  # Removed since the check above.
+                return refuse("prerequisite-unavailable")
+            raise  # Node is there, so the start itself failed.
+        port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": pipe},
                         context.remaining())["port"]
         if type(port) is not int or not 1 <= port <= 65535:
             return refuse("evidence-invalid")
