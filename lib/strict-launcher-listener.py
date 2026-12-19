@@ -8,6 +8,7 @@ Linux only. The worker starts no processes, so its own exit is the whole proof.
 """
 import base64
 import ctypes
+import fcntl
 import hashlib
 import hmac
 from http.client import HTTPConnection
@@ -17,6 +18,7 @@ from pathlib import Path
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import time
 
@@ -88,7 +90,7 @@ class Listener:
         return self._link.ask({"op": "viewed"}, seconds)["viewed"] is True
 
 
-def _start(node, link):
+def _start(node, link, updates):
     launcher = os.getpid()
 
     def die_with_launcher():
@@ -98,9 +100,9 @@ def _start(node, link):
             os._exit(127)
 
     # Its own session: no controlling terminal and no terminal signals. Popen closes
-    # every other descriptor. Ids and paths go over the link, not through argv.
+    # every descriptor but the link and the update pipe. Ids and paths go over the link, not through argv.
     child = subprocess.Popen([node, str(_WORKER)], stdin=link.child, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True,
+                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True, pass_fds=(updates,),
                              start_new_session=True, preexec_fn=die_with_launcher)
     link.child.close()
     return child
@@ -155,42 +157,62 @@ def _page_binding(state):
 
 def _confirmed(state, report, generation):
     """Whether this console generation's challenged report still shows the state
-    the authority attached with. Only the report carries admissions."""
-    seen = getattr(report, "state", None)
+    the authority attached with. Only the report carries admissions. A generation
+    answers two challenges, once each. Answering the second closes it, and the first
+    answer is then too old."""
+    seen, sequence = getattr(report, "state", None), getattr(report, "sequence", None)
+    second = getattr(generation, "restart", None)
+    if type(sequence) is not int or (sequence == 0 and second is not None and second.request.closed):
+        return False
     return (generation is not None and getattr(report, "origin", None) is generation
             and type(getattr(report, "requested_at", None)) is int  # None: not an answer to a challenge.
             and type(seen) is dict and type(seen.get("revision")) is int
             and seen == {**{key: state[key] for key in _SEEN_KEYS}, "admissions": "live"})
 
 
+def _one_way(updates):
+    """Whether this is the read end of a pipe, so the listener can't answer on it."""
+    try:
+        return (type(updates) is int and updates > 2 and stat.S_ISFIFO(os.fstat(updates).st_mode)
+                and fcntl.fcntl(updates, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
+    except OSError:
+        return False
+
+
 def make_adapter(select):
-    """select(context) returns exactly node, captures, state, generation and report:
-    a verified absolute Node path, the absolute capture store directory, the binding
-    the authority attachment returned, the console's generation, and the Report that
-    generation gave to the readiness challenge."""
+    """select(context) returns exactly node, captures, state, generation, report and
+    updates: a verified absolute Node path, the absolute capture store directory, the
+    binding the authority attachment returned, the console's generation, the latest
+    Report that generation gave to a challenge (its age isn't checked), and the read descriptor of the
+    pipe on which the authority sends its full binding after each commit. The phase
+    that made the pipe still owns it. Only the authority may hold the write end: the
+    listener takes end of file as a lost authority."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
         chosen = select(context)
-        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "report"}:
+        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "report", "updates"}:
             return refuse("evidence-invalid")
         node, captures, binding = chosen["node"], chosen["captures"], _page_binding(chosen["state"])
+        updates = chosen["updates"]
         if node is None:
             return refuse("prerequisite-unavailable")
         if (any(type(path) is not str or not path.startswith("/") for path in (node, captures))
-                or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])):
+                or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])
+                or not _one_way(updates)):
             return refuse("evidence-invalid")
 
         def start():
             try:
-                return _start(node, link)
+                return _start(node, link, updates)
             except (OSError, subprocess.SubprocessError) as error:
                 raise context.NotAcquired() from error  # Popen reaped whatever it forked.
 
         link = context.own(_Link, _Link.close)
         child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
-        port = link.ask({"op": "open", "captures": captures, "binding": binding}, context.remaining())["port"]
+        port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": updates},
+                        context.remaining())["port"]
         if type(port) is not int or not 1 <= port <= 65535:
             return refuse("evidence-invalid")
         listener = Listener(child, chosen["generation"], port, link)
