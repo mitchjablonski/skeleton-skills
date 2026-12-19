@@ -137,25 +137,72 @@ def _pipe(peers, reports, *, parent_reads):
     return reports.enter_context(parent), child_fd
 
 
-def stage_generation(enrollment, launch_authority, launch_console, *, reconcile_history,
-                     refresh=False, launch_check=False):
+class AuthorityStage:
+    """An authority that is running with no console yet. It owns the console's end of their socket.
+
+    stage_console takes that end, once, whether or not it succeeds. If no console
+    is ever staged, the owner must close() this: the end is the only one left, so the
+    authority then reads end of file. close() never stops the authority's process.
+    That belongs to whoever launched it.
+    """
+
+    def __init__(self, enrollment, authority, reconcile_history, console_end, descriptors):
+        self.enrollment, self.authority, self.reconcile_history = enrollment, authority, reconcile_history
+        self.descriptors = frozenset(descriptors)  # the authority's own, already closed here
+        self._console_end = console_end
+
+    def _take(self):
+        console_end, self._console_end = self._console_end, None
+        if console_end is None:
+            raise RuntimeError('console already staged or stage closed')
+        return console_end
+
+    def close(self):
+        console_end, self._console_end = self._console_end, None
+        if console_end is not None:
+            console_end.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def stage_authority(enrollment, launch_authority, *, reconcile_history):
     """Reconcile before opening either peer, including after supervisor loss.
 
     The outside host must consult independent, current evidence for this
     enrollment. Return literal True only if all earlier mutations are settled.
     Neither a new supervisor's empty ledger nor a matching receipt alone is
-    sufficient. Keep writers excluded through staging and admission.
+    sufficient. Keep writers excluded through staging and admission: from this
+    call, through stage_console, which doesn't check again.
     """
     if enrollment is None or not callable(reconcile_history) or reconcile_history(enrollment) is not True:
         raise RuntimeError('store-outcome-unknown')
-    with ExitStack() as peers, ExitStack() as reports:
+    with ExitStack() as peers:
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         peers.enter_context(left)
         peers.enter_context(right)
         descriptors = {os.readlink(f'/proc/self/fd/{left.fileno()}')}
         authority = launch_authority(left.fileno())
         left.close()
+        stage = AuthorityStage(enrollment, authority, reconcile_history, right, descriptors)
+        peers.pop_all()  # The stage owns the console's end after setup succeeds.
+        return stage
 
+
+def stage_console(stage, launch_console, *, refresh=False, launch_check=False):
+    """Start the console on the stage's end of the socket and build the Generation.
+
+    Uses the stage up even on failure: a second console must never join an
+    authority that the first one may have reached.
+    """
+    if type(stage) is not AuthorityStage:
+        raise RuntimeError('authority stage unavailable')
+    with ExitStack() as peers, ExitStack() as reports:
+        right = peers.enter_context(stage._take())
+        descriptors = set(stage.descriptors)
         reader, write = _pipe(peers, reports, parent_reads=True)
         console_fds = (right.fileno(), write)
 
@@ -171,8 +218,15 @@ def stage_generation(enrollment, launch_authority, launch_console, *, reconcile_
 
         descriptors.update(os.readlink(f'/proc/self/fd/{fd}') for fd in console_fds)
         console = launch_console(console_fds)
-        generation = Generation(enrollment, authority, console, reader, frozenset(descriptors),
-                                reconcile_history=reconcile_history, launch=launch, restart=restart)
+        generation = Generation(stage.enrollment, stage.authority, console, reader, frozenset(descriptors),
+                                reconcile_history=stage.reconcile_history, launch=launch, restart=restart)
         peers.close()
         reports.pop_all()  # Generation owns the readiness pipes after setup succeeds.
         return generation
+
+
+def stage_generation(enrollment, launch_authority, launch_console, *, reconcile_history,
+                     refresh=False, launch_check=False):
+    """stage_authority, then stage_console, for a host that starts both at once."""
+    with stage_authority(enrollment, launch_authority, reconcile_history=reconcile_history) as stage:
+        return stage_console(stage, launch_console, refresh=refresh, launch_check=launch_check)

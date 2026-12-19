@@ -121,9 +121,32 @@ anything malformed or different `evidence-invalid`.
 use for it, because a restart replaces the whole generation. The published report has sequence
 `-1`, so `LaunchAdmission` can't take it as that last check.
 
-**Open:** `stage_generation` starts the authority and the console in one call, but the launcher has a
-phase for each. A commit after this report isn't caught here. The tests use stand-in
+**Open:** a commit after this report isn't caught here. The tests use stand-in
 peers over the real channel, with no terminal, store or client.
+
+## Staging in two calls
+
+The launcher has one phase for the authority and one for the console. So
+`lib/strict-protected-generation.py` stages them separately (provisional, for Codex to
+confirm). `stage_generation` is still both in one call.
+
+1. `stage_authority(enrollment, launch_authority, *, reconcile_history)` requires settled
+   history, creates the socket pair and starts the authority. It returns an `AuthorityStage`.
+2. `stage_console(stage, launch_console, *, refresh=False, launch_check=False)` creates the
+   report pipes, starts the console and returns the `Generation`.
+
+**Between the calls** the stage owns one descriptor, the console's end of the socket. The host
+has already closed the authority's end.
+
+| Event | Result |
+| --- | --- |
+| Either call fails | It closes every descriptor it opened or took over. Stopping a process that did start is its launcher's job |
+| The console call fails | The stage is used up, because that console may already have reached the authority |
+| The console call never comes | The owner must call `stage.close()`. The authority then reads end of file |
+| The console call comes twice | The second refuses and leaves the first generation alone |
+
+History is checked once, in the first call. The host must keep other writers out from then
+until admission. Nothing here enforces that, or ties the authority to the launcher's life.
 
 ## Peer loss, recovery and planned restart
 
