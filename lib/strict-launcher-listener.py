@@ -208,7 +208,7 @@ def make_adapter(select):
                 or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])
                 or not _one_way(updates)):
             return refuse("evidence-invalid")
-        if not os.path.isfile(node):
+        if not os.path.exists(node):
             return refuse("prerequisite-unavailable")
         pipe = updates.fileno()  # The worker's copy has the same number.
 
@@ -222,7 +222,9 @@ def make_adapter(select):
         try:
             child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
         except context.NotAcquired:
-            return refuse("prerequisite-unavailable")
+            if not os.path.exists(node):  # Removed since the check above.
+                return refuse("prerequisite-unavailable")
+            raise  # Node is there, so the start itself failed.
         port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": pipe},
                         context.remaining())["port"]
         if type(port) is not int or not 1 <= port <= 65535:

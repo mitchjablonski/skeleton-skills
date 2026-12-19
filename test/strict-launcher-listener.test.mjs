@@ -230,8 +230,16 @@ refused("prerequisite-unavailable", node="/nonexistent/node")
 assert links == [], "refused before the link exists"
 plain = os.path.dirname(chosen["captures"]) + "/not-a-program"
 open(plain, "w").close()
+for node in (plain, os.path.dirname(plain)):  # There, but it can't be started.
+    check(launch(node=node), "listener", "step-failed", "stopped")
+assert len(links) == 2
+class Removes(Link):  # Node disappears between the check and the start.
+    def __init__(self):
+        super().__init__()
+        os.unlink(plain)
+a["make_adapter"].__globals__["_Link"] = Removes
 check(launch(node=plain), "listener", "prerequisite-unavailable", "stopped")
-assert len(links) == 1
+a["make_adapter"].__globals__["_Link"] = Link
 assert pids == []
 good = chosen["state"]
 for state in ({**good, "phase": "scaffold"}, {**good, "phase": "done"}, {**good, "phase": None}, {**good, "phase": []},
