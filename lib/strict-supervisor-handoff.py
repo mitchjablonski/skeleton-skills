@@ -1,5 +1,6 @@
 """Single-threaded host handoff for owned namespace stop proof."""
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -19,6 +20,7 @@ _MAX_REQUEST = 41 * 1024
 _MAX_REPLY = 512
 _WRITER_SECONDS = 5
 _WRITER = Path(__file__).with_name('strict-stop-receipt-writer.mjs').resolve()
+_CHECKER = Path(__file__).with_name('strict-check-stop-history.mjs').resolve()
 
 
 class StopUnproven(RuntimeError):
@@ -489,14 +491,18 @@ def _remaining(deadline):
 
 
 def _writer_reply(enrollment, binding, request, *, before_send=None):
+    return _host_reply(enrollment.node_path, _WRITER, [_compact(binding)], request, before_send)
+
+
+def _host_reply(node, worker, args, request, before_send=None):
     process = None
     deadline = time.monotonic() + _WRITER_SECONDS
     try:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         with parent, child:
-            process = subprocess.Popen([enrollment.node_path, str(_WRITER), _compact(binding)],
+            process = subprocess.Popen([node, str(worker), *args],
                                        stdin=child, stdout=child, stderr=subprocess.DEVNULL,
-                                       cwd=_WRITER.parent, env={}, close_fds=True)
+                                       cwd=worker.parent, env={}, close_fds=True)
             child.close()
             parent.settimeout(_remaining(deadline))
             if before_send is not None:
@@ -510,6 +516,7 @@ def _writer_reply(enrollment, binding, request, *, before_send=None):
                 if not chunk:
                     if process.wait(timeout=_remaining(deadline)) != 0:
                         raise StopUnproven('stop-writer-unavailable')
+                    _remaining(deadline)
                     return response.decode('ascii')
                 response.extend(chunk)
             raise StopUnproven('stop-writer-unavailable')
@@ -525,6 +532,64 @@ def _writer_reply(enrollment, binding, request, *, before_send=None):
                 process.wait(timeout=1)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise StopUnproven('stop-writer-cleanup-unproven') from exc
+
+
+@dataclass(frozen=True, eq=False)
+class LostStopReply:
+    """One independently pinned missing acknowledgment, never a storage error."""
+    previous: FinalizationEnrollment
+    instance_id: str
+    request_sha256: str
+
+
+def bind_stop_reconciliation(enrollment, plan, lost, current, *, node_path):
+    """Build the stage/admission callback for the lost-reply case only.
+
+    The trusted host must hold writer exclusion throughout use. Its bounded
+    current(candidate, lost) must revalidate the independent durable pins,
+    shutdown, storage health and absence of ANY other unsettled operation.
+    A fresh supervisor's empty local ledger is never sufficient.
+    """
+    if (enrollment is None or type(lost) is not LostStopReply or not callable(current)
+            or type(lost.previous) is not FinalizationEnrollment
+            or any(type(x) is not str or not _DIGEST.fullmatch(x)
+                   for x in (lost.instance_id, lost.request_sha256))):
+        raise StopUnproven('store-outcome-unknown')
+    previous = lost.previous
+    context = previous.context()
+    slot = sha256(json.dumps(context, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
+    if (type(node_path) is not str or node_path != previous.node_path
+            or type(plan) is not dict or type(plan.get('storeParent')) is not str
+            or previous.stop_directory != plan['storeParent'] + '/stop-v1/' + slot):
+        raise StopUnproven('store-outcome-unknown')
+    pins = dict(**context, generationSequence=previous.generation_sequence,
+                instanceId=lost.instance_id, requestSha256=lost.request_sha256)
+    # Freeze the host's complete mount plan before the first observation.
+    def frame():
+        return json.dumps(dict(plan=plan, pins=pins), ensure_ascii=False,
+                          allow_nan=False, separators=(',', ':')).encode('utf-8')
+
+    request = frame()
+    if len(request) > _MAX_REQUEST:
+        raise StopUnproven('store-outcome-unknown')
+    available = True
+
+    def reconcile_history(candidate):
+        nonlocal available
+        if not available:
+            return False
+        # Poison before I/O. Even an interruption or a lost child reply
+        # must prevent a later successful sync from clearing this refusal.
+        available = False
+        if candidate is not enrollment or current(candidate, lost) is not True or frame() != request:
+            return False
+        reply = _host_reply(node_path, _CHECKER, [], request)
+        if reply != 'history-checked' or current(candidate, lost) is not True or frame() != request:
+            return False
+        available = True
+        return True
+
+    return reconcile_history
 
 
 def _write_finalization_receipt(enrollment, capture_version, request, *, before_send=None):
