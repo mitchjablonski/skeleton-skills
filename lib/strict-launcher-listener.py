@@ -32,7 +32,7 @@ _MAX_REPLY = 8192
 _PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
 _STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
                "captureVersion", "approvedVersion", "approvedCaptureVersion", "revision"}
-_READINESS_SEQUENCE = -1  # _NOT_FOR_ADMISSION in strict-launcher-readiness.py.
+_READINESS_SEQUENCE = -1  # Its _NOT_FOR_ADMISSION. A test compares them.
 _SEEN_KEYS = ("phase", "revision", "reviewVersion", "captureVersion")
 
 
