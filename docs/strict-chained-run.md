@@ -306,13 +306,12 @@ launch until its cleanup is done. It compares type, contents, permissions, owner
 and times, and does not follow links. It covers only these six stand-ins, not real credentials or
 settings. An edit that is undone, with its modification time put back, still shows as `touched`.
 
-Observed on 2026-12-19 with the versions above: 11 of 12 runs passed, in 8.8 to 10.9
-seconds. Thirteen deliberate breaks each made the run fail.
+Observed on 2026-12-19 with the versions above: 12 of 12 runs passed, in 8.3 to 17.6
+seconds. Fourteen deliberate breaks each made the run fail.
 
-**Known false refusal.** The other run was refused by the CLI descriptor check. The CLI holds a
-pidfd for its own shell child, and two samples that catch it refuse the run. Slow shell
-commands make it likelier: an earlier version of these scripts was refused in 6 of 8 runs. It
-refuses a good run and never passes a bad one, and the check is unchanged here.
+Before the [pidfd rule](#checks-before-the-cli-starts) above, the CLI descriptor check refused
+some good runs of this probe. A pass is also no proof that nothing leaked: that check samples,
+so it can miss a descriptor held only briefly.
 
 ## What it does not show
 
