@@ -360,53 +360,45 @@ starts headless Chrome on that profile, and publishes `process` only after the
 listener reports that the URL's tab loaded the selected capture. There is no
 other browser or profile to fall back to, and the URL is never printed.
 - **The URL** isn't in any command line, environment or refusal. The launcher sends
-  it over a private pipe to the scope process below, which writes it to Chrome's own
+  it over a private socket to the scope process below, which writes it to Chrome's own
   `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
   of the same user can read that file until cleanup. A command line would be readable
   by every user on the machine. The token works once.
 - **Processes:** the scope process starts Chrome and adopts every helper it leaves
-  behind. When the launcher closes the pipe or dies, or Chrome exits, it kills and
-  reaps them all and then removes the profile. Its exit status 0 is the exit proof.
-  If the scope itself is killed, the kernel kills Chrome's main process, but helpers
-  are unknown. That is `unproven`, and the profile is kept.
+  behind. When the launcher hangs up or dies, or Chrome exits, it kills and reaps
+  them all and then removes the profile. Its exit status 0 is the only exit proof.
 - **Outside hosts:** a Chrome resolver rule blocks every host name. It doesn't block a
   numeric address.
 - **Closing the browser ends the session,** as for any lasting child.
 
+**Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
+hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the
+launcher kills it and every process it recorded:
+- The scope looks for new processes every 0.2 seconds and sends the launcher a pidfd
+  for each, checked after opening, so a reused pid is never signalled. The launcher
+  also looks once itself before it kills a stuck scope.
+- A forced stop is always `unproven`. A helper started just before a scope was killed
+  may never have been recorded.
+- `Preferences` is unlinked in every case. The rest of the profile stays unless exit
+  is proven. A helper that survived could still write to it.
+
 **Inputs:** the listener phase's published value, a verified absolute path of the
-Chrome binary (required, never from `PATH`), the `storePlan` from `directories`, and
-a separate private directory. The phase refuses unless that directory:
-- exists, is owned by this user with mode 0700, and has no symlink in its path;
+Chrome binary (required, never from `PATH`), and `privatePath` and `storePlan` from
+`directories`. A missing binary is `prerequisite-unavailable`. The phase refuses
+unless the private directory:
+- is owned by this user with mode 0700, and has no symlink in its path;
 - is apart from the plan's scratch, project and store directories and every
-  `writableBinds` entry. The agent can write to the plan's scratch, so the profile
-  must never go there;
+  `writableBinds` entry;
 - has a path of at most 50 bytes. Chrome keeps a socket under it, and crashes when
   that socket's path is too long.
 
-`directories` doesn't publish a private directory yet, so the tests use a stand-in.
-
-**Real Chrome.** This opt-in probe runs the phase with headless Chrome and the real
-listener. It uses loopback and disposable directories only:
-
-```sh
-env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
-  test/live/strict-launcher-browser-probe.py <absolute node path>
-```
-
-On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
-- the startup page opened with `Sec-Fetch-Site: none` and `Sec-Fetch-Mode: navigate`,
-  the tab connected, and the phase published;
-- the same unused URL opened from another page was `same-site` and refused, and then
-  worked when opened directly. A second browser given the spent URL was refused;
-- no readable command line or environment held the token, sampled about every 50 ms;
-- no process or profile was left after a normal stop or a killed launcher.
-
-It doesn't test a person pressing reload. The page has dropped the token by then.
+**Read-only agent binds aren't checked,** because the plan doesn't list them. If it
+ever has a `readOnlyBinds` list, an overlap with that refuses too. So does a plan
+with any field this phase doesn't know, so a list under another name can't be missed.
 
 **Before the slot is filled:**
 - Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
   the one place to change.
-- `directories` must publish the private directory.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
 

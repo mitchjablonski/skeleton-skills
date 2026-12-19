@@ -8,21 +8,26 @@ browser, and the URL is never printed. See docs/strict-protected-bootstrap.md,
 The launcher runs this file again as a scope: a small process that receives the
 URL on its stdin, starts the browser, and adopts every helper it leaves behind.
 When its stdin closes, or the browser exits, it kills and reaps them all and then
-removes the profile. A launcher that dies closes its stdin too.
+removes the profile. A launcher that dies closes its stdin too. Meanwhile it sends
+the launcher a pidfd for each process, so a scope that is stuck or gone can't
+protect them. Forcing them never counts as proof that all are gone.
 """
 import ctypes
 import json
 import os
 from pathlib import Path
 import select
+import runpy
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 
+_is_canonical_abs = runpy.run_path(str(Path(__file__).resolve().with_name("strict-pinned-exec.py")))["is_canonical_abs"]
 _PYTHON = "/usr/bin/python3"  # Runs the launcher too.
 _PR_SET_PDEATHSIG, _PR_SET_CHILD_SUBREAPER = 1, 36
 _WALL = 0x40000000  # Wait for every kind of child, or "no children left" could be wrong.
@@ -32,6 +37,67 @@ _MAX_URL = 256
 # "/b-XXXXXXXX" (this launch), then at most "/.org.chromium.Chromium.XXXXXX/SingletonSocket".
 _MAX_PRIVATE = 107 - 11 - 46
 _POLL_SECONDS = 0.05
+_RECORD_SECONDS = 0.2
+# The launcher stops waiting for a stop call after 2 seconds.
+_ASK_SECONDS, _FORCE_SECONDS = 1.3, 0.3
+_URL_FILE = "data/Default/Preferences"
+_PLAN_KEYS = {"storeParent", "project", "scratch", "agentHome", "writableBinds", "readOnlyBinds"}
+
+
+# --- Both sides ---
+
+def _remove(root, made):
+    """Whether the profile is gone. Never removes a directory this launch didn't make."""
+    if os.path.lexists(root) and os.path.samestat(made, os.lstat(root)):
+        shutil.rmtree(root)
+    return not os.path.lexists(root)
+
+
+def _forget(root, made):
+    """Unlink the file with the URL, even if the rest of the profile has to stay."""
+    try:
+        if os.path.samestat(made, os.lstat(root)):
+            os.unlink(os.path.join(root, _URL_FILE))
+    except OSError:
+        pass  # Never written, or already gone.
+
+
+def _ended(pidfd):
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    return bool(poller.poll(0))
+
+
+def _parent(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()[1])
+    except (OSError, IndexError):
+        return None
+
+
+def _record(scope, held):
+    """Add a pidfd to held (pid -> pidfd) for each new process under scope, and return
+    the new ones. After opening one, check again that its parent is the scope or a held
+    process that still runs. A reused pid fails that."""
+    for pid in [pid for pid, pidfd in held.items() if _ended(pidfd)]:
+        os.close(held.pop(pid))
+    parents = {pid: _parent(pid) for pid in map(int, filter(str.isdigit, os.listdir("/proc")))}
+    found, more = [], True
+    while more:
+        more = False
+        for pid, parent in parents.items():
+            if pid in held or (parent != scope and parent not in held):
+                continue
+            try:
+                pidfd = os.pidfd_open(pid)
+            except OSError:
+                continue
+            if _parent(pid) == parent and not _ended(pidfd) and (parent == scope or not _ended(held[parent])):
+                held[pid], more = pidfd, True
+                found.append(pidfd)
+            else:
+                os.close(pidfd)
+    return found
 
 
 # --- The scope process ---
@@ -47,9 +113,10 @@ def _start_browser(browser, root, libc):
 
     # No debugging switch, no --no-sandbox and no URL: Chrome opens the one in its
     # Preferences. The resolver rule keeps it from looking up any outside host. TMPDIR
-    # keeps its socket directory inside the profile, so a forced stop leaves none behind.
+    # and --disable-dev-shm-usage keep its socket directory and shared memory inside the
+    # profile, so a forced stop leaves nothing elsewhere.
     command = [browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-               "--disable-extensions", "--disable-background-networking",
+               "--disable-extensions", "--disable-background-networking", "--disable-dev-shm-usage",
                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", f"--user-data-dir={root}/data"]
     return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             cwd="/", start_new_session=True, env={"HOME": root, "TMPDIR": root,
@@ -79,16 +146,26 @@ def _write_profile(root, url):
     for name in ("data", "data/Default"):
         os.mkdir(os.path.join(root, name), 0o700)
     preferences = {"session": {"restore_on_startup": 4, "startup_urls": [url]}}
-    path = os.path.join(root, "data", "Default", "Preferences")
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+    with os.fdopen(os.open(os.path.join(root, _URL_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
         json.dump(preferences, file)
 
 
-def _remove(root, made):
-    """Whether the profile is gone. Never removes a directory this launch didn't make."""
-    if os.path.lexists(root) and os.path.samestat(made, os.lstat(root)):
-        shutil.rmtree(root)
-    return not os.path.lexists(root)
+def _watch(child):
+    """Until the launcher hangs up or the browser exits, report each new process."""
+    link = socket.socket(fileno=os.dup(0))
+    poller, held, unsent = select.poll(), {}, []
+    poller.register(0, 0)  # Hang-up only. Nothing else is ever sent.
+    poller.register(os.pidfd_open(child.pid), select.POLLIN)
+    while True:
+        unsent = [pidfd for pidfd in unsent + _record(os.getpid(), held) if pidfd in held.values()]
+        try:
+            while unsent:
+                socket.send_fds(link, [b"m"], unsent[:1], socket.MSG_DONTWAIT)
+                unsent.pop(0)
+        except OSError:
+            pass  # Full: try again next time. Closed: the poll below says so.
+        if poller.poll(_RECORD_SECONDS * 1000):
+            return
 
 
 def _scope(browser, root):
@@ -101,15 +178,12 @@ def _scope(browser, root):
         url = sys.stdin.buffer.readline(_MAX_URL)
         if url.endswith(b"\n"):
             _write_profile(root, url[:-1].decode("ascii"))
-            child = _start_browser(browser, root, libc)
-            poller = select.poll()
-            poller.register(0, 0)  # Hang-up only. Nothing else is ever sent.
-            poller.register(os.pidfd_open(child.pid), select.POLLIN)
-            poller.poll()
+            _watch(_start_browser(browser, root, libc))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
     finally:
         cleared = _clear()
+        _forget(root, made)
     if not cleared:
         return 1  # Something may still use the profile, so it stays.
     try:
@@ -145,50 +219,109 @@ def _overlaps(a, b):
 
 
 def _private(directory, plan):
-    """Whether only this user can reach the directory, and it is apart from every
-    path that the agent gets or that holds protected history."""
+    """Whether only this user can reach the directory, and it is apart from every path
+    in the plan. A plan with a field this doesn't know could hide one, so it fails."""
     try:
-        others = [plan["scratch"], plan["project"], plan["storeParent"], *plan["writableBinds"]]
+        others = [plan["scratch"], plan["project"], plan["storeParent"], *plan["writableBinds"], *plan.get("readOnlyBinds", ())]
         info = os.lstat(directory)
-        if (len(os.fsencode(directory)) > _MAX_PRIVATE or os.path.realpath(directory) != directory or not stat.S_ISDIR(info.st_mode)
+        if (not set(plan) <= _PLAN_KEYS or len(os.fsencode(directory)) > _MAX_PRIVATE
+                or os.path.realpath(directory) != directory or not stat.S_ISDIR(info.st_mode)
                 or info.st_uid != os.geteuid() or info.st_mode & 0o077):
             return False
-        return not any(not path.startswith("/") or _overlaps(directory, os.path.realpath(path)) for path in others)
+        return not any(not _is_canonical_abs(path) or _overlaps(directory, os.path.realpath(path)) for path in others)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return False
 
 
-def _start_scope(browser, root):
-    return subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, root],
-                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            bufsize=0, cwd="/", env={}, start_new_session=True)
+class _Scope:
+    """The launcher's handle on one scope process and on what it reported."""
+
+    def __init__(self, browser, profile):
+        self.profile, self.members = profile, []
+        self.link, theirs = socket.socketpair()
+        try:
+            self.process = subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, profile.root],
+                                            stdin=theirs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            cwd="/", env={}, start_new_session=True)
+        except BaseException:
+            self.link.close()
+            raise
+        finally:
+            theirs.close()
+
+    def open(self, url):
+        self.link.sendall(url.encode() + b"\n")
+
+    def receive(self):
+        """Take the pidfds sent so far. They stay readable after the scope is gone."""
+        try:
+            while True:
+                data, control, _, _ = self.link.recvmsg(1, socket.CMSG_SPACE(4), socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC)
+                if not data:
+                    return
+                self.members += [int.from_bytes(value, sys.byteorder) for _, _, value in control]
+        except OSError:
+            pass  # Nothing more for now, or the link is closed.
+        finally:
+            for pidfd in [pidfd for pidfd in self.members if _ended(pidfd)]:
+                self.members.remove(pidfd)
+                os.close(pidfd)
+
+    def exited(self):
+        """True only if the scope reported that nothing is left. Any other end is unknown."""
+        status = self.process.poll()
+        self.receive()
+        if status == 0:
+            self.link.close()
+        return False if status is None else True if status == 0 else None
+
+    def stop(self):
+        """Ask, then force. Whatever happens, the file with the URL goes."""
+        try:
+            self.process.send_signal(signal.SIGCONT)  # Does nothing once it has been reaped.
+            try:
+                self.link.shutdown(socket.SHUT_RDWR)
+                self.process.wait(_ASK_SECONDS)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if self.process.poll() != 0:
+                self._force()
+        finally:
+            _forget(self.profile.root, self.profile.made)
+
+    def _force(self):
+        self.receive()
+        if self.process.poll() is None:
+            self.members += _record(self.process.pid, {})  # What a stuck scope hasn't reported.
+            self.process.kill()
+        for pidfd in self.members:
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except OSError:
+                pass  # Already gone.
+        until = time.monotonic() + _FORCE_SECONDS
+        while time.monotonic() < until and (self.process.poll() is None or not all(map(_ended, self.members))):
+            time.sleep(0.01)
 
 
-def _exited(scope):
-    """True only if the scope reported that nothing is left. Any other end is unknown."""
-    status = scope.poll()
-    return False if status is None else True if status == 0 else None
-
-
-def make_adapter(select_inputs):
-    """select_inputs(context) returns exactly browser, private and plan: the verified
-    absolute path of the Chrome binary, an absolute directory of mode 0700 that is
-    never mounted into the agent, and the storePlan that `directories` publishes.
-    The URL is stored in private until cleanup. The plan's scratch won't do: the
-    agent can write there."""
+def make_adapter(select_browser):
+    """select_browser(context) returns the verified absolute path of the Chrome binary,
+    or None. The profile goes in the privatePath that `directories` publishes."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
-        chosen = select_inputs(context)
-        if type(chosen) is not dict or set(chosen) != {"browser", "private", "plan"}:
-            return refuse("evidence-invalid")
-        browser, private = chosen["browser"], chosen["private"]
+        browser, directories = select_browser(context), context.published("directories")
         if browser is None:
             return refuse("prerequisite-unavailable")
-        if (any(type(path) is not str or not path.startswith("/") for path in (browser, private))
-                or not _private(private, chosen["plan"])):
+        try:
+            private, plan = directories["privatePath"], directories["storePlan"]
+        except (KeyError, TypeError):
             return refuse("evidence-invalid")
+        if not _is_canonical_abs(browser) or not _is_canonical_abs(private) or not _private(private, plan):
+            return refuse("evidence-invalid")
+        if not os.path.exists(browser):
+            return refuse("prerequisite-unavailable")
         listener = context.published("listener")
 
         def acquire(call):
@@ -198,15 +331,14 @@ def make_adapter(select_inputs):
                 raise context.NotAcquired() from error  # mkdtemp and Popen leave nothing behind.
 
         profile = context.own(lambda: acquire(lambda: _Profile(private)), _Profile.remove)
-        scope = context.own_child(lambda: acquire(lambda: _start_scope(browser, profile.root)),
-                                  lambda scope: scope.stdin.close(), _exited)
-        scope.stdin.write(listener.mint(context.remaining()).encode() + b"\n")
+        scope = context.own_child(lambda: acquire(lambda: _Scope(browser, profile)), _Scope.stop, _Scope.exited)
+        scope.open(listener.mint(context.remaining()))
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
         while not listener.viewed(context.remaining()):
-            if scope.poll() is not None:
+            if scope.exited() is not False:
                 return refuse("step-failed")
             time.sleep(_POLL_SECONDS)
-        context.publish(Window(scope))
+        context.publish(Window(scope.process))
         return {"phase": context.phase, "ok": True}
     return adapter
 
