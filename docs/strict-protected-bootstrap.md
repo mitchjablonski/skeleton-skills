@@ -397,6 +397,30 @@ unless the private directory:
 ever has a `readOnlyBinds` list, an overlap with that refuses too. So does a plan
 with any field this phase doesn't know, so a list under another name can't be missed.
 
+**Real Chrome.** This opt-in probe runs the phase with headless Chrome and the real
+listener. It uses loopback and disposable directories only:
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
+  test/live/strict-launcher-browser-probe.py <absolute node path>
+```
+
+On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
+- the startup page opened with `Sec-Fetch-Site: none` and `Sec-Fetch-Mode: navigate`,
+  the tab connected, and the phase published;
+- the same unused URL opened from another page was `same-site` and refused, and then
+  worked when opened directly. A second browser given the spent URL was refused;
+- no readable command line or environment held the token, sampled about every 50 ms;
+- no process or profile was left after a normal stop or a killed launcher;
+- with the scope killed first, cleanup was `unproven`, no Chrome process ran on, and
+  no file left in the profile held the token as plain bytes;
+- Chrome's shared memory was in the profile, not in `/dev/shm`.
+
+**What it can't show:**
+- The environments and open sockets of some helper processes couldn't be read, so
+  the token and outside-connection checks don't cover those.
+- It doesn't test a person pressing reload. The page has dropped the token by then.
+
 **Before the slot is filled:**
 - Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
   the one place to change.
