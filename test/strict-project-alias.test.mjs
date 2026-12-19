@@ -115,7 +115,10 @@ function runPy(code, data = {}) {
   assert.ok(res.stdout.endsWith("OK\n"), res.stdout);
 }
 
-plainTest("launcher directories refuses renamed, moved, symlinked, ancestor-linked, and non-canonical project paths", linux, (t) => {
+// Note: directories currently accepts a renamed project at its new path or a
+// replacement directory at the old path because nothing compares projectIdentity
+// yet (tracked separately in sts-0qxk for the history phase).
+plainTest("launcher directories refuses a project path that no longer exists, symlinked, ancestor-linked, and non-canonical project paths", linux, (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-proj-alias-"));
   fs.chmodSync(tmp, 0o700);
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -169,7 +172,7 @@ assert seen2["id"]["ino"] != orig_id["ino"], "replacement directory must yield a
 `, { realParent, project, renamed, parentLink, projLink, storeParent, scratch, privateDir });
 });
 
-plainTest("operator mount policy refuses moved, symlinked, ancestor-linked, and non-canonical project aliases", linux, (t) => {
+plainTest("operator mount policy refuses a project path that no longer exists, symlinked, ancestor-linked, and non-canonical project aliases", linux, (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-mount-alias-"));
   fs.chmodSync(base, 0o700);
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
