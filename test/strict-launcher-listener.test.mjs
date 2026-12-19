@@ -81,8 +81,20 @@ const python = (chosen, code) => {
   assert.equal(result.stdout, "done\n");
 };
 
-test("the launcher's listener slot stays empty", linux, () => {
-  assert.match(fs.readFileSync(path.join(ROOT, "lib/strict-launcher.py"), "utf8"), /"listener": None,/);
+// Three older guards exempt the worker by name, so this pins what they relied on.
+test("the listener slot is empty and nothing else in the product names the adapter or worker", () => {
+  const read = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
+  assert.match(read("lib/strict-launcher.py"), /"listener": None,/);
+  const own = ["lib/strict-launcher-listener.py", "lib/strict-launcher-listener-worker.mjs"];
+  for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
+    for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
+      const file = path.relative(ROOT, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join("/");
+      if (entry.isFile() && !own.includes(file)) assert.ok(!read(file).includes("strict-launcher-listener"), file);
+    }
+  }
+  assert.deepEqual([...read(own[1]).matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]),
+    ["node:net", "./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs"]);
+  assert.doesNotMatch(read(own[1]), /import\(|require\(|review-decision/);
 });
 
 test("the phase owns a checked listener with one live tab, and teardown proves its exit", linux, (t) => {
