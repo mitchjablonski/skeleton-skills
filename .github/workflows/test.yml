@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-      # A merge can drop the inventory test itself from the explicit npm list.
+      # Run the inventory and runner contract test independently of scripts.test.
       - name: Check offline test registration independently
         run: node --test test/strict-verification-matrix.test.mjs
       - run: npm test
