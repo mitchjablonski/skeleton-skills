@@ -212,9 +212,15 @@ Each step either succeeds or refuses the whole launch.
 ## Launcher entry point and phase adapters
 
 `lib/strict-launcher.py` is the opt-in supervisor for the sequence above. **It
-only refuses:** every adapter slot is empty, so it stops at `preflight` with
+only refuses:** `preflight` and `directories` are attached as default-refusing
+adapters (`lib/strict-launcher-preflight.py`, `lib/strict-launcher-directories.py`)
+and all other slots are empty, so it stops at `preflight` with
 `prerequisite-unavailable`. It is not a supported launcher, and nothing in
 `skel` starts it. Run it as `/usr/bin/python3 -I -S lib/strict-launcher.py`.
+
+**Published phase records (`sts-eezz`).**
+- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}}`.
+- `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after read-only durable history validation, fresh `0700` scratch creation, and `WorkspaceStage.prepare()` (F3) as the last gate before `history`.
 
 **Lifecycle.** The first nine phases of `PHASES` are the startup trace. When an
 owned lasting child exits, or a signal arrives once the session is running, the
