@@ -29,7 +29,7 @@ function selection(t) {
   createCaptureStore(captures).put(capture);
   return { node: process.execPath, captures, state: { protocolVersion: 2, projectId: "example-project",
     sessionId: "example-session", reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion,
-    captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null } };
+    captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null, revision: 0 } };
 }
 
 const prelude = (chosen) => String.raw`
@@ -39,6 +39,7 @@ a = runpy.run_path("lib/strict-launcher-listener.py")
 chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
 generation = chosen["generation"] = object()
 page = {**chosen["state"], "phase": "scaffold", "pendingNotes": True}
+del page["revision"]
 pids, started = [], a["_start"]
 def start(node, link):
     child = started(node, link)
@@ -160,7 +161,8 @@ check(launch(node="/nonexistent/node"), "listener", "step-failed", "stopped")
 assert pids == []
 good = chosen["state"]
 for state in ({**good, "phase": "scaffold"}, {**good, "phase": "done"}, {**good, "phase": None}, {**good, "phase": []},
-              {**good, "pendingNotes": False}, {k: v for k, v in good.items() if k != "reviewRoundId"}):
+              {**good, "pendingNotes": False}, {k: v for k, v in good.items() if k != "reviewRoundId"},
+              {**good, "revision": True}, {**good, "revision": -1}, {**good, "revision": 1 << 53}):
     refused("evidence-invalid", state=state)
 assert pids == []
 for state in ({**good, "captureVersion": "0" * 64}, {**good, "reviewVersion": "0" * 64}, {**good, "phase": "fill"},
@@ -174,8 +176,9 @@ assert [convert({**good, "phase": p})["phase"] for p in ("skeleton", "fill", "fi
 
 test("the starting pendingNotes value can't carry an approve code", linux, (t) => {
   const { state } = selection(t);
-  const entry = { code: "K7M2-QX9D", revision: 0, reviewVersion: state.reviewVersion, captureVersion: state.captureVersion };
-  const binding = { ...state, phase: "scaffold" };
+  const entry = { code: "K7M2-QX9D", revision: state.revision, reviewVersion: state.reviewVersion, captureVersion: state.captureVersion };
+  const { revision, ...rest } = state;
+  const binding = { ...rest, phase: "scaffold" };
   assert.equal(parseDecisionCodes({ approve: entry }, { binding: { ...binding, pendingNotes: true } }), null);
   assert.ok(parseDecisionCodes({ approve: entry }, { binding: { ...binding, pendingNotes: false } }).approve);
 });

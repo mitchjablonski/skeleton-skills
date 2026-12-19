@@ -1,9 +1,8 @@
 """#75 listener phase: own the loopback decision listener. Not attached.
 
 `lib/strict-launcher.py` still has None in its listener slot. make_adapter()
-needs a select(context) that reads what the earlier phases publish, and that
-contract isn't agreed yet (docs/strict-protected-bootstrap.md, "Listener phase").
-The page is read-only: no code issuance exists, so none is offered.
+needs a select(context) that reads what the earlier phases publish. Those phases
+aren't attached yet (docs/strict-protected-bootstrap.md, "Listener phase"). The page is read-only: no code issuance exists, so none is offered.
 
 Linux only. The worker starts no processes, so its own exit is the whole proof.
 """
@@ -27,7 +26,7 @@ _PR_SET_PDEATHSIG = 1
 _MAX_REPLY = 8192
 _PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
 _STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
-               "captureVersion", "approvedVersion", "approvedCaptureVersion"}
+               "captureVersion", "approvedVersion", "approvedCaptureVersion", "revision"}
 
 
 class _Link:
@@ -145,15 +144,18 @@ def _page_binding(state):
     """The page's binding for an authority state, or None. The authority has no
     pendingNotes: True is the value under which no approve code can be offered."""
     if (type(state) is not dict or set(state) != _STATE_KEYS or type(state["phase"]) is not str
-            or state["phase"] not in _PAGE_PHASES):
+            or state["phase"] not in _PAGE_PHASES or type(state["revision"]) is not int
+            or not 0 <= state["revision"] < 1 << 53):
         return None
-    return {**state, "phase": _PAGE_PHASES[state["phase"]], "pendingNotes": True}
+    page = {**state, "phase": _PAGE_PHASES[state["phase"]], "pendingNotes": True}
+    del page["revision"]  # The page has no field for it.
+    return page
 
 
 def make_adapter(select):
     """select(context) returns exactly node, captures, state and generation: a
-    verified absolute Node path, the absolute capture store directory, the nine
-    _STATE_KEYS as the authority names them, and the generation they came from."""
+    verified absolute Node path, the absolute capture store directory, the binding
+    the authority attachment returned, and the generation it came from."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}

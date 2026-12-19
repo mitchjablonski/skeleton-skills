@@ -289,13 +289,13 @@ state answer against the selected binding, and revokes that tab.
   browser phase, and `viewed(seconds)`, which is true once after the latest
   URL's tab loads the capture.
 
-**Assumed inputs, awaiting Codex and Gemini:**
+**Agreed inputs.** None is published yet, because those phases aren't attached:
 
 | From | Value | Why |
 | --- | --- | --- |
 | `preflight` or host configuration | Verified absolute Node path | Required: without it the phase refuses. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
-| `authority` | Protocol version, ids, round, phase, selected pair and approved pair, from one locked read, with its revision | `state()` omits the ids, round and approved pair |
+| `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
 | `readiness` | A report from that generation that matches the authority's revision, phase, review and capture | Otherwise the page could show a different state from the console |
 
@@ -307,13 +307,14 @@ page's `scaffold` and `finalized` to `done`, and refuses any other name.
 declaration can't change that yet: it appears only beside an approve code, and
 it is never sent to the listener. Code issuance has to settle this.
 
-**Still open:**
-- **Refresh:** nothing tells the listener about a later decision or Recapture, so
-  it would go on showing the launch state as current. The recommendation is a
-  private one-way pipe from the host, carrying a fresh full binding after each
-  commit. A closed pipe or malformed message would make the listener refuse. The
-  slot stays empty until this exists.
-- **Code issuance:** none exists. The first version is read-only.
+**Not built yet:**
+- **Updates:** the listener shows only the launch state, so it would go on showing
+  that as current after a decision or Recapture. The agreed design is a one-way
+  pipe from the host carrying a fresh full binding after each commit. A change
+  revokes the stale view. End of file, an invalid message or a missed update makes
+  the listener refuse. The slot stays empty until this exists.
+- **Code issuance:** Codex owns it, and Claude owns the page side. The first version
+  is read-only.
 
 ## Connection lifetime
 
