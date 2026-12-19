@@ -336,6 +336,9 @@ For the initial console state read, the private fixture report distinguishes
 `console-state-client-timeout` (the client timer fired),
 `console-state-channel-closed` (the channel closed without a valid reply)
 and `console-state-authority-unavailable` (a valid unavailable reply).
+Locally refused reads keep the generic `console-state-unavailable` label
+when the channel was already closed, a request was in flight or the
+call limit was reached. Failed decisions carry no state-read label.
 The timer can fire while a reply waits to be read. It does not identify
 which process was slow. These labels never change a decision, the public
 channel result, or the timeout. No raw error or terminal input is reported.
