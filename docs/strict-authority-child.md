@@ -4,7 +4,12 @@
 
 The host can call `reopenSelectedHistory(plan, selection)` during the
 history phase. Pin the project, session, review round, revision, review
-version, capture version and phase independently. Only a live `skeleton`
+version, capture version, phase and `authorityInstanceId` independently.
+Retain `humanRecordInstanceId(record)` at trusted enrollment. Never derive
+the expected value from the candidate at reopen. It identifies the original
+enrollment even after a reshape changes the current epoch. It cannot detect
+rollback within that enrollment or protect a lost or rewritten host pin.
+Only a live `skeleton`
 with no approved pair or a live `fill` with its matching approved pair is
 eligible. The check replays the authority and verifies the stored capture
 under lock. It returns the server enrollment only after the mount approval
@@ -13,6 +18,7 @@ check and lock release succeed. No missing history is created.
 At authority startup, `serveSelectedAuthority(endpoint, plan, selection,
 observeUnderLock)` repeats that check. It derives both directories from
 the verified layout and attaches the four-method server only on success.
+The server checks the instance again at open and on every locked read.
 Keep other writers excluded throughout startup. The observer must be
 synchronous and must independently establish that the observed workspace
 is quiescent. Reopening and reading state do not call it. A rejected
