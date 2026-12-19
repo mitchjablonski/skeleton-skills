@@ -327,6 +327,7 @@ print(json.dumps({"leader": os.getpid(), "child": child.pid}), flush=True)
     const storeParent = path.join(tmp, "store");
     const project = path.join(tmp, "project");
     const scratch = path.join(tmp, "scratch");
+    const privateDir = path.join(tmp, "private");
     fs.mkdirSync(storeParent, { mode: 0o700 });
     fs.mkdirSync(project, { mode: 0o700 });
 
@@ -338,7 +339,7 @@ def swap_node(c):
         f.write("#!/bin/sh\necho HIJACKED > " + DATA["marker"] + "\n")
     os.chmod(DATA["swappedNode"], 0o755)
     return directories_adapter(c)
-directories_adapter = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"])
+directories_adapter = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"])
 r_swap = valid_receipt(DATA["swappedSha"])
 pf_swap = make_ok_preflight(expected_receipt=r_swap, observe_runtime=lambda p, c: r_swap, node_path=DATA["swappedNode"])
 assert run_with({"preflight": pf_swap, "directories": swap_node}) == refusal("directories", "evidence-invalid", "not-started")
@@ -478,7 +479,7 @@ for key, pid in pids.items():
     except ProcessLookupError:
         continue
     raise AssertionError(f"{key} pid {pid} leaked after timeout")
-`, { tmp, swappedNode, swappedSha, marker, pidFile, slowExe, slowSha, groupExe, groupSha, storeParent, project, scratch });
+`, { tmp, swappedNode, swappedSha, marker, pidFile, slowExe, slowSha, groupExe, groupSha, storeParent, project, scratch, privateDir });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -491,6 +492,7 @@ plainTest("directories default slot, // paths, overlaps, umask NotAcquired guard
     const storeParent = path.join(tmp, "store");
     const project = path.join(tmp, "project");
     const scratch = path.join(tmp, "scratch");
+    const privateDir = path.join(tmp, "private");
     const existingDir = path.join(tmp, "existing-dir");
     const existingFile = path.join(tmp, "existing-file");
     const danglingLink = path.join(tmp, "dangling-link");
@@ -526,47 +528,71 @@ plainTest("directories default slot, // paths, overlaps, umask NotAcquired guard
     fs.writeFileSync(storeNode, storeNodeSrc, { mode: 0o755 });
     fs.chmodSync(storeNode, 0o755);
     const storeNodeSha = createHash("sha256").update(storeNodeSrc).digest("hex");
+    const privNodeDir = path.join(tmp, "priv-with-node");
+    fs.mkdirSync(privNodeDir, { mode: 0o700 });
+    const privNodeMarker = path.join(tmp, "priv-node-ran");
+    const privNode = path.join(privNodeDir, "node");
+    const privNodeSrc = `#!/bin/sh\necho RAN > ${JSON.stringify(privNodeMarker)}\nprintf '{"ok":true}'\n`;
+    fs.writeFileSync(privNode, privNodeSrc, { mode: 0o755 });
+    fs.chmodSync(privNode, 0o755);
+    const privNodeSha = createHash("sha256").update(privNodeSrc).digest("hex");
 
     runPy(String.raw`
 pf_ok = make_ok_preflight()
 # Default unconfigured slot.
 assert run_with({"preflight": pf_ok, "directories": dirs_mod["directories"]}) == refusal("directories", "prerequisite-unavailable", "not-started")
 
+# Missing private_path refuses cleanly.
+d_no_priv = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], check_history=lambda *a: None)
+assert run_with({"preflight": pf_ok, "directories": d_no_priv}) == refusal("directories", "prerequisite-unavailable", "not-started")
+
 # Missing/wrong preflight schema.
-d_good = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], check_history=lambda *a: None)
+d_good = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"], check_history=lambda *a: None)
 assert run_with({"preflight": ok, "directories": d_good}) == refusal("directories", "evidence-invalid", "not-started")
 def bad_schema_pf(c):
     c.publish({"schema": "wrong", "node": {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}})
     return {"phase": "preflight", "ok": True}
 assert run_with({"preflight": bad_schema_pf, "directories": d_good}) == refusal("directories", "evidence-invalid", "not-started")
-assert not os.path.exists(DATA["scratch"])
+assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"])
 
-# Leading //, overlaps (store/project, store/scratch, project/scratch), non-canonical, bad stage_name, /mnt scratch, missing/symlink project.
+# Leading //, overlaps (store/project/scratch/private/history), non-canonical, bad stage_name, /mnt scratch/private, missing/symlink project.
+base_kw = {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": DATA["scratch"], "private_path": DATA["privateDir"]}
 for label, kwargs, expected_code in [
-    ("overlap-store-project", {"store_parent": DATA["project"], "project": DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
-    ("overlap-store-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": os.path.join(DATA["storeParent"], "scr")}, "evidence-invalid"),
-    ("overlap-project-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": os.path.join(DATA["project"], "scr")}, "evidence-invalid"),
-    ("non-canonical", {"store_parent": DATA["storeParent"] + "/", "project": DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
-    ("double-slash-store", {"store_parent": "/" + DATA["storeParent"], "project": DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
-    ("double-slash-project", {"store_parent": DATA["storeParent"], "project": "/" + DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
-    ("double-slash-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": "/" + DATA["scratch"]}, "evidence-invalid"),
-    ("double-slash-mnt-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": "//mnt/c/scratch"}, "evidence-invalid"),
-    ("bad-stage", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": DATA["scratch"], "stage_name": "a/b"}, "evidence-invalid"),
-    ("mnt-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": "/mnt/c/scratch"}, "prerequisite-unavailable"),
-    ("missing-project", {"store_parent": DATA["storeParent"], "project": os.path.dirname(DATA["storeParent"]) + "/missing", "scratch_path": DATA["scratch"]}, "prerequisite-unavailable"),
-    ("symlink-project", {"store_parent": DATA["storeParent"], "project": DATA["symProject"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
+    ("overlap-store-project", {**base_kw, "store_parent": DATA["project"]}, "evidence-invalid"),
+    ("overlap-store-scratch", {**base_kw, "scratch_path": os.path.join(DATA["storeParent"], "scr")}, "evidence-invalid"),
+    ("overlap-project-scratch", {**base_kw, "scratch_path": os.path.join(DATA["project"], "scr")}, "evidence-invalid"),
+    ("overlap-private-store", {**base_kw, "private_path": os.path.join(DATA["storeParent"], "priv")}, "evidence-invalid"),
+    ("overlap-private-project", {**base_kw, "private_path": os.path.join(DATA["project"], "priv")}, "evidence-invalid"),
+    ("overlap-private-scratch", {**base_kw, "private_path": os.path.join(DATA["scratch"], "priv")}, "evidence-invalid"),
+    ("overlap-private-history", {**base_kw, "private_path": os.path.join(DATA["storeParent"], "history-v1", "priv")}, "evidence-invalid"),
+    ("non-canonical", {**base_kw, "store_parent": DATA["storeParent"] + "/"}, "evidence-invalid"),
+    ("double-slash-store", {**base_kw, "store_parent": "/" + DATA["storeParent"]}, "evidence-invalid"),
+    ("double-slash-project", {**base_kw, "project": "/" + DATA["project"]}, "evidence-invalid"),
+    ("double-slash-scratch", {**base_kw, "scratch_path": "/" + DATA["scratch"]}, "evidence-invalid"),
+    ("double-slash-private", {**base_kw, "private_path": "/" + DATA["privateDir"]}, "evidence-invalid"),
+    ("double-slash-mnt-scratch", {**base_kw, "scratch_path": "//mnt/c/scratch"}, "evidence-invalid"),
+    ("double-slash-mnt-private", {**base_kw, "private_path": "//mnt/c/private"}, "evidence-invalid"),
+    ("bad-stage", {**base_kw, "stage_name": "a/b"}, "evidence-invalid"),
+    ("mnt-scratch", {**base_kw, "scratch_path": "/mnt/c/scratch"}, "prerequisite-unavailable"),
+    ("mnt-private", {**base_kw, "private_path": "/mnt/c/private"}, "prerequisite-unavailable"),
+    ("missing-project", {**base_kw, "project": os.path.dirname(DATA["storeParent"]) + "/missing"}, "prerequisite-unavailable"),
+    ("symlink-project", {**base_kw, "project": DATA["symProject"]}, "evidence-invalid"),
 ]:
     d = make_directories(**kwargs, check_history=lambda *a: None)
     assert run_with({"preflight": pf_ok, "directories": d}) == refusal("directories", expected_code, "not-started"), label
-    assert not os.path.exists(DATA["scratch"]), label
+    assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"]), label
 
-# Unsafe scratch ancestor (0o777 without sticky bit).
-d_unsafe_anc = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["worldScratch"], check_history=lambda *a: None)
+# Unsafe scratch and private ancestors (0o777 without sticky bit).
+d_unsafe_anc = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["worldScratch"], private_path=DATA["privateDir"], check_history=lambda *a: None)
 assert run_with({"preflight": pf_ok, "directories": d_unsafe_anc}) == refusal("directories", "evidence-invalid", "not-started")
-assert not os.path.exists(DATA["worldScratch"])
+assert not os.path.exists(DATA["worldScratch"]) and not os.path.exists(DATA["privateDir"])
+world_priv = os.path.join(os.path.dirname(DATA["worldScratch"]), "private")
+d_unsafe_priv_anc = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=world_priv, check_history=lambda *a: None)
+assert run_with({"preflight": pf_ok, "directories": d_unsafe_priv_anc}) == refusal("directories", "evidence-invalid", "stopped")
+assert not os.path.exists(world_priv) and not os.path.exists(DATA["scratch"])
 
 # Helper contract failures: exit code != 0, extra keys in JSON, invalid JSON.
-d_real = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"])
+d_real = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"])
 for label, hinfo, expected_code in [
     ("exit1", DATA["hExit1"], "step-failed"),
     ("extra-key", DATA["hExtra"], "evidence-invalid"),
@@ -576,7 +602,7 @@ for label, hinfo, expected_code in [
     pf_h = make_ok_preflight(expected_receipt=r_h, observe_runtime=lambda p, c, obs=r_h: obs, node_path=hinfo["path"])
     assert run_with({"preflight": pf_h, "directories": d_real}) == refusal("directories", expected_code, "not-started"), label
 
-# Node inside project or storeParent is refused through directories even with default preflight excluded_roots=().
+# Node inside project, storeParent, or privatePath is refused through directories even with default preflight excluded_roots=().
 r_proj_node = valid_receipt(DATA["projNodeSha"])
 pf_proj_node = make_ok_preflight(expected_receipt=r_proj_node, observe_runtime=lambda p, c: r_proj_node, node_path=DATA["projNode"])
 assert run_with({"preflight": pf_proj_node, "directories": d_real}) == refusal("directories", "evidence-invalid", "not-started")
@@ -586,16 +612,24 @@ r_store_node = valid_receipt(DATA["storeNodeSha"])
 pf_store_node = make_ok_preflight(expected_receipt=r_store_node, observe_runtime=lambda p, c: r_store_node, node_path=DATA["storeNode"])
 assert run_with({"preflight": pf_store_node, "directories": d_real}) == refusal("directories", "evidence-invalid", "not-started")
 assert not os.path.exists(DATA["storeNodeMarker"]) and not os.path.exists(DATA["scratch"])
+d_priv_node = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privNodeDir"])
+r_priv_node = valid_receipt(DATA["privNodeSha"])
+pf_priv_node = make_ok_preflight(expected_receipt=r_priv_node, observe_runtime=lambda p, c: r_priv_node, node_path=DATA["privNode"])
+assert run_with({"preflight": pf_priv_node, "directories": d_priv_node}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["privNodeMarker"]) and not os.path.exists(DATA["scratch"])
 
-# Scratch collisions leave existing entries untouched.
+# Scratch and privatePath collisions leave existing entries untouched.
 for label, target in [("dir", DATA["existingDir"]), ("file", DATA["existingFile"]), ("dangling", DATA["danglingLink"])]:
-    d = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=target, check_history=lambda *a: None)
+    d = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=target, private_path=DATA["privateDir"], check_history=lambda *a: None)
     assert run_with({"preflight": pf_ok, "directories": d}) == refusal("directories", "evidence-invalid", "not-started"), label
     assert os.path.lexists(target), label
+    d_p = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=target, check_history=lambda *a: None)
+    assert run_with({"preflight": pf_ok, "directories": d_p}) == refusal("directories", "evidence-invalid", "stopped"), label
+    assert os.path.lexists(target) and not os.path.exists(DATA["scratch"]), label
 
 # Restrictive umask: mkdir succeeds but open fails -> MUST report unproven, NOT not-started.
 umask_scratch = os.path.join(DATA["tmp"], "umask-scratch")
-d_umask = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=umask_scratch, check_history=lambda *a: None)
+d_umask = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=umask_scratch, private_path=DATA["privateDir"], check_history=lambda *a: None)
 old_umask = os.umask(0o700)
 try:
     res_umask = run_with({"preflight": pf_ok, "directories": d_umask})
@@ -628,10 +662,10 @@ class FakeCtx:
         return {"schema": "strict-launcher-preflight/v1", "node": {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}}
     def reopen_proof(self): return {"stopProof": "gen1"}
     def remaining(self): return 10.0
-d_enroll_restart = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=True, check_history=lambda *a: None)
+d_enroll_restart = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"], first_enrollment=True, check_history=lambda *a: None)
 assert d_enroll_restart(FakeCtx()) == {"phase": "directories", "ok": False, "code": "evidence-invalid"}
 
-# WorkspaceStage F3 last gate failure removes freshly created scratch before history runs.
+# WorkspaceStage F3 last gate failure removes freshly created scratch AND privatePath before history runs.
 history_called = []
 def fail_history_marker(c):
     history_called.append(True)
@@ -640,9 +674,9 @@ class RefuseStage:
     def __init__(self, scratch, stage): self.closed = False
     def prepare(self): return False
     def close(self): self.closed = True
-d_f3_refuse = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], check_history=lambda *a: None, stage_factory=RefuseStage)
+d_f3_refuse = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"], check_history=lambda *a: None, stage_factory=RefuseStage)
 assert run_with({"preflight": pf_ok, "directories": d_f3_refuse, "history": fail_history_marker}) == refusal("directories", "prerequisite-unavailable", "stopped")
-assert not history_called and not os.path.exists(DATA["scratch"])
+assert not history_called and not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"])
 
 # Swapping scratch right before WorkspaceStage.prepare() refuses (retained) and leaves replacement untouched.
 moved = DATA["scratch"] + "-moved"
@@ -661,9 +695,9 @@ class SwapAndSucceedStage:
         for fd in self._identities.values(): os.close(fd)
         self._identities.clear()
 from pathlib import Path
-d_f3_swap = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], check_history=lambda *a: None, stage_factory=SwapAndSucceedStage)
+d_f3_swap = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"], check_history=lambda *a: None, stage_factory=SwapAndSucceedStage)
 assert run_with({"preflight": pf_ok, "directories": d_f3_swap, "history": fail_history_marker}) == refusal("directories", "evidence-invalid", "retained")
-assert os.path.exists(replacement_marker) and not history_called
+assert os.path.exists(replacement_marker) and not history_called and not os.path.exists(DATA["privateDir"])
 
 # Same swap check when stage exposes no _identities entry exercises the lstat(scratch_path) check directly.
 scratch_noid = DATA["scratch"] + "-noid"
@@ -680,9 +714,9 @@ class SwapNoIdentitiesStage:
         return True
     def close(self):
         pass
-d_f3_swap_noid = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=scratch_noid, check_history=lambda *a: None, stage_factory=SwapNoIdentitiesStage)
+d_f3_swap_noid = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=scratch_noid, private_path=DATA["privateDir"], check_history=lambda *a: None, stage_factory=SwapNoIdentitiesStage)
 assert run_with({"preflight": pf_ok, "directories": d_f3_swap_noid, "history": fail_history_marker}) == refusal("directories", "evidence-invalid", "retained")
-assert os.path.exists(rep_noid) and not history_called
+assert os.path.exists(rep_noid) and not history_called and not os.path.exists(DATA["privateDir"])
 
 # Descriptor-based removal deletes nested files/dirs/symlinks without following external symlinks.
 ext_dir = os.path.join(DATA["tmp"], "ext-keep")
@@ -701,7 +735,7 @@ finally:
     os.close(nfd)
 os.rmdir(nested_root)
 assert os.path.exists(ext_file)
-`, { tmp, storeParent, project, scratch, existingDir, existingFile, danglingLink, symProject, worldScratch, hExit1, hExtra, hBadJson, projNode, projNodeSha, projNodeMarker, storeNode, storeNodeSha, storeNodeMarker });
+`, { tmp, storeParent, project, scratch, privateDir, existingDir, existingFile, danglingLink, symProject, worldScratch, hExit1, hExtra, hBadJson, projNode, projNodeSha, projNodeMarker, storeNode, storeNodeSha, storeNodeMarker, privNodeDir, privNode, privNodeSha, privNodeMarker });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -714,15 +748,16 @@ plainTest("directories durable history on /dev/shm tmpfs refuses before creating
     const storeParent = path.join(tmp, "store");
     const project = path.join(tmp, "project");
     const scratch = path.join(tmp, "scratch");
+    const privateDir = path.join(tmp, "private");
     fs.mkdirSync(storeParent, { mode: 0o700 });
     fs.mkdirSync(project, { mode: 0o700 });
     runPy(String.raw`
 pf_ok = make_ok_preflight()
-d = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=True)
+d = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"], first_enrollment=True)
 res_shm = run_with({"preflight": pf_ok, "directories": d})
 assert res_shm == refusal("directories", "prerequisite-unavailable", "not-started"), res_shm
-assert not os.path.exists(DATA["scratch"])
-`, { storeParent, project, scratch });
+assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"])
+`, { storeParent, project, scratch, privateDir });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -735,31 +770,32 @@ storeTest("directories verifies real ext4 durable history, projectIdentity, F3 W
   const storeParent = path.join(tmp, "store");
   const project = path.join(tmp, "project");
   const scratch = path.join(tmp, "scratch");
+  const privateDir = path.join(tmp, "private");
   const historyRoot = path.join(storeParent, "history-v1");
   fs.mkdirSync(storeParent, { mode: 0o700 });
   fs.mkdirSync(project, { mode: 0o700 });
 
   runPy(String.raw`
 pf_ok = make_ok_preflight()
-d_reopen = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=False)
+d_reopen = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"], first_enrollment=False)
 res_missing = run_with({"preflight": pf_ok, "directories": d_reopen})
 assert res_missing == refusal("directories", "prerequisite-unavailable", "not-started"), res_missing
-assert not os.path.exists(DATA["scratch"])
+assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"])
 
 seen_enroll = {}
 def check_enroll(c):
     seen_enroll["dirs"] = c.published("directories")
     return {"phase": "history", "ok": False, "code": "step-failed"}
-d_enroll = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=True)
+d_enroll = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["privateDir"], first_enrollment=True)
 assert run_with({"preflight": pf_ok, "directories": d_enroll, "history": check_enroll}) == refusal("history", "step-failed", "stopped")
-assert not os.path.exists(DATA["historyRoot"]) and not os.path.exists(DATA["scratch"])
+assert not os.path.exists(DATA["historyRoot"]) and not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"])
 assert seen_enroll["dirs"]["history"]["firstEnrollment"] is True
 
 os.mkdir(DATA["historyRoot"], 0o700)
 for sub in ("authority-v1", "captures-v1", "mount-policy-v1"):
     os.mkdir(os.path.join(DATA["historyRoot"], sub), 0o700)
 assert run_with({"preflight": pf_ok, "directories": d_enroll}) == refusal("directories", "evidence-invalid", "not-started")
-assert not os.path.exists(DATA["scratch"])
+assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"])
 
 os.chmod(DATA["historyRoot"], 0o750)
 assert run_with({"preflight": pf_ok, "directories": d_reopen}) == refusal("directories", "evidence-invalid", "not-started")
@@ -770,11 +806,15 @@ def inspect_dirs(c):
     d = c.published("directories")
     seen["d"] = d
     seen["stageReady"] = d["workspaceStage"].ready()
+    seen["privateMode"] = os.lstat(d["privatePath"]).st_mode & 0o7777
     return {"phase": "history", "ok": False, "code": "step-failed"}
 assert run_with({"preflight": pf_ok, "directories": d_reopen, "history": inspect_dirs}) == refusal("history", "step-failed", "stopped")
 d = seen["d"]
 proj_st = os.lstat(DATA["project"])
 assert d["schema"] == "strict-launcher-directories/v1"
+assert d["privatePath"] == DATA["privateDir"]
+assert seen["privateMode"] == 0o700
+assert d["privatePath"] not in d["storePlan"]["writableBinds"]
 assert d["projectIdentity"] == {"dev": proj_st.st_dev, "ino": proj_st.st_ino}
 assert d["storePlan"] == {
     "storeParent": DATA["storeParent"],
@@ -792,6 +832,6 @@ assert d["history"] == {
 }
 assert d["stagePath"] == os.path.join(DATA["scratch"], "stage")
 assert seen["stageReady"] is False
-assert not os.path.exists(DATA["scratch"]) and os.path.isdir(DATA["historyRoot"])
-`, { storeParent, project, scratch, historyRoot });
+assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"]) and os.path.isdir(DATA["historyRoot"])
+`, { storeParent, project, scratch, privateDir, historyRoot });
 });

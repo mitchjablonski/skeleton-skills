@@ -156,6 +156,7 @@ def _check_durable_history_node(
     store_parent,
     project,
     scratch_path,
+    private_path,
     history_root,
     first_enrollment,
 ):
@@ -173,7 +174,7 @@ def _check_durable_history_node(
             node_sha256,
             ["--input-type=module", "-e", _HISTORY_CHECK_JS, dirs_uri, fs_uri],
             stdin_bytes=payload,
-            excluded_roots=(store_parent, project, scratch_path),
+            excluded_roots=(store_parent, project, scratch_path, private_path),
             allow_self_owned=allow_self_owned,
         )
     except _PinnedExecError as err:
@@ -194,11 +195,101 @@ def _check_durable_history_node(
     return "evidence-invalid"
 
 
+def _make_private_dir_hooks(context, target_path, label):
+    """Return `(acquire, release)` hooks for a fresh `0o700` per-launch directory."""
+
+    def acquire():
+        parent = os.path.dirname(target_path)
+        if not _safe_ancestors(parent):
+            raise context.NotAcquired("unsafe-ancestor")
+        try:
+            os.mkdir(target_path, 0o700)
+        except FileExistsError:
+            raise context.NotAcquired(f"{label}-exists")
+        except (FileNotFoundError, PermissionError):
+            raise context.NotAcquired("prerequisite-unavailable")
+        # After mkdir succeeded, raise NotAcquired ONLY if removal is proven.
+        fd = None
+        created = None
+        try:
+            fd = os.open(target_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            created = os.fstat(fd)
+            if (
+                not stat.S_ISDIR(created.st_mode)
+                or created.st_uid != os.geteuid()
+                or (created.st_mode & 0o077) != 0
+            ):
+                raise ValueError("not-private")
+            now = os.lstat(target_path)
+            if not os.path.samestat(created, now):
+                raise ValueError(f"{label}-replaced")
+            return (target_path, fd, created.st_dev, created.st_ino)
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if _remove_empty_scratch_proven(target_path, created):
+                raise context.NotAcquired(f"{label}-invalid")
+            raise RuntimeError(f"{label} cleanup unproven")
+
+    def release(handle):
+        target, fd, dev, ino = handle
+        ok = False
+        parent_fd = None
+        sub_fd = None
+        try:
+            parent_path = os.path.dirname(target)
+            base_name = os.path.basename(target)
+            if _safe_ancestors(parent_path):
+                parent_fd = os.open(parent_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                now = os.stat(base_name, dir_fd=parent_fd, follow_symlinks=False)
+                if (
+                    stat.S_ISDIR(now.st_mode)
+                    and not stat.S_ISLNK(now.st_mode)
+                    and now.st_dev == dev
+                    and now.st_ino == ino
+                ):
+                    sub_fd = os.open(
+                        base_name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=parent_fd,
+                    )
+                    sub_stat = os.fstat(sub_fd)
+                    if sub_stat.st_dev == dev and sub_stat.st_ino == ino:
+                        _remove_tree_same_dev_fd(sub_fd, dev)
+                        os.close(sub_fd)
+                        sub_fd = None
+                        os.rmdir(base_name, dir_fd=parent_fd)
+                        ok = True
+        except Exception:
+            ok = False
+        if sub_fd is not None:
+            try:
+                os.close(sub_fd)
+            except OSError:
+                ok = False
+        if parent_fd is not None:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                ok = False
+        try:
+            os.close(fd)
+        except OSError:
+            return False
+        return ok
+
+    return (acquire, release)
+
+
 def make_directories(
     *,
     store_parent=None,
     project=None,
     scratch_path=None,
+    private_path=None,
     stage_name="stage",
     first_enrollment=False,
     check_history=None,
@@ -207,7 +298,7 @@ def make_directories(
     """Build a directories phase adapter from host-owned paths."""
 
     def adapter(context):
-        if store_parent is None or project is None or scratch_path is None:
+        if store_parent is None or project is None or scratch_path is None or private_path is None:
             return _refuse("prerequisite-unavailable")
 
         try:
@@ -233,19 +324,26 @@ def make_directories(
             or not _is_canonical_abs(store_parent)
             or not _is_canonical_abs(project)
             or not _is_canonical_abs(scratch_path)
+            or not _is_canonical_abs(private_path)
             or not _safe_stage_name(stage_name)
         ):
             return _refuse("evidence-invalid")
+        history_root = os.path.join(store_parent, "history-v1")
         if (
             _overlaps(store_parent, project)
             or _overlaps(store_parent, scratch_path)
             or _overlaps(project, scratch_path)
+            or _overlaps(private_path, store_parent)
+            or _overlaps(private_path, project)
+            or _overlaps(private_path, scratch_path)
+            or _overlaps(private_path, history_root)
         ):
             return _refuse("evidence-invalid")
         if (
             _overlaps(node_path, store_parent)
             or _overlaps(node_path, project)
             or _overlaps(node_path, scratch_path)
+            or _overlaps(node_path, private_path)
         ):
             return _refuse("evidence-invalid")
 
@@ -253,8 +351,10 @@ def make_directories(
         if first_enrollment and context.reopen_proof() is not None:
             return _refuse("evidence-invalid")
 
-        # F3 early check before touching the filesystem for scratch.
+        # F3 early check before touching the filesystem for scratch or private profile.
         if scratch_path == "/mnt" or scratch_path.startswith("/mnt/"):
+            return _refuse("prerequisite-unavailable")
+        if private_path == "/mnt" or private_path.startswith("/mnt/"):
             return _refuse("prerequisite-unavailable")
 
         # Pin and record project identity for downstream phases.
@@ -283,11 +383,10 @@ def make_directories(
                 except OSError:
                     pass
 
-        history_root = os.path.join(store_parent, "history-v1")
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
 
-        # Read-only durable history check before creating scratch.
+        # Read-only durable history check before creating scratch or private profile.
         if check_history is not None:
             try:
                 hist_err = check_history(store_parent, history_root, first_enrollment, context)
@@ -306,98 +405,21 @@ def make_directories(
                 store_parent,
                 project,
                 scratch_path,
+                private_path,
                 history_root,
                 first_enrollment,
             )
             if hist_err is not None:
                 return _refuse(hist_err)
 
-        # Acquire fresh private per-launch scratch directory.
-        def acquire_scratch():
-            parent = os.path.dirname(scratch_path)
-            if not _safe_ancestors(parent):
-                raise context.NotAcquired("unsafe-ancestor")
-            try:
-                os.mkdir(scratch_path, 0o700)
-            except FileExistsError:
-                raise context.NotAcquired("scratch-exists")
-            except (FileNotFoundError, PermissionError):
-                raise context.NotAcquired("prerequisite-unavailable")
-            # After mkdir succeeded, raise NotAcquired ONLY if removal is proven.
-            fd = None
-            created = None
-            try:
-                fd = os.open(scratch_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                created = os.fstat(fd)
-                if (
-                    not stat.S_ISDIR(created.st_mode)
-                    or created.st_uid != os.geteuid()
-                    or (created.st_mode & 0o077) != 0
-                ):
-                    raise ValueError("not-private")
-                now = os.lstat(scratch_path)
-                if not os.path.samestat(created, now):
-                    raise ValueError("scratch-replaced")
-                return (scratch_path, fd, created.st_dev, created.st_ino)
-            except Exception:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                if _remove_empty_scratch_proven(scratch_path, created):
-                    raise context.NotAcquired("scratch-invalid")
-                raise RuntimeError("scratch cleanup unproven")
-
-        def release_scratch(handle):
-            target, fd, dev, ino = handle
-            ok = False
-            parent_fd = None
-            sub_fd = None
-            try:
-                parent_path = os.path.dirname(target)
-                base_name = os.path.basename(target)
-                if _safe_ancestors(parent_path):
-                    parent_fd = os.open(parent_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                    now = os.stat(base_name, dir_fd=parent_fd, follow_symlinks=False)
-                    if (
-                        stat.S_ISDIR(now.st_mode)
-                        and not stat.S_ISLNK(now.st_mode)
-                        and now.st_dev == dev
-                        and now.st_ino == ino
-                    ):
-                        sub_fd = os.open(
-                            base_name,
-                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                            dir_fd=parent_fd,
-                        )
-                        sub_stat = os.fstat(sub_fd)
-                        if sub_stat.st_dev == dev and sub_stat.st_ino == ino:
-                            _remove_tree_same_dev_fd(sub_fd, dev)
-                            os.close(sub_fd)
-                            sub_fd = None
-                            os.rmdir(base_name, dir_fd=parent_fd)
-                            ok = True
-            except Exception:
-                ok = False
-            if sub_fd is not None:
-                try:
-                    os.close(sub_fd)
-                except OSError:
-                    ok = False
-            if parent_fd is not None:
-                try:
-                    os.close(parent_fd)
-                except OSError:
-                    ok = False
-            try:
-                os.close(fd)
-            except OSError:
-                return False
-            return ok
+        # Acquire fresh private per-launch scratch and host-only private profile directories.
+        try:
+            scratch_handle = context.own(*_make_private_dir_hooks(context, scratch_path, "scratch"))
+        except context.NotAcquired as err:
+            return _refuse("prerequisite-unavailable" if str(err) == "prerequisite-unavailable" else "evidence-invalid")
 
         try:
-            scratch_handle = context.own(acquire_scratch, release_scratch)
+            private_handle = context.own(*_make_private_dir_hooks(context, private_path, "private"))
         except context.NotAcquired as err:
             return _refuse("prerequisite-unavailable" if str(err) == "prerequisite-unavailable" else "evidence-invalid")
 
@@ -424,11 +446,14 @@ def make_directories(
         except context.NotAcquired:
             return _refuse("prerequisite-unavailable")
 
-        # Confirm WorkspaceStage pinned the exact scratch descriptor we own.
+        # Confirm WorkspaceStage pinned the exact scratch descriptor we own, and privatePath was not swapped.
         owned_fd = scratch_handle[1]
+        private_fd = private_handle[1]
         try:
             owned_stat = os.fstat(owned_fd)
             if not os.path.samestat(owned_stat, os.lstat(scratch_path)):
+                return _refuse("evidence-invalid")
+            if not os.path.samestat(os.fstat(private_fd), os.lstat(private_path)):
                 return _refuse("evidence-invalid")
             identities = getattr(workspace_stage, "_identities", None)
             stage_root = getattr(workspace_stage, "scratch", None)
@@ -447,6 +472,7 @@ def make_directories(
                 "agentHome": "fresh-tmpfs",
                 "writableBinds": (scratch_path,),
             },
+            "privatePath": private_path,
             "projectIdentity": project_identity,
             "history": {
                 "root": history_root,
