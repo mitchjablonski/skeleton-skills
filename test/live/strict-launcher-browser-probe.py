@@ -108,9 +108,18 @@ def scanner_works():
 
 
 def files_with(directory, needle):
-    """(files holding the bytes, files that couldn't be read), by path in the directory."""
-    data = {str(p.relative_to(directory)): read(p) for p in sorted(Path(directory).rglob("*")) if p.is_file() and not p.is_symlink()}
-    return [name for name, value in data.items() if needle in (value or b"")], [name for name, value in data.items() if value is None]
+    """(files holding the bytes, files and directories that couldn't be read), by path in the directory."""
+    held, unread = [], []
+    name = lambda path: os.path.relpath(path, directory)
+    for folder, _, files in os.walk(directory, onerror=lambda error: unread.append(name(error.filename))):
+        for path in (Path(folder, file) for file in sorted(files)):
+            if path.is_file() and not path.is_symlink():
+                data = read(path)
+                if data is None:
+                    unread.append(name(path))
+                elif needle in data:
+                    held.append(name(path))
+    return held, unread
 
 
 def leftovers():
@@ -352,6 +361,10 @@ def main(node, *rest):
         planted = f"{profile}/data/Default/planted"
         Path(probe.private, planted).write_bytes(b"before" + probe.nonce + b"after")
         checks["the file search finds a planted token"] = files_with(probe.private, probe.nonce) == ([planted], [])
+        hidden = f"{profile}/data/hidden"
+        os.mkdir(Path(probe.private, hidden), 0)
+        checks["the file search reports an unreadable directory"] = files_with(probe.private, probe.nonce) == ([planted], [hidden])
+        os.rmdir(Path(probe.private, hidden))
         checks["lost scope: unproven, nothing runs on, URL file gone"] = (
             out["scopeKilled"]["cleanup"] == "unproven" and len(forced) > 2 and not running and bool(kept)
             and not any(p.name == "Preferences" for p in kept))
