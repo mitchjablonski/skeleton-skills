@@ -281,7 +281,8 @@ digest and serves the [decision listener](strict-decision-listener.md) on
 127.0.0.1. Before publishing, the adapter binds a tab, checks the authenticated
 state answer against the selected binding, and revokes that tab.
 - **Link:** requests and one-time URLs use a private socketpair. The worker gets
-  no environment, no terminal and no other inherited descriptor, and nothing
+  no environment, no terminal and no other inherited descriptor except the
+  read end of the update pipe, and nothing
   identifying appears in its arguments.
 - **Parent death:** the kernel kills the worker when the launcher dies, even if
   the worker is stopped or busy. It also exits when its link closes.
@@ -297,12 +298,13 @@ state answer against the selected binding, and revokes that tab.
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
+| `authority` | `updates`, the read descriptor of the update pipe | See "Updates" below. The phase refuses anything but the read end of a pipe |
 | `readiness` | That generation's `Report`, answering the readiness challenge | The binding is a startup snapshot and can already be stale. The phase refuses unless phase, revision and both selected versions match and admissions are `live` |
 
 The report has no round or approved pair. Those come only from the binding, and
 are trusted because the revision matches within the pinned authority. A commit
 after the report isn't caught here. The agent phase rechecks before the agent
-starts, and updates (below) will cover the page.
+starts, and updates (below) cover the page.
 
 The authority publishes its own phase names. The adapter maps `skeleton` to the
 page's `scaffold` and `finalized` to `done`, and refuses any other name.
@@ -312,12 +314,29 @@ page's `scaffold` and `finalized` to `done`, and refuses any other name.
 declaration can't change that yet: it appears only beside an approve code, and
 it is never sent to the listener. Code issuance has to settle this.
 
+**Updates.** The listener reads a one-way pipe, and the authority side has to
+write it. That writer doesn't exist yet, so the slot stays empty. Proposed rules
+for the writer:
+- **Message:** one JSON line holding the same ten fields as the startup `binding`,
+  sent after every durable commit. A commit that changed nothing may repeat the
+  last binding.
+- **Pipe:** created before the authority attaches, so no commit falls between the
+  startup binding and the first message. Only the authority holds the write end.
+  No other process may inherit it, or the listener never sees end of file.
+- **Closing:** the authority closes the pipe when admissions are revoked or a
+  write fails. Neither case has a message.
+
+What the listener does:
+- **On a change** it loads the new capture and revokes the live tab and any unused
+  URL. A new page needs a new `mint()`. The old page stays on screen until its
+  next request, which is refused. It doesn't notice by itself yet.
+- **It exits, which ends the session,** on end of file, an invalid message, another
+  enrollment, or a skipped revision. Each state change raises the revision by
+  exactly one, so a gap means a missed commit. A missed *last* commit leaves no
+  gap. Only closing the pipe reveals that.
+
 **Not built yet:**
-- **Updates:** the listener shows only the launch state, so it would go on showing
-  that as current after a decision or Recapture. The agreed design is a one-way
-  pipe from the host carrying a fresh full binding after each commit. A change
-  revokes the stale view. End of file, an invalid message or a missed update makes
-  the listener refuse. The slot stays empty until this exists.
+- **Update writer:** the authority side, above.
 - **Code issuance:** Codex owns it, and Claude owns the page side. The first version
   is read-only.
 

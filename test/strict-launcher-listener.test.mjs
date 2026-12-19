@@ -21,13 +21,13 @@ function selection(t) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, "root");
   fs.mkdirSync(root);
-  fs.writeFileSync(path.join(root, "a.js"), "// SKEL[1] step\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n");
-  const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
-  let capture;
-  try { capture = captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]); } finally { fs.closeSync(fd); }
-  const captures = path.join(base, "captures");
-  createCaptureStore(captures).put(capture);
-  return { node: process.execPath, captures, state: { protocolVersion: 2, projectId: "example-project",
+  const captures = path.join(base, "captures"), store = createCaptureStore(captures);
+  const [capture, second] = ["step", "another step"].map((title) => {
+    fs.writeFileSync(path.join(root, "a.js"), `// SKEL[1] ${title}\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n`);
+    const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try { return store.put(captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }])); } finally { fs.closeSync(fd); }
+  });
+  return { second: { reviewVersion: second.shapeVersion, captureVersion: second.captureVersion }, node: process.execPath, captures, state: { protocolVersion: 2, projectId: "example-project",
     sessionId: "example-session", reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion,
     captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null, revision: 0 } };
 }
@@ -37,6 +37,10 @@ import http.client, json, os, runpy, signal, subprocess, sys, time, traceback
 m = runpy.run_path("lib/strict-launcher.py")
 a = runpy.run_path("lib/strict-launcher-listener.py")
 chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
+second = chosen.pop("second")
+chosen["updates"], commits = os.pipe()
+def commit(state):
+    os.write(commits, json.dumps(state).encode() + b"\n")
 generation = chosen["generation"] = object()
 Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
 seen = {**{k: chosen["state"][k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
@@ -46,8 +50,8 @@ chosen["report"] = report()
 page = {**chosen["state"], "phase": "scaffold", "pendingNotes": True}
 del page["revision"]
 pids, started = [], a["_start"]
-def start(node, link):
-    child = started(node, link)
+def start(*args):
+    child = started(*args)
     pids.append(child.pid)
     return child
 a["make_adapter"].__globals__["_start"] = start
@@ -156,6 +160,10 @@ def browser(c):
         except FileNotFoundError:
             pass  # A finished connection just closed. An inherited descriptor would stay.
     assert held and secret not in held
+    pipe = os.readlink("/proc/self/fd/%d" % chosen["updates"])
+    ours = [fd for fd in os.listdir(proc + "fd") if fd == str(chosen["updates"])]
+    assert held.count(pipe) == len(ours) == 1, "the pipe is held once, for reading"
+    assert open(proc + "fdinfo/" + ours[0]).read().split()[3][-1] == "0"
     assert open(proc + "environ", "rb").read() == b""
     argv = open(proc + "cmdline", "rb").read()
     assert argv.count(b"\0") == 2 and b"example-" not in argv and chosen["captures"].encode() not in argv
@@ -214,6 +222,121 @@ refused("no report", None)
 refused("plain state", seen)
 # A commit after attachment: the report moved on, the binding did not.
 refused("commit", report(phase="fill", revision=1))
+`);
+});
+
+test("a commit revokes the page, and the next page shows the new state", linux, (t) => {
+  python(selection(t), String.raw`
+def until(call):
+    deadline = time.monotonic() + 5
+    while not call():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+def browser(c):
+    l, state = c.published("listener"), chosen["state"]
+    def opened():
+        tab = bind(l.mint(5))[1]["tab"]
+        status, body = view(l.port, tab)
+        assert status == 200
+        until(lambda: l.viewed(5))
+        return tab, body["view"]["binding"]
+    def apply(tab, state):
+        unused = l.mint(5) if tab is None else None
+        commit(state)
+        if tab is None:
+            time.sleep(0.2)
+            assert bind(unused) == (403, {"error": "nonce"}), "an unused URL dies too"
+        else:
+            until(lambda: view(l.port, tab) == (403, {"error": "tab-binding"}))
+        assert l.viewed(5) is False
+        _, binding = opened()
+        expected = {**state, "phase": {"skeleton": "scaffold", "fill": "fill"}[state["phase"]], "pendingNotes": True}
+        del expected["revision"]
+        assert binding == expected
+    tab, _ = opened()
+    commit(state)  # A commit that changed nothing.
+    time.sleep(0.2)
+    assert view(l.port, tab)[0] == 200
+    recaptured = {**state, **second, "revision": 1}
+    apply(tab, recaptured)
+    approved = {**recaptured, "phase": "fill", "revision": 2, "approvedVersion": second["reviewVersion"], "approvedCaptureVersion": second["captureVersion"]}
+    apply(None, approved)
+    # Two commits in one write, the first cut in half.
+    tab, _ = opened()
+    first = {**state, "revision": 3, "reviewRoundId": "next-round"}
+    data = b"".join(json.dumps(s).encode() + b"\n" for s in (first, {**first, **second, "revision": 4}))
+    os.write(commits, data[:40])
+    time.sleep(0.1)
+    assert view(l.port, tab)[0] == 200
+    os.write(commits, data[40:])
+    until(lambda: view(l.port, tab)[0] == 403)
+    assert opened()[1]["captureVersion"] == second["captureVersion"]
+    return ok(c)
+check(launch(browser), "agent", "prerequisite-unavailable")
+`);
+});
+
+test("a lost, invalid or skipped update ends the listener", linux, (t) => {
+  python(selection(t), String.raw`
+state = chosen["state"]
+changed = {**state, **second, "revision": 1}
+line = lambda value: json.dumps(value).encode() + b"\n"
+bad = {
+    "skipped": line({**changed, "revision": 2}), "same revision": line({**changed, "revision": 0}),
+    "not JSON": b"{\n", "null": b"null\n", "too long": b"x" * 20000, "other session": line({**changed, "sessionId": "other-session"}),
+    "other project": line({**changed, "projectId": "other-project"}), "page phase": line({**changed, "phase": "scaffold"}),
+    "missing field": line({k: v for k, v in changed.items() if k != "approvedVersion"}), "extra field": line({**changed, "x": 1}),
+    "notes": line({**changed, "pendingNotes": False}), "unknown capture": line({**changed, "captureVersion": "0" * 64}),
+    "mismatched pair": line({**changed, "reviewVersion": state["reviewVersion"]}), "negative": line({**changed, "revision": -1}),
+    "end of file": None, "cut off": line(changed)[:-5],
+}
+for name, data in bad.items():
+    read, write = os.pipe()
+    def browser(c):
+        child = c.published("listener").process
+        assert child.poll() is None
+        if data is not None:
+            os.write(write, data)
+        if name in ("end of file", "cut off"):
+            os.close(write)
+        assert child.wait(timeout=5) == 1, name
+        return ok(c)
+    check(launch(browser, updates=read), "agent", "step-failed")
+    os.close(read)
+# Going back is refused too, after a good update.
+def browser(c):
+    commit(changed)
+    commit(state)
+    assert c.published("listener").process.wait(timeout=5) == 1
+    return ok(c)
+check(launch(browser), "agent", "step-failed")
+`);
+});
+
+test("a commit already waiting when the listener starts is never hidden", linux, (t) => {
+  python(selection(t), String.raw`
+commit({**chosen["state"], **second, "revision": 1})
+def browser(c):
+    l = c.published("listener")
+    assert view(l.port, bind(l.mint(5))[1]["tab"])[1]["view"]["binding"]["captureVersion"] == second["captureVersion"]
+    return ok(c)
+refusal = launch(browser)
+assert (refusal["phase"], refusal["code"]) in (("listener", "step-failed"), ("agent", "prerequisite-unavailable")), refusal
+`);
+});
+
+test("updates must be the read end of a pipe", linux, (t) => {
+  python(selection(t), String.raw`
+import socket
+pair = socket.socketpair()
+both = os.open("/dev/null", os.O_RDWR)
+plain = os.open("/dev/null", os.O_RDONLY)
+os.dup2(chosen["updates"], 0)  # The worker's stdin would replace it.
+closed, write = os.pipe()
+os.close(closed)
+for updates in (None, True, 0, "3", commits, pair[0].fileno(), both, plain, closed, 1 << 20):
+    refusal = launch(updates=updates)
+    assert (refusal["phase"], refusal["code"], pids) == ("listener", "evidence-invalid", []), (updates, refusal)
 `);
 });
 
@@ -315,10 +438,17 @@ launch(browser, deadlines={"browser": 60})`), { cwd: ROOT, env: {}, stdio: ["ign
 test("the worker also ends when its link closes or a request is out of turn", linux, async (t) => {
   python(selection(t), String.raw`
 link = a["_Link"]()
-child = start(chosen["node"], link)
-assert type(link.ask({"op": "open", "captures": chosen["captures"], "binding": page}, 10)["port"]) is int
+child = start(chosen["node"], link, chosen["updates"])
+assert type(link.ask({"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": chosen["updates"]}, 10)["port"]) is int
 link.close()
 assert child.wait(timeout=5) == 0
+link = a["_Link"]()
+child = start(chosen["node"], link, chosen["updates"])
+request = {"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": chosen["updates"]}
+link.parent.sendall(json.dumps(request).encode() + b"\n" + json.dumps(request).encode() + b"\n")
+assert child.wait(timeout=5) == 1
+assert link.parent.recv(100) == b"", "no reply to either request"
+link.close()
 `);
   for (const [input, status] of [["", 0], ["{\"op\":\"mint\",\"phrase\":null}\n", 1], ["not json\n", 1], ["{}\n{}\n", 1]]) {
     const child = spawn(process.execPath, [WORKER], { env: {}, stdio: ["pipe", "ignore", "ignore"] });
