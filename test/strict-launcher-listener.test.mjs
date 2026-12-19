@@ -38,7 +38,12 @@ m = runpy.run_path("lib/strict-launcher.py")
 a = runpy.run_path("lib/strict-launcher-listener.py")
 chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
 second = chosen.pop("second")
-chosen["updates"], commits = os.pipe()
+def fresh():
+    """A new update pipe. The phase closes its read end, so each launch needs one."""
+    global commits
+    read, commits = os.pipe()
+    chosen["updates"] = os.fdopen(read, "rb", buffering=0)
+fresh()
 def commit(state):
     os.write(commits, json.dumps(state).encode() + b"\n")
 generation = chosen["generation"] = object()
@@ -70,7 +75,12 @@ def shown(adapter):  # The launcher hides details, and a failing test needs them
 def launch(browser=ok, listener=None, deadlines=None, **changes):
     adapter = listener or a["make_adapter"](lambda c: {**chosen, **changes})
     steps = {**{p: ok for p in m["PHASES"]}, "listener": adapter, "browser": shown(browser), "agent": stop_here}
-    return m["rehearse_launcher"](steps, deadlines)
+    try:
+        return m["rehearse_launcher"](steps, deadlines)
+    finally:
+        if chosen["updates"].closed:
+            os.close(commits)
+            fresh()
 def check(refusal, phase, code, cleanup="stopped"):
     assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
 def gone():
@@ -182,8 +192,11 @@ def browser(c):
     bound = [row.split()[1] for kind in ("tcp", "tcp6", "udp", "udp6") for row in open("/proc/net/" + kind).readlines()[1:]
              if row.split()[9] in inodes and (kind[0] == "u" or row.split()[3] == "0A")]
     assert bound == ["0100007F:%04X" % c.published("listener").port], "127.0.0.1 and nothing else"
-    pipe = os.readlink("/proc/self/fd/%d" % chosen["updates"])
-    ours = [fd for fd in os.listdir(proc + "fd") if fd == str(chosen["updates"])]
+    def holding(where):
+        return [fd for fd in os.listdir(where) if os.path.lexists(where + "/" + fd) and os.readlink(where + "/" + fd) == pipe]
+    pipe = os.readlink("/proc/self/fd/%d" % commits)
+    ours = holding(proc + "fd")
+    assert chosen["updates"].closed and holding("/proc/self/fd") == [str(commits)], "the launcher keeps no read end"
     assert held.count(pipe) == len(ours) == 1, "the pipe is held once, for reading"
     assert open(proc + "fdinfo/" + ours[0]).read().split()[3][-1] == "0"
     assert open(proc + "environ", "rb").read() == b""
@@ -198,15 +211,35 @@ check(launch(browser), "agent", "prerequisite-unavailable")
 
 test("missing, malformed or mismatched inputs refuse and leave nothing running", linux, (t) => {
   python(selection(t), String.raw`
+links = []
+class Link(a["_Link"]):
+    def __init__(self):
+        super().__init__()
+        links.append(self)
+a["make_adapter"].__globals__["_Link"] = Link
 def refused(code, **changes):
     refusal = launch(**changes)
     assert (refusal["phase"], refusal["code"]) == ("listener", code), (changes, refusal)
     gone()
 refused("prerequisite-unavailable", node=None)
-for changes in (dict(node="node"), dict(captures="captures"), dict(state=None), dict(generation=None), dict(extra=1)):
+for changes in (dict(node="node"), dict(captures="captures"), dict(node="/" + chosen["node"]), dict(captures="/" + chosen["captures"]),
+                dict(node="/usr/.." + chosen["node"]), dict(captures=chosen["captures"] + "/"), dict(state=None), dict(generation=None), dict(extra=1)):
     refused("evidence-invalid", **changes)
 assert pids == [], "nothing starts before the inputs are checked"
-check(launch(node="/nonexistent/node"), "listener", "step-failed", "stopped")
+refused("prerequisite-unavailable", node="/nonexistent/node")
+assert links == [], "refused before the link exists"
+plain = os.path.dirname(chosen["captures"]) + "/not-a-program"
+open(plain, "w").close()
+for node in (plain, os.path.dirname(plain)):  # There, but it can't be started.
+    check(launch(node=node), "listener", "step-failed", "stopped")
+assert len(links) == 2
+class Removes(Link):  # Node disappears between the check and the start.
+    def __init__(self):
+        super().__init__()
+        os.unlink(plain)
+a["make_adapter"].__globals__["_Link"] = Removes
+check(launch(node=plain), "listener", "prerequisite-unavailable", "stopped")
+a["make_adapter"].__globals__["_Link"] = Link
 assert pids == []
 good = chosen["state"]
 for state in ({**good, "phase": "scaffold"}, {**good, "phase": "done"}, {**good, "phase": None}, {**good, "phase": []},
@@ -312,7 +345,7 @@ changed = {**state, **second, "revision": 1}
 line = lambda value: json.dumps(value).encode() + b"\n"
 bad = {
     "skipped": line({**changed, "revision": 2}), "same revision": line({**changed, "revision": 0}),
-    "not JSON": b"{\n", "null": b"null\n", "too long": b"x" * 20000, "other session": line({**changed, "sessionId": "other-session"}),
+    "not JSON": b"{\n", "null": b"null\n", "too long": b"x" * 20000, "padded past the limit": b" " * 20000 + line(changed), "other session": line({**changed, "sessionId": "other-session"}),
     "other project": line({**changed, "projectId": "other-project"}), "page phase": line({**changed, "phase": "scaffold"}),
     "missing field": line({k: v for k, v in changed.items() if k != "approvedVersion"}), "extra field": line({**changed, "x": 1}),
     "notes": line({**changed, "pendingNotes": False}), "unknown capture": line({**changed, "captureVersion": "0" * 64}),
@@ -330,8 +363,18 @@ for name, data in bad.items():
             os.close(write)
         assert child.wait(timeout=5) == 1, name
         return ok(c)
-    check(launch(browser, updates=read), "agent", "step-failed")
-    os.close(read)
+    check(launch(browser, updates=os.fdopen(read, "rb", buffering=0)), "agent", "step-failed")
+# The authority finds out at its next write, before any teardown.
+def browser(c):
+    child = c.published("listener").process
+    child.kill()
+    child.wait(timeout=5)
+    try:
+        commit(changed)
+    except BrokenPipeError:
+        return ok(c)
+    raise AssertionError("the write succeeded")
+check(launch(browser), "agent", "step-failed")
 # Going back is refused too, after a good update.
 def browser(c):
     commit(changed)
@@ -360,10 +403,16 @@ import socket
 pair = socket.socketpair()
 both = os.open("/dev/null", os.O_RDWR)
 plain = os.open("/dev/null", os.O_RDONLY)
-os.dup2(chosen["updates"], 0)  # The worker's stdin would replace it.
+number = chosen["updates"].fileno()
 closed, write = os.pipe()
-os.close(closed)
-for updates in (None, True, 0, "3", commits, pair[0].fileno(), both, plain, closed, 1 << 20):
+os.dup2(number, 0)  # The worker's stdin would replace it.
+opened = lambda fd, mode="rb": os.fdopen(fd, mode, buffering=0, closefd=False)
+shut = opened(number)
+shut.close()
+buffered, stale = os.fdopen(os.dup(number), "rb"), opened(closed)
+os.close(closed)  # Last, so that nothing above reuses the number.
+for updates in (None, True, number, "3", opened(0), opened(commits, "wb"), opened(pair[0].fileno()), opened(both), opened(plain),
+                shut, stale, buffered):
     refusal = launch(updates=updates)
     assert (refusal["phase"], refusal["code"], pids) == ("listener", "evidence-invalid", []), (updates, refusal)
 `);
@@ -467,13 +516,16 @@ launch(browser, deadlines={"browser": 60})`), { cwd: ROOT, env: {}, stdio: ["ign
 test("the worker also ends when its link closes or a request is out of turn", linux, async (t) => {
   python(selection(t), String.raw`
 link = a["_Link"]()
+number = chosen["updates"].fileno()
 child = start(chosen["node"], link, chosen["updates"])
-assert type(link.ask({"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": chosen["updates"]}, 10)["port"]) is int
+assert type(link.ask({"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": number}, 10)["port"]) is int
 link.close()
 assert child.wait(timeout=5) == 0
+fresh()
 link = a["_Link"]()
+number = chosen["updates"].fileno()
 child = start(chosen["node"], link, chosen["updates"])
-request = {"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": chosen["updates"]}
+request = {"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": number}
 link.parent.sendall(json.dumps(request).encode() + b"\n" + json.dumps(request).encode() + b"\n")
 assert child.wait(timeout=5) == 1
 assert link.parent.recv(100) == b"", "no reply to either request"
