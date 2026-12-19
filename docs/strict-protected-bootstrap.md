@@ -481,15 +481,19 @@ with any field this phase doesn't know, so a list under another name can't be mi
 real order: `preflight`, `directories`, `history`, `readiness`, `listener` and
 `browser`. Each select in it only picks published fields, so a phase that doesn't fit
 the one before it fails there. It covers a clean run and a restart, a refusal in each
-real phase, a child lost before the next phase, a phase that runs out of time, and
-teardown in reverse order. The launcher's own slots are unchanged, and it still
+real phase, a child lost before the next phase, a listener that is stopped, phases that
+run out of time, and teardown in reverse order. After every launch it looks in `/proc`
+for any process left behind. The launcher's own slots are unchanged, and it still
 refuses without the injected phases.
 
 **It doesn't prove** that a launch works, and strict stays `unverified`:
 - The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
   sandbox starts, no real authority opens the store, and no stop is saved.
-- The browser is a script, not Chrome. Preflight's observations and the operator's
-  mount policy are made up.
+- The browser is a script, not Chrome. Preflight's observations are made up, and so is
+  the operator metadata that history checks: its mount policy and the mount table.
+- The authority's binding comes from the host's pins, not from a store it opened. It
+  never sends an update, so nothing crosses the update pipe.
+- A restart reuses the same selection, so a session that moved on isn't covered.
 
 **What doesn't fit yet:**
 - `stage_generation` starts the authority and the console in one call, so neither

@@ -28,9 +28,7 @@ const BROWSER = String.raw`#!/usr/bin/python3 -IS
 import http.client, json, os, subprocess, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 data = [a.partition("=")[2] for a in sys.argv if a.startswith("--user-data-dir=")][0]
-helper = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
-with open(here + "/browser-pids", "a") as f:
-    f.write("%d\n%d\n" % (os.getpid(), helper.pid))
+subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 origin, nonce = json.load(open(data + "/Default/Preferences"))["session"]["startup_urls"][0].split("/#n=")
 def call(method, path, body=None, **headers):
     c = http.client.HTTPConnection(origin[7:], timeout=5)
@@ -86,7 +84,7 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
 }
 
 const PRELUDE = String.raw`
-import json, os, runpy, signal, socket, subprocess, sys, time, traceback
+import ctypes, json, os, runpy, signal, socket, subprocess, sys, time, traceback
 load = lambda name: runpy.run_path("lib/strict-" + name + ".py")
 m, G, seccomp, runtime = load("launcher"), load("protected-generation"), load("desktop-seccomp"), load("runtime-policy")
 D = json.loads(sys.stdin.read())
@@ -104,12 +102,12 @@ isolation = {name: {"ok": True} for name in ("interop", "mnt", "session_bus", "b
 
 def ok(c):
     return {"phase": c.phase, "ok": True}
-pids, events, reached = [], [], []
+events, reached = [], []
+# Processes whose parent dies come to this one, so after a launch none can hide from descendants().
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
 def peer(c, code, fds, *argv):
-    child = c.own_child(lambda: subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-c", code, *map(str, fds), *argv],
+    return c.own_child(lambda: subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-c", code, *map(str, fds), *argv],
         stdin=subprocess.DEVNULL, pass_fds=fds, env={}), subprocess.Popen.kill, lambda p: p.poll() is not None)
-    pids.append(child.pid)
-    return child
 AUTHORITY = "import socket, sys; socket.socket(fileno=int(sys.argv[1])).recv(1)"  # It holds both pipes until it is stopped.
 CONSOLE = """
 import json, os, sys, time
@@ -158,8 +156,7 @@ def console(c, **changes):
 def agent(c):
     for phase in REAL:
         reached.append(phase if c.published(phase) is not None else None)
-    pids.extend([c.published("listener").process.pid, c.published("browser").process.pid])
-    pids.append(c.own_child(lambda: subprocess.Popen(["/bin/true"]), subprocess.Popen.kill, lambda p: p.poll() is not None).pid)
+    c.own_child(lambda: subprocess.Popen(["/bin/true"]), subprocess.Popen.kill, lambda p: p.poll() is not None)
     return ok(c)
 def restart(c):
     c.publish("stopped")
@@ -201,17 +198,26 @@ class Watched:
         phase = self.phase
         return self._context.own(acquire, lambda v: (events.append(("release", phase)), release(v))[1])
 
-def alive(pid):
-    try:
-        return open("/proc/%d/stat" % pid).read().rpartition(")")[2].split()[0] != "Z"
-    except (FileNotFoundError, ProcessLookupError):
-        return False
+def descendants():
+    """Every live process below this one, from /proc: no phase has to say what it started."""
+    parents = {}
+    for name in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            state, parent = open("/proc/%s/stat" % name).read().rpartition(")")[2].split()[:2]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if state != "Z":
+            parents[int(name)] = int(parent)
+    found, more = set(), {os.getpid()}
+    while more:
+        more = {pid for pid, parent in parents.items() if parent in more} - found
+        found |= more
+    return sorted(found)
 def launch(deadlines=None, restarts=0, host=None, kept=(), **changes):
     """The refusal, or None. Whatever happened, nothing this launch made is left."""
-    for seen in (pids, events, reached):
-        seen.clear()
-    if os.path.exists(tools + "/browser-pids"):
-        os.unlink(tools + "/browser-pids")
+    events.clear()
+    reached.clear()
+    assert descendants() == []
     steps = {"authority": authority, "console": console, "agent": agent, "stop": ok, "restart": restart, **real(**(host or {})), **changes}
     def watched(adapter):
         def call(c):
@@ -223,9 +229,7 @@ def launch(deadlines=None, restarts=0, host=None, kept=(), **changes):
         return call
     trouble = []
     result = m["rehearse_launcher"]({phase: watched(steps[phase]) for phase in m["PHASES"]}, deadlines, restarts=restarts)
-    if os.path.exists(tools + "/browser-pids"):
-        pids.extend(map(int, open(tools + "/browser-pids").read().split()))
-    left = [pid for pid in pids if alive(pid)]
+    left = descendants()
     for pid in left:
         os.kill(pid, signal.SIGKILL)  # Started by this test.
     assert left == [], (left, result)
@@ -283,16 +287,24 @@ assert launch() is None, launch.trouble
 
 test("a lost child refuses the next phase, and a late one is stopped with everything before it", (t) => {
   python(setup(t), String.raw`
-browser = real()["browser"]
-for lost in ("authority", "console", "listener"):
-    def then_lose(c):
-        reply, value = browser(c), c.published(lost)
-        process = value["process"] if lost == "authority" else value.console if lost == "console" else value.process
-        process.kill()
-        process.wait()
-        return reply
-    refused("agent", "step-failed", browser=then_lose)
-    assert reached == [], lost
+def process_of(c, phase):
+    value = c.published(phase)
+    return value["process"] if phase == "authority" else value.console if phase == "console" else value.process
+for last, next_phase, children in (("listener", "browser", ("authority", "console")), ("browser", "agent", ("authority", "console", "listener"))):
+    adapter = real()[last]
+    for lost in children:
+        def then_lose(c):
+            reply, process = adapter(c), process_of(c, lost)
+            process.kill()
+            process.wait()
+            return reply
+        refused(next_phase, "step-failed", **{last: then_lose})
+        assert reached == [], lost
+def silent_console(c):
+    reply = console(c)
+    process_of(c, "console").send_signal(signal.SIGSTOP)
+    return reply
+refused("readiness", "deadline-exceeded", deadlines={"readiness": 1}, console=silent_console)
 open(tools + "/silent", "w").close()
 started = time.monotonic()
 refused("browser", "deadline-exceeded", deadlines={"browser": 2})
@@ -313,5 +325,33 @@ refused("directories", "evidence-invalid", "not-started", kept=kept)  # A findin
 for name in kept:
     os.rmdir(base + "/" + name)
 assert launch() is None, launch.trouble
+`);
+});
+
+test("a stopped listener is gone after the browser phase refuses, and one left behind is noticed", (t) => {
+  python(setup(t), String.raw`
+listener, stuck = real()["listener"], []
+def stopped_listener(c):
+    reply, process = listener(c), c.published("listener").process
+    process.send_signal(signal.SIGSTOP)
+    while open("/proc/%d/stat" % process.pid).read().rpartition(")")[2].split()[0] != "T":
+        time.sleep(0.01)
+    stuck.append(process)
+    return reply
+refused("browser", "prerequisite-unavailable", listener=stopped_listener, host={"browser": tools + "/missing"})
+refused("browser", "deadline-exceeded", listener=stopped_listener, deadlines={"browser": 2})  # It never answers.
+assert [process.returncode for process in stuck] == [-signal.SIGKILL] * 2
+# The control: the launcher is told the exit is proven, so it never stops this one.
+def believed(c):
+    reply = stopped_listener(c)
+    c._supervisor.children[-1].proven = True
+    return reply
+try:
+    launch(listener=believed, host={"browser": tools + "/missing"})
+except AssertionError as error:
+    left, result = error.args[0]
+    assert left == [stuck[-1].pid] and result["cleanup"] == "stopped", (left, result)
+else:
+    raise SystemExit("a listener left behind wasn't noticed")
 `);
 });
