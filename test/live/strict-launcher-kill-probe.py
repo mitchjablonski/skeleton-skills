@@ -20,13 +20,16 @@ HERE = Path(__file__).resolve().parent
 chained = runpy.run_path(str(HERE / 'strict-chained-run-probe.py'))
 check, lifecycle, admission = (chained[name] for name in ('check', 'lifecycle', 'admission'))
 EXIT_BOUND = 2.0  # seconds on the monotonic clock, from the kill to each exit
+CLEANUP_BOUND = 10.0  # seconds to kill and reap whatever a failed case left
+swept, control = set(), {}  # PIDs that cleanup had to kill, and the uninterrupted run's output
 PEERS = {'authority', 'console', 'listener-scope', 'listener'}
 NAMESPACE = {'wrapper', 'init', 'worker'}
 # What each kill leaves: admissions, active generation, receipts, captures besides the approved one, stop request retained.
 CASES = {'uninterrupted': None,
          'client-done': ('live', 1, 0, 0, False), 'admissions-revoked': ('revoked', 1, 0, 0, False),
          'stop-proven': ('revoked', 1, 0, 0, False), 'capture-stored': ('revoked', 1, 0, 1, False),
-         'request-retained': ('revoked', 1, 0, 1, True), 'receipt-stored': ('revoked', None, 1, 1, True)}
+         'request-retained': ('revoked', 1, 0, 1, True), 'receipt-stored': ('revoked', None, 1, 1, True),
+         'failed-early': None}
 
 
 def launcher_main(client, node, scratch, case, report_fd):
@@ -35,11 +38,15 @@ def launcher_main(client, node, scratch, case, report_fd):
 
     class PausingLauncher(chained['ChainedLauncher']):
         def reached(self, point):
-            if point != case:
+            early = case == 'failed-early' and point == 'client-done'
+            if point != case and not early:
                 return
             generation, namespace = self.current, self.run.namespaces[0]
             roles = {'authority': generation.authority.pid, 'console': generation.console.pid, 'listener-scope': self.listener.process.pid,
                      'wrapper': namespace['outer'], **{role: member['pid'] for role, member in namespace['members'].items()}}
+            if early:
+                stray = subprocess.Popen(['/usr/bin/sleep', '60'], stdin=subprocess.DEVNULL, start_new_session=True)
+                (Path(scratch) / 'roles.json').write_text(json.dumps({**roles, 'stray': stray.pid}))
             os.write(report, json.dumps({'point': point, 'roles': roles}).encode() + b'\n')
             time.sleep(60)
             raise RuntimeError('the launcher was not killed')
@@ -118,15 +125,40 @@ def kill_launcher(launcher, roles, expected):
             os.close(fd)
 
 
-def exercise(client, node, scratch, case, check_pins):
-    check_pins()
-    root = scratch / case
-    root.mkdir(mode=0o700)
+def sweep():
+    """Kill and reap every process this probe started that is still there, through pidfds. Returns their PIDs."""
+    killed, deadline = set(), time.monotonic() + CLEANUP_BOUND
+    while True:
+        # The probe adopts orphans, so its descendants are exactly what it started.
+        for pid in descendants(os.getpid()):
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            try:
+                if pid in descendants(os.getpid()) and not lifecycle['exited'](fd):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    killed.add(pid)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(fd)
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return killed
+        check(time.monotonic() < deadline, 'cleanup unproven: ' + str(descendants(os.getpid())))
+        time.sleep(0.01)
+
+
+def run_launcher(client, node, root, case):
+    """Run the launcher to the named point, kill it there, and leave nothing running, even if a check fails."""
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, 'rb', buffering=0) as report:
         try:
-            launcher = subprocess.Popen([sys.executable, '-I', __file__, '--launcher', client, node, root, case, str(write_fd)],
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, pass_fds=(write_fd,), env={})
+            launcher = subprocess.Popen([sys.executable, '-I', HERE / 'strict-launcher-kill-probe.py', '--launcher', client, node, root,
+                                         case, str(write_fd)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, pass_fds=(write_fd,), env={})
         finally:
             os.close(write_fd)
         try:
@@ -138,24 +170,49 @@ def exercise(client, node, scratch, case, check_pins):
                 in_namespace = case in ('client-done', 'admissions-revoked')
                 exits = kill_launcher(launcher, {pid: role for role, pid in reached['roles'].items()}, PEERS | (NAMESPACE if in_namespace else set()))
             check(launcher.wait(20) == (0 if exits is None else -signal.SIGKILL), 'launcher exit')
-        finally:
-            if launcher.poll() is None:
-                launcher.kill()
-                launcher.wait()
-    deadline = time.monotonic() + EXIT_BOUND
-    while True:  # Orphans are reparented here, so an empty list means nothing is left.
-        try:
-            if os.waitpid(-1, os.WNOHANG)[0] == 0:
+            deadline = time.monotonic() + EXIT_BOUND
+            while descendants(os.getpid()):
+                try:
+                    os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
                 check(time.monotonic() < deadline, 'a process outlived the launcher')
                 time.sleep(0.01)
-        except ChildProcessError:
-            break
+            return reached, exits
+        finally:
+            swept.update(sweep())
+            launcher.poll()
+
+
+def failed_early(client, node, root):
+    """The launcher reports a wrong point with everything running, plus a process that outlives it."""
+    try:
+        run_launcher(client, node, root, 'failed-early')
+    except RuntimeError as exc:
+        check(str(exc) == 'launcher stopped before failed-early', f'unexpected failure: {exc}')
+    else:
+        raise RuntimeError('the early failure was not reported')
+    roles = json.loads((root / 'roles.json').read_bytes())
+    # The others may exit by themselves once cleanup kills the launcher. The stray never would.
+    check(roles['stray'] in swept and set(roles) == PEERS - {'listener'} | NAMESPACE | {'stray'}, f'not cleaned up: {roles}')
+    check(not any(os.path.exists(f'/proc/{pid}') for pid in roles.values()) and not descendants(os.getpid()), 'left running')
+    return {'case': 'failed-early', 'gone': sorted(roles)}
+
+
+def exercise(client, node, scratch, case, check_pins):
+    check_pins()
+    root = scratch / case
+    root.mkdir(mode=0o700)
+    if case == 'failed-early':
+        return failed_early(client, node, root)
+    reached, exits = run_launcher(client, node, root, case)
 
     def run(script, *args):
         return subprocess.run([node, HERE / script, *args], env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=True).stdout
 
     directory = root / 'finalize'
     if case == 'uninterrupted':
+        control['outputVersion'] = reached['outputVersion']
         return {'case': case, 'outputVersion': reached['outputVersion']}
     found = json.loads(run('strict-launcher-kill-check.mjs', directory, root / 'copy'))
     expected = json.loads((directory / 'expected.json').read_bytes())
@@ -180,6 +237,7 @@ def exercise(client, node, scratch, case, check_pins):
         check('refused' not in json.loads(reply.read()), 'finalization refused')
     stores = json.loads(run('strict-chained-run-check.mjs', directory))
     check(stores['refusal'] is None and stores['published']['sequence'] == 1 and stores['published']['files'] == stores['final'], 'publication')
+    check(stores['published']['outputVersion'] == control['outputVersion'], "differs from the uninterrupted run's output")
     return {**result, 'outputVersion': stores['published']['outputVersion']}
 
 

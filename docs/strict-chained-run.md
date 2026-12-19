@@ -127,7 +127,9 @@ was not the fill.
 chained flow in a child process, waits for it to report a named point, and kills
 only that process with SIGKILL through its pidfd. Everything the launcher started
 must then exit by itself within 2 seconds on the monotonic clock, and no
-descendant may remain. A fresh process then reads what is on disk. An
+descendant may remain. If a check fails first, the probe kills and reaps everything it
+started, through pidfds. A `failed-early` case tests that, with every process still
+running and one that would outlive the launcher. Otherwise a fresh process then reads what is on disk. An
 uninterrupted run is the control.
 
 | Killed | Left on disk | A fresh host |
@@ -147,15 +149,16 @@ capturing the leftover stage, so the refusal comes from the missing receipt alon
 proof and the namespace's identity were only in the launcher's memory, so a restarted
 host cannot prove the stop again.
 
-Observed on 2026-12-18 with the versions above: three runs passed, in 14.9 to 16.0 seconds. The
+Observed on 2026-12-18 with the versions above: three runs passed, in 16.3 to 17.1 seconds. The
 wrapper, init, writer, console, listener and authority each exited within 13 ms of
-the kill, and the listener's supervisor within 64 ms. Seven deliberate breaks each made the run
+the kill, and the listener's supervisor within 64 ms. Nine deliberate breaks each made the run
 fail.
 
 - This is the fixture's authority. The real launcher has no authority worker yet.
   At first this one stayed alive for 44 seconds after the launcher died, held only by
   its own lifetime timer. That is fixed, and `test/strict-launcher-worker-lifetime.test.mjs`
-  guards it.
+  guards it. The timer still ends an authority that something else keeps alive, but it
+  cannot end one whose event loop is blocked, because then no timer runs.
 - The authority exits because the console does. A console that outlives the launcher,
   such as one in the human's terminal, is untested and belongs to #75.
 - These are process kills, not power loss. Kills inside a store write, and during
