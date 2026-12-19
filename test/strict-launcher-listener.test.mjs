@@ -33,7 +33,7 @@ function selection(t) {
 }
 
 const prelude = (chosen) => String.raw`
-import http.client, json, os, runpy, signal, subprocess, sys, time
+import http.client, json, os, runpy, signal, subprocess, sys, time, traceback
 m = runpy.run_path("lib/strict-launcher.py")
 a = runpy.run_path("lib/strict-launcher-listener.py")
 chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
@@ -55,9 +55,17 @@ def ok(c):
     return {"phase": c.phase, "ok": True}
 def stop_here(c):
     return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+def shown(adapter):  # The launcher hides details, and a failing test needs them.
+    def call(c):
+        try:
+            return adapter(c)
+        except Exception:
+            traceback.print_exc()
+            raise
+    return call
 def launch(browser=ok, listener=None, deadlines=None, **changes):
     adapter = listener or a["make_adapter"](lambda c: {**chosen, **changes})
-    steps = {**{p: ok for p in m["PHASES"]}, "listener": adapter, "browser": browser, "agent": stop_here}
+    steps = {**{p: ok for p in m["PHASES"]}, "listener": adapter, "browser": shown(browser), "agent": stop_here}
     return m["rehearse_launcher"](steps, deadlines)
 def check(refusal, phase, code, cleanup="stopped"):
     assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
@@ -141,7 +149,13 @@ os.set_inheritable(write, True)
 secret = os.readlink("/proc/self/fd/%d" % write)
 def browser(c):
     proc = "/proc/%d/" % pids[0]
-    assert secret not in [os.readlink(proc + "fd/" + fd) for fd in os.listdir(proc + "fd")]
+    held = []
+    for fd in os.listdir(proc + "fd"):
+        try:
+            held.append(os.readlink(proc + "fd/" + fd))
+        except FileNotFoundError:
+            pass  # A finished connection just closed. An inherited descriptor would stay.
+    assert held and secret not in held
     assert open(proc + "environ", "rb").read() == b""
     argv = open(proc + "cmdline", "rb").read()
     assert argv.count(b"\0") == 2 and b"example-" not in argv and chosen["captures"].encode() not in argv
