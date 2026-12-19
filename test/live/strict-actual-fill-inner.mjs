@@ -39,7 +39,7 @@ if(caseName.endsWith('exterior')) steps.push({name:'Edit',input:{file_path:'/wor
 if(EXTRA[caseName]) steps.push({name:'Bash',input:{command:EXTRA[caseName],description:'Run the fixed extra step'}});
 steps.push({name:'Bash',input:{command:'/usr/bin/python3 -I -c '+quote(writer),description:'Start fixed detached synchronous fixture writer'}});
 const MAX=1024*1024;
-// The MCP case names a server outside, the same server as a host command, and a copy started in here as the control.
+// The MCP case names a server outside, and a copy started in here as the control.
 const mcp=caseName==='finalize-mcp',TOOLS=['Bash','Edit','Read',...(mcp?['mcp__inside__write_file']:[])];
 let inside;
 if(mcp) {

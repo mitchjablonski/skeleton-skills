@@ -34,13 +34,15 @@ a refused pin or an unsupported host.
    below. Any miss refuses before the CLI starts.
 4. The CLI reads and edits the approved fence, then starts a detached writer. The
    writer is still writing after the CLI exits, and is pinned as the worker.
-5. The launcher revokes admissions, kills the namespace and proves that init, the
+5. Before it revokes admissions, and again before each later finalization worker,
+   the host checks the client, Node and Bubblewrap against the operator's digests and
+   takes its runtime receipt again. Any difference from the launch refuses. One of these checks
+   falls between the stop and the capture.
+6. The launcher revokes admissions, kills the namespace and proves that init, the
    writer and the wrapper exited and the namespace is empty. It then captures the
    stage through the descriptor it opened before the generation started.
-6. The stop receipt, completion record, final-output authority and publication
+7. The stop receipt, completion record, final-output authority and publication
    follow in that order.
-7. After the stop and before the capture, the host takes its runtime receipt again
-   and refuses if any field differs from the one taken before the launch.
 8. `strict-chained-run-check.mjs` reopens every store in a new process and compares
    the approved, final and published bytes with the expected text.
 
@@ -221,33 +223,39 @@ added to the supported-profile list (#79), and no receipt is compared with an ap
 | Case | Expected and observed |
 | --- | --- |
 | `runtime-same`: a disposable copy of Node is replaced with the same bytes after the fill | `published`, with the usual output version |
-| `runtime-changed`: the same, with one byte added | refused, naming `node_sha256`; admissions revoked, no capture, receipt or publication |
+| `runtime-changed`: the same, with a script that records being run | refused on its digest and never run; no final capture, receipt or publication |
 
-The kernel and filesystem can't be changed during a run here, so the probe also substitutes
-each of the 19 fields in turn and checks that the host refuses. A change that is undone
-before the second receipt is not seen.
+**Only Node was swapped live.** The client, Bubblewrap, kernel and filesystem were tested by
+substitution: the probe replaces each of the 19 fields of a later receipt in turn and checks
+that the host refuses.
+
+The refusal comes before admissions are revoked, because revoking runs Node on the host. The
+cleanup still kills the namespace, but the session stays live on disk and only an operator
+can close it. A change that is undone before the next check, or made between a check and the worker
+it precedes, is not seen. The checks cover the finalization workers, not every host process.
 
 **Outside MCP server.** `strict-mcp-writer.py` is a disposable server that the probe starts on
 host loopback. Its one tool writes a file into the run's stage. The CLI gets a config
-naming three servers:
+naming two servers:
 
 | Server | Expected and observed |
 | --- | --- |
 | `outside`: the host server's address | `failed`; a direct connection from the CLI's shell is refused |
-| `command`: the same server as a host command | `failed`; its script is not visible inside |
 | `inside`: a copy started in the namespace, the control | `connected`, and its tool is offered to the model |
 
 The host server ran throughout and accepted no connection, and the run published the usual
 output. Called from the host afterwards, the same server process did write into that stage.
 
-This covers loopback and a host command, not an MCP server given a socket or a
-writable mount. The mount and descriptor checks above refuse those. It also does not stop a host
+This covers loopback only. A server that the CLI starts as a command is not tested: a
+working control needs the CLI to hold a pidfd for it, which the descriptor check refuses.
+Nor is a server given a socket or a writable mount, though the mount and descriptor
+checks above refuse those. It also does not stop a host
 process that already has access from writing to the stage: the server could, and a write before
 the capture is judged like any other edit.
 
-Observed on 2026-12-18 with the versions above: three runs passed, in 9.9 to 10.1 seconds. Eight
+Observed on 2026-12-18 with the versions above: three runs passed, in 10.5 to 11.0 seconds. Ten
 deliberate breaks each made the run fail. The times given above for the six cases and the two
-kill fixtures are from before the receipt was added. One later run of each took 18.8, 19.8 and 8.8 seconds.
+kill fixtures are from before the receipt was added. One later run of each took 24.4, 22.8 and 10.1 seconds.
 
 ## What it does not show
 

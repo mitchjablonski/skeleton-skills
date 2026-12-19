@@ -32,9 +32,10 @@ CASES = {'uninterrupted': None,
          'failed-early': None}
 
 
-def launcher_main(client, node, scratch, case, report_fd):
+def launcher_main(client, node, scratch, case, report_fd, pins):
     """Runs the chained run in this process and stops for good at the named point."""
     report = int(report_fd)
+    chained['PINS'].update(json.loads(pins))
 
     class PausingLauncher(chained['ChainedLauncher']):
         def reached(self, point):
@@ -158,7 +159,7 @@ def run_launcher(client, node, root, case):
     with os.fdopen(read_fd, 'rb', buffering=0) as report:
         try:
             launcher = subprocess.Popen([sys.executable, '-I', HERE / 'strict-launcher-kill-probe.py', '--launcher', client, node, root,
-                                         case, str(write_fd)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, pass_fds=(write_fd,), env={})
+                                         case, str(write_fd), json.dumps(chained['PINS'])], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, pass_fds=(write_fd,), env={})
         finally:
             os.close(write_fd)
         try:

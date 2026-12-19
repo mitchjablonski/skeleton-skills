@@ -26,7 +26,8 @@ HERE = Path(__file__).resolve().parent
 admission = runpy.run_path(str(HERE / 'strict-namespace-admission-probe.py'))
 actual = runpy.run_path(str(HERE / 'strict-actual-fill-probe.py'))
 checkpoint = actual['load']('chained_candidate', 'strict-candidate-probe.py').load_checkpoint()
-runtime_receipt = runpy.run_path(str(HERE / 'strict-runtime-receipt.py'))['capture_runtime_receipt']
+observe_runtime = runpy.run_path(str(HERE / 'strict-runtime-receipt.py'))['observe_pinned_runtime']
+PINS = {}  # the operator's digests, set by main
 seccomp_program = runpy.run_path(str(HERE / 'strict-desktop-seccomp.py'))['seccomp_program']
 capture, lifecycle, terminal_host = (admission[name] for name in ('capture', 'lifecycle', 'terminal_host'))
 PENDING, FILLED = 'throw Error("SKEL_TODO");', 'return 2;'
@@ -193,13 +194,13 @@ class ChainedLauncher(admission['NamespaceLauncher']):
     def __init__(self, client, node, scratch, case, check_pins):
         super().__init__(node, scratch, check_pins, 'stubborn', protected=True, finalization=True)
         self.client, self.case = client, case
-        self.owned = ExitStack()
+        self.owned, self.receipt = ExitStack(), None
 
     def launch_namespace(self, label, stage, workspace):
         check(stage is not None and workspace.capture_ready(), 'stage unavailable')
         # Evidence of what this run used. It is compared with nothing but itself and supports no profile (#79).
-        self.receipt = runtime_receipt(self.client, self.node, stage)
         self.stage_path = stage
+        self.receipt = self.observe()
         host = self.scratch / (self.case + '-cli')
         host.mkdir(mode=0o700)
         pins = {}
@@ -243,12 +244,18 @@ class ChainedLauncher(admission['NamespaceLauncher']):
         self.pin(active.namespace, 'worker', done.writer_pid, self.run.fd(os.pidfd_open(done.writer_pid)))
         return done
 
+    def observe(self):
+        """Check every executable against the operator's digests before running any of them."""
+        receipt = observe_runtime(self.client, self.node, self.stage_path, PINS)
+        check('descriptor' in receipt, 'runtime observation cleanup unproven')
+        return receipt
+
     def finalization_worker(self, generation, role, *args, **options):
-        if role == 'retain-finalization-capture':
-            # The stop is proven and nothing has been captured yet.
-            found, expected = (item['descriptor'] for item in (runtime_receipt(self.client, self.node, self.stage_path), self.receipt))
+        # Each of these runs Node on the host: first to revoke admissions, then, with the stop proven, to capture.
+        if self.receipt is not None:
+            found, expected = self.observe()['descriptor'], self.receipt['descriptor']
             changed = sorted(name for name in expected if found[name] != expected[name])
-            check(not changed, 'runtime changed between start and stop: ' + ', '.join(changed))
+            check(not changed, 'runtime changed since the start: ' + ', '.join(changed))
         return super().finalization_worker(generation, role, *args, **options)
 
     def cleanup(self):
@@ -338,6 +345,9 @@ def main(description=__doc__, prefix='strict-chained-run-', exercise=exercise, c
     validate = runpy.run_path(str(HERE / 'strict-client-probe.py'))['validate_pin']
     pins = (('client', args.client, args.client_sha256), ('node', args.node, args.node_sha256),
             ('bwrap', '/usr/bin/bwrap', args.bwrap_sha256))
+
+    PINS.update(client_sha256=args.client_sha256, client_entrypoint_sha256=args.client_sha256,
+                node_sha256=args.node_sha256, bwrap_sha256=args.bwrap_sha256)
 
     def check_pins():
         found = {}
