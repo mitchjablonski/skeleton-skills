@@ -180,12 +180,18 @@ def swallow(c):
 def late_acquire(c):
     start(c, "console") and None
     c.own_child(lambda: time.sleep(0.4) or sleeper(), lambda child: child.kill(), lambda child: child.poll() is not None)
-    raise AssertionError("not interrupted")
-for adapter in (slow, swallow, late_acquire, lambda c: (_ for _ in ()).throw(TimeoutError())):
+    log.append("not interrupted")
+def keeps_trying(c):
+    while True:
+        try:
+            time.sleep(30)
+        except Exception:
+            pass
+for adapter in (slow, swallow, keeps_trying, late_acquire, lambda c: (_ for _ in ()).throw(TimeoutError())):
     began = time.monotonic()
     check(rehearse(steps(console=adapter), {"console": 0.2}), "console", "deadline-exceeded", "stopped")
     assert time.monotonic() - began < 10
-assert "readiness" not in log
+assert "readiness" not in log and "not interrupted" not in log
 def budget(c):
     assert 0 < c.remaining() <= 15
     return ok(c)
@@ -215,8 +221,17 @@ for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
 # In the middle of acquiring: the child is recorded first, so it is stopped.
 def racing(c):
     c.own_child(lambda: (signal_self(), sleeper())[1], lambda child: child.kill(), lambda child: child.poll() is not None)
-    raise AssertionError("not interrupted")
-check(rehearse(steps(browser=racing)), "browser", "step-failed", "stopped")
+    log.append("not interrupted")
+def swallowed(c):
+    try:
+        signal_self()
+        time.sleep(30)
+    except BaseException:
+        pass
+    return ok(c)
+for adapter in (racing, swallowed):
+    check(rehearse(steps(browser=adapter)), "browser", "step-failed", "stopped")
+assert "not interrupted" not in log
 # During the session: the ordinary stop phase. During stop and teardown: no effect.
 def agent_then_signal(c):
     agent(c)
