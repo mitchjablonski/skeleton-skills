@@ -95,9 +95,11 @@ test("the launcher refuses at preflight, whatever the environment or directory o
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("one slot per phase, all empty, and nothing in skel reaches the launcher", linux, () => {
+test("one slot per phase, preflight and directories default-refusing, and nothing in skel reaches the launcher", linux, () => {
   python(String.raw`
-assert tuple(m["_ADAPTERS"]) == PHASES and set(m["_ADAPTERS"].values()) == {None}
+assert tuple(m["_ADAPTERS"]) == PHASES
+assert callable(m["_ADAPTERS"]["preflight"]) and callable(m["_ADAPTERS"]["directories"])
+assert all(v is None for k, v in m["_ADAPTERS"].items() if k not in ("preflight", "directories"))
 assert tuple(m["_DEADLINES"]) == PHASES and all(0 < s <= 60 for s in m["_DEADLINES"].values())
 assert m["_NODES"] == ("/usr/bin/node", "/usr/local/bin/node"), "never looked up in PATH"
 assert "rehearse_launcher" not in m["main"].__code__.co_names

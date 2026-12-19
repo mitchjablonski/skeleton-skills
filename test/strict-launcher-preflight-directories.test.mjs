@@ -1,0 +1,797 @@
+// #75 (sts-eezz): offline refusal, cleanup, and pinned-exec tests for the
+// preflight and directories launcher phase adapters. No namespaces created.
+// Strict remains unverified.
+import { storeTest, storeRoot } from "./ext4-store-root.mjs";
+import { test as plainTest } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const linux = { skip: process.platform !== "linux" && "launcher adapters are Linux only" };
+const NODE_BIN_RAW = fs.realpathSync(process.execPath);
+let cachedNode = null;
+function resolveTestNode() {
+  if (cachedNode) return cachedNode;
+  const base = fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir();
+  const dir = fs.mkdtempSync(path.join(base, "strict-node-pin-"));
+  fs.chmodSync(dir, 0o700);
+  const copy = path.join(dir, "node");
+  fs.copyFileSync(NODE_BIN_RAW, copy);
+  fs.chmodSync(copy, 0o755);
+  cachedNode = {
+    bin: copy,
+    sha: createHash("sha256").update(fs.readFileSync(copy)).digest("hex"),
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+  process.once("exit", cachedNode.cleanup);
+  return cachedNode;
+}
+
+const PRELUDE = String.raw`
+import hashlib, json, os, runpy, signal, stat, subprocess, sys, tempfile, time
+launcher = runpy.run_path("lib/strict-launcher.py")
+preflight_mod = runpy.run_path("lib/strict-launcher-preflight.py")
+dirs_mod = runpy.run_path("lib/strict-launcher-directories.py")
+exec_mod = runpy.run_path("lib/strict-pinned-exec.py")
+seccomp_mod = runpy.run_path("lib/strict-desktop-seccomp.py")
+runtime_mod = runpy.run_path("lib/strict-runtime-policy.py")
+PHASES, rehearse = launcher["PHASES"], launcher["rehearse_launcher"]
+make_preflight = preflight_mod["make_preflight"]
+make_directories = dirs_mod["make_directories"]
+EXPECTED_BPF = seccomp_mod["seccomp_program"]()
+EXPECTED_BPF_SHA = seccomp_mod["EXPECTED_PROGRAM_SHA256"]
+receipt_from_obs = runtime_mod["receipt_from_observations"]
+DATA = json.loads(sys.stdin.read())
+
+def ok(c):
+    return {"phase": c.phase, "ok": True}
+
+def base_obs(node_sha=None):
+    return {
+        "platform": "Linux",
+        "kernel_release": "6.6.0-test",
+        "machine": "x86_64",
+        "uid": str(os.geteuid()),
+        "gid": str(os.getegid()),
+        "client_role": "pinned-cli",
+        "client_entrypoint_sha256": "1" * 64,
+        "client_sha256": "2" * 64,
+        "client_version": "1.0.0",
+        "node_sha256": node_sha or DATA["nodeSha"],
+        "node_version": DATA["nodeVersion"],
+        "bwrap_sha256": "3" * 64,
+        "bwrap_version": "0.9.0",
+        "filesystem_type": "ext4",
+        "filesystem_source_sha256": "4" * 64,
+        "mount_options_sha256": "5" * 64,
+        "namespace_types": "user,mnt,pid,net,ipc,uts",
+        "userns_max": "1000",
+        "unprivileged_userns_clone": "1",
+    }
+
+def valid_receipt(node_sha=None):
+    return receipt_from_obs(base_obs(node_sha))
+
+def valid_seccomp():
+    return {
+        "platform": "Linux",
+        "arch": "x86_64",
+        "filter_bytes": EXPECTED_BPF,
+        "seccomp_supported": True,
+        "probe": {
+            "status": "ok",
+            "seccomp_mode": 2,
+            "parent_filters": 0,
+            "probe_filters": 1,
+            "vsock_errno": seccomp_mod["EAFNOSUPPORT"],
+            "io_uring_errno": seccomp_mod["ENOSYS"],
+            "cleanup": "stopped",
+        },
+    }
+
+def valid_isolation():
+    return {
+        "interop": {"ok": True},
+        "mnt": {"ok": True},
+        "session_bus": {"ok": True},
+        "browser_opener": {"ok": True},
+    }
+
+def make_ok_preflight(**overrides):
+    kwargs = {
+        "expected_receipt": valid_receipt(),
+        "observe_runtime": lambda p, c: valid_receipt(),
+        "observe_seccomp": lambda c: valid_seccomp(),
+        "observe_isolation": lambda c: valid_isolation(),
+        "node_path": DATA["nodeBin"],
+        "allow_self_owned_node": True,
+    }
+    kwargs.update(overrides)
+    return make_preflight(**kwargs)
+
+def refusal(phase, code, cleanup):
+    return {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}
+
+def run_with(adapters, *, deadlines=None, restarts=0):
+    return rehearse({**{p: ok for p in PHASES}, **adapters}, deadlines=deadlines, restarts=restarts)
+`;
+
+function runPy(code, data = {}) {
+  const node = resolveTestNode();
+  const payload = JSON.stringify({ nodeBin: node.bin, nodeSha: node.sha, nodeVersion: process.version, ...data });
+  const res = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `${PRELUDE}\n${code}\nprint("OK")`], {
+    cwd: ROOT,
+    input: payload,
+    encoding: "utf8",
+    env: {},
+    timeout: 60_000,
+    killSignal: "SIGKILL",
+  });
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, res.stderr + "\n" + res.stdout);
+  assert.ok(res.stdout.endsWith("OK\n"), res.stdout);
+  return res.stdout;
+}
+
+plainTest("preflight default slot, X13, isolation, runtime, and pinned-node refusals return exact codes and cleanup states", linux, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-pf-test-"));
+  fs.chmodSync(tmp, 0o700);
+  try {
+    const writableNode = path.join(tmp, "node-writable");
+    fs.writeFileSync(writableNode, "#!/bin/sh\necho ok\n", { mode: 0o775 });
+    fs.chmodSync(writableNode, 0o775);
+    const writableSha = createHash("sha256").update("#!/bin/sh\necho ok\n").digest("hex");
+    const symNode = path.join(tmp, "node-sym");
+    fs.symlinkSync(resolveTestNode().bin, symNode);
+    const missingNode = path.join(tmp, "node-missing");
+    const projDir = path.join(tmp, "project");
+    fs.mkdirSync(projDir, { mode: 0o700 });
+    const projNode = path.join(projDir, "node");
+    fs.writeFileSync(projNode, "#!/bin/sh\n", { mode: 0o755 });
+    const projNodeSha = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+    const groupDir = path.join(tmp, "group-writable-dir");
+    fs.mkdirSync(groupDir, { mode: 0o775 });
+    fs.chmodSync(groupDir, 0o775);
+    const groupDirNode = path.join(groupDir, "node");
+    fs.writeFileSync(groupDirNode, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.chmodSync(groupDirNode, 0o755);
+    const groupDirNodeSha = createHash("sha256").update("#!/bin/sh\nexit 0\n").digest("hex");
+
+    runPy(String.raw`
+# Default unconfigured slot refuses cleanly.
+assert run_with({"preflight": preflight_mod["preflight"]}) == refusal("preflight", "prerequisite-unavailable", "not-started")
+
+# Missing observe_isolation refuses (never silently skips desktop-isolation checks).
+pf_no_iso = make_ok_preflight(observe_isolation=None)
+assert run_with({"preflight": pf_no_iso}) == refusal("preflight", "prerequisite-unavailable", "not-started")
+
+# Invalid / missing / extra isolation keys and non-bool ok values refuse.
+for bad_iso in [
+    None,
+    {k: v for k, v in valid_isolation().items() if k != "interop"},
+    {**valid_isolation(), "extra": {"ok": True}},
+    {**valid_isolation(), "mnt": {"ok": 1}},
+    {**valid_isolation(), "session_bus": {"ok": True, "extra": 1}},
+]:
+    assert run_with({"preflight": make_ok_preflight(observe_isolation=lambda c, o=bad_iso: o)}) == refusal("preflight", "evidence-invalid", "not-started"), bad_iso
+
+# Each required isolation check refuses with its exact code.
+for check_name, code in [
+    ("interop", "evidence-invalid"),
+    ("mnt", "prerequisite-unavailable"),
+    ("session_bus", "step-failed"),
+    ("browser_opener", "deadline-exceeded"),
+]:
+    iso = {**valid_isolation(), check_name: {"ok": False, "code": code}}
+    assert run_with({"preflight": make_ok_preflight(observe_isolation=lambda c, o=iso: o)}) == refusal("preflight", code, "not-started"), check_name
+
+# X13 seccomp refusals and observer exceptions.
+for bad_obs, expected_code in [
+    ({**valid_seccomp(), "seccomp_supported": False}, "prerequisite-unavailable"),
+    ({**valid_seccomp(), "filter_bytes": b"bad"}, "evidence-invalid"),
+    ({**valid_seccomp(), "probe": {**valid_seccomp()["probe"], "vsock_errno": 1}}, "step-failed"),
+    ({**valid_seccomp(), "probe": {**valid_seccomp()["probe"], "status": "timeout"}}, "deadline-exceeded"),
+]:
+    assert run_with({"preflight": make_ok_preflight(observe_seccomp=lambda c, o=bad_obs: o)}) == refusal("preflight", expected_code, "not-started"), bad_obs
+
+for exc, expected_code in [(TimeoutError("t"), "deadline-exceeded"), (RuntimeError("boom"), "step-failed")]:
+    def raiser(c, e=exc): raise e
+    assert run_with({"preflight": make_ok_preflight(observe_seccomp=raiser)}) == refusal("preflight", expected_code, "not-started")
+
+# Short X13 helper failing exit proof yields unproven cleanup.
+def obs_unproven_helper(c):
+    c.own_child(lambda: "helper", lambda h: None, lambda h: False, lasting=False)
+    return {**valid_seccomp(), "probe": {**valid_seccomp()["probe"], "cleanup": "unproven"}}
+assert run_with({"preflight": make_ok_preflight(observe_seccomp=obs_unproven_helper)}) == refusal("preflight", "step-failed", "unproven")
+
+# Runtime receipt refusals.
+assert run_with({"preflight": make_ok_preflight(expected_receipt=b"{not-json")}) == refusal("preflight", "evidence-invalid", "not-started")
+wrong_role = receipt_from_obs({**base_obs(), "client_role": "node-channel-control"})
+assert run_with({"preflight": make_ok_preflight(expected_receipt=wrong_role, observe_runtime=lambda p, c: wrong_role)}) == refusal("preflight", "evidence-invalid", "not-started")
+def rt_unavailable(p, c): raise RuntimeError("no-proc")
+assert run_with({"preflight": make_ok_preflight(observe_runtime=rt_unavailable)}) == refusal("preflight", "prerequisite-unavailable", "not-started")
+assert run_with({"preflight": make_ok_preflight(observe_runtime=lambda p, c: {"bad": True})}) == refusal("preflight", "evidence-invalid", "not-started")
+mismatch_obs = receipt_from_obs({**base_obs(), "kernel_release": "6.6.1-changed"})
+assert run_with({"preflight": make_ok_preflight(observe_runtime=lambda p, c: mismatch_obs)}) == refusal("preflight", "evidence-invalid", "not-started")
+def rt_timeout(p, c): raise TimeoutError("slow")
+assert run_with({"preflight": make_ok_preflight(observe_runtime=rt_timeout)}) == refusal("preflight", "deadline-exceeded", "not-started")
+assert run_with({"preflight": make_ok_preflight(observe_runtime=lambda p, c: {"kind": "cleanup-unproven"})}) == refusal("preflight", "step-failed", "unproven")
+
+# Pinned Node binary refusals (missing, symlink, group-writable 0775, hash, /mnt, leading //, project overlap, non-root default).
+for label, npath, nsha, expected_code, extra in [
+    ("missing", DATA["missingNode"], DATA["nodeSha"], "prerequisite-unavailable", {}),
+    ("symlink", DATA["symNode"], DATA["nodeSha"], "evidence-invalid", {}),
+    ("group-writable", DATA["writableNode"], DATA["writableSha"], "evidence-invalid", {}),
+    ("hash-mismatch", DATA["nodeBin"], "f" * 64, "evidence-invalid", {}),
+    ("mnt-path", "/mnt/c/node", DATA["nodeSha"], "evidence-invalid", {}),
+    ("double-slash", "/" + DATA["nodeBin"], DATA["nodeSha"], "evidence-invalid", {}),
+    ("double-slash-mnt", "//mnt/c/node", DATA["nodeSha"], "evidence-invalid", {}),
+    ("project-overlap", DATA["projNode"], DATA["projNodeSha"], "evidence-invalid", {"excluded_roots": (DATA["projDir"],)}),
+    ("group-writable-parent", DATA["groupDirNode"], DATA["groupDirNodeSha"], "evidence-invalid", {}),
+]:
+    r = valid_receipt(nsha)
+    pf = make_ok_preflight(expected_receipt=r, observe_runtime=lambda p, c, obs=r: obs, node_path=npath, **extra)
+    assert run_with({"preflight": pf}) == refusal("preflight", expected_code, "not-started"), label
+
+# allow_self_owned_node / allow_self_owned must be exact bool (never truthy strings/ints/None).
+for bad_bool in ("no", "true", 1, 0, None):
+    assert run_with({"preflight": make_ok_preflight(allow_self_owned_node=bad_bool)}) == refusal("preflight", "evidence-invalid", "not-started"), bad_bool
+for bad_bool in ("no", 1, None):
+    try:
+        exec_mod["open_pinned_executable"](DATA["nodeBin"], DATA["nodeSha"], allow_self_owned=bad_bool)
+    except exec_mod["PinnedExecError"] as err:
+        assert err.code == "evidence-invalid", (bad_bool, err.code)
+    else:
+        raise AssertionError(f"expected PinnedExecError for allow_self_owned={bad_bool!r}")
+
+# Default allow_self_owned_node=False refuses non-root binaries even under root-owned ancestors.
+if os.geteuid() != 0:
+    fd_tmp, tmp_node = tempfile.mkstemp(prefix="strict-node-nonroot-", dir="/tmp")
+    try:
+        payload = b"#!/bin/sh\nexit 0\n"
+        os.write(fd_tmp, payload)
+        os.close(fd_tmp)
+        fd_tmp = -1
+        os.chmod(tmp_node, 0o755)
+        tmp_sha = hashlib.sha256(payload).hexdigest()
+        r_tmp = valid_receipt(tmp_sha)
+        pf_tmp = make_ok_preflight(
+            expected_receipt=r_tmp,
+            observe_runtime=lambda p, c, obs=r_tmp: obs,
+            node_path=tmp_node,
+            allow_self_owned_node=False,
+        )
+        assert run_with({"preflight": pf_tmp}) == refusal("preflight", "evidence-invalid", "not-started")
+    finally:
+        if fd_tmp >= 0:
+            os.close(fd_tmp)
+        if os.path.exists(tmp_node):
+            os.unlink(tmp_node)
+
+# Happy path publishes exact strict-launcher-preflight/v1 record with isolation checks.
+seen = {}
+expected_r = valid_receipt()
+expected_bytes = json.dumps(expected_r, sort_keys=True, separators=(",", ":")).encode("utf-8")
+def check_pub(c):
+    seen["pf"] = c.published("preflight")
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+pf_res = run_with({"preflight": make_ok_preflight(expected_receipt=expected_bytes, observe_runtime=lambda p, c: expected_r), "directories": check_pub})
+assert pf_res == refusal("directories", "prerequisite-unavailable", "not-started"), pf_res
+pub = seen["pf"]
+assert pub["schema"] == "strict-launcher-preflight/v1"
+assert pub["runtimeFingerprintSha256"] == expected_r["fingerprint_sha256"]
+assert pub["runtimeReceipt"] == expected_r
+assert pub["node"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "version": DATA["nodeVersion"], "allowSelfOwned": True}
+assert pub["isolation"] == {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}
+assert pub["seccomp"] == {"check": "x13-seccomp", "arch": "x86_64", "programSha256": EXPECTED_BPF_SHA}
+`, { writableNode, writableSha, symNode, missingNode, projDir, projNode, projNodeSha, groupDirNode, groupDirNodeSha });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+plainTest("pinned helper executes verified open descriptor, rejects mid-phase swap, and kills descendant group on timeout", linux, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-exec-test-"));
+  fs.chmodSync(tmp, 0o700);
+  try {
+    const swappedNode = path.join(tmp, "node-swap");
+    const marker = path.join(tmp, "hijacked");
+    const pidFile = path.join(tmp, "pids.json");
+    const slowExe = path.join(tmp, "slow-helper");
+    fs.copyFileSync(resolveTestNode().bin, swappedNode);
+    fs.chmodSync(swappedNode, 0o755);
+    const swappedSha = createHash("sha256").update(fs.readFileSync(swappedNode)).digest("hex");
+    const slowScript = `#!/usr/bin/python3
+import json, subprocess, sys, time
+child = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open(${JSON.stringify(pidFile)}, "w") as f:
+    json.dump({"leader": __import__("os").getpid(), "child": child.pid}, f)
+time.sleep(30)
+`;
+    fs.writeFileSync(slowExe, slowScript, { mode: 0o755 });
+    const slowSha = createHash("sha256").update(slowScript).digest("hex");
+    const groupExe = path.join(tmp, "group-exit-helper");
+    const groupScript = `#!/usr/bin/python3
+import json, os, subprocess
+child = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(json.dumps({"leader": os.getpid(), "child": child.pid}), flush=True)
+`;
+    fs.writeFileSync(groupExe, groupScript, { mode: 0o755 });
+    const groupSha = createHash("sha256").update(groupScript).digest("hex");
+
+    const storeParent = path.join(tmp, "store");
+    const project = path.join(tmp, "project");
+    const scratch = path.join(tmp, "scratch");
+    fs.mkdirSync(storeParent, { mode: 0o700 });
+    fs.mkdirSync(project, { mode: 0o700 });
+
+    runPy(String.raw`
+# 1. Node replaced between preflight and directories refuses and replacement NEVER runs.
+def swap_node(c):
+    os.unlink(DATA["swappedNode"])
+    with open(DATA["swappedNode"], "w") as f:
+        f.write("#!/bin/sh\necho HIJACKED > " + DATA["marker"] + "\n")
+    os.chmod(DATA["swappedNode"], 0o755)
+    return directories_adapter(c)
+directories_adapter = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"])
+r_swap = valid_receipt(DATA["swappedSha"])
+pf_swap = make_ok_preflight(expected_receipt=r_swap, observe_runtime=lambda p, c: r_swap, node_path=DATA["swappedNode"])
+assert run_with({"preflight": pf_swap, "directories": swap_node}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["marker"])
+
+# 2. run_pinned_helper executes the verified open descriptor even if exe_path is swapped before spawn,
+# and registers the child via context.own_child(..., lasting=False).
+good_exe = os.path.join(DATA["tmp"], "good-exe")
+body = "#!/bin/sh\necho FROM_VERIFIED_FD\n"
+with open(good_exe, "w") as f:
+    f.write(body)
+os.chmod(good_exe, 0o755)
+good_sha = hashlib.sha256(body.encode()).hexdigest()
+
+class SwapBeforeSpawnCtx:
+    def __init__(self, inner, target_path):
+        self._inner = inner
+        self._target = target_path
+        self.swapped = False
+        self.own_child_calls = []
+        self.NotAcquired = inner.NotAcquired
+    def remaining(self):
+        if not self.swapped:
+            os.unlink(self._target)
+            with open(self._target, "w") as f:
+                f.write("#!/bin/sh\necho HIJACKED\n")
+            os.chmod(self._target, 0o755)
+            self.swapped = True
+        return self._inner.remaining()
+    def own_child(self, start, stop, exited, *, lasting=True):
+        self.own_child_calls.append({"lasting": lasting, "stop": stop, "exited": exited})
+        return self._inner.own_child(start, stop, exited, lasting=lasting)
+
+swap_obs = {}
+def run_swapped_helper(c):
+    wrapper = SwapBeforeSpawnCtx(c, good_exe)
+    swap_obs["wrapper"] = wrapper
+    rc, out, err = exec_mod["run_pinned_helper"](wrapper, good_exe, good_sha, [], allow_self_owned=True, timeout_s=5)
+    swap_obs["result"] = (rc, out, err)
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"preflight": make_ok_preflight(), "directories": run_swapped_helper}) == refusal("directories", "prerequisite-unavailable", "not-started")
+swap_w = swap_obs["wrapper"]
+assert swap_w.swapped is True
+assert swap_obs["result"][0] == 0 and swap_obs["result"][1].strip() == b"FROM_VERIFIED_FD", swap_obs["result"]
+assert len(swap_w.own_child_calls) == 1 and swap_w.own_child_calls[0]["lasting"] is False, swap_w.own_child_calls
+
+# 2b. Leader exiting 0 while a descendant stays in its process group: run_pinned_helper registers
+# the child via own_child(lasting=False) and proves the whole process group exited before returning.
+class RecordingCtx:
+    def __init__(self, inner):
+        self._inner = inner
+        self.own_child_calls = []
+        self.NotAcquired = inner.NotAcquired
+    def remaining(self):
+        return self._inner.remaining()
+    def own_child(self, start, stop, exited, *, lasting=True):
+        self.own_child_calls.append({"lasting": lasting, "stop": stop, "exited": exited})
+        return self._inner.own_child(start, stop, exited, lasting=lasting)
+
+grp_obs = {}
+def run_group_helper(c):
+    rec = RecordingCtx(c)
+    grp_obs["rec"] = rec
+    rc, out, err = exec_mod["run_pinned_helper"](rec, DATA["groupExe"], DATA["groupSha"], [], allow_self_owned=True, timeout_s=5)
+    grp_obs["result"] = (rc, out, err)
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"preflight": make_ok_preflight(), "directories": run_group_helper}) == refusal("directories", "prerequisite-unavailable", "not-started")
+grp_rec = grp_obs["rec"]
+grp_rc, grp_out, _grp_err = grp_obs["result"]
+assert grp_rc == 0, grp_obs["result"]
+assert len(grp_rec.own_child_calls) == 1 and grp_rec.own_child_calls[0]["lasting"] is False, grp_rec.own_child_calls
+grp_info = json.loads(grp_out.decode("utf-8"))
+grp_child_pid = grp_info["child"]
+try:
+    try:
+        os.kill(grp_child_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"descendant pid {grp_child_pid} still alive after run_pinned_helper returned")
+finally:
+    try:
+        os.kill(grp_child_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+# Also exercise the captured exited/stop callbacks directly with a dead leader and live group member.
+captured_stop = grp_rec.own_child_calls[0]["stop"]
+captured_exited = grp_rec.own_child_calls[0]["exited"]
+leader = subprocess.Popen(
+    ["/usr/bin/python3", "-c", "import subprocess; p = subprocess.Popen(['/bin/sleep', '30'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid, flush=True)"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+    start_new_session=True,
+)
+grandchild_pid = int(leader.stdout.read().strip())
+try:
+    leader.wait(timeout=5)
+    assert leader.poll() == 0
+    assert captured_exited(leader) is False, "exited() ignored surviving process-group member"
+    captured_stop(leader)
+    assert captured_exited(leader) is True
+    try:
+        os.kill(grandchild_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"grandchild pid {grandchild_pid} survived captured stop()")
+finally:
+    try:
+        os.killpg(leader.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.kill(grandchild_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if leader.stdout:
+        leader.stdout.close()
+
+# 3. Hanging owned helper spawning a sleeping descendant is force-killed by process group on timeout.
+def run_slow(c):
+    try:
+        exec_mod["run_pinned_helper"](c, DATA["slowExe"], DATA["slowSha"], [], allow_self_owned=True, timeout_s=0.4)
+    except exec_mod["PinnedExecError"] as err:
+        return {"phase": "directories", "ok": False, "code": err.code}
+    return {"phase": "directories", "ok": True}
+res = run_with({"preflight": make_ok_preflight(), "directories": run_slow}, deadlines={"directories": 5})
+assert res["phase"] == "directories" and res["code"] == "deadline-exceeded", res
+with open(DATA["pidFile"]) as f:
+    pids = json.load(f)
+time.sleep(0.1)
+for key, pid in pids.items():
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        continue
+    raise AssertionError(f"{key} pid {pid} leaked after timeout")
+`, { tmp, swappedNode, swappedSha, marker, pidFile, slowExe, slowSha, groupExe, groupSha, storeParent, project, scratch });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+plainTest("directories default slot, // paths, overlaps, umask NotAcquired guard, helper errors, restart, and F3 swaps refuse cleanly", linux, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-dirs-adapter-"));
+  fs.chmodSync(tmp, 0o700);
+  try {
+    const storeParent = path.join(tmp, "store");
+    const project = path.join(tmp, "project");
+    const scratch = path.join(tmp, "scratch");
+    const existingDir = path.join(tmp, "existing-dir");
+    const existingFile = path.join(tmp, "existing-file");
+    const danglingLink = path.join(tmp, "dangling-link");
+    const symProject = path.join(tmp, "project-sym");
+    const worldParent = path.join(tmp, "world-parent");
+    const worldScratch = path.join(worldParent, "scratch");
+    for (const d of [storeParent, project, existingDir, worldParent]) fs.mkdirSync(d, { mode: 0o700 });
+    fs.chmodSync(worldParent, 0o777);
+    fs.writeFileSync(existingFile, "keep");
+    fs.symlinkSync(path.join(tmp, "nope"), danglingLink);
+    fs.symlinkSync(project, symProject);
+
+    // Helper script returning configurable rc/stdout for helper contract tests.
+    const helperDir = path.join(tmp, "helper-bin");
+    fs.mkdirSync(helperDir, { mode: 0o700 });
+    const makeHelper = (name, src) => {
+      const p = path.join(helperDir, name);
+      fs.writeFileSync(p, src, { mode: 0o755 });
+      return { path: p, sha: createHash("sha256").update(src).digest("hex") };
+    };
+    const hExit1 = makeHelper("exit1", "#!/bin/sh\necho '{\"ok\":true}'\nexit 1\n");
+    const hExtra = makeHelper("extra", "#!/bin/sh\nprintf '{\"ok\":true,\"extra\":1}'\n");
+    const hBadJson = makeHelper("badjson", "#!/bin/sh\nprintf 'not-json'\n");
+    const projNodeMarker = path.join(tmp, "proj-node-ran");
+    const projNode = path.join(project, "node");
+    const projNodeSrc = `#!/bin/sh\necho RAN > ${JSON.stringify(projNodeMarker)}\nprintf '{"ok":true}'\n`;
+    fs.writeFileSync(projNode, projNodeSrc, { mode: 0o755 });
+    fs.chmodSync(projNode, 0o755);
+    const projNodeSha = createHash("sha256").update(projNodeSrc).digest("hex");
+    const storeNodeMarker = path.join(tmp, "store-node-ran");
+    const storeNode = path.join(storeParent, "node");
+    const storeNodeSrc = `#!/bin/sh\necho RAN > ${JSON.stringify(storeNodeMarker)}\nprintf '{"ok":true}'\n`;
+    fs.writeFileSync(storeNode, storeNodeSrc, { mode: 0o755 });
+    fs.chmodSync(storeNode, 0o755);
+    const storeNodeSha = createHash("sha256").update(storeNodeSrc).digest("hex");
+
+    runPy(String.raw`
+pf_ok = make_ok_preflight()
+# Default unconfigured slot.
+assert run_with({"preflight": pf_ok, "directories": dirs_mod["directories"]}) == refusal("directories", "prerequisite-unavailable", "not-started")
+
+# Missing/wrong preflight schema.
+d_good = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], check_history=lambda *a: None)
+assert run_with({"preflight": ok, "directories": d_good}) == refusal("directories", "evidence-invalid", "not-started")
+def bad_schema_pf(c):
+    c.publish({"schema": "wrong", "node": {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}})
+    return {"phase": "preflight", "ok": True}
+assert run_with({"preflight": bad_schema_pf, "directories": d_good}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["scratch"])
+
+# Leading //, overlaps (store/project, store/scratch, project/scratch), non-canonical, bad stage_name, /mnt scratch, missing/symlink project.
+for label, kwargs, expected_code in [
+    ("overlap-store-project", {"store_parent": DATA["project"], "project": DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
+    ("overlap-store-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": os.path.join(DATA["storeParent"], "scr")}, "evidence-invalid"),
+    ("overlap-project-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": os.path.join(DATA["project"], "scr")}, "evidence-invalid"),
+    ("non-canonical", {"store_parent": DATA["storeParent"] + "/", "project": DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
+    ("double-slash-store", {"store_parent": "/" + DATA["storeParent"], "project": DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
+    ("double-slash-project", {"store_parent": DATA["storeParent"], "project": "/" + DATA["project"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
+    ("double-slash-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": "/" + DATA["scratch"]}, "evidence-invalid"),
+    ("double-slash-mnt-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": "//mnt/c/scratch"}, "evidence-invalid"),
+    ("bad-stage", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": DATA["scratch"], "stage_name": "a/b"}, "evidence-invalid"),
+    ("mnt-scratch", {"store_parent": DATA["storeParent"], "project": DATA["project"], "scratch_path": "/mnt/c/scratch"}, "prerequisite-unavailable"),
+    ("missing-project", {"store_parent": DATA["storeParent"], "project": os.path.dirname(DATA["storeParent"]) + "/missing", "scratch_path": DATA["scratch"]}, "prerequisite-unavailable"),
+    ("symlink-project", {"store_parent": DATA["storeParent"], "project": DATA["symProject"], "scratch_path": DATA["scratch"]}, "evidence-invalid"),
+]:
+    d = make_directories(**kwargs, check_history=lambda *a: None)
+    assert run_with({"preflight": pf_ok, "directories": d}) == refusal("directories", expected_code, "not-started"), label
+    assert not os.path.exists(DATA["scratch"]), label
+
+# Unsafe scratch ancestor (0o777 without sticky bit).
+d_unsafe_anc = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["worldScratch"], check_history=lambda *a: None)
+assert run_with({"preflight": pf_ok, "directories": d_unsafe_anc}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["worldScratch"])
+
+# Helper contract failures: exit code != 0, extra keys in JSON, invalid JSON.
+d_real = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"])
+for label, hinfo, expected_code in [
+    ("exit1", DATA["hExit1"], "step-failed"),
+    ("extra-key", DATA["hExtra"], "evidence-invalid"),
+    ("bad-json", DATA["hBadJson"], "evidence-invalid"),
+]:
+    r_h = valid_receipt(hinfo["sha"])
+    pf_h = make_ok_preflight(expected_receipt=r_h, observe_runtime=lambda p, c, obs=r_h: obs, node_path=hinfo["path"])
+    assert run_with({"preflight": pf_h, "directories": d_real}) == refusal("directories", expected_code, "not-started"), label
+
+# Node inside project or storeParent is refused through directories even with default preflight excluded_roots=().
+r_proj_node = valid_receipt(DATA["projNodeSha"])
+pf_proj_node = make_ok_preflight(expected_receipt=r_proj_node, observe_runtime=lambda p, c: r_proj_node, node_path=DATA["projNode"])
+assert run_with({"preflight": pf_proj_node, "directories": d_real}) == refusal("directories", "evidence-invalid", "not-started")
+assert run_with({"preflight": pf_proj_node, "directories": d_good}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["projNodeMarker"]) and not os.path.exists(DATA["scratch"])
+r_store_node = valid_receipt(DATA["storeNodeSha"])
+pf_store_node = make_ok_preflight(expected_receipt=r_store_node, observe_runtime=lambda p, c: r_store_node, node_path=DATA["storeNode"])
+assert run_with({"preflight": pf_store_node, "directories": d_real}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["storeNodeMarker"]) and not os.path.exists(DATA["scratch"])
+
+# Scratch collisions leave existing entries untouched.
+for label, target in [("dir", DATA["existingDir"]), ("file", DATA["existingFile"]), ("dangling", DATA["danglingLink"])]:
+    d = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=target, check_history=lambda *a: None)
+    assert run_with({"preflight": pf_ok, "directories": d}) == refusal("directories", "evidence-invalid", "not-started"), label
+    assert os.path.lexists(target), label
+
+# Restrictive umask: mkdir succeeds but open fails -> MUST report unproven, NOT not-started.
+umask_scratch = os.path.join(DATA["tmp"], "umask-scratch")
+d_umask = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=umask_scratch, check_history=lambda *a: None)
+old_umask = os.umask(0o700)
+try:
+    res_umask = run_with({"preflight": pf_ok, "directories": d_umask})
+finally:
+    os.umask(old_umask)
+assert res_umask == refusal("directories", "step-failed", "unproven"), res_umask
+assert os.path.isdir(umask_scratch)
+os.chmod(umask_scratch, 0o700)
+os.rmdir(umask_scratch)
+
+# Restart with first_enrollment=True must refuse when reopen_proof() is set.
+def do_restart(c):
+    c.publish({"stopProof": "ok"})
+    return {"phase": "restart", "ok": True}
+def stop_ok(c):
+    return {"phase": "stop", "ok": True}
+def agent_ok(c):
+    def start(): return subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def stop(p): p.kill(); p.wait(timeout=2)
+    def gone(p): return p.poll() is not None
+    c.own_child(start, stop, gone)
+    # Trigger stop only on first run so restart executes.
+    if c.reopen_proof() is None:
+        return {"phase": "agent", "ok": False, "code": "step-failed"}
+    return {"phase": "agent", "ok": True}
+# Use a direct reopen_proof check via minimal fake context.
+class FakeCtx:
+    phase = "directories"
+    def published(self, p):
+        return {"schema": "strict-launcher-preflight/v1", "node": {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}}
+    def reopen_proof(self): return {"stopProof": "gen1"}
+    def remaining(self): return 10.0
+d_enroll_restart = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=True, check_history=lambda *a: None)
+assert d_enroll_restart(FakeCtx()) == {"phase": "directories", "ok": False, "code": "evidence-invalid"}
+
+# WorkspaceStage F3 last gate failure removes freshly created scratch before history runs.
+history_called = []
+def fail_history_marker(c):
+    history_called.append(True)
+    return {"phase": "history", "ok": True}
+class RefuseStage:
+    def __init__(self, scratch, stage): self.closed = False
+    def prepare(self): return False
+    def close(self): self.closed = True
+d_f3_refuse = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], check_history=lambda *a: None, stage_factory=RefuseStage)
+assert run_with({"preflight": pf_ok, "directories": d_f3_refuse, "history": fail_history_marker}) == refusal("directories", "prerequisite-unavailable", "stopped")
+assert not history_called and not os.path.exists(DATA["scratch"])
+
+# Swapping scratch right before WorkspaceStage.prepare() refuses (retained) and leaves replacement untouched.
+moved = DATA["scratch"] + "-moved"
+replacement_marker = DATA["scratch"] + "/keep"
+class SwapAndSucceedStage:
+    def __init__(self, scratch, stage):
+        self.scratch = Path(scratch)
+        self._identities = {}
+    def prepare(self):
+        os.rename(self.scratch, moved)
+        os.mkdir(self.scratch, 0o700)
+        with open(replacement_marker, "w") as fh: fh.write("new")
+        self._identities[self.scratch] = os.open(self.scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        return True
+    def close(self):
+        for fd in self._identities.values(): os.close(fd)
+        self._identities.clear()
+from pathlib import Path
+d_f3_swap = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], check_history=lambda *a: None, stage_factory=SwapAndSucceedStage)
+assert run_with({"preflight": pf_ok, "directories": d_f3_swap, "history": fail_history_marker}) == refusal("directories", "evidence-invalid", "retained")
+assert os.path.exists(replacement_marker) and not history_called
+
+# Same swap check when stage exposes no _identities entry exercises the lstat(scratch_path) check directly.
+scratch_noid = DATA["scratch"] + "-noid"
+moved_noid = scratch_noid + "-moved"
+rep_noid = scratch_noid + "/keep"
+class SwapNoIdentitiesStage:
+    def __init__(self, scratch, stage):
+        self.scratch = Path(scratch)
+        self._identities = {}
+    def prepare(self):
+        os.rename(self.scratch, moved_noid)
+        os.mkdir(self.scratch, 0o700)
+        with open(rep_noid, "w") as fh: fh.write("new")
+        return True
+    def close(self):
+        pass
+d_f3_swap_noid = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=scratch_noid, check_history=lambda *a: None, stage_factory=SwapNoIdentitiesStage)
+assert run_with({"preflight": pf_ok, "directories": d_f3_swap_noid, "history": fail_history_marker}) == refusal("directories", "evidence-invalid", "retained")
+assert os.path.exists(rep_noid) and not history_called
+
+# Descriptor-based removal deletes nested files/dirs/symlinks without following external symlinks.
+ext_dir = os.path.join(DATA["tmp"], "ext-keep")
+os.mkdir(ext_dir, 0o700)
+ext_file = os.path.join(ext_dir, "keep.txt")
+with open(ext_file, "w") as f: f.write("safe")
+nested_root = os.path.join(DATA["tmp"], "nested-rm")
+os.mkdir(nested_root, 0o700)
+os.mkdir(os.path.join(nested_root, "sub"), 0o700)
+with open(os.path.join(nested_root, "sub", "f"), "w") as f: f.write("x")
+os.symlink(ext_dir, os.path.join(nested_root, "link-to-ext"))
+nfd = os.open(nested_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    dirs_mod["_remove_tree_same_dev_fd"](nfd, os.fstat(nfd).st_dev)
+finally:
+    os.close(nfd)
+os.rmdir(nested_root)
+assert os.path.exists(ext_file)
+`, { tmp, storeParent, project, scratch, existingDir, existingFile, danglingLink, symProject, worldScratch, hExit1, hExtra, hBadJson, projNode, projNodeSha, projNodeMarker, storeNode, storeNodeSha, storeNodeMarker });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+plainTest("directories durable history on /dev/shm tmpfs refuses before creating scratch", linux, () => {
+  const tmp = fs.mkdtempSync(path.join("/dev/shm", "strict-dirs-shm-"));
+  fs.chmodSync(tmp, 0o700);
+  try {
+    const storeParent = path.join(tmp, "store");
+    const project = path.join(tmp, "project");
+    const scratch = path.join(tmp, "scratch");
+    fs.mkdirSync(storeParent, { mode: 0o700 });
+    fs.mkdirSync(project, { mode: 0o700 });
+    runPy(String.raw`
+pf_ok = make_ok_preflight()
+d = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=True)
+res_shm = run_with({"preflight": pf_ok, "directories": d})
+assert res_shm == refusal("directories", "prerequisite-unavailable", "not-started"), res_shm
+assert not os.path.exists(DATA["scratch"])
+`, { storeParent, project, scratch });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+storeTest("directories verifies real ext4 durable history, projectIdentity, F3 WorkspaceStage, and tears down scratch cleanly", linux, (t) => {
+  const tmp = fs.mkdtempSync(path.join(storeRoot(), "strict-dirs-ext4-"));
+  fs.chmodSync(tmp, 0o700);
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const storeParent = path.join(tmp, "store");
+  const project = path.join(tmp, "project");
+  const scratch = path.join(tmp, "scratch");
+  const historyRoot = path.join(storeParent, "history-v1");
+  fs.mkdirSync(storeParent, { mode: 0o700 });
+  fs.mkdirSync(project, { mode: 0o700 });
+
+  runPy(String.raw`
+pf_ok = make_ok_preflight()
+d_reopen = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=False)
+res_missing = run_with({"preflight": pf_ok, "directories": d_reopen})
+assert res_missing == refusal("directories", "prerequisite-unavailable", "not-started"), res_missing
+assert not os.path.exists(DATA["scratch"])
+
+seen_enroll = {}
+def check_enroll(c):
+    seen_enroll["dirs"] = c.published("directories")
+    return {"phase": "history", "ok": False, "code": "step-failed"}
+d_enroll = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], first_enrollment=True)
+assert run_with({"preflight": pf_ok, "directories": d_enroll, "history": check_enroll}) == refusal("history", "step-failed", "stopped")
+assert not os.path.exists(DATA["historyRoot"]) and not os.path.exists(DATA["scratch"])
+assert seen_enroll["dirs"]["history"]["firstEnrollment"] is True
+
+os.mkdir(DATA["historyRoot"], 0o700)
+for sub in ("authority-v1", "captures-v1", "mount-policy-v1"):
+    os.mkdir(os.path.join(DATA["historyRoot"], sub), 0o700)
+assert run_with({"preflight": pf_ok, "directories": d_enroll}) == refusal("directories", "evidence-invalid", "not-started")
+assert not os.path.exists(DATA["scratch"])
+
+os.chmod(DATA["historyRoot"], 0o750)
+assert run_with({"preflight": pf_ok, "directories": d_reopen}) == refusal("directories", "evidence-invalid", "not-started")
+os.chmod(DATA["historyRoot"], 0o700)
+
+seen = {}
+def inspect_dirs(c):
+    d = c.published("directories")
+    seen["d"] = d
+    seen["stageReady"] = d["workspaceStage"].ready()
+    return {"phase": "history", "ok": False, "code": "step-failed"}
+assert run_with({"preflight": pf_ok, "directories": d_reopen, "history": inspect_dirs}) == refusal("history", "step-failed", "stopped")
+d = seen["d"]
+proj_st = os.lstat(DATA["project"])
+assert d["schema"] == "strict-launcher-directories/v1"
+assert d["projectIdentity"] == {"dev": proj_st.st_dev, "ino": proj_st.st_ino}
+assert d["storePlan"] == {
+    "storeParent": DATA["storeParent"],
+    "project": DATA["project"],
+    "scratch": DATA["scratch"],
+    "agentHome": "fresh-tmpfs",
+    "writableBinds": (DATA["scratch"],),
+}
+assert d["history"] == {
+    "root": DATA["historyRoot"],
+    "authority": os.path.join(DATA["historyRoot"], "authority-v1"),
+    "captures": os.path.join(DATA["historyRoot"], "captures-v1"),
+    "policy": os.path.join(DATA["historyRoot"], "mount-policy-v1"),
+    "firstEnrollment": False,
+}
+assert d["stagePath"] == os.path.join(DATA["scratch"], "stage")
+assert seen["stageReady"] is False
+assert not os.path.exists(DATA["scratch"]) and os.path.isdir(DATA["historyRoot"])
+`, { storeParent, project, scratch, historyRoot });
+});
