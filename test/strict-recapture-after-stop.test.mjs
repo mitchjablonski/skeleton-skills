@@ -182,6 +182,9 @@ test('the capture follows the bound stage, not whatever is at its path', async t
   const result = f.recapture();
   assert.equal(f.captureStore.get(result.captureVersion).files[0].text, text);
   refusesUnchanged(f, 'stage', { stageHandle: undefined });
+  const closed = bindStage(f.stage, f.retirement);
+  closed.close();
+  refusesUnchanged(f, 'stage', { stageHandle: closed }); // Its descriptor number may already be reused.
 });
 
 test('a lost acknowledgment is answered by retry after the stage is gone', async t => {

@@ -52,8 +52,8 @@ a refused pin or an unsupported host.
 | `finalize-exterior`: also edits a line outside the fence | Stopped and captured, then `FILL_EXTERIOR`; no output or publication store | `refused`, `FILL_EXTERIOR`, neither store exists |
 
 Observed on 2026-12-18 with the command above: Claude Code 2.1.353, Node 20.20.0,
-Bubblewrap 0.9.0, Python 3.12.3, kernel 6.6.87.2-microsoft-standard-WSL2. Four
-runs out of four passed, in 5.5 to 5.9 seconds. Each removed its scratch, and no
+Bubblewrap 0.9.0, Python 3.12.3, kernel 6.6.87.2-microsoft-standard-WSL2. Five
+runs out of five passed, in 5.5 to 5.9 seconds. Each removed its scratch, and no
 fixture process was left. The recorded run gave:
 
 - approved capture `38446e1e35dd0965906d9cf93fb4c66c50b189272b005aee028470da4ab55ff9`
