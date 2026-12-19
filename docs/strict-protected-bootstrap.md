@@ -378,8 +378,9 @@ launcher kills it and every process it recorded:
 - The scope looks for new processes every 0.2 seconds and sends the launcher a pidfd
   for each, checked after opening, so a reused pid is never signalled. The launcher
   also looks once itself before it kills a stuck scope.
-- A forced stop is always `unproven`. A helper started just before a scope was killed
-  may never have been recorded.
+- A forced stop is always `unproven`. If the scope dies, nothing records new processes
+  after it. A helper started at any time from just before that until teardown isn't
+  stopped, and keeps running.
 - `Preferences` is unlinked in every case. The rest of the profile stays unless exit
   is proven. A helper that survived could still write to it.
 
