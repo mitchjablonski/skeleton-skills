@@ -1,9 +1,23 @@
 # Control-window console logic (#77, H3 proposal)
 
-Status: **prototype, wired into nothing.** `lib/strict-control-console.mjs`
+Status: **disabled prototype.** `lib/strict-control-console.mjs`
 is the text layer of the launcher control window from
 [strict-human-channel.md](strict-human-channel.md). It turns one typed line
 into fixed-copy output lines, against an injected authority.
+
+`lib/strict-control-session.mjs` combines the parser and console for one
+generation. Only the live test worker uses it. A new session generates
+random request IDs by default. The fixture keeps its own fixed test ID.
+It still restricts decisions to the isolated decision exercise.
+
+Terminal commands and launch observations share one private channel.
+The host supplies a 32-byte challenge after EOF and owns the synchronous
+report and terminal writers. Each observation reads fresh state in order.
+The session refuses a batch of submitted lines and refuses a decision
+submitted while another command is pending. At most 16 operations can be
+outstanding. Overflow or a failed writer stops the session. Hangup discards
+queued work and suppresses late writes. An already sent decision can still
+commit. None of these checks proves when the operator typed buffered input.
 
 What it doesn't own (#75/#76, Codex):
 

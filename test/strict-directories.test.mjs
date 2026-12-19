@@ -5,12 +5,15 @@ import { storeTest as test, storeRoot } from "./ext4-store-root.mjs";
 import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import path from "node:path";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
 import {
   checkProtectedFillHistory, checkProtectedStopReceipt, checkRetainedStopReceipt,
-  retainProtectedStopRequest, withProtectedHistory,
+  receiveStopHistoryCheck, retainProtectedStopRequest, withProtectedHistory,
 } from "../lib/strict-protected-history.mjs";
 import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
 import { createHash } from "node:crypto";
@@ -266,52 +269,8 @@ function operatorFixture(t, privateFile) {
   const plan = { storeParent, project: base(t), scratch, agentHome: "fresh-tmpfs", writableBinds: [scratch] };
   const root = path.join(storeParent, "history-v1");
   const file = path.join(root, "mount-policy-v1", "approval.json");
-  const location = "/etc/skeleton-skills/" + process.geteuid() + "/store-mount.json";
-  const state = { source: "/dev/test", observed: "/dev/test", uses: 0 };
-  const bytes = () => Buffer.from(JSON.stringify({ mountPoint: "/", type: "ext4", source: state.source }) + "\n");
-  const dev = fs.statSync(storeParent).dev;
-  const fd = fs.openSync(storeParent, fs.constants.O_DIRECTORY);
-  let id;
-  try { id = /^mnt_id:\s*(\d+)$/m.exec(fs.readFileSync("/proc/self/fdinfo/" + fd, "utf8"))[1]; }
-  finally { fs.closeSync(fd); }
-  const device = fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n").find(line => line.startsWith(id + " ")).split(" ")[2];
-  const real = { ...fs }, pins = new Map();
-  const operatorOwned = stat => ({ ...stat, uid: 0n, gid: BigInt(process.getegid()), isFile: () => stat.isFile() });
-  const info = name => privateFile && name === location
-    ? operatorOwned(real.lstatSync(privateFile, { bigint: true })) : ({
-    uid: 0n, gid: BigInt(process.getegid()), dev: BigInt(dev), ino: 11n, nlink: 1n,
-    mode: name === location ? 0o440n : 0o755n, size: BigInt(bytes().length),
-    isDirectory: () => name !== location, isFile: () => name === location,
-  });
-  t.mock.method(fs, "openSync", (name, ...args) => {
-    if (String(name).startsWith("/etc/")) throw Error("unexpected host open");
-    const m = /^\/proc\/self\/fd\/(\d+)\/([^/]+)$/.exec(name);
-    if (name !== "/" && !(m && pins.has(+m[1]))) return real.openSync(name, ...args);
-    const target = m ? path.join(pins.get(+m[1]), m[2]) : "/";
-    const pin = privateFile && target === location ? real.openSync(privateFile, ...args) : 100000 + pins.size;
-    pins.set(pin, target);
-    return pin;
-  });
-  t.mock.method(fs, "closeSync", fd => {
-    const file = privateFile && pins.get(fd) === location;
-    if (!pins.delete(fd) || file) real.closeSync(fd);
-  });
-  t.mock.method(fs, "readSync", (fd, ...args) =>
-    !privateFile && pins.get(fd) === location ? bytes().copy(args[0]) : real.readSync(fd, ...args));
-  t.mock.method(fs, "fstatSync", (fd, ...args) => {
-    if (privateFile && pins.get(fd) === location) return operatorOwned(real.fstatSync(fd, ...args));
-    return pins.has(fd) ? info(pins.get(fd)) : real.fstatSync(fd, ...args);
-  });
-  t.mock.method(fs, "lstatSync", (name, ...args) =>
-    args[0]?.bigint && [...pins.values()].includes(name) ? info(name) : real.lstatSync(name, ...args));
-  t.mock.method(fs, "readlinkSync", (name, ...args) =>
-    pins.get(Number(name.split("/").pop())) ?? real.readlinkSync(name, ...args));
-  t.mock.method(fs, "readFileSync", (name, ...args) => {
-    if (name === "/proc/self/mountinfo") return id + " 1 " + device + " / / rw - ext4 " + state.observed + " rw\n";
-    if (String(name).startsWith("/proc/self/fdinfo/") && pins.has(Number(name.split("/").pop()))) return "mnt_id: " + id + "\n";
-    return real.readFileSync(name, ...args);
-  });
-  t.after(() => assert.equal(pins.size, 0));
+  const { state, check } = mockOperatorMetadata(t.mock, storeParent, privateFile);
+  t.after(check);
   function use(layout) {
     if (!state.uses++) for (const dir of [layout.authority, layout.captures]) fs.mkdirSync(dir, { mode: 0o700 });
     return true;
@@ -599,7 +558,7 @@ function exerciseCustody(t, plan, context, instanceId, sent, wire) {
 
 for (const phase of ["skeleton", "fill", "custody"]) linux(phase === "custody"
   ? "F5 retains exact requests before sending and checks them against the receipt after restart"
-  : `F5 stop reconciliation checks revoked ${phase} history against the enrolled receipt`, t => {
+  : `F5 stop reconciliation checks revoked ${phase} history against the enrolled receipt`, async t => {
   const f = operatorFixture(t);
   if (!f) return;
   const { plan, run } = f;
@@ -651,8 +610,24 @@ for (const phase of ["skeleton", "fill", "custody"]) linux(phase === "custody"
   if (phase === "custody") {
     assert.equal(authority.endSession({ requestId: "end" }).kind, "admissions-revoked");
     const checkCustody = exerciseCustody(t, plan, context, instanceId, sent, wire);
+    const pins = { ...context, generationSequence: 1, instanceId,
+      requestSha256: createHash("sha256").update(wire(sent)).digest("hex") };
+    const frame = Buffer.from(JSON.stringify({ plan, pins }));
+    const chunks = [frame.subarray(0, 7), frame.subarray(7)];
+    assert.equal(await receiveStopHistoryCheck(chunks), refused, "missing receipt");
     store.recordStopReceipt(sent);
+    assert.equal(await receiveStopHistoryCheck(chunks), "history-checked");
+    const probe = fileURLToPath(new URL("./live/strict-stop-check-roundtrip.py", import.meta.url));
+    const result = spawnSync("/usr/bin/python3", ["-I", probe, process.execPath], {
+      env: {}, encoding: "utf8", input: JSON.stringify([plan, pins, dir]), timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    for (const invalid of [[frame, frame], [frame, Buffer.from(" ")], [frame.toString()],
+      [Buffer.concat([Buffer.from('{"pins":{},'), frame.subarray(1)])], [frame, Buffer.alloc(41 * 1024)]]) {
+      assert.equal(await receiveStopHistoryCheck(invalid), "history-refused");
+    }
     checkCustody();
+    assert.equal(await receiveStopHistoryCheck(chunks), refused, "missing request");
     return;
   }
   store.recordStopReceipt(sent);

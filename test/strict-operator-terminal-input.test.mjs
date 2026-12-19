@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { parseRecordedLine, readOperatorApproval } from './live/strict-operator-terminal-input.mjs';
 import { resultPacket } from './live/strict-real-seat-launcher.mjs';
 import fs from 'node:fs';
-import { approvalRecorder, runNamespace } from './live/strict-real-seat-contained.mjs';
+import { REASK_CONFIRM_WORD, REASK_MARGIN_MS, REASK_MIN_TIMEOUT_MS, REASK_QUIET_MS, STEP_DEADLINE_MS, WITHHELD_REPORT_LIMIT, approvalRecorder, parseWithheldLines, renderIdleWithheldNotice, renderWithheldReports, runNamespace } from './live/strict-real-seat-contained.mjs';
+import { confirmAtTerminal, requireQuietTerminal } from './live/strict-real-seat-rehearsal.mjs';
 
 const command = 'approve M3P8-4TWZ';
 function fixture(options = {}) {
@@ -170,7 +171,7 @@ test('only a valid private withheld record can supplement a fixed launcher refus
 test('the private notice pipe drops excess bytes before copying and discards reports on error', { timeout: 2000 }, async () => {
   const invalidate = [
     (report) => {
-      const excess = Buffer.alloc(57);
+      const excess = Buffer.alloc(WITHHELD_REPORT_LIMIT - 8 + 1);
       excess.copy = () => assert.fail('copied a chunk past the report limit');
       report.emit('data', excess);
     },
@@ -360,4 +361,674 @@ test('configureContainedRun wires its recorder into readOperatorApproval and the
   assert.match(body, /const recorder = approvalRecorder\(\);/);
   assert.match(body, /recorded: recorder\.recorded,/);
   assert.match(body, /readOperatorApproval\(\{[^}]*onRecorded: recorder\.onRecorded,[^}]*\}\)/s);
+  assert.match(body, /runNamespace\(\{[^}]*\binput\b,[^}]*\}\)/s);
+});
+
+test('renderWithheldReports keeps end reports when valid idle records appear and rejects malformed idle lines', () => {
+  const chunks = [];
+  renderWithheldReports(Buffer.from('idle 1 osc 9\n1 osc 12\nidle 2 csi 4\n2 csi 7\n'), { write: (s) => chunks.push(s) });
+  assert.deepEqual(chunks, [
+    'Agent pane output may be incomplete for worker 1. The filter ended inside OSC with 12 withheld bytes.\n',
+    'Agent pane output may be incomplete for worker 2. The filter ended inside CSI with 7 withheld bytes.\n',
+  ]);
+  for (const bad of [
+    'idle 1 osc 9\nidle 1 osc 10\n1 osc 12\n',
+    'idle 2 osc 9\nidle 1 osc 10\n1 osc 12\n',
+    '1 osc 12\nidle 1 csi 4\n',
+    'idle 2 osc 9\n1 osc 12\n',
+    'idle 3 osc 9\n1 osc 12\n',
+    'idle 1 bogus 9\n1 osc 12\n',
+    'idle 1 osc 9007199254740992\n1 osc 12\n',
+    'idle 1 osc 9\n2 csi 2\n1 osc 1\n',
+  ]) {
+    const out = [];
+    renderWithheldReports(Buffer.from(bad), { write: (s) => out.push(s) });
+    assert.deepEqual(out, [], bad);
+    assert.equal(parseWithheldLines(bad.trimEnd().split('\n')), null, bad);
+  }
+  // 4 maximum-length records (114 bytes <= 128 WITHHELD_REPORT_LIMIT) fit and parse cleanly.
+  const maxLines = [
+    'idle 1 escape 9007199254740991',
+    '1 escape 9007199254740991',
+    'idle 2 escape 9007199254740991',
+    '2 escape 9007199254740991',
+  ];
+  const maxBuf = Buffer.from(`${maxLines.join('\n')}\n`, 'latin1');
+  assert.equal(maxBuf.length, 114);
+  assert.ok(maxBuf.length <= WITHHELD_REPORT_LIMIT);
+  const maxOut = [];
+  renderWithheldReports(maxBuf, { write: (s) => maxOut.push(s) });
+  assert.equal(maxOut.length, 2);
+});
+
+test('renderIdleWithheldNotice formats 0, 1, and multi-byte paused notices cleanly', () => {
+  assert.equal(
+    renderIdleWithheldNotice(1, 'escape', 0),
+    'The agent pane may be hiding output for worker 1: the filter was inside ESCAPE when output paused. Check the pane, then answer again.\n',
+  );
+  assert.equal(
+    renderIdleWithheldNotice(1, 'csi', 1),
+    'The agent pane may be hiding output for worker 1: the filter was inside CSI (1 withheld byte) when output paused. Check the pane, then answer again.\n',
+  );
+  assert.equal(
+    renderIdleWithheldNotice(2, 'osc', 9),
+    'The agent pane may be hiding output for worker 2: the filter was inside OSC (9 withheld bytes) when output paused. Check the pane, then answer again.\n',
+  );
+});
+
+function interactiveDriver({ now, input = new PassThrough(), quietMs, confirmRestart, confirmRetained, onConfirm }) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  const report = new PassThrough();
+  child.stdio = [child.stdin, child.stdout, null, report];
+  const output = [];
+  const acks = [];
+  let exitCode = null;
+  child.once('exit', (code) => { exitCode = code ?? 1; });
+  child.stdin.once('close', () => {
+    setImmediate(() => {
+      child.stdout.end();
+      report.end();
+      child.emit('close', exitCode ?? 1);
+    });
+  });
+  child.stdin.on('data', (bytes) => acks.push(bytes.toString()));
+  const run = runNamespace({
+    scratch: '/fixture', review: { binding: {} },
+    output: { write(text) { output.push(text); } }, client: {},
+    input, ...(quietMs === undefined ? {} : { quietMs }), now,
+    control: {
+      signal: new AbortController().signal,
+      windowCurrent: () => true,
+      confirmRestart: async () => { if (confirmRestart) await confirmRestart(child); },
+      confirmRetained: async () => { if (confirmRetained) await confirmRetained(child); },
+    },
+    confirmAgent: (prompt, signal, timeoutMs, expected) => onConfirm(prompt, signal, timeoutMs, report, expected),
+  }, () => child);
+  return { child, report, input, output, acks, run };
+}
+
+test('Option D step 1 prints idle notice after first yes, re-asks with remaining budget, and refuses without re-asking on no', { timeout: 2000 }, async () => {
+  // Re-ask accepted -> advances through R and 2 cleanly.
+  let clock = 1000;
+  const calls = [];
+  const f = interactiveDriver({
+    now: () => clock,
+    confirmRestart: async (child) => { setImmediate(() => child.stdout.write('2')); },
+    onConfirm: async (prompt, _signal, timeoutMs, report, expected) => {
+      calls.push({ step: calls.length + 1, prompt, timeoutMs, expected });
+      if (calls.length === 1) {
+        report.write('idle 1 osc 9\n');
+        clock += 5000;
+        return true;
+      }
+      if (calls.length === 2) {
+        clock += 1000;
+        setImmediate(() => f.child.stdout.write('R'));
+        return true;
+      }
+      setImmediate(() => {
+        f.child.emit('exit', 0);
+        f.child.stdout.end();
+        f.report.end();
+        f.child.emit('close', 0);
+      });
+      return true;
+    },
+  });
+  f.child.stdout.write('1');
+  await f.run;
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].expected, undefined);
+  assert.equal(calls[1].expected, REASK_CONFIRM_WORD);
+  assert.equal(calls[2].expected, undefined);
+  assert.equal(calls[1].timeoutMs, Math.min(120_000, STEP_DEADLINE_MS['1'] - 5000 - REASK_MARGIN_MS));
+  assert.equal(f.acks.join(''), 'yyy');
+  assert.ok(f.output.includes('The agent pane may be hiding output for worker 1: the filter was inside OSC (9 withheld bytes) when output paused. Check the pane, then answer again.\n'));
+
+  // Second answer false -> refuses with no y written.
+  let clock2 = 1000;
+  const calls2 = [];
+  const f2 = interactiveDriver({
+    now: () => clock2,
+    onConfirm: async (_p, _s, timeoutMs, report) => {
+      calls2.push(timeoutMs);
+      if (calls2.length === 1) { report.write('idle 1 csi 4\n'); clock2 += 2000; return true; }
+      setImmediate(() => { f2.child.emit('exit', 1); f2.child.stdout.end(); f2.report.end(); f2.child.emit('close', 1); });
+      return false;
+    },
+  });
+  f2.child.stdout.write('1');
+  await assert.rejects(f2.run, { label: 'interactive-agent-witness-refused' });
+  assert.equal(calls2.length, 2);
+  assert.deepEqual(f2.acks, []);
+
+  // First answer false -> never prints idle notice or re-asks.
+  let clock3 = 1000;
+  const calls3 = [];
+  const f3 = interactiveDriver({
+    now: () => clock3,
+    onConfirm: async (_p, _s, timeoutMs, report) => {
+      calls3.push(timeoutMs);
+      report.write('idle 1 csi 4\n');
+      setImmediate(() => { f3.child.emit('exit', 1); f3.child.stdout.end(); f3.report.end(); f3.child.emit('close', 1); });
+      return false;
+    },
+  });
+  f3.child.stdout.write('1');
+  await assert.rejects(f3.run, { label: 'interactive-agent-witness-refused' });
+  assert.equal(calls3.length, 1);
+  assert.equal(f3.output.some((line) => line.includes('hiding output')), false);
+  assert.deepEqual(f3.acks, []);
+});
+
+test('Option D step 2 counts confirmRetained elapsed time and refuses without re-ask when under margin', { timeout: 2000 }, async () => {
+  let clock = 5000;
+  const step2Calls = [];
+  const f = interactiveDriver({
+    now: () => clock,
+    confirmRestart: async (child) => { setImmediate(() => { clock += 1000; child.stdout.write('2'); }); },
+    confirmRetained: async () => { clock += 200_000; },
+    onConfirm: async (_p, _s, timeoutMs, report) => {
+      if (timeoutMs === undefined && !f.acks.includes('y')) {
+        setImmediate(() => f.child.stdout.write('R'));
+        return true;
+      }
+      step2Calls.push(timeoutMs);
+      report.write('idle 2 dcs 14\n');
+      clock += STEP_DEADLINE_MS['2'] - 200_000 - REASK_MARGIN_MS - REASK_MIN_TIMEOUT_MS + 1;
+      return true;
+    },
+  });
+  f.child.stdout.write('1');
+  await assert.rejects(f.run, { label: 'interactive-agent-witness-refused' });
+  assert.equal(step2Calls.length, 1, 'did not re-ask when under remaining time margin');
+  assert.equal(f.acks.join(''), 'yy');
+  assert.ok(f.output.includes('The agent pane may be hiding output for worker 2: the filter was inside DCS (14 withheld bytes) when output paused. Check the pane, then answer again.\n'));
+});
+
+test('Option D step 2 caps re-ask timeout at 120s and handles 4 maximum-length fd-3 records within WITHHELD_REPORT_LIMIT', { timeout: 2000 }, async () => {
+  let clock = 5000;
+  let callCount = 0;
+  const step2Timeouts = [];
+  const f = interactiveDriver({
+    now: () => clock,
+    confirmRestart: async (child) => { setImmediate(() => { child.stdout.write('2'); }); },
+    onConfirm: async (_p, _s, timeoutMs, report) => {
+      callCount++;
+      if (callCount === 1) {
+        report.write('idle 1 escape 9007199254740991\n');
+        return true;
+      }
+      if (callCount === 2) {
+        report.write('1 escape 9007199254740991\n');
+        setImmediate(() => f.child.stdout.write('R'));
+        return true;
+      }
+      step2Timeouts.push(timeoutMs);
+      if (callCount === 3) {
+        report.write('idle 2 escape 9007199254740991\n');
+        clock += 1000;
+        return true;
+      }
+      report.write('2 escape 9007199254740991\n');
+      setImmediate(() => { f.child.emit('exit', 0); f.child.stdout.end(); f.report.end(); f.child.emit('close', 0); });
+      return true;
+    },
+  });
+  f.child.stdout.write('1');
+  await f.run;
+  assert.equal(callCount, 4);
+  assert.deepEqual(step2Timeouts, [undefined, 120_000]);
+  assert.equal(f.acks.join(''), 'yyy');
+  assert.ok(f.output.includes('Agent pane output may be incomplete for worker 1. The filter ended inside ESCAPE with 9007199254740991 withheld bytes.\n'));
+  assert.ok(f.output.includes('Agent pane output may be incomplete for worker 2. The filter ended inside ESCAPE with 9007199254740991 withheld bytes.\n'));
+});
+
+test('strict-real-seat-restart.py report_idle writes idle <gen> <kind> <count> on fd 3, wires report_idle into AgentRelay, and matches STEP_DEADLINE_MS', { skip: process.platform !== 'linux' }, () => {
+  const entry = fileURLToPath(new URL('./live/strict-real-seat-restart.py', import.meta.url));
+  const restartSrc = fs.readFileSync(entry, 'utf8');
+  const m1 = /ask\(b"1",\s*timeout=(\d+)\b/.exec(restartSrc);
+  const m2 = /ask\(b"2",\s*timeout=(\d+)\b/.exec(restartSrc);
+  assert.ok(m1 && m2, 'expected literal step 1/2 ask() timeouts in strict-real-seat-restart.py');
+  assert.equal(STEP_DEADLINE_MS['1'], Number(m1[1]) * 1000);
+  assert.equal(STEP_DEADLINE_MS['2'], Number(m2[1]) * 1000);
+
+  const script = `
+import os, pathlib, runpy, sys
+m = runpy.run_path(sys.argv[1])
+r_fd, w_fd = os.pipe()
+if r_fd == 3:
+    r_fd = os.dup(r_fd)
+    os.close(3)
+if w_fd != 3:
+    os.dup2(w_fd, 3)
+    os.close(w_fd)
+m["report_idle"](1, ("csi", 42))
+m["report_idle"](2, ("osc", 7))
+m["report_idle"](3, ("escape", 5))
+os.close(3)
+data = os.read(r_fd, 256).decode("ascii")
+os.close(r_fd)
+assert data == "idle 1 csi 42\\nidle 2 osc 7\\n", repr(data)
+
+class StopEarly(Exception): pass
+captured = {}
+m["admission"]["read_runtime_selection"] = lambda _: {}
+m["admission"]["runtime_check"] = lambda *a, **kw: (lambda: None)
+m["OperatorLauncher"] = lambda *a, **kw: type("L", (), {"close": lambda self: None})()
+m["interactive"]["pin_client"] = lambda *a: "pinned"
+def fake_relay(*args, **kwargs):
+    captured["args"] = args
+    captured["kwargs"] = kwargs
+    raise StopEarly()
+m["interactive"]["AgentRelay"] = fake_relay
+try:
+    m["exercise"](pathlib.Path("/tmp"), "node", "runtime", "pin", "rev", "cap", profile=("cli", "epin", (1, 1, 1)))
+except StopEarly:
+    pass
+assert captured["args"][4] is m["report_withheld"]
+assert captured["kwargs"].get("report_idle") is m["report_idle"]
+`;
+  const child = spawnSync('/usr/bin/python3', ['-I', '-c', script, entry], { encoding: 'utf8', timeout: 5000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+});
+
+test('Option D quiet-stdin guard rejects missing input, buffered type-ahead, and driver exit, and counts quiet elapsed against step deadline', async () => {
+  // 1. Missing input fails closed before printing idle notice or re-asking.
+  {
+    const calls = [];
+    const f = interactiveDriver({
+      input: null,
+      now: () => 1_000,
+      onConfirm: async (prompt, _sig, timeoutMs, report) => {
+        calls.push({ prompt, timeoutMs });
+        report.write('idle 1 csi 12\n');
+        return true;
+      },
+    });
+    f.child.stdout.write('1');
+    await assert.rejects(f.run, (err) => err?.label === 'interactive-agent-witness-refused');
+    assert.equal(calls.length, 1);
+    assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
+    assert.equal(f.acks.join(''), '');
+  }
+
+  // 2. Buffered byte arriving before or during the 50 ms quiet window refuses without re-asking.
+  {
+    const calls = [];
+    let f;
+    f = interactiveDriver({
+      quietMs: 40,
+      now: () => 1_000,
+      onConfirm: async (prompt, _sig, timeoutMs, report) => {
+        calls.push({ prompt, timeoutMs });
+        report.write('idle 1 osc 9\n');
+        setTimeout(() => f.input.write('yes\n'), 5);
+        return true;
+      },
+    });
+    f.child.stdout.write('1');
+    await assert.rejects(f.run, (err) => err?.label === 'interactive-agent-witness-refused');
+    assert.equal(calls.length, 1);
+    assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
+    assert.equal(f.acks.join(''), '');
+  }
+
+  // 3. Quiet check elapsed time counts against step deadline (now() after requireQuietTerminal).
+  {
+    const calls = [];
+    let phase = 'arrive';
+    const f = interactiveDriver({
+      quietMs: 25,
+      now: () => (phase === 'arrive' ? 1_000 : 1_000 + STEP_DEADLINE_MS['1'] - REASK_MARGIN_MS - REASK_MIN_TIMEOUT_MS + 1),
+      onConfirm: async (_prompt, _sig, timeoutMs, report) => {
+        calls.push(timeoutMs);
+        if (calls.length === 1) {
+          report.write('idle 1 csi 3\n');
+          setTimeout(() => { phase = 'after_quiet'; }, 5);
+        }
+        return true;
+      },
+    });
+    f.child.stdout.write('1');
+    await assert.rejects(f.run, (err) => err?.label === 'interactive-agent-witness-refused');
+    assert.equal(calls.length, 1);
+    assert.ok(f.output.some((line) => line.includes('The agent pane may be hiding output for worker 1:')));
+  }
+
+  // 4. Driver exit during the quiet wait throws the driverEnded abort rather than witness-refused.
+  {
+    const f = interactiveDriver({
+      quietMs: 500,
+      now: () => 1_000,
+      onConfirm: async (_prompt, _sig, _timeoutMs, report) => {
+        report.write('idle 1 escape 4\n');
+        setTimeout(() => f.child.emit('exit', 1, null), 10);
+        return true;
+      },
+    });
+    f.child.stdout.write('1');
+    await assert.rejects(f.run, (err) => err?.label === 'contained-restart-refused');
+  }
+});
+
+test('Option D re-ask forwards promptSignal, honors post-re-ask driverEnded abort, and clears idle state on malformed or over-limit fd-3 records', async () => {
+  // 1. Re-ask receives promptSignal and aborts when driver exits mid-re-ask.
+  {
+    const signals = [];
+    let abortedInCall2 = false;
+    const f = interactiveDriver({
+      quietMs: 10,
+      now: () => 1_000,
+      onConfirm: async (_prompt, signal, _timeoutMs, report) => {
+        signals.push(signal);
+        if (signals.length === 1) {
+          report.write('idle 1 csi 7\n');
+          return true;
+        }
+        return new Promise((resolve) => {
+          signal?.addEventListener('abort', () => {
+            abortedInCall2 = true;
+            resolve(true); // Even resolving true after abort must fail on driverEnded.signal.throwIfAborted()
+          }, { once: true });
+          setTimeout(() => f.child.emit('exit', 1, null), 10);
+        });
+      },
+    });
+    f.child.stdout.write('1');
+    await assert.rejects(f.run, (err) => err?.label === 'contained-restart-refused');
+    assert.equal(signals.length, 2);
+    assert.ok(signals[1] instanceof AbortSignal);
+    assert.equal(abortedInCall2, true);
+    assert.equal(f.acks.join(''), '');
+  }
+
+  // 2. Malformed line after a valid idle line clears idleByGen so no re-ask runs.
+  {
+    const calls = [];
+    const f = interactiveDriver({
+      quietMs: 5,
+      now: () => 1_000,
+      onConfirm: async (_prompt, _sig, _timeoutMs, report) => {
+        calls.push(calls.length);
+        if (calls.length === 1) {
+          report.write('idle 1 csi 5\n');
+          await new Promise((resolve) => setImmediate(resolve));
+          report.write('bogus\n');
+        }
+        return true;
+      },
+    });
+    f.child.stdin.on('data', () => {
+      const joined = f.acks.join('');
+      if (joined === 'y') setImmediate(() => f.child.stdout.write('R'));
+      else if (joined === 'yy') setImmediate(() => f.child.stdout.write('2'));
+      else if (joined === 'yyy') setImmediate(() => { f.report.end(); f.child.emit('exit', 0, null); f.child.stdout.end(); f.child.emit('close', 0); });
+    });
+    f.child.stdout.write('1');
+    await f.run;
+    assert.equal(calls.length, 2);
+    assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
+  }
+
+  // 3. Over-limit bytes after a valid idle line clear idleByGen so no re-ask runs.
+  {
+    const calls = [];
+    const f = interactiveDriver({
+      quietMs: 5,
+      now: () => 1_000,
+      onConfirm: async (_prompt, _sig, _timeoutMs, report) => {
+        calls.push(calls.length);
+        if (calls.length === 1) {
+          report.write('idle 1 csi 5\n');
+          report.write('x'.repeat(WITHHELD_REPORT_LIMIT));
+        }
+        return true;
+      },
+    });
+    f.child.stdin.on('data', () => {
+      const joined = f.acks.join('');
+      if (joined === 'y') setImmediate(() => f.child.stdout.write('R'));
+      else if (joined === 'yy') setImmediate(() => f.child.stdout.write('2'));
+      else if (joined === 'yyy') setImmediate(() => { f.report.end(); f.child.emit('exit', 0, null); f.child.stdout.end(); f.child.emit('close', 0); });
+    });
+    f.child.stdout.write('1');
+    await f.run;
+    assert.equal(calls.length, 2);
+    assert.equal(f.output.some((line) => line.includes('The agent pane may be hiding output')), false);
+  }
+
+  // 4. requireQuietTerminal standalone unit checks.
+  {
+    assert.equal(await requireQuietTerminal(null, 10), false);
+    const pt = new PassThrough();
+    assert.equal(await requireQuietTerminal(pt, -1), false);
+    const ac = new AbortController();
+    ac.abort();
+    assert.equal(await requireQuietTerminal(pt, 10, ac.signal), false);
+    assert.equal(await requireQuietTerminal(pt, 15), true);
+  }
+
+  // 5. confirmAtTerminal validates expected word parameter cleanly.
+  {
+    const pt = new PassThrough();
+    const out = new PassThrough();
+    assert.equal(await confirmAtTerminal(pt, out, 'Prompt?', 100, undefined, null, ''), false);
+    assert.equal(await confirmAtTerminal(pt, out, 'Prompt?', 100, undefined, null, 'YES'), false);
+  }
+});
+
+test('Option D real Linux PTY via pty.openpty() rejects queued lines, partial yes+Enter, and fresh yes; accepts fresh confirm / rejects no', { skip: process.platform !== 'linux' }, () => {
+  const containedPath = fileURLToPath(new URL('./live/strict-real-seat-contained.mjs', import.meta.url));
+  const rehearsalPath = fileURLToPath(new URL('./live/strict-real-seat-rehearsal.mjs', import.meta.url));
+  const nodeRunner = `
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import { PassThrough } from 'node:stream';
+import { pathToFileURL } from 'node:url';
+
+const [containedFile, rehearsalFile, mode] = process.argv.slice(1);
+const { REASK_QUIET_MS, runNamespace } = await import(pathToFileURL(containedFile).href);
+const { confirmAtTerminal } = await import(pathToFileURL(rehearsalFile).href);
+
+const cToPFd = Number(process.env.C_TO_P_FD);
+const pToCFd = Number(process.env.P_TO_C_FD);
+const child = new EventEmitter();
+child.stdin = new PassThrough();
+child.stdout = new PassThrough();
+const report = new PassThrough();
+child.stdio = [child.stdin, child.stdout, null, report];
+let acks = '';
+let confirmCalls = 0;
+let firstConfirmed = false;
+let exitCode = null;
+child.once('exit', (code) => { exitCode = code ?? 1; });
+child.stdin.once('close', () => {
+  setImmediate(() => {
+    child.stdout.end();
+    report.end();
+    child.emit('close', exitCode ?? 1);
+  });
+});
+
+child.stdin.on('data', (b) => {
+  acks += b.toString();
+  if (acks === 'y') {
+    setImmediate(() => child.stdout.write('R'));
+  } else if (acks === 'yy') {
+    setImmediate(() => child.stdout.write('2'));
+  } else if (acks === 'yyy') {
+    setImmediate(() => {
+      report.end();
+      child.emit('exit', 0, null);
+      child.stdout.end();
+      child.emit('close', 0);
+    });
+  }
+});
+
+setTimeout(() => {
+  report.write('idle 1 csi 12\\n');
+  child.stdout.write('1');
+}, 10);
+
+const codePromise = runNamespace({
+  scratch: '/fixture',
+  review: { binding: {} },
+  output: process.stdout,
+  client: {},
+  input: process.stdin,
+  quietMs: REASK_QUIET_MS,
+  control: {
+    signal: new AbortController().signal,
+    windowCurrent: () => true,
+    confirmRestart: async () => {},
+    confirmRetained: async () => {},
+  },
+  confirmAgent: async (prompt, signal, timeoutMs = 120_000, expected = 'yes') => {
+    confirmCalls += 1;
+    const ok = await confirmAtTerminal(process.stdin, process.stdout, prompt, timeoutMs, signal, null, expected);
+    if (confirmCalls === 1 && ok) {
+      firstConfirmed = true;
+      if (['buffered_yes', 'buffered_confirm', 'partial_yes_enter'].includes(mode)) {
+        // Tell Python PTY master that prompt 1 confirmed while stdin is paused; wait for it to push input into PTY.
+        fs.writeSync(cToPFd, 'CONFIRMED1\\n');
+        const ackBuf = Buffer.alloc(1);
+        fs.readSync(pToCFd, ackBuf, 0, 1, null);
+      }
+    }
+    return ok;
+  },
+}, () => child).then(() => 'OK', (err) => err?.label || err?.message || 'ERR');
+
+const result = await codePromise;
+process.stderr.write(JSON.stringify({ mode, result, confirmCalls, firstConfirmed, acks }) + '\\n');
+`;
+
+  const pyScript = `
+import json, os, pty, select, subprocess, sys, time
+
+node_bin, runner, contained, rehearsal, mode = sys.argv[1:6]
+master_fd, slave_fd = pty.openpty()
+c_to_p_r, c_to_p_w = os.pipe()
+p_to_c_r, p_to_c_w = os.pipe()
+
+env = dict(os.environ)
+env["C_TO_P_FD"] = str(c_to_p_w)
+env["P_TO_C_FD"] = str(p_to_c_r)
+proc = subprocess.Popen(
+    [node_bin, "--input-type=module", "-e", runner, contained, rehearsal, mode],
+    stdin=slave_fd, stdout=slave_fd, stderr=subprocess.PIPE,
+    pass_fds=(c_to_p_w, p_to_c_r),
+    close_fds=True, env=env,
+)
+os.close(slave_fd)
+os.close(c_to_p_w)
+os.close(p_to_c_r)
+
+out = b""
+yes_prompt_str = b"Did the separate agent pane show its expected reply? Type yes to continue."
+confirm_prompt_str = b"Did the separate agent pane show its expected reply? Type confirm to continue."
+notice_str = b"The agent pane may be hiding output for worker 1: the filter was inside CSI (12 withheld bytes) when output paused. Check the pane, then answer again."
+sent_p1 = False
+sent_p2 = False
+sent_step2 = False
+handled_pre = mode not in ("buffered_yes", "buffered_confirm", "partial_yes_enter")
+
+deadline = time.monotonic() + 8.0
+while time.monotonic() < deadline:
+    rlist = [master_fd]
+    if not handled_pre:
+        rlist.append(c_to_p_r)
+    ready, _, _ = select.select(rlist, [], [], 0.05)
+    if master_fd in ready:
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            out += chunk
+            yes_prompts = out.count(yes_prompt_str)
+            confirm_prompts = out.count(confirm_prompt_str)
+            if not sent_p1 and yes_prompts >= 1:
+                sent_p1 = True
+                time.sleep(0.02)
+                os.write(master_fd, b"yes\\n")
+            if not sent_p2 and confirm_prompts >= 1 and notice_str in out:
+                sent_p2 = True
+                if mode == "partial_yes_enter":
+                    os.write(master_fd, b"\\n")
+                elif mode == "fresh_yes_rejected":
+                    os.write(master_fd, b"yes\\n")
+                elif mode == "fresh_confirm":
+                    os.write(master_fd, b"confirm\\n")
+                elif mode == "fresh_no":
+                    os.write(master_fd, b"no\\n")
+            if mode == "fresh_confirm" and not sent_step2 and yes_prompts >= 2:
+                sent_step2 = True
+                os.write(master_fd, b"yes\\n")
+        else:
+            break
+    if c_to_p_r in ready:
+        sig = os.read(c_to_p_r, 64)
+        if b"CONFIRMED1" in sig and not handled_pre:
+            handled_pre = True
+            if mode == "buffered_yes":
+                os.write(master_fd, b"yes\\n")
+            elif mode == "buffered_confirm":
+                os.write(master_fd, b"confirm\\n")
+            elif mode == "partial_yes_enter":
+                os.write(master_fd, b"yes")
+            time.sleep(0.02)
+            os.write(p_to_c_w, b"x")
+    if proc.poll() is not None and not ready:
+        break
+
+_, err = proc.communicate(timeout=5)
+os.close(master_fd)
+os.close(c_to_p_r)
+os.close(p_to_c_w)
+text = out.decode("utf-8", "replace")
+payload = json.loads(err.decode("utf-8").strip().splitlines()[-1])
+payload["yesPromptsSeen"] = text.count(yes_prompt_str.decode())
+payload["confirmPromptsSeen"] = text.count(confirm_prompt_str.decode())
+payload["noticeSeen"] = notice_str.decode() in text
+print(json.dumps(payload))
+`;
+
+  for (const mode of ['buffered_yes', 'buffered_confirm', 'partial_yes_enter', 'fresh_yes_rejected', 'fresh_confirm', 'fresh_no']) {
+    const res = spawnSync('/usr/bin/python3', ['-I', '-c', pyScript, process.execPath, nodeRunner, containedPath, rehearsalPath, mode], {
+      encoding: 'utf8',
+      timeout: 12000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
+    const data = JSON.parse(res.stdout.trim());
+    assert.equal(data.firstConfirmed, true, mode);
+    if (mode === 'buffered_yes' || mode === 'buffered_confirm') {
+      assert.equal(data.confirmCalls, 1, mode);
+      assert.equal(data.yesPromptsSeen, 1, mode);
+      assert.equal(data.confirmPromptsSeen, 0, mode);
+      assert.equal(data.noticeSeen, false, mode);
+      assert.equal(data.result, 'interactive-agent-witness-refused', mode);
+      assert.equal(data.acks, '', mode);
+    } else if (mode === 'partial_yes_enter' || mode === 'fresh_yes_rejected' || mode === 'fresh_no') {
+      assert.equal(data.confirmCalls, 2, mode);
+      assert.equal(data.yesPromptsSeen, 1, mode);
+      assert.equal(data.confirmPromptsSeen, 1, mode);
+      assert.equal(data.noticeSeen, true, mode);
+      assert.equal(data.result, 'interactive-agent-witness-refused', mode);
+      assert.equal(data.acks, '', mode);
+    } else if (mode === 'fresh_confirm') {
+      assert.equal(data.confirmCalls, 3, mode);
+      assert.equal(data.yesPromptsSeen, 2, mode);
+      assert.equal(data.confirmPromptsSeen, 1, mode);
+      assert.equal(data.noticeSeen, true, mode);
+      assert.equal(data.result, 'OK', mode);
+      assert.equal(data.acks, 'yyy', mode);
+    }
+  }
 });

@@ -74,6 +74,16 @@ def report_withheld(generation, withheld):
             pass
 
 
+def report_idle(generation, withheld):
+    if generation in (1, 2):
+        kind, count = withheld
+        try:
+            # Idle notice record: distinct prefix so it never suppresses end reports.
+            os.write(3, f"idle {generation} {kind} {count}\n".encode("ascii"))
+        except OSError:
+            pass
+
+
 class OperatorLauncher(NamespaceLauncher):
     agent = None
 
@@ -107,7 +117,8 @@ def exercise(root, node, runtime, terminal_pin, review, capture, profile=None):
             client, expected_pin, control_identity = profile
             pinned = interactive["pin_client"](client, expected_pin, root)
             relay = interactive["AgentRelay"](root, control_identity, node,
-                                              HERE / "strict-real-seat-agent-pane.mjs", report_withheld)
+                                              HERE / "strict-real-seat-agent-pane.mjs", report_withheld,
+                                              report_idle=report_idle)
             launcher.agent = relay, pinned
         expected = {"phase": "fill", "revision": 1, "reviewVersion": review, "captureVersion": capture,
                     "admissions": "live"}

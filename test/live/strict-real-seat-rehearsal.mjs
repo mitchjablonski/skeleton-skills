@@ -39,15 +39,19 @@ export function bindControlTerminal(input, output, stat = fs.fstatSync) {
 // stdin in raw mode. Cooked terminal echo remains under the operator's control.
 // note(reason), when given, receives how the prompt ended for the X8 phase log:
 // "yes", "refused", "timeout", "cancelled" or "lost". The result is unchanged.
-export function confirmAtTerminal(input, output, prompt, timeout = 120_000, signal, note = null) {
+export function confirmAtTerminal(input, output, prompt, timeout = 120_000, signal, note = null, expected = "yes") {
   const tell = (reason) => { try { note?.(reason); } catch {} };
+  if (typeof expected !== "string" || !/^[a-z]+$/.test(expected)) {
+    tell("refused");
+    return Promise.resolve(false);
+  }
   return new Promise((resolve) => {
     if (signal?.aborted || input.readableEnded || input.destroyed || output.destroyed) {
       tell(signal?.aborted ? "cancelled" : "lost");
       resolve(false);
       return;
     }
-    const answer = Buffer.alloc(5); // "yes" plus CRLF
+    const answer = Buffer.alloc(expected.length + 2); // expected word plus CRLF
     let total = 0;
     const finish = (confirmed, reason) => {
       clearTimeout(timer);
@@ -71,7 +75,7 @@ export function confirmAtTerminal(input, output, prompt, timeout = 120_000, sign
       const end = answer.indexOf(10);
       if (end === -1) return;
       const line = answer.subarray(0, end).toString("latin1");
-      finish(end === total - 1 && (line === "yes" || line === "yes\r"), "refused");
+      finish(end === total - 1 && (line === expected || line === `${expected}\r`), "refused");
     };
     const timer = setTimeout(() => finish(false, "timeout"), timeout);
     input.once("end", lost);
@@ -82,10 +86,53 @@ export function confirmAtTerminal(input, output, prompt, timeout = 120_000, sign
     input.pause();
     input.on("data", read);
     try {
-      output.write(`${prompt} Type yes to continue.\n`);
+      output.write(`${prompt} Type ${expected} to continue.\n`);
       input.resume();
     } catch {
       lost();
+    }
+  });
+}
+
+// Require the operator's terminal to stay quiet before printing a delayed idle notice and re-asking,
+// so buffered type-ahead input (e.g. a second yes\n) is detected and rejected rather than auto-answering.
+export function requireQuietTerminal(input, durationMs = 50, signal) {
+  if (!input || input.readableEnded || input.destroyed || signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  if (!Number.isFinite(durationMs) || durationMs < 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (quiet) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      input.off("data", dirty);
+      input.off("end", lost);
+      input.off("close", lost);
+      input.off("error", lost);
+      signal?.removeEventListener("abort", aborted);
+      try {
+        input.pause();
+      } catch {}
+      resolve(quiet);
+    };
+    const dirty = () => finish(false);
+    const lost = () => finish(false);
+    const aborted = () => finish(false);
+    const timer = setTimeout(() => finish(true), durationMs);
+    input.pause();
+    input.on("data", dirty);
+    input.once("end", lost);
+    input.once("close", lost);
+    input.once("error", lost);
+    signal?.addEventListener("abort", aborted, { once: true });
+    try {
+      input.resume();
+    } catch {
+      finish(false);
     }
   });
 }

@@ -230,12 +230,13 @@ test("status prints validated state and mentions a kept request", async () => {
   assert.match(out[1], /outcome is unknown/);
 });
 
-test("prototype: pure (no I/O imports), and nothing in lib/bin loads it", () => {
+test("pure text layer loaded only by the disabled control session", () => {
   const src = readFileSync(new URL("../lib/strict-control-console.mjs", import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, "");
   assert.deepEqual([...src.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]), ["./strict-protocol.mjs"]);
   for (const bad of [/node:/, /process\./, /fetch\(/, /crypto|hmac/i]) assert.doesNotMatch(src, bad);
   for (const dir of ["lib", "bin"]) for (const f of readdirSync(new URL(`../${dir}/`, import.meta.url)))
-    if (f !== "strict-control-console.mjs") assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-control-console/, f);
+    if (dir !== "lib" || !["strict-control-console.mjs", "strict-control-session.mjs"].includes(f))
+      assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-control-(console|session)/, f);
 });
 
 test("a failing request-id factory sends nothing and never abandons a pending retry", async () => {
