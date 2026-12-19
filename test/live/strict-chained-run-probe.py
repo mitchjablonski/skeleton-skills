@@ -27,6 +27,7 @@ admission = runpy.run_path(str(HERE / 'strict-namespace-admission-probe.py'))
 actual = runpy.run_path(str(HERE / 'strict-actual-fill-probe.py'))
 checkpoint = actual['load']('chained_candidate', 'strict-candidate-probe.py').load_checkpoint()
 observe_runtime = runpy.run_path(str(HERE / 'strict-runtime-receipt.py'))['observe_pinned_runtime']
+host_assets = runpy.run_path(str(HERE / 'strict-host-assets.py'))
 PINS = {}  # the operator's digests, set by main
 seccomp_program = runpy.run_path(str(HERE / 'strict-desktop-seccomp.py'))['seccomp_program']
 capture, lifecycle, terminal_host = (admission[name] for name in ('capture', 'lifecycle', 'terminal_host'))
@@ -363,12 +364,18 @@ def main(description=__doc__, prefix='strict-chained-run-', exercise=exercise, c
     scratch = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     started = time.monotonic()
     try:
-        runs = [exercise(executables['client'], executables['node'], scratch, case, check_pins) for case in cases]
+        assets, runs = host_assets['create'](scratch / 'host-assets'), []
+        before = host_assets['snapshot'](assets)
+        for case in cases:
+            runs.append(exercise(executables['client'], executables['node'], scratch, case, check_pins))
+            # The run is over and cleaned up. Nothing in it had any business near these.
+            changes = host_assets['compare'](before, host_assets['snapshot'](assets))
+            check(not changes, f'{case} changed host assets: {changes}')
     except BaseException:
         print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
         raise
     shutil.rmtree(scratch)
-    print(json.dumps({'ok': True, 'strictState': 'unverified', 'approval': 'mock', 'runs': runs, 'scratchRemoved': not scratch.exists(),
+    print(json.dumps({'ok': True, 'strictState': 'unverified', 'approval': 'mock', 'runs': runs, 'hostAssetsUnchanged': len(before), 'scratchRemoved': not scratch.exists(),
                       'seconds': round(time.monotonic() - started, 1), 'kernel': platform.release(),
                       'python': platform.python_version()}, indent=1))
 

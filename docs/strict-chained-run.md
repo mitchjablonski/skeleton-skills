@@ -258,6 +258,35 @@ Observed on 2026-12-18 with the versions above: three runs passed, in 10.5 to 11
 deliberate breaks each made the run fail. The times given above for the six cases and the two
 kill fixtures are from before the receipt was added. One later run of each took 24.4, 22.8 and 10.1 seconds.
 
+## Host sockets and protected files
+
+`test/live/strict-host-reach-probe.py` takes the same arguments. It connects only to
+sockets it creates itself, and its protected files are stand-ins.
+
+| Case | Expected and observed |
+| --- | --- |
+| `abstract`: the CLI's shell tries an abstract socket on the host, named like a browser's automation socket | `ECONNREFUSED`, not listed inside, and the host socket accepts nothing from it. The same script reaches an abstract socket it creates inside. The host reaches its own before and after |
+| `shared-network`: the same script with and without a shared network namespace | Shared: it connects and reads the marker. Private: refused as above |
+| `assets`: the CLI's shell tries to change, add, remove and re-permission stand-in files at their host paths | `ENOENT` for all four. The same script on the host changes a copy, and the comparison names each change |
+
+**`shared-network` does not share the real host's network**, which would put its real
+sockets in reach. A child process first moves to an empty network namespace holding only the
+fixture's socket, and that is what gets shared. No CLI runs in this case. In the real chained run, the
+check before the CLI starts refuses a shared network.
+
+**Every chained-run probe now compares the stand-in files before and after each case**, from before the
+launch until its cleanup is done. It compares type, contents, permissions, owner, inode
+and times, and does not follow links. It covers only these six stand-ins, not real credentials or
+settings, and a change that was undone with every time intact would not be seen.
+
+Observed on 2026-12-19 with the versions above: 11 of 12 runs passed, in 8.8 to 10.9
+seconds. Thirteen deliberate breaks each made the run fail.
+
+**Known false refusal.** The other run was refused by the CLI descriptor check. The CLI holds a
+pidfd for its own shell child, and two samples that catch it refuse the run. Slow shell
+commands make it likelier: an earlier version of these scripts was refused in 6 of 8 runs. It
+refuses a good run and never passes a bad one, and the check is unchanged here.
+
 ## What it does not show
 
 - No human approved anything, and nothing authenticates one.
