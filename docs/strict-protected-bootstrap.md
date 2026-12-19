@@ -302,7 +302,7 @@ state answer against the selected binding, and revokes that tab.
 
 | From | Value | Why |
 | --- | --- | --- |
-| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`. Never looked up in `PATH` |
+| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`, including a file in a directory the launcher can't search. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |

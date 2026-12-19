@@ -212,6 +212,9 @@ for changes in (dict(browser="browser"), dict(browser=3), dict(privatePath="priv
                 dict(browser="/" + base + "/bin/browser"), dict(browser="/usr/.." + base + "/bin/browser"), dict(privatePath="/" + private), dict(privatePath=private + "/"), dict(privatePath=base + "/missing")):
     refused("evidence-invalid", **changes)
 refused("prerequisite-unavailable", browser="/nonexistent/browser")
+os.mkdir(base + "/hidden", 0)  # It can't be searched, so nothing shows that the file is missing.
+refused("step-failed", lambda: os.chmod(base + "/hidden", 0o700), browser=base + "/hidden/browser")
+refused("prerequisite-unavailable", browser=base + "/hidden/browser")
 refused("step-failed", browser=base + "/bin/mode")  # There, but it can't be started.
 os.chmod(private, 0o750)
 refused("evidence-invalid", lambda: os.chmod(private, 0o700))
@@ -347,6 +350,42 @@ def killed(scope):
     wait(lambda: not alive(main))
     assert alive(helper), "only the launcher can end it now"
 forced(killed, list)
+`);
+});
+
+test("a failure right after the scope or profile is made never leaves it unowned", linux, (t) => {
+  python(setup(t), String.raw`
+names, made = b["make_adapter"].__globals__, []
+class Stuck:
+    """The scope's end of the link, whose close fails."""
+    def __init__(self, end):
+        self.fileno, self.end = end.fileno, end
+    def close(self):
+        raise OSError("close failed")
+class Sockets:
+    def __getattr__(self, name):
+        return getattr(socket, name)
+    def socketpair(self):
+        ours, theirs = socket.socketpair()
+        return ours, Stuck(theirs)
+class Scope(b["_Scope"]):
+    def __init__(self, *args):
+        super().__init__(*args)
+        made.append(self.process)
+names.update(socket=Sockets(), _Scope=Scope)
+check(launch(), "browser", "step-failed")
+(process,) = made
+assert process.returncode == 0 and os.listdir(private) == []
+names.update(socket=socket, _Scope=b["_Scope"])
+passes()
+class Profile(b["_Profile"]):
+    def __init__(self, root):
+        raise OSError("lstat failed")
+names["_Profile"] = Profile
+check(launch(), "browser", "step-failed", "unproven")
+os.rmdir(profile())  # There, and reported as such.
+names["_Profile"] = b["_Profile"]
+passes()
 `);
 });
 
