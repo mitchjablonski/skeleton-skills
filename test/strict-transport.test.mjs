@@ -843,9 +843,10 @@ test("#77: the default page is unchanged — the decision module isn't loaded, s
       if (f === "review-decision.mjs") continue;
       // The disabled capture-view prototype (host model, browser DOM half and
       // host convenience renderer) intentionally reuses the shown parser and
-      // its own modules. No other lib/bin file may load either prototype.
+      // its own modules. The unattached #75 listener worker loads them too; its own
+      // test pins its imports and that nothing reaches it. No other lib/bin file may.
       if (dir === "lib" && ["strict-capture-view.mjs", "strict-capture-view-model.mjs", "strict-capture-view-dom.mjs",
-        "strict-decision-listener.mjs", "strict-decision-app.mjs"].includes(f)) continue;
+        "strict-decision-listener.mjs", "strict-decision-app.mjs", "strict-launcher-listener-worker.mjs"].includes(f)) continue;
       assert.doesNotMatch(fs.readFileSync(path.join(HERE, "..", dir, f), "utf-8"), /review-decision|strict-capture-view/, `${dir}/${f} loads a protected UI prototype`);
     }
   }

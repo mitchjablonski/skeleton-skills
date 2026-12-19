@@ -2,8 +2,9 @@
 
 Status: **prototype.** The opt-in [namespace admission fixture](strict-namespace-admission.md)
 starts the listener from an owned process and checks a read-only view from
-its selected stored capture. No production module imports or starts
-`lib/strict-decision-listener.mjs`.
+its selected stored capture. Only the #75 launcher's
+[unattached listener worker](strict-protected-bootstrap.md#listener-phase)
+imports `lib/strict-decision-listener.mjs`, and nothing in `skel` starts it.
 It has **no decision route**: no approve, reshape, finalize, Recapture or
 submit. It authenticates no human. Strict stays disabled.
 
