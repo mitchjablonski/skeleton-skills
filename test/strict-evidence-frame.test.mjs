@@ -150,9 +150,9 @@ test("a real signed exchange passes through frames and the verifier", () => {
   const host = createEvidenceHost({ ...ids, verifyRuntimeEvidence }), { launchGeneration } = host;
   host.pinPublicKey(publicKey);
   const toSigner = createEvidenceFrameDecoder("signer"), toHost = expecting("reply");
-  const { challenge, issuedAt } = host.issue();
+  const { challenge } = host.issue(), now = Date.now();
   const request = toSigner.push(encodeEvidenceFrame("request", { format: FORMAT, kind: "request", ...ids, launchGeneration, challenge }));
-  const time = (ms) => new Date(issuedAt + ms).toISOString();
+  const time = (ms) => new Date(now + ms).toISOString();
   const reply = createEvidenceSigner({ privateKey, ...ids, launchGeneration }).sign({ kind: "unsupported", challenge: request.challenge, observedAt: time(0), expiresAt: time(60_000) });
   assert.equal(host.accept(toHost.push(encodeEvidenceFrame("reply", reply))).kind, "unsupported");
 });

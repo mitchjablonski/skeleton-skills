@@ -1,18 +1,17 @@
 // #76/#78 C10/C16: the two-process evidence lifecycle fixture (sts-f1km). Plain
 // Node children, disposable keys and fake facts. Strict stays unverified.
-import { after, mock, test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { EVIDENCE_CHANNEL_FORMAT as format, encodeEvidenceFrame } from "../lib/strict-evidence-frame.mjs";
-import { createFakeFactSource, fakeNow } from "./fixtures/strict-evidence-fake-facts.mjs";
+import { createFakeFactSource } from "./fixtures/strict-evidence-fake-facts.mjs";
 import { startEvidencePeer } from "./fixtures/strict-evidence-lifecycle.mjs";
 
 const IDS = { projectId: "project-1", sessionId: "session-1" }, FIXTURE = new URL("./fixtures/strict-evidence-lifecycle.mjs", import.meta.url).href;
 // The private socketpair, the signals and /proc are Linux; strict runs nowhere else.
 const linux = { skip: process.platform !== "linux" && "Linux only" };
-mock.method(Date, "now", fakeNow);
 const started = [];
 const start = (t, options) => {
   const peer = startEvidencePeer({ ...IDS, ...options });
@@ -88,10 +87,17 @@ test("a reply that arrives after the deadline is refused even if the timer hasn'
   await retired(peer, "deadline");
 });
 
-test("a host clock that steps back during an exchange retires the channel", linux, async (t) => {
+test("a wall-clock step during an exchange changes nothing, but a steady clock that steps back retires the channel", linux, async (t) => {
   const peer = start(t);
   await peer.ready;
-  const reply = peer.request(), clock = t.mock.method(Date, "now", () => fakeNow() - 60_000);
+  const wall = t.mock.method(Date, "now");
+  for (const [i, now] of [0, Date.UTC(2100, 0)].entries()) {
+    const stepped = peer.request();
+    wall.mock.mockImplementation(() => now);
+    assert.equal((await stepped).sequence, i + 1);
+  }
+  wall.mock.restore();
+  const reply = peer.request(), clock = t.mock.method(performance, "now", () => 0);
   await assert.rejects(reply, { code: "refused" });
   clock.mock.restore();
   await retired(peer, "refused");

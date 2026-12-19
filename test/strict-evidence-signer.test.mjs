@@ -2,8 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSecretKey, generateKeyPairSync, sign, verify } from "node:crypto";
-import { createEvidenceHost, createEvidenceSigner } from "../lib/strict-evidence-signer.mjs";
-import { EVIDENCE_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS } from "../lib/strict-status.mjs";
+import { MAX_EVIDENCE_EXCHANGE_MS, createEvidenceHost, createEvidenceSigner } from "../lib/strict-evidence-signer.mjs";
+import { EVIDENCE_REASONS, MAX_EVIDENCE_AGE_MS, MAX_EVIDENCE_LIFETIME_MS, associateLiveEvidence, classifyEvidence, refusePrivileged } from "../lib/strict-status.mjs";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const FORMAT = "skel/strict-runtime-evidence/v1";
@@ -30,9 +30,17 @@ const pinnedHost = options => {
   return host;
 };
 const signerFor = host => createEvidenceSigner({ ...context(), launchGeneration: host.launchGeneration });
-const response = (signer, { challenge, issuedAt }, kind = "unsupported") => signer.sign({
-  kind, challenge, observedAt: new Date(issuedAt).toISOString(), expiresAt: new Date(issuedAt + 30000).toISOString(),
+// The wall times are arbitrary on purpose: the host must not compare them with any clock.
+const response = (signer, { challenge }, kind = "unsupported", lifetime = 30000, observed = Date.UTC(2001, 0)) => signer.sign({
+  kind, challenge, observedAt: new Date(observed).toISOString(), expiresAt: new Date(observed + lifetime).toISOString(),
+  ...(kind === "active" && { enforcementProfile: "fixture-linux", revision: 0 }),
 });
+const steadyClock = t => {
+  const clock = { reading: 1000 };
+  t.mock.method(performance, "now", () => { if (clock.reading === "throw") throw Error("no clock"); return clock.reading; });
+  return clock;
+};
+const CONTEXT = { projectId: "project", sessionId: "session", requested: true, supportedProfiles: ["fixture-linux"] };
 
 test("host pins one generation, spends challenges on failure and only advances the accepted floor", () => {
   const calls = [];
@@ -53,8 +61,8 @@ test("host pins one generation, spends challenges on failure and only advances t
   assert.ok(Object.isFrozen(accepted));
   assert.equal(accepted.sequence, 1);
   assert.deepEqual(calls[0], { publicKey, projectId: "project", sessionId: "session",
-    launchGeneration: host.launchGeneration, ...first, floor: 0, now: calls[0].now });
-  assert.ok(calls[0].now >= first.issuedAt);
+    launchGeneration: host.launchGeneration, ...first, floor: 0 });
+  assert.deepEqual(Object.keys(first), ["challenge"], "the steady reading stays in the host");
   assert.throws(() => host.accept(good));
   const lost = response(signer, host.issue());
   const replacement = host.issue();
@@ -107,30 +115,96 @@ test("restarting a host cannot reuse its predecessor's generation or outstanding
   }
 });
 
-test("failed challenge issuance still retires the prior challenge", t => {
-  const host = pinnedHost(hostOptions());
-  const prior = response(signerFor(host), host.issue());
-  const clock = t.mock.method(Date, "now", () => { throw Error("clock unavailable"); });
-  try { assert.throws(() => host.issue(), /clock unavailable/); }
-  finally { clock.mock.restore(); }
-  assert.throws(() => host.accept(prior));
+test("a missing, non-finite or backward steady reading closes the host wherever it is read", t => {
+  const clock = steadyClock(t);
+  for (const bad of ["throw", undefined, null, NaN, Infinity, "2000", 999]) for (const where of ["issue", "accept", "verify", "held"]) {
+    clock.reading = 1000;
+    let during = 1000;
+    const host = pinnedHost({ ...hostOptions(), verifyRuntimeEvidence(...args) { clock.reading = during; return signedPayload(...args); } });
+    const signer = signerFor(host), envelope = response(signer, host.issue(), "active"), label = `${bad} at ${where}`;
+    if (where === "held") {
+      const held = host.accept(envelope);
+      clock.reading = bad;
+      assert.equal(classifyEvidence(held, CONTEXT).reason, "evidence-stale", label);
+    } else {
+      if (where === "verify") during = bad; else clock.reading = bad;
+      assert.throws(() => (where === "issue" ? host.issue() : host.accept(envelope)), TypeError, label);
+    }
+    clock.reading = during = 1001;
+    assert.throws(() => host.issue(), TypeError, `${label}: a good reading later doesn't reopen it`);
+  }
 });
 
-test("host rejects clock reversal, expired requests, invalid verifier results and mid-check closure", t => {
-  let now = 1000, called = 0;
-  t.mock.method(Date, "now", () => now);
-  const host = pinnedHost({ ...hostOptions(), verifyRuntimeEvidence(value) {
-    called++;
-    return value;
-  } });
-  for (const delta of [-1, MAX_EVIDENCE_AGE_MS + 1]) {
-    const { issuedAt } = host.issue();
-    now = issuedAt + delta;
-    assert.throws(() => host.accept(null));
-    now = issuedAt;
-    assert.throws(() => host.accept(null));
+test("a reply is refused at the exchange deadline, counting the time spent verifying", t => {
+  const clock = steadyClock(t);
+  for (const [options, limit] of [[{}, MAX_EVIDENCE_EXCHANGE_MS], [{ exchangeMs: 50 }, 50]]) for (const [waited, verifying, ok] of
+    [[limit - 1, 0, true], [0, limit - 1, true], [limit, 0, false], [0, limit, false], [limit - 1, 1, false]]) {
+    let called = 0;
+    const host = pinnedHost({ ...hostOptions(), ...options, verifyRuntimeEvidence(...args) { called++; clock.reading += verifying; return signedPayload(...args); } });
+    const signer = signerFor(host), envelope = response(signer, host.issue()), label = `${waited} + ${verifying} of ${limit}`;
+    clock.reading += waited;
+    if (ok) assert.equal(host.accept(envelope).sequence, 1, label);
+    else {
+      assert.throws(() => host.accept(envelope), TypeError, label);
+      assert.throws(() => host.accept(envelope), TypeError, `${label}: the challenge is spent`);
+      assert.equal(called, waited < limit ? 1 : 0, label);
+    }
   }
-  assert.equal(called, 0);
+  for (const key of ["exchangeMs", "maxAgeMs"]) for (const bad of [0, -1, 1.5, NaN, Infinity, "50", null, undefined, (key === "maxAgeMs" ? MAX_EVIDENCE_AGE_MS : MAX_EVIDENCE_EXCHANGE_MS) + 1])
+    assert.throws(() => createEvidenceHost({ ...hostOptions(), [key]: bad }), TypeError, `${key} ${bad} can't loosen the limit`);
+  assert.throws(() => createEvidenceHost({ ...hostOptions(), now: () => 0 }), TypeError, "no clock option");
+});
+
+test("a held result ages from issuance, at the earliest of the signed lifetime and either age cap", t => {
+  const clock = steadyClock(t), wall = t.mock.method(Date, "now", () => 0);
+  for (const [lifetime, options, context, limit] of [[5000, {}, {}, 5000], [MAX_EVIDENCE_LIFETIME_MS, {}, {}, MAX_EVIDENCE_AGE_MS],
+    [60000, { maxAgeMs: 2500 }, {}, 2500], [60000, {}, { maxAgeMs: 1500 }, 1500]]) {
+    const host = pinnedHost({ ...hostOptions(), ...options }), signer = signerFor(host);
+    const envelope = response(signer, host.issue(), "active", lifetime), issued = clock.reading;
+    clock.reading += 1000; // Spent on the exchange, so it counts.
+    const held = host.accept(envelope), read = () => classifyEvidence(held, { ...CONTEXT, ...context }), status = read();
+    assert.deepEqual([status.state, status.evidence.validForMs, Object.hasOwn(status.evidence, "expiresAt")], ["active", limit - 1000, false]);
+    assert.ok(status.summary.endsWith(`valid for at most ${Math.ceil((limit - 1000) / 1000)} more seconds.`), status.summary);
+    clock.reading = issued + limit - 1;
+    // Wall-clock jumps, in the clock or in what the caller passes, change nothing.
+    for (const now of [0, Date.UTC(2100, 0)]) {
+      wall.mock.mockImplementation(() => now);
+      assert.equal(read().state, "active");
+      assert.equal(refusePrivileged(status, "approve"), null);
+      assert.equal(refusePrivileged(status, "approve", now), null);
+    }
+    clock.reading++;
+    assert.equal(read().reason, "evidence-stale", `${limit}`);
+    assert.match(refusePrivileged(status, "approve", 0), /has expired/, "the held status agrees");
+  }
+});
+
+test("the host vouches only for its latest accepted result, and a copy gets the conservative rules", () => {
+  const good = (host, signer) => host.accept(response(signer, host.issue(), "active"));
+  const ends = {
+    "a newer result": (host, signer) => host.accept(response(signer, host.issue())),
+    "a refused reply": (host) => { host.issue(); assert.throws(() => host.accept({})); },
+    "an unrequested reply": (host) => assert.throws(() => host.accept({})),
+    "an accepted ended": (host, signer) => host.accept(response(signer, host.issue(), "ended")),
+    "a closed host": (host) => host.close(),
+  };
+  for (const [name, end] of Object.entries(ends)) {
+    const host = pinnedHost(hostOptions()), signer = signerFor(host), held = good(host, signer), status = classifyEvidence(held, CONTEXT);
+    assert.equal(status.state, "active");
+    assert.equal(classifyEvidence({ ...held }, CONTEXT).reason, "evidence-stale", "a copy is judged by the wall clock");
+    assert.match(refusePrivileged({ ...status, evidence: { ...status.evidence } }, "approve"), /has expired/, "a copied status");
+    end(host, signer);
+    const next = pinnedHost(hostOptions());
+    good(next, signerFor(next)); // A new generation doesn't revive the old result.
+    assert.equal(classifyEvidence(held, CONTEXT).reason, "evidence-stale", name);
+    assert.match(refusePrivileged(status, "approve"), /has expired/, name);
+    assert.throws(() => associateLiveEvidence(held, () => 0, 1000), TypeError, "an association can't be replaced");
+  }
+  assert.throws(() => associateLiveEvidence({}, () => 0, 1000), TypeError, "not frozen");
+});
+
+test("host rejects invalid verifier results and mid-check closure", () => {
+  const host = pinnedHost({ ...hostOptions(), verifyRuntimeEvidence: value => value });
   const invalidKind = { kind: "other", projectId: "project", sessionId: "session", sequence: 1,
     launchGeneration: host.launchGeneration, challenge: host.issue().challenge };
   assert.throws(() => host.accept(invalidKind));

@@ -17,7 +17,7 @@ const DOMAIN = "skel/strict-runtime-evidence/v1\0";
 const NOW = Date.parse("2026-12-16T12:00:00.000Z"), MIN = 60_000;
 const iso = (ms) => new Date(ms).toISOString();
 const GEN = "a1".repeat(32), OLD_GEN = "b2".repeat(32), CHALLENGE = "c3".repeat(32), OLD_CHALLENGE = "d4".repeat(32);
-const WANT = { publicKey, projectId: "project-1", sessionId: "session-1", launchGeneration: GEN, challenge: CHALLENGE, issuedAt: NOW - 2_000, floor: 6, now: NOW };
+const WANT = { publicKey, projectId: "project-1", sessionId: "session-1", launchGeneration: GEN, challenge: CHALLENGE, floor: 6 };
 const COMMON = { format: "skel/strict-runtime-evidence/v1", projectId: "project-1", sessionId: "session-1", launchGeneration: GEN, sequence: 7, challenge: CHALLENGE, observedAt: iso(NOW - 1_000), expiresAt: iso(NOW + 30_000) };
 const ACTIVE = { ...COMMON, kind: "active", enforcementProfile: "fixture-profile", revision: 0 };
 const KINDS = { active: ACTIVE, unverified: { ...COMMON, kind: "unverified", reason: "state-diverged" }, ended: { ...COMMON, kind: "ended" }, unsupported: { ...COMMON, kind: "unsupported" } };
@@ -91,17 +91,11 @@ test("the sequence must be above the caller's floor, which the verifier never ad
   refuses(envelope, { ...WANT, floor: 7 }, "sequence-replayed", "host advanced the floor");
 });
 
-test("times: expiry, lifetime, future and before-challenge limits, at and just past each", () => {
-  const ok = (change, want) => assert.ok(verifyRuntimeEvidence(seal({ ...ACTIVE, ...change }), { ...WANT, ...want }));
-  ok({ expiresAt: iso(NOW + 1) });
-  everyKind({ expiresAt: iso(NOW) }, {}, "evidence-expired", "expires now");
-  everyKind({ expiresAt: iso(NOW - 1) }, {}, "evidence-expired", "expired");
-  ok({ observedAt: iso(NOW) });
-  everyKind({ observedAt: iso(NOW + 1) }, {}, "time-invalid", "observed in the future");
-  ok({ observedAt: iso(WANT.issuedAt) });
-  everyKind({ observedAt: iso(NOW - 2_001) }, {}, "observed-before-challenge", "observed before the challenge");
-  ok({ expiresAt: iso(NOW - 1_000 + 10 * MIN) });
+test("times: form, order and the lifetime cap, for every kind; their age is the host's to judge", () => {
+  const ok = (change) => { for (const payload of Object.values(KINDS)) assert.ok(verifyRuntimeEvidence(seal({ ...payload, ...change }), WANT)); };
+  for (const at of [0, NOW, Date.UTC(2100, 0)]) { ok({ observedAt: iso(at), expiresAt: iso(at + 1) }); ok({ observedAt: iso(at), expiresAt: iso(at + 10 * MIN) }); }
   everyKind({ expiresAt: iso(NOW - 999 + 10 * MIN) }, {}, "time-invalid", "lifetime over 10 minutes");
+  everyKind({ expiresAt: iso(NOW - 1_001) }, {}, "time-invalid", "expires before it was observed");
   everyKind({ expiresAt: COMMON.observedAt }, {}, "time-invalid", "no lifetime");
   for (const bad of ["2026-12-16T11:59:59Z", "2026-12-16T11:59:59.000+00:00", "2026-02-30T12:00:00.000Z", "tomorrow", "", NOW, null])
     for (const key of ["observedAt", "expiresAt"]) everyKind({ [key]: bad }, {}, "time-invalid", `${key} ${bad}`);
@@ -167,7 +161,7 @@ test("expectations must be complete, own and well formed, and only an Ed25519 pu
   const keys = { private: privateKey, pem: publicKey.export({ type: "spki", format: "pem" }), lookalike: { type: "public", asymmetricKeyType: "ed25519" },
     ed448: generateKeyPairSync("ed448").publicKey, x25519: generateKeyPairSync("x25519").publicKey, p256: generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey, rsa: generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey };
   for (const [name, key] of Object.entries(keys)) bad({ ...WANT, publicKey: key }, name);
-  for (const key of ["issuedAt", "floor", "now"]) for (const v of [NaN, Infinity, -1, 1.5, "7", null]) bad({ ...WANT, [key]: v }, `${key} ${v}`);
+  for (const v of [NaN, Infinity, -1, 1.5, "7", null]) bad({ ...WANT, floor: v }, `floor ${v}`);
   bad({ ...WANT, launchGeneration: GEN.toUpperCase() }, "generation form");
   // Passes the type checks, so verify() itself throws.
   const fake = Object.create(KeyObject.prototype, { type: { value: "public" }, asymmetricKeyType: { value: "ed25519" } });
@@ -230,11 +224,11 @@ test("round trip: the real signer and host from #557, through this verifier and 
     host.pinPublicKey(publicKey);
     return { host, signer: createEvidenceSigner({ privateKey, ...ids, launchGeneration: host.launchGeneration }) };
   };
-  const respond = (signer, { challenge, issuedAt }, kind) => signer.sign({ kind, challenge, observedAt: iso(issuedAt), expiresAt: iso(issuedAt + MIN), ...extra[kind] });
+  const respond = (signer, { challenge }, kind) => signer.sign({ kind, challenge, observedAt: iso(NOW), expiresAt: iso(NOW + MIN), ...extra[kind] });
   const { host, signer } = launch(), earlier = launch();
   const accept = (kind) => {
     const envelope = respond(signer, host.issue(), kind), out = host.accept(envelope);
-    const status = classifyEvidence(out, { ...CONTEXT, now: Date.parse(out.observedAt) });
+    const status = classifyEvidence(out, { ...CONTEXT, now: NaN });
     assert.equal(status.reason ?? status.state, { unverified: "state-diverged" }[kind] ?? kind);
     return envelope;
   };

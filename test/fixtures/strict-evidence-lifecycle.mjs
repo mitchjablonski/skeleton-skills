@@ -19,7 +19,7 @@ const failure = (code) => Object.assign(new Error(`evidence channel: ${code}`), 
  * child has been reaped. `fault` is passed to the child.
  */
 export function startEvidencePeer({ projectId, sessionId, startupMs = 30_000, deadlineMs = 30_000, fault = [] }) {
-  const host = createEvidenceHost({ projectId, sessionId, verifyRuntimeEvidence });
+  const host = createEvidenceHost({ projectId, sessionId, verifyRuntimeEvidence, exchangeMs: deadlineMs });
   const binding = { projectId, sessionId, launchGeneration: host.launchGeneration };
   const decoder = createEvidenceFrameDecoder("host");
   // On Linux, Node makes descriptor 3 an unnamed, close-on-exec socketpair.

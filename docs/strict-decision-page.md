@@ -314,7 +314,7 @@ Agreed on #76 ([boundary](https://github.com/mitchjablonski/skeleton-skills/issu
 - **Wire format v1.** `{ payload, signature }`, both canonical padded base64. Ed25519 over `skel/strict-runtime-evidence/v1`, one NUL and the exact payload bytes, with no algorithm field. The payload is canonical JSON with an exact key set per kind. Every kind carries the project, session, launch generation, sequence, challenge and times.
 - **`lib/strict-evidence-verifier.mjs`** is the pure verifier. It checks the signature before parsing, and throws for any invalidity or mismatch of any kind, so `classifyEvidence`, which doesn't know about generations, never sees such a record. Status then shows `unverified:evidence-unreadable`. It is wired into nothing.
 - **The host owns the state.** It mints a new launch generation at every launch and restart, consumes its one outstanding challenge before each verification even if that fails, and advances the sequence floor only after one succeeds. The floor lives in the supervisor's memory for v1, and losing it invalidates the generation. `ended` is terminal: the host issues no more challenges for that generation.
-- `classifyEvidence` keeps the freshness caps, binding and profile checks.
+- `classifyEvidence` keeps the freshness caps, binding and profile checks. For a result its live host still vouches for, age is [elapsed time on the host's steady clock](strict-evidence-fixture.md#freshness), not the wall clock.
 - Project and session IDs come from the launcher's context, as opaque authority IDs. They are not the project root, which is what `skel status` passes today.
 
 **How `requested` is set.** Never from a project file, settings or environment.
@@ -337,7 +337,7 @@ Agreed on #76 ([boundary](https://github.com/mitchjablonski/skeleton-skills/issu
 - A production signer and host. The signer, generation source, challenge and sequence floor now exist, but only as an [offline fixture](strict-evidence-fixture.md) (#557). Real key custody, authenticated transport, wiring and the refresh policy are open.
 - One signer per generation: never create a second one for the same generation. The host would accept it once its sequence passes the floor, so if the first signer's `ended` were lost, the second could still report `active`.
 - Whoever adds transport must refuse an envelope over 8192 bytes, or one with duplicate keys, before parsing it. The host and verifier see only the parsed object.
-- Liveness, revocation and clock-rollback rules. The caps in strict-status.mjs stay provisional until then.
+- Liveness and revocation rules, and a steady clock that counts suspend, or retiring the generation on resume. The caps in strict-status.mjs stay provisional until then.
 - Opaque IDs in the launcher context.
 - The enrollment registry: its location, and that the launcher alone writes it.
 
