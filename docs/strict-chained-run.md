@@ -168,7 +168,8 @@ fail.
 `test/live/strict-finalization-kill-probe.py` takes the same arguments. It makes one
 real chained run, kills its launcher once the stop receipt is stored, and gives each
 case below its own copy of that finished session. So the CLI and the namespace run
-once, not once per case.
+once, not once per case. Sharing one stop means these cases can't show any variation
+between stops.
 
 A host worker (`strict-finalization-kill-worker.mjs`) then runs the real finalization
 and publication steps. It reports the named point and waits there, and the probe
@@ -184,11 +185,12 @@ continues with the same intent, which the first worker saved before its first st
 | `output-missing`: the same, with the output moved away | the same | `recover` is refused and writes no pointer; with the output back, it selects it |
 | `pointer-replaced`: inside `recover`, before completion | new pointer, publication lock | refused while the lock is there; afterwards `recover` completes without replacing the pointer again |
 | `completion-stored`: before the reply | completed | the exact `begin` returns `completed` |
-| `authority-before-rename`: inside the authority's write | the old record, byte for byte, and its lock | refused while the lock is there; afterwards records and publishes |
+| `authority-before-rename`: inside the authority's write | the old record, byte for byte, its lock, and the new record in a temporary file that nothing reads or removes | refused while the lock is there; afterwards records and publishes |
 | `authority-after-rename`: the same write, one step later | the complete new record, and its lock | the same |
 
 Every case ended with one output, at sequence 1, with the same version as the
-uninterrupted control, and an exact retry changed nothing.
+uninterrupted control. An exact retry gave the same answers and left every file
+untouched, by inode, size and modification time.
 
 **A lock left by a killed worker is never cleared by the library.** For these three
 cases the probe first checks that each refused operation hit that lock and wrote

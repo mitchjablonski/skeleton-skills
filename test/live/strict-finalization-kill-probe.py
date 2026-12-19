@@ -83,6 +83,8 @@ def exercise(client, node, scratch, case, check_pins):
         check(current.exists() == pointer, 'publication pointer')
         locks = [str(item.relative_to(directory)) for item in directory.rglob('*lock')]
         check(locks == ([lock] if lock else []), f'locks: {locks}')
+        temporary = [item.parent.name for item in directory.rglob('.*.tmp')]
+        check(temporary == (['authority'] if case == 'authority-before-rename' else []), f'temporary files: {temporary}')
         output = json.loads((directory / 'intent.json').read_bytes())['next']['outputVersion']
         result = {'case': case, 'killedAt': None if point == 'none' else point, 'lockLeft': lock}
 
@@ -110,8 +112,10 @@ def exercise(client, node, scratch, case, check_pins):
         answers = fresh(*(name for name, _ in continuation))
         check(answers == [answer for _, answer in continuation], f'continued: {answers}')
         check(not pointer or current.stat().st_ino == pointer_identity, 'the pointer was replaced twice')
-        # Asking again changes nothing.
+        # Asking again gives the same answers and writes nothing.
+        settled = files(directory)
         check(fresh('begin', 'recover', 'resolve') == [['completed'], SELECTED, SELECTED], 'exact retry')
+        check(files(directory) == settled, 'an exact retry wrote something')
     finally:
         try:
             signal.pidfd_send_signal(worker_fd, signal.SIGKILL)  # Only a failed check leaves it running.
