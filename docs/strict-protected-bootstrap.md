@@ -289,23 +289,31 @@ state answer against the selected binding, and revokes that tab.
   browser phase, and `viewed(seconds)`, which is true once after the latest
   URL's tab loads the capture.
 
-**Proposed inputs, to agree with Codex and Gemini:**
+**Assumed inputs, awaiting Codex and Gemini:**
 
 | From | Value | Why |
 | --- | --- | --- |
-| `preflight` | Verified absolute Node path | The worker needs Node, never from `PATH` |
+| `preflight` or host configuration | Verified absolute Node path | Required: without it the phase refuses. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
-| `authority` | The full ten-field page binding, from one locked read, with its revision | `state()` omits the ids, round, approved pair and `pendingNotes`, and says `skeleton` where the page says `scaffold` |
+| `authority` | Protocol version, ids, round, phase, selected pair and approved pair, from one locked read, with its revision | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
-| `readiness` | A report from that generation that matches the binding's revision, phase, review and capture | Otherwise the page could show a different state from the console |
+| `readiness` | A report from that generation that matches the authority's revision, phase, review and capture | Otherwise the page could show a different state from the console |
+
+The authority publishes its own phase names. The adapter maps `skeleton` to the
+page's `scaffold` and `finalized` to `done`, and refuses any other name.
+
+**Pending notes** don't come from the authority. The adapter starts them at
+`true`, the value under which no approve code can be offered. The page's C5
+declaration can't change that yet: it appears only beside an approve code, and
+it is never sent to the listener. Code issuance has to settle this.
 
 **Still open:**
 - **Refresh:** nothing tells the listener about a later decision or Recapture, so
-  it would go on showing the launch binding as current. Don't attach it until
-  this is settled.
-- **Code issuance:** none exists, so the page stays read-only.
-- **Listener loss:** a lasting child's exit ends the session, which is stricter
-  than the table below requires.
+  it would go on showing the launch state as current. The recommendation is a
+  private one-way pipe from the host, carrying a fresh full binding after each
+  commit. A closed pipe or malformed message would make the listener refuse. The
+  slot stays empty until this exists.
+- **Code issuance:** none exists. The first version is read-only.
 
 ## Connection lifetime
 
@@ -342,7 +350,7 @@ waiting for the authority to answer, recover or revoke admissions.
 | --- | --- |
 | Authority process exits or stops answering | The launcher **stops the agent immediately**. The console reports unknown and accepts no new decisions. The launcher may try to reopen the authority from durable history **once**, but only to resolve a same-id result. After a crash that reopen is expected to refuse (leftover holder lock), and recovery goes through the outside-host process. A reopen can't clear a broken gate, doesn't imply that resuming is safe, and never restarts the agent by itself |
 | Control process or its terminal exits (under A, closing the control terminal hangs up the launcher too, so the row below applies) | The launcher **stops the agent immediately** and asks the authority to revoke admissions (best effort; their state stays unknown until confirmed). Any kept request in the console is **lost**, because the console holds it only in memory. Durable pending records and lookup-by-id across a control restart are separate, unadopted design choices. A new decision is never a substitute for recovering the old one |
-| Listener exits | Decisions are unaffected, because they travel through the console. Reopening it with a fresh listener and nonce needs a new console command or launcher control, which **doesn't exist yet** |
+| Listener exits | The session ends: the launcher closes admission and stops the agent. Recorded decisions are unaffected, because they travel through the console. Reopening only the listener would need a new console command or launcher control, which **doesn't exist yet** |
 | Agent exits | Normal end of a run. Admissions stay open until the human ends the session |
 | Launcher exits or crashes | Required: nothing it started keeps running. A parent-death signal reaches **direct children only**, and no watchdog survives the launcher itself, so the agent namespace must die through `--die-with-parent` on its own PID 1. The authority, console and listener each need their own parent-death handling. Under candidate A the console runs in the human's terminal, which isn't a child at all. A later launcher run finds durable history and refuses to resume automatically; it needs an explicit human restart. This cascade is a **test to implement**, not current evidence; [the N10 fixture](strict-lifecycle-fault.md) covers only a stand-in launcher and its Bubblewrap namespace |
 | Cleanup can't be proven (a helper can't be reaped, a namespace member is still alive) | Retain the scratch, report "cleanup unproven", and never report success. Durable history is never touched |

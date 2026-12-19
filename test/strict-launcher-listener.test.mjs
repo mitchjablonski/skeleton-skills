@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { parseDecisionCodes } from "../lib/strict-decision-codes.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const WORKER = path.join(ROOT, "lib/strict-launcher-listener-worker.mjs");
@@ -26,9 +27,9 @@ function selection(t) {
   try { capture = captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }]); } finally { fs.closeSync(fd); }
   const captures = path.join(base, "captures");
   createCaptureStore(captures).put(capture);
-  return { node: process.execPath, captures, binding: { protocolVersion: 2, projectId: "example-project",
-    sessionId: "example-session", reviewRoundId: "example-round", phase: "scaffold", reviewVersion: capture.shapeVersion,
-    captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null, pendingNotes: false } };
+  return { node: process.execPath, captures, state: { protocolVersion: 2, projectId: "example-project",
+    sessionId: "example-session", reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion,
+    captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null } };
 }
 
 const prelude = (chosen) => String.raw`
@@ -37,6 +38,7 @@ m = runpy.run_path("lib/strict-launcher.py")
 a = runpy.run_path("lib/strict-launcher-listener.py")
 chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
 generation = chosen["generation"] = object()
+page = {**chosen["state"], "phase": "scaffold", "pendingNotes": True}
 pids, started = [], a["_start"]
 def start(node, link):
     child = started(node, link)
@@ -98,7 +100,7 @@ def browser(c):
     status, tab = bind(second)
     assert status == 200 and bind(second)[0] == 403
     status, shown = view(l.port, tab["tab"])
-    assert status == 200 and shown["view"]["binding"] == chosen["binding"]
+    assert status == 200 and shown["view"]["binding"] == page
     assert shown["windowPhrase"] == "amber river stone" and shown["codes"] == {} and "outcome" not in shown
     deadline = time.monotonic() + 5
     while not (viewed := l.viewed(5)) and time.monotonic() < deadline:
@@ -139,17 +141,31 @@ def refused(code, **changes):
     assert (refusal["phase"], refusal["code"]) == ("listener", code), (changes, refusal)
     gone()
 refused("prerequisite-unavailable", node=None)
-for changes in (dict(node="node"), dict(captures="captures"), dict(binding=None), dict(generation=None), dict(extra=1)):
+for changes in (dict(node="node"), dict(captures="captures"), dict(state=None), dict(generation=None), dict(extra=1)):
     refused("evidence-invalid", **changes)
 assert pids == [], "nothing starts before the inputs are checked"
 check(launch(node="/nonexistent/node"), "listener", "step-failed", "stopped")
 assert pids == []
-good = chosen["binding"]
-for binding in ({**good, "captureVersion": "0" * 64}, {**good, "reviewVersion": "0" * 64}, {**good, "phase": "skeleton"},
-                {**good, "approvedVersion": "0" * 64}, {k: v for k, v in good.items() if k != "pendingNotes"}):
-    refused("step-failed", binding=binding)
-assert len(pids) == 5
+good = chosen["state"]
+for state in ({**good, "phase": "scaffold"}, {**good, "phase": "done"}, {**good, "phase": None}, {**good, "phase": []},
+              {**good, "pendingNotes": False}, {k: v for k, v in good.items() if k != "reviewRoundId"}):
+    refused("evidence-invalid", state=state)
+assert pids == []
+for state in ({**good, "captureVersion": "0" * 64}, {**good, "reviewVersion": "0" * 64}, {**good, "phase": "fill"},
+              {**good, "approvedVersion": "0" * 64}):
+    refused("step-failed", state=state)
+assert len(pids) == 4
+convert = a["_page_binding"]
+assert [convert({**good, "phase": p})["phase"] for p in ("skeleton", "fill", "finalized")] == ["scaffold", "fill", "done"]
 `);
+});
+
+test("the starting pendingNotes value can't carry an approve code", linux, (t) => {
+  const { state } = selection(t);
+  const entry = { code: "K7M2-QX9D", revision: 0, reviewVersion: state.reviewVersion, captureVersion: state.captureVersion };
+  const binding = { ...state, phase: "scaffold" };
+  assert.equal(parseDecisionCodes({ approve: entry }, { binding: { ...binding, pendingNotes: true } }), null);
+  assert.ok(parseDecisionCodes({ approve: entry }, { binding: { ...binding, pendingNotes: false } }).approve);
 });
 
 test("a wrong or silent worker is refused and stopped", linux, (t) => {
@@ -181,7 +197,7 @@ const s = http.createServer((q, r) => { q.resume();
 s.listen(0, '127.0.0.1', () => { port = s.address().port; });
 c.on('data', (d) => { const go = () => port ? say(String(d).includes('"open"') ? { port } : { url: 'http://127.0.0.1:' + port + '/#n=' + T }) : setTimeout(go, 5); go(); });
 """
-good = chosen["binding"]
+good = page
 refused(fake % ("false", json.dumps(good)), "step-failed")
 refused(fake % ("true", json.dumps({**good, "reviewRoundId": "other-round"})), "step-failed")
 worker(fake % ("true", json.dumps(good)))
@@ -242,7 +258,7 @@ test("the worker also ends when its link closes or a request is out of turn", li
   python(selection(t), String.raw`
 link = a["_Link"]()
 child = start(chosen["node"], link)
-assert type(link.ask({"op": "open", "captures": chosen["captures"], "binding": chosen["binding"]}, 10)["port"]) is int
+assert type(link.ask({"op": "open", "captures": chosen["captures"], "binding": page}, 10)["port"]) is int
 link.close()
 assert child.wait(timeout=5) == 0
 `);

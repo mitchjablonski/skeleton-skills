@@ -25,6 +25,9 @@ _WORKER = Path(__file__).resolve().with_name("strict-launcher-listener-worker.mj
 _LIBC = ctypes.CDLL(None, use_errno=True)  # Loaded here, not between fork and exec.
 _PR_SET_PDEATHSIG = 1
 _MAX_REPLY = 8192
+_PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
+_STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
+               "captureVersion", "approvedVersion", "approvedCaptureVersion"}
 
 
 class _Link:
@@ -138,22 +141,31 @@ def _check_answers(listener, binding, seconds):
     listener.mint(seconds)  # Revokes the tab used here. Nobody receives this URL.
 
 
+def _page_binding(state):
+    """The page's binding for an authority state, or None. The authority has no
+    pendingNotes: True is the value under which no approve code can be offered."""
+    if (type(state) is not dict or set(state) != _STATE_KEYS or type(state["phase"]) is not str
+            or state["phase"] not in _PAGE_PHASES):
+        return None
+    return {**state, "phase": _PAGE_PHASES[state["phase"]], "pendingNotes": True}
+
+
 def make_adapter(select):
-    """select(context) returns exactly node, captures, binding and generation:
-    a verified absolute Node path, the absolute capture store directory, the full
-    registered V2 page binding, and the generation object the binding came from."""
+    """select(context) returns exactly node, captures, state and generation: a
+    verified absolute Node path, the absolute capture store directory, the nine
+    _STATE_KEYS as the authority names them, and the generation they came from."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
         chosen = select(context)
-        if type(chosen) is not dict or set(chosen) != {"node", "captures", "binding", "generation"}:
+        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation"}:
             return refuse("evidence-invalid")
-        node, captures, binding = chosen["node"], chosen["captures"], chosen["binding"]
+        node, captures, binding = chosen["node"], chosen["captures"], _page_binding(chosen["state"])
         if node is None:
             return refuse("prerequisite-unavailable")
         if (any(type(path) is not str or not path.startswith("/") for path in (node, captures))
-                or type(binding) is not dict or chosen["generation"] is None):
+                or binding is None or chosen["generation"] is None):
             return refuse("evidence-invalid")
 
         def start():
