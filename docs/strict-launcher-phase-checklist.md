@@ -6,7 +6,7 @@ Bootstrap phase order, refusal rules, and host-only fallback copy come from `lib
 
 ## 1. Launcher phases in order
 
-This describes the `#75` bootstrap contract. The opt-in entry point `lib/strict-launcher.py` follows this order but has no phase adapters, so it refuses at `preflight`; no production launcher runs it yet. Every step either completes in order or refuses the whole launch/restart without falling back to default mode.
+This describes the `#75` bootstrap contract. The opt-in entry point `lib/strict-launcher.py` follows this order and attaches default-refusing `preflight` and `directories` slots while all other slots are empty, so it refuses at `preflight`; no production launcher runs it yet. Every step either completes in order or refuses the whole launch/restart without falling back to default mode.
 
 | Phase | Host copy phrase | Store mutation | Operator check and fail-closed invariant |
 | --- | --- | --- | --- |

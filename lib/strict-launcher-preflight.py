@@ -5,92 +5,56 @@ Runs under `/usr/bin/python3 -I -S` with stdlib only. Default export
 with `prerequisite-unavailable` and `cleanup: "not-started"`.
 
 Publishes `strict-launcher-preflight/v1` only after X13 seccomp evaluation,
-runtime receipt selection against a fresh observation, and SHA-256 pinning
-of the Node binary all succeed. Strict remains unverified.
+all required desktop-isolation checks (`interop`, `mnt`, `session_bus`,
+`browser_opener`), runtime receipt selection against a fresh observation, and
+pinned-descriptor verification of the Node binary all succeed. Strict remains
+unverified.
 """
-import errno
-import hashlib
-import os
 from pathlib import Path
 import runpy
-import stat
 
 _LIB = Path(__file__).resolve().parent
 _SECCOMP = runpy.run_path(str(_LIB / "strict-desktop-seccomp.py"))
 _RUNTIME = runpy.run_path(str(_LIB / "strict-runtime-policy.py"))
+_EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
+
 _evaluate_x13 = _SECCOMP["evaluate_x13_preflight"]
 _PROGRAM_SHA256 = _SECCOMP["EXPECTED_PROGRAM_SHA256"]
 _parse_runtime_selection = _RUNTIME["parse_runtime_selection"]
 _select_runtime = _RUNTIME["select_runtime"]
 _canonical_receipt = _RUNTIME["canonical_receipt"]
-_PIN_FIELDS = _RUNTIME["PIN_FIELDS"]
+_is_canonical_abs = _EXEC["is_canonical_abs"]
+_open_pinned_executable = _EXEC["open_pinned_executable"]
+_PinnedExecError = _EXEC["PinnedExecError"]
 
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
+DESKTOP_ISOLATION_CHECKS = ("interop", "mnt", "session_bus", "browser_opener")
 SCHEMA = "strict-launcher-preflight/v1"
-_HASH_CHUNK = 1024 * 1024
 
 
 def _refuse(code):
     return {"phase": "preflight", "ok": False, "code": code}
 
 
-def _is_digest(value):
-    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-
-
-def _is_canonical_abs(value):
-    return (
-        type(value) is str
-        and bool(value)
-        and value.startswith("/")
-        and value != "/"
-        and "\x00" not in value
-        and ".." not in value.split("/")
-        and os.path.normpath(value) == value
-    )
-
-
-def _verify_pinned_node(node_path, expected_sha256):
-    if not _is_canonical_abs(node_path) or not _is_digest(expected_sha256):
-        return "evidence-invalid"
-    if node_path == "/mnt" or node_path.startswith("/mnt/"):
-        return "evidence-invalid"
-    fd = None
-    try:
-        fd = os.open(node_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid not in (0, os.geteuid())
-            or (info.st_mode & 0o022) != 0
-            or info.st_size <= 0
-        ):
-            return "evidence-invalid"
-        digest = hashlib.sha256()
-        while True:
-            chunk = os.read(fd, _HASH_CHUNK)
-            if not chunk:
-                break
-            digest.update(chunk)
-        if digest.hexdigest() != expected_sha256:
-            return "evidence-invalid"
-        return None
-    except FileNotFoundError:
-        return "prerequisite-unavailable"
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
-            return "evidence-invalid"
-        return "prerequisite-unavailable"
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
 def _fail_unproven():
     raise RuntimeError("runtime observation cleanup unproven")
+
+
+def _evaluate_isolation(observation):
+    """Validate the four required host desktop-isolation checks."""
+    if type(observation) is not dict or set(observation) != set(DESKTOP_ISOLATION_CHECKS):
+        return "evidence-invalid"
+    for key in DESKTOP_ISOLATION_CHECKS:
+        entry = observation[key]
+        if type(entry) is not dict or any(type(k) is not str for k in entry):
+            return "evidence-invalid"
+        if entry.get("ok") is True and len(entry) == 1:
+            continue
+        code = entry.get("code")
+        if entry.get("ok") is False and len(entry) == 2 and type(code) is str and code in _REFUSAL_CODES:
+            return code
+        return "evidence-invalid"
+    return None
 
 
 def make_preflight(
@@ -99,7 +63,10 @@ def make_preflight(
     required_role="pinned-cli",
     observe_runtime=None,
     observe_seccomp=None,
+    observe_isolation=None,
     node_path=None,
+    excluded_roots=(),
+    allow_self_owned_node=False,
 ):
     """Build a preflight phase adapter from host-owned configuration and observers."""
 
@@ -109,8 +76,11 @@ def make_preflight(
             or node_path is None
             or not callable(observe_runtime)
             or not callable(observe_seccomp)
+            or not callable(observe_isolation)
         ):
             return _refuse("prerequisite-unavailable")
+        if type(excluded_roots) not in (tuple, list) or any(not _is_canonical_abs(r) for r in excluded_roots):
+            return _refuse("evidence-invalid")
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
 
@@ -128,7 +98,20 @@ def make_preflight(
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
 
-        # 2. Runtime receipt selection against a fresh observation.
+        # 2. Required desktop-isolation checks (interop, /mnt, session_bus, browser_opener).
+        try:
+            isolation_obs = observe_isolation(context)
+        except TimeoutError:
+            return _refuse("deadline-exceeded")
+        except Exception:
+            return _refuse("step-failed")
+        iso_err = _evaluate_isolation(isolation_obs)
+        if iso_err is not None:
+            return _refuse(iso_err)
+        if context.remaining() <= 0:
+            return _refuse("deadline-exceeded")
+
+        # 3. Runtime receipt selection against a fresh observation.
         if type(expected_receipt) is bytes:
             selected_input = _parse_runtime_selection(expected_receipt, required_role=required_role)
             if selected_input is None:
@@ -164,12 +147,23 @@ def make_preflight(
             return _refuse("evidence-invalid")
         desc = receipt["descriptor"]
 
-        # 3. Verify the pinned Node binary before any downstream phase runs it.
+        # 4. Verify the pinned Node binary descriptor before publishing.
+        # Downstream phases re-verify and execute from one open descriptor via strict-pinned-exec.py.
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
-        node_err = _verify_pinned_node(node_path, desc["node_sha256"])
-        if node_err is not None:
-            return _refuse(node_err)
+        pinned = None
+        try:
+            pinned = _open_pinned_executable(
+                node_path,
+                desc["node_sha256"],
+                excluded_roots=excluded_roots,
+                allow_self_owned=bool(allow_self_owned_node),
+            )
+        except _PinnedExecError as err:
+            return _refuse(err.code if err.code in _REFUSAL_CODES else "evidence-invalid")
+        finally:
+            if pinned is not None:
+                pinned.close()
 
         context.publish({
             "schema": SCHEMA,
@@ -179,6 +173,7 @@ def make_preflight(
                 "path": node_path,
                 "sha256": desc["node_sha256"],
                 "version": desc["node_version"],
+                "allowSelfOwned": bool(allow_self_owned_node),
             },
             "pins": {
                 "clientSha256": desc["client_sha256"],
@@ -191,6 +186,7 @@ def make_preflight(
                 "arch": seccomp_obs["arch"],
                 "programSha256": _PROGRAM_SHA256,
             },
+            "isolation": {key: True for key in DESKTOP_ISOLATION_CHECKS},
         })
         return {"phase": "preflight", "ok": True}
 

@@ -4,8 +4,9 @@ Runs under `/usr/bin/python3 -I -S` with stdlib only. Default export
 `directories` has no host configuration bound, so it refuses at `directories`
 with `prerequisite-unavailable` and `cleanup: "not-started"`.
 
-Checks durable history read-only via the preflight-pinned Node binary,
-creates a fresh private per-launch scratch directory, and runs WorkspaceStage
+Checks durable history read-only via a pinned-descriptor, launcher-owned Node
+helper (`lib/strict-pinned-exec.py`), creates a fresh private per-launch scratch
+directory with descriptor-based no-follow teardown, and runs `WorkspaceStage`
 (F3) as the last gate before `history`. Publishes
 `strict-launcher-directories/v1`. Strict remains unverified.
 """
@@ -14,11 +15,18 @@ import os
 from pathlib import Path
 import runpy
 import stat
-import subprocess
 
 _LIB = Path(__file__).resolve().parent
 _ADMISSION = runpy.run_path(str(_LIB / "strict-launch-admission.py"))
+_EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
+
 _WorkspaceStage = _ADMISSION["WorkspaceStage"]
+_is_digest = _EXEC["is_digest"]
+_is_canonical_abs = _EXEC["is_canonical_abs"]
+_overlaps = _EXEC["overlaps"]
+_safe_ancestors = _EXEC["safe_ancestors"]
+_run_pinned_helper = _EXEC["run_pinned_helper"]
+_PinnedExecError = _EXEC["PinnedExecError"]
 
 SCHEMA = "strict-launcher-directories/v1"
 _PREFLIGHT_SCHEMA = "strict-launcher-preflight/v1"
@@ -74,26 +82,6 @@ def _refuse(code):
     return {"phase": "directories", "ok": False, "code": code}
 
 
-def _is_digest(value):
-    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-
-
-def _canonical_abs(value):
-    return (
-        type(value) is str
-        and bool(value)
-        and value.startswith("/")
-        and value != "/"
-        and "\x00" not in value
-        and ".." not in value.split("/")
-        and os.path.normpath(value) == value
-    )
-
-
-def _overlaps(a, b):
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-
-
 def _safe_stage_name(name):
     return (
         type(name) is str
@@ -104,38 +92,52 @@ def _safe_stage_name(name):
     )
 
 
-def _safe_ancestors(directory):
-    current = os.path.abspath(directory)
-    uid = os.geteuid()
-    while True:
-        try:
-            st = os.lstat(current)
-        except OSError:
-            return False
-        if (
-            not stat.S_ISDIR(st.st_mode)
-            or stat.S_ISLNK(st.st_mode)
-            or st.st_uid not in (0, uid)
-            or ((st.st_mode & 0o022) and not (st.st_mode & 0o1000))
-        ):
-            return False
-        parent = os.path.dirname(current)
-        if parent == current:
-            return True
-        current = parent
-
-
-def _remove_tree_same_dev(path_str, dev):
-    for entry in os.scandir(path_str):
-        child = os.path.join(path_str, entry.name)
-        st = os.lstat(child)
+def _remove_tree_same_dev_fd(dir_fd, dev):
+    """Recursively remove entries inside `dir_fd` without following symlinks."""
+    for name in os.listdir(dir_fd):
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         if st.st_dev != dev:
             raise OSError("cross-device entry in scratch")
         if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-            _remove_tree_same_dev(child, dev)
+            child_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            try:
+                child_stat = os.fstat(child_fd)
+                if not os.path.samestat(st, child_stat) or child_stat.st_dev != dev:
+                    raise OSError("scratch subdirectory replaced")
+                _remove_tree_same_dev_fd(child_fd, dev)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=dir_fd)
         else:
-            os.unlink(child)
-    os.rmdir(path_str)
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def _remove_empty_scratch_proven(target, created):
+    """Remove `target` only if it matches `created`, and verify absence."""
+    if created is None:
+        return False
+    try:
+        now = os.lstat(target)
+        if not (
+            stat.S_ISDIR(now.st_mode)
+            and not stat.S_ISLNK(now.st_mode)
+            and os.path.samestat(created, now)
+        ):
+            return False
+        os.rmdir(target)
+    except OSError:
+        return False
+    try:
+        os.lstat(target)
+        return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def _map_dir_code(code):
@@ -146,9 +148,17 @@ def _map_dir_code(code):
     return "step-failed"
 
 
-def _check_durable_history_node(node_path, store_parent, history_root, first_enrollment, timeout_s):
-    if timeout_s <= 0:
-        return "deadline-exceeded"
+def _check_durable_history_node(
+    context,
+    node_path,
+    node_sha256,
+    allow_self_owned,
+    store_parent,
+    project,
+    scratch_path,
+    history_root,
+    first_enrollment,
+):
     dirs_uri = (_LIB / "strict-directories.mjs").as_uri()
     fs_uri = (_LIB / "strict-storage-filesystem.mjs").as_uri()
     payload = json.dumps({
@@ -157,30 +167,29 @@ def _check_durable_history_node(node_path, store_parent, history_root, first_enr
         "firstEnrollment": first_enrollment,
     }).encode("utf-8")
     try:
-        done = subprocess.run(
-            [node_path, "--input-type=module", "-e", _HISTORY_CHECK_JS, dirs_uri, fs_uri],
-            input=payload,
-            capture_output=True,
-            cwd="/",
-            env={},
-            timeout=timeout_s,
+        rc, stdout, _stderr = _run_pinned_helper(
+            context,
+            node_path,
+            node_sha256,
+            ["--input-type=module", "-e", _HISTORY_CHECK_JS, dirs_uri, fs_uri],
+            stdin_bytes=payload,
+            excluded_roots=(store_parent, project, scratch_path),
+            allow_self_owned=allow_self_owned,
         )
-    except subprocess.TimeoutExpired:
-        return "deadline-exceeded"
-    except OSError:
-        return "prerequisite-unavailable"
-    if done.returncode != 0:
+    except _PinnedExecError as err:
+        return err.code if err.code in _REFUSAL_CODES else "step-failed"
+    if rc != 0:
         return "step-failed"
     try:
-        result = json.loads(done.stdout.decode("utf-8"))
+        result = json.loads(stdout.decode("utf-8"))
     except Exception:
         return "evidence-invalid"
-    if type(result) is not dict:
+    if type(result) is not dict or any(type(k) is not str for k in result):
         return "evidence-invalid"
     if result.get("ok") is True and len(result) == 1:
         return None
     code = result.get("code")
-    if result.get("ok") is False and type(code) is str:
+    if result.get("ok") is False and len(result) == 2 and type(code) is str:
         return _map_dir_code(code)
     return "evidence-invalid"
 
@@ -210,16 +219,20 @@ def make_directories(
         node_info = pf.get("node")
         if (
             type(node_info) is not dict
-            or not _canonical_abs(node_info.get("path"))
+            or not _is_canonical_abs(node_info.get("path"))
             or not _is_digest(node_info.get("sha256"))
+            or type(node_info.get("allowSelfOwned", False)) is not bool
         ):
             return _refuse("evidence-invalid")
+        node_path = node_info["path"]
+        node_sha256 = node_info["sha256"]
+        allow_self_owned = node_info.get("allowSelfOwned", False)
 
         if (
             type(first_enrollment) is not bool
-            or not _canonical_abs(store_parent)
-            or not _canonical_abs(project)
-            or not _canonical_abs(scratch_path)
+            or not _is_canonical_abs(store_parent)
+            or not _is_canonical_abs(project)
+            or not _is_canonical_abs(scratch_path)
             or not _safe_stage_name(stage_name)
         ):
             return _refuse("evidence-invalid")
@@ -229,24 +242,46 @@ def make_directories(
             or _overlaps(project, scratch_path)
         ):
             return _refuse("evidence-invalid")
+        if (
+            _overlaps(node_path, store_parent)
+            or _overlaps(node_path, project)
+            or _overlaps(node_path, scratch_path)
+        ):
+            return _refuse("evidence-invalid")
+
+        # A restart is always a reopen; never allow first enrollment with a reopen proof.
+        if first_enrollment and context.reopen_proof() is not None:
+            return _refuse("evidence-invalid")
 
         # F3 early check before touching the filesystem for scratch.
         if scratch_path == "/mnt" or scratch_path.startswith("/mnt/"):
             return _refuse("prerequisite-unavailable")
 
+        # Pin and record project identity for downstream phases.
+        proj_fd = None
         try:
-            proj_stat = os.lstat(project)
+            proj_stat_before = os.lstat(project)
+            if not stat.S_ISDIR(proj_stat_before.st_mode) or stat.S_ISLNK(proj_stat_before.st_mode):
+                return _refuse("evidence-invalid")
+            proj_fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            proj_stat = os.fstat(proj_fd)
+            if (
+                not stat.S_ISDIR(proj_stat.st_mode)
+                or not os.path.samestat(proj_stat_before, proj_stat)
+                or os.path.realpath(project) != project
+            ):
+                return _refuse("evidence-invalid")
+            project_identity = {"dev": proj_stat.st_dev, "ino": proj_stat.st_ino}
         except FileNotFoundError:
             return _refuse("prerequisite-unavailable")
         except OSError:
             return _refuse("step-failed")
-        if not stat.S_ISDIR(proj_stat.st_mode) or stat.S_ISLNK(proj_stat.st_mode):
-            return _refuse("evidence-invalid")
-        try:
-            if os.path.realpath(project) != project:
-                return _refuse("evidence-invalid")
-        except OSError:
-            return _refuse("step-failed")
+        finally:
+            if proj_fd is not None:
+                try:
+                    os.close(proj_fd)
+                except OSError:
+                    pass
 
         history_root = os.path.join(store_parent, "history-v1")
         if context.remaining() <= 0:
@@ -264,7 +299,15 @@ def make_directories(
                 return _refuse(hist_err if hist_err in _REFUSAL_CODES else "step-failed")
         else:
             hist_err = _check_durable_history_node(
-                node_info["path"], store_parent, history_root, first_enrollment, context.remaining()
+                context,
+                node_path,
+                node_sha256,
+                allow_self_owned,
+                store_parent,
+                project,
+                scratch_path,
+                history_root,
+                first_enrollment,
             )
             if hist_err is not None:
                 return _refuse(hist_err)
@@ -280,6 +323,7 @@ def make_directories(
                 raise context.NotAcquired("scratch-exists")
             except (FileNotFoundError, PermissionError):
                 raise context.NotAcquired("prerequisite-unavailable")
+            # After mkdir succeeded, raise NotAcquired ONLY if removal is proven.
             fd = None
             created = None
             try:
@@ -296,38 +340,56 @@ def make_directories(
                     raise ValueError("scratch-replaced")
                 return (scratch_path, fd, created.st_dev, created.st_ino)
             except Exception:
-                if created is not None:
-                    try:
-                        now = os.lstat(scratch_path)
-                        if stat.S_ISDIR(now.st_mode) and not stat.S_ISLNK(now.st_mode) and os.path.samestat(created, now):
-                            os.rmdir(scratch_path)
-                    except OSError:
-                        pass
                 if fd is not None:
                     try:
                         os.close(fd)
                     except OSError:
                         pass
-                raise context.NotAcquired("scratch-invalid")
+                if _remove_empty_scratch_proven(scratch_path, created):
+                    raise context.NotAcquired("scratch-invalid")
+                raise RuntimeError("scratch cleanup unproven")
 
         def release_scratch(handle):
             target, fd, dev, ino = handle
             ok = False
+            parent_fd = None
+            sub_fd = None
             try:
-                if not _safe_ancestors(os.path.dirname(target)):
-                    ok = False
-                else:
-                    now = os.lstat(target)
+                parent_path = os.path.dirname(target)
+                base_name = os.path.basename(target)
+                if _safe_ancestors(parent_path):
+                    parent_fd = os.open(parent_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    now = os.stat(base_name, dir_fd=parent_fd, follow_symlinks=False)
                     if (
                         stat.S_ISDIR(now.st_mode)
                         and not stat.S_ISLNK(now.st_mode)
                         and now.st_dev == dev
                         and now.st_ino == ino
                     ):
-                        _remove_tree_same_dev(target, dev)
-                        ok = True
+                        sub_fd = os.open(
+                            base_name,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=parent_fd,
+                        )
+                        sub_stat = os.fstat(sub_fd)
+                        if sub_stat.st_dev == dev and sub_stat.st_ino == ino:
+                            _remove_tree_same_dev_fd(sub_fd, dev)
+                            os.close(sub_fd)
+                            sub_fd = None
+                            os.rmdir(base_name, dir_fd=parent_fd)
+                            ok = True
             except Exception:
                 ok = False
+            if sub_fd is not None:
+                try:
+                    os.close(sub_fd)
+                except OSError:
+                    ok = False
+            if parent_fd is not None:
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    ok = False
             try:
                 os.close(fd)
             except OSError:
@@ -335,7 +397,7 @@ def make_directories(
             return ok
 
         try:
-            context.own(acquire_scratch, release_scratch)
+            scratch_handle = context.own(acquire_scratch, release_scratch)
         except context.NotAcquired as err:
             return _refuse("prerequisite-unavailable" if str(err) == "prerequisite-unavailable" else "evidence-invalid")
 
@@ -362,6 +424,20 @@ def make_directories(
         except context.NotAcquired:
             return _refuse("prerequisite-unavailable")
 
+        # Confirm WorkspaceStage pinned the exact scratch descriptor we own.
+        owned_fd = scratch_handle[1]
+        try:
+            owned_stat = os.fstat(owned_fd)
+            if not os.path.samestat(owned_stat, os.lstat(scratch_path)):
+                return _refuse("evidence-invalid")
+            identities = getattr(workspace_stage, "_identities", None)
+            stage_root = getattr(workspace_stage, "scratch", None)
+            if type(identities) is dict and stage_root in identities:
+                if not os.path.samestat(owned_stat, os.fstat(identities[stage_root])):
+                    return _refuse("evidence-invalid")
+        except OSError:
+            return _refuse("evidence-invalid")
+
         context.publish({
             "schema": SCHEMA,
             "storePlan": {
@@ -371,6 +447,7 @@ def make_directories(
                 "agentHome": "fresh-tmpfs",
                 "writableBinds": (scratch_path,),
             },
+            "projectIdentity": project_identity,
             "history": {
                 "root": history_root,
                 "authority": os.path.join(history_root, "authority-v1"),
