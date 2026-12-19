@@ -97,8 +97,8 @@ adds no wire field, handshake, fifth operation or production entry point.
 ## Readiness phase adapter
 
 `lib/strict-launcher-readiness.py` is a draft #75 adapter for steps 3 and 4. **Its slot is still
-empty**, because no earlier phase publishes its inputs yet. Within the launcher's
-5-second limit it:
+empty**, because no earlier phase publishes its inputs yet, and strict stays `unverified`.
+Within the launcher's 5-second limit it:
 
 1. checks that the authority, its binding and the console's `Generation` belong to the selected enrollment;
 2. reads the console's initial report;

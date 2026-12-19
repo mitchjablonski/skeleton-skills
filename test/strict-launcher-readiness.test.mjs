@@ -68,7 +68,7 @@ selection["authorityInstanceId"] = "c" * 64
 shown = {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
 def ok(c):
     return {"phase": c.phase, "ok": True}
-def run(faults=None, seconds=5, staging=None, listener=None, **changes):
+def run(faults=None, seconds=5, staging=None, listener=None, whole=None, **changes):
     """(refusal code, or None once the listener phase was reached; report or None; how long it took)."""
     made, seen, took = {}, [], []
     def console(c):
@@ -87,7 +87,7 @@ def run(faults=None, seconds=5, staging=None, listener=None, **changes):
     def readiness(c):
         began = time.monotonic()
         try:
-            return r["make_adapter"](lambda _: {**made, **{k: v(made) if callable(v) else v for k, v in changes.items()}})(c)
+            return r["make_adapter"](lambda _: whole(made) if whole else {**made, **{k: v(made) if callable(v) else v for k, v in changes.items()}})(c)
         finally:
             took.append(time.monotonic() - began)
             seen.append(c._supervisor.published.get("readiness"))
@@ -135,10 +135,11 @@ test("the readiness slot is empty, and nothing else in the product names the ada
 });
 
 test("it publishes the challenged report, and leaves the agent phase its own challenge", linux, () => python(String.raw`
-checked = []
+checked, began = [], time.monotonic_ns()
 def listener(c, made):
     report, generation = c.published("readiness"), made["generation"]
     assert report.origin is generation and report.state == shown and type(report.requested_at) is int
+    assert began < report.requested_at < time.monotonic_ns(), "the challenge was made during this run"
     assert generation.reader.closed and generation.restart.request.closed and generation.restart.reader.closed
     assert not generation.launch.request.closed and not generation.launch.reader.closed
     admission = LaunchAdmission(generation, shown, lambda _: True)
@@ -194,6 +195,27 @@ for name, value in {**{k: other[k] for k in ("phase", "revision", "reviewVersion
     for call in (1, 2):
         refused("evidence-invalid", {"changesAt": call, "change": {name: value}}, {"changesAt": 3, "change": {name: value}})
     assert run({"first": {name: value}})[:2] == ("evidence-invalid", None), name
+`));
+
+test("inputs of the wrong shape are invalid evidence, not a failed step", linux, () => python(String.raw`
+assert run()[0] is None
+def invalid(label, **options):
+    assert run(**options)[:2] == ("evidence-invalid", None), label
+def without(value, name):
+    return {k: v for k, v in value.items() if k != name}
+for name in ("enrollment", "selection", "authority", "state", "generation"):
+    invalid(("chosen", name), whole=lambda made: without(made, name))
+for wrong in (lambda made: None, lambda made: 1, list, lambda made: tuple(made.items())):
+    invalid("chosen type", whole=wrong)
+for label, value in (("selection", selection), ("state", state)):
+    for name in value:
+        if name != "authorityInstanceId":  # Not in the binding, so there is nothing to compare it with.
+            invalid((label, name), **{label: without(value, name)})
+    for wrong in (None, 1, "x", list(value), set(value), list(value.items())):
+        invalid((label, wrong), **{label: wrong})
+for name in ("phase", "revision", "reviewVersion", "captureVersion"):
+    for wrong in (None, [], {}, True, 1.0):
+        invalid((name, wrong), selection={**selection, name: wrong}, state={**state, name: wrong})
 `));
 
 test("an authority or console that exits or can't answer refuses without waiting for the deadline", linux, () => python(String.raw`
