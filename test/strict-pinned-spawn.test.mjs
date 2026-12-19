@@ -1,0 +1,469 @@
+// #75 (sts-wump): offline tests for long-lived pinned ELF spawn, FD_CLOEXEC
+// on the verified executable descriptor, NotAcquired mapping, parent-death
+// signal, and latched proven-exit PGID-reuse protection. Strict stays unverified.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const linux = { skip: process.platform !== "linux" && "pinned spawn is Linux only" };
+const NODE_BIN_RAW = fs.realpathSync(process.execPath);
+let cachedNode = null;
+function resolveTestNode() {
+  if (cachedNode) return cachedNode;
+  const base = fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir();
+  const dir = fs.mkdtempSync(path.join(base, "strict-spawn-node-"));
+  fs.chmodSync(dir, 0o700);
+  const copy = path.join(dir, "node");
+  fs.copyFileSync(NODE_BIN_RAW, copy);
+  fs.chmodSync(copy, 0o755);
+  cachedNode = {
+    bin: copy,
+    sha: createHash("sha256").update(fs.readFileSync(copy)).digest("hex"),
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+  process.once("exit", cachedNode.cleanup);
+  return cachedNode;
+}
+
+const PRELUDE = String.raw`
+import hashlib, json, os, runpy, signal, socket, stat, subprocess, sys, time
+launcher = runpy.run_path("lib/strict-launcher.py")
+exec_mod = runpy.run_path("lib/strict-pinned-exec.py")
+PHASES, rehearse = launcher["PHASES"], launcher["rehearse_launcher"]
+PinnedExecError = exec_mod["PinnedExecError"]
+spawn_pinned = exec_mod["spawn_pinned_executable"]
+own_pinned_child = exec_mod["own_pinned_child"]
+run_pinned_helper = exec_mod["run_pinned_helper"]
+make_pdeathsig = exec_mod["make_pdeathsig_preexec"]
+DATA = json.loads(sys.stdin.read())
+
+def ok(c):
+    return {"phase": c.phase, "ok": True}
+
+def refusal(phase, code, cleanup):
+    return {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}
+
+def run_with(adapters, *, deadlines=None):
+    return rehearse({**{p: ok for p in PHASES}, **adapters}, deadlines=deadlines)
+
+def node_fd_count():
+    st = os.stat(DATA["nodeBin"])
+    count = 0
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            fst = os.stat("/proc/self/fd/" + name)
+            if fst.st_dev == st.st_dev and fst.st_ino == st.st_ino:
+                count += 1
+        except OSError:
+            pass
+    return count
+
+def child_holds_bin(pid, bin_path):
+    st = os.stat(bin_path)
+    hits = []
+    for name in os.listdir(f"/proc/{pid}/fd"):
+        p = f"/proc/{pid}/fd/{name}"
+        try:
+            target = os.readlink(p)
+        except OSError:
+            target = ""
+        try:
+            fst = os.stat(p)
+            same = (fst.st_dev == st.st_dev and fst.st_ino == st.st_ino)
+        except OSError:
+            same = False
+        if same or target == bin_path:
+            hits.append((name, target))
+    return hits
+`;
+
+function runPy(code, data = {}) {
+  const node = resolveTestNode();
+  const payload = JSON.stringify({ nodeBin: node.bin, nodeSha: node.sha, ...data });
+  const res = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `${PRELUDE}\n${code}\nprint("OK")`], {
+    cwd: ROOT,
+    input: payload,
+    encoding: "utf8",
+    env: {},
+    timeout: 60_000,
+    killSignal: "SIGKILL",
+  });
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, res.stderr + "\n" + res.stdout);
+  assert.ok(res.stdout.endsWith("OK\n"), res.stdout);
+  return res.stdout;
+}
+
+test("long-lived pinned Node spawn uses socket stdin, /dev/null stdio, keeps pass_fds, hides exe fd, and leaks zero parent fds", linux, () => {
+  runPy(String.raw`
+r_upd, w_upd = os.pipe()
+r_secret, w_secret = os.pipe()
+os.set_inheritable(w_secret, True)
+secret_target = os.readlink(f"/proc/self/fd/{w_secret}")
+p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+before_bin_fds = node_fd_count()
+script = r"""
+const fs = require("node:fs");
+const net = require("node:net");
+const updFd = Number(process.argv[1]);
+const ch = new net.Socket({ fd: 0, readable: true, writable: true });
+const upd = fs.readFileSync(updFd, "utf8").trim();
+ch.write(JSON.stringify({ ok: true, upd }) + "\n");
+ch.on("end", () => process.exit(0));
+"""
+proc = None
+try:
+    os.write(w_upd, b"PIPE_OK\n")
+    os.close(w_upd)
+    w_upd = -1
+    proc = spawn_pinned(
+        DATA["nodeBin"],
+        DATA["nodeSha"],
+        ["-e", script, str(r_upd)],
+        allow_self_owned=True,
+        stdin=c_sock,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        pass_fds=(r_upd,),
+        cwd="/",
+        start_new_session=True,
+        preexec_fn=make_pdeathsig(),
+    )
+    c_sock.close()
+    c_sock = None
+    assert node_fd_count() == before_bin_fds, "parent leaked pinned executable fd"
+    p_sock.settimeout(5)
+    raw = b""
+    while not raw.endswith(b"\n"):
+        chunk = p_sock.recv(4096)
+        assert chunk, "unexpected EOF"
+        raw += chunk
+    assert json.loads(raw.decode("utf8")) == {"ok": True, "upd": "PIPE_OK"}, raw
+    # Verify child fd hygiene, empty env, own session, no controlling tty.
+    pid = proc.pid
+    assert child_holds_bin(pid, DATA["nodeBin"]) == [], "child inherited executable fd"
+    assert os.readlink(f"/proc/{pid}/fd/1") == "/dev/null"
+    assert os.readlink(f"/proc/{pid}/fd/2") == "/dev/null"
+    assert os.readlink(f"/proc/{pid}/fd/0").startswith("socket:[")
+    held = []
+    for name in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            held.append(os.readlink(f"/proc/{pid}/fd/{name}"))
+        except OSError:
+            pass
+    assert secret_target not in held, "unrelated inheritable fd leaked"
+    assert open(f"/proc/{pid}/environ", "rb").read() == b""
+    fields = open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()
+    assert int(fields[3]) == pid and fields[4] == "0", fields
+    p_sock.close()
+    p_sock = None
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+    for fd in (r_upd, w_upd, r_secret, w_secret):
+        if fd >= 0:
+            try: os.close(fd)
+            except OSError: pass
+    for s in (p_sock, c_sock):
+        if s is not None:
+            try: s.close()
+            except OSError: pass
+assert node_fd_count() == before_bin_fds
+`);
+});
+
+test("spawn_pinned_executable runs verified open descriptor even if swapped right before execve", linux, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-spawn-swap-"));
+  fs.chmodSync(tmp, 0o700);
+  try {
+    const swapNode = path.join(tmp, "swap-node");
+    fs.copyFileSync(resolveTestNode().bin, swapNode);
+    fs.chmodSync(swapNode, 0o755);
+    const swapSha = createHash("sha256").update(fs.readFileSync(swapNode)).digest("hex");
+    runPy(String.raw`
+p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+swap_target = DATA["swapNode"]
+def swap_in_child():
+    os.unlink(swap_target)
+    os.symlink("/bin/false", swap_target)
+proc = None
+try:
+    proc = spawn_pinned(
+        swap_target,
+        DATA["swapSha"],
+        ["-e", "const net=require('node:net'); const c=new net.Socket({fd:0,readable:true,writable:true}); c.end('FROM_VERIFIED_ELF\\n');"],
+        allow_self_owned=True,
+        stdin=c_sock,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=swap_in_child,
+    )
+    c_sock.close()
+    c_sock = None
+    p_sock.settimeout(5)
+    data = p_sock.recv(1024)
+    assert data == b"FROM_VERIFIED_ELF\n", data
+    p_sock.close()
+    p_sock = None
+    assert proc.wait(timeout=5) == 0
+    assert os.path.islink(swap_target) and os.readlink(swap_target) == "/bin/false"
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+    for s in (p_sock, c_sock):
+        if s is not None:
+            try: s.close()
+            except OSError: pass
+`, { swapNode, swapSha });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("pin and spawn argument refusals map cleanly to NotAcquired or PinnedExecError with zero fd leak", linux, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-spawn-ref-"));
+  fs.chmodSync(tmp, 0o700);
+  try {
+    const writable = path.join(tmp, "node-775");
+    fs.writeFileSync(writable, "#!/bin/sh\n", { mode: 0o775 });
+    fs.chmodSync(writable, 0o775);
+    const writableSha = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+    const sym = path.join(tmp, "node-sym");
+    fs.symlinkSync(resolveTestNode().bin, sym);
+    const groupDir = path.join(tmp, "group-dir");
+    fs.mkdirSync(groupDir, { mode: 0o775 });
+    fs.chmodSync(groupDir, 0o775);
+    const groupExe = path.join(groupDir, "node");
+    fs.writeFileSync(groupExe, "#!/bin/sh\n", { mode: 0o755 });
+    fs.chmodSync(groupExe, 0o755);
+    const groupExeSha = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+    const shExe = path.join(tmp, "script.sh");
+    fs.writeFileSync(shExe, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.chmodSync(shExe, 0o755);
+    const shSha = createHash("sha256").update("#!/bin/sh\nexit 0\n").digest("hex");
+    const projDir = path.join(tmp, "proj");
+    fs.mkdirSync(projDir, { mode: 0o700 });
+    const projNode = path.join(projDir, "node");
+    fs.copyFileSync(resolveTestNode().bin, projNode);
+    fs.chmodSync(projNode, 0o755);
+    const rootPy = fs.realpathSync("/usr/bin/python3");
+    const rootPySha = createHash("sha256").update(fs.readFileSync(rootPy)).digest("hex");
+
+    runPy(String.raw`
+class MyNotAcquired(Exception):
+    pass
+
+before_bin_fds = node_fd_count()
+cases = [
+    ("missing", DATA["tmp"] + "/missing", DATA["nodeSha"], (), {}, "prerequisite-unavailable"),
+    ("wrong-sha", DATA["nodeBin"], "f" * 64, (), {}, "evidence-invalid"),
+    ("symlink", DATA["sym"], DATA["nodeSha"], (), {}, "evidence-invalid"),
+    ("group-writable-bin", DATA["writable"], DATA["writableSha"], (), {}, "evidence-invalid"),
+    ("group-writable-parent", DATA["groupExe"], DATA["groupExeSha"], (), {}, "evidence-invalid"),
+    ("mnt-path", "/mnt/c/node", DATA["nodeSha"], (), {}, "evidence-invalid"),
+    ("double-slash", "/" + DATA["nodeBin"], DATA["nodeSha"], (), {}, "evidence-invalid"),
+    ("excluded-root", DATA["projNode"], DATA["nodeSha"], (), {"excluded_roots": (DATA["projDir"],)}, "evidence-invalid"),
+    ("non-elf", DATA["shExe"], DATA["shSha"], (), {}, "evidence-invalid"),
+    ("pass-fd-0", DATA["nodeBin"], DATA["nodeSha"], (), {"pass_fds": (0,)}, "evidence-invalid"),
+    ("pass-fd-1", DATA["nodeBin"], DATA["nodeSha"], (), {"pass_fds": (1,)}, "evidence-invalid"),
+    ("pass-fd-2", DATA["nodeBin"], DATA["nodeSha"], (), {"pass_fds": (2,)}, "evidence-invalid"),
+    ("pass-fd-bool", DATA["nodeBin"], DATA["nodeSha"], (), {"pass_fds": (True,)}, "evidence-invalid"),
+    ("pass-fd-neg", DATA["nodeBin"], DATA["nodeSha"], (), {"pass_fds": (-1,)}, "evidence-invalid"),
+    ("pass-fd-str", DATA["nodeBin"], DATA["nodeSha"], (), {"pass_fds": ("3",)}, "evidence-invalid"),
+    ("bad-arg-nul", DATA["nodeBin"], DATA["nodeSha"], ("a\x00b",), {}, "evidence-invalid"),
+    ("bad-arg-type", DATA["nodeBin"], DATA["nodeSha"], (123,), {}, "evidence-invalid"),
+    ("bad-cwd-rel", DATA["nodeBin"], DATA["nodeSha"], (), {"cwd": "tmp"}, "evidence-invalid"),
+    ("bad-cwd-ds", DATA["nodeBin"], DATA["nodeSha"], (), {"cwd": "//tmp"}, "evidence-invalid"),
+    ("bad-session", DATA["nodeBin"], DATA["nodeSha"], (), {"start_new_session": 1}, "evidence-invalid"),
+    ("bad-preexec", DATA["nodeBin"], DATA["nodeSha"], (), {"preexec_fn": "nope"}, "evidence-invalid"),
+    ("nonroot-default", DATA["nodeBin"], DATA["nodeSha"], (), {"allow_self_owned": False}, "evidence-invalid"),
+]
+for label, exe, sha, args, kw, expected in cases:
+    opts = {"allow_self_owned": True, **kw}
+    try:
+        spawn_pinned(exe, sha, args, **opts)
+    except PinnedExecError as err:
+        assert err.code == expected, (label, err.code, expected)
+    else:
+        raise AssertionError(f"expected PinnedExecError for {label}")
+    try:
+        spawn_pinned(exe, sha, args, not_acquired=MyNotAcquired, **opts)
+    except MyNotAcquired as err:
+        assert str(err) == expected, (label, str(err), expected)
+    else:
+        raise AssertionError(f"expected MyNotAcquired for {label}")
+
+# Isolate allow_self_owned exact-bool check on a root-owned ELF binary (7872487019).
+if os.stat(DATA["rootPy"]).st_uid == 0:
+    for bad_bool in ("no", 1, None):
+        try:
+            spawn_pinned(DATA["rootPy"], DATA["rootPySha"], ("-c", "pass"), allow_self_owned=bad_bool)
+        except PinnedExecError as err:
+            assert err.code == "evidence-invalid", (bad_bool, err.code)
+        else:
+            raise AssertionError(f"expected refusal on root-owned binary for allow_self_owned={bad_bool!r}")
+
+assert node_fd_count() == before_bin_fds
+`, { tmp, writable, writableSha, sym, groupExe, groupExeSha, shExe, shSha, projDir, projNode, rootPy, rootPySha });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("make_pdeathsig_preexec kills a SIGSTOPped pinned Node child when launcher dies", linux, async () => {
+  const node = resolveTestNode();
+  const payload = JSON.stringify({ nodeBin: node.bin, nodeSha: node.sha });
+  const driver = `
+import json, os, runpy, signal, subprocess, sys, time
+launcher = runpy.run_path("lib/strict-launcher.py")
+exec_mod = runpy.run_path("lib/strict-pinned-exec.py")
+DATA = json.loads(sys.stdin.read())
+PHASES, rehearse = launcher["PHASES"], launcher["rehearse_launcher"]
+ok = lambda c: {"phase": c.phase, "ok": True}
+def agent(c):
+    child = exec_mod["own_pinned_child"](
+        c, DATA["nodeBin"], DATA["nodeSha"],
+        ["-e", "setInterval(() => {}, 1000)"],
+        allow_self_owned=True,
+        preexec_fn=exec_mod["make_pdeathsig_preexec"](),
+        lasting=True,
+    )
+    os.kill(child.pid, signal.SIGSTOP)
+    print(child.pid, flush=True)
+    time.sleep(60)
+rehearse({**{p: ok for p in PHASES}, "agent": agent}, deadlines={"agent": 60})
+`;
+  const child = spawn("/usr/bin/python3", ["-I", "-S", "-B", "-c", driver], {
+    cwd: ROOT,
+    env: {},
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  let targetPid = null;
+  try {
+    child.stdin.end(payload);
+    const [chunk] = await once(child.stdout, "data");
+    targetPid = Number(String(chunk).trim());
+    assert.ok(targetPid > 0 && fs.existsSync(`/proc/${targetPid}`));
+    child.kill("SIGKILL");
+    await once(child, "exit");
+    const running = () => {
+      try { return !/\) Z /.test(fs.readFileSync(`/proc/${targetPid}/stat`, "utf8")); }
+      catch { return false; }
+    };
+    const deadline = Date.now() + 5000;
+    while (running() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(running(), false, `child pid ${targetPid} survived launcher SIGKILL`);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (targetPid) {
+      try { process.kill(targetPid, "SIGKILL"); } catch {}
+    }
+  }
+});
+
+test("own_pinned_child integrates with launcher teardown, lost_child detection, and latched PGID-reuse guard", linux, () => {
+  runPy(String.raw`
+# 1. Lasting pinned Node child lives until teardown, then stops and is reaped.
+seen = []
+def agent_run(c):
+    child = own_pinned_child(
+        c, DATA["nodeBin"], DATA["nodeSha"],
+        ["-e", "setInterval(() => {}, 1000)"],
+        allow_self_owned=True,
+        preexec_fn=make_pdeathsig(),
+        lasting=True,
+    )
+    seen.append(child)
+    return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"agent": agent_run}) == refusal("agent", "prerequisite-unavailable", "stopped")
+assert len(seen) == 1 and seen[0].poll() == -signal.SIGKILL and not os.path.exists(f"/proc/{seen[0].pid}")
+
+# 1b. Killing a lasting pinned child after its phase triggers lost_child() failure.
+lost_seen = []
+def listener_start(c):
+    child = own_pinned_child(
+        c, DATA["nodeBin"], DATA["nodeSha"],
+        ["-e", "setInterval(() => {}, 1000)"],
+        allow_self_owned=True,
+        preexec_fn=make_pdeathsig(),
+        lasting=True,
+    )
+    lost_seen.append(child)
+    return ok(c)
+def browser_kill(c):
+    os.kill(lost_seen[0].pid, signal.SIGKILL)
+    lost_seen[0].wait(timeout=5)
+    return ok(c)
+assert run_with({"listener": listener_start, "browser": browser_kill}) == refusal("agent", "step-failed", "stopped")
+
+# 2. PGID-reuse simulation (7872487019) on BOTH own_pinned_child and run_pinned_helper.
+class CaptureCtx:
+    def __init__(self, inner):
+        self._inner = inner
+        self.NotAcquired = inner.NotAcquired
+        self.calls = []
+    def remaining(self):
+        return self._inner.remaining()
+    def own_child(self, start, stop, exited, *, lasting=True):
+        proc = self._inner.own_child(start, stop, exited, lasting=lasting)
+        self.calls.append((proc, stop, exited))
+        return proc
+
+def verify_pgid_reuse(proc, stop, exited):
+    assert exited(proc) is True, "expected exit proven before reuse test"
+    decoy = subprocess.Popen(
+        ["/bin/sleep", "30"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    orig_pid = proc.pid
+    try:
+        proc.pid = decoy.pid
+        assert exited(proc) is True, "exited() forgot proven exit and probed reused PGID"
+        stop(proc)
+        time.sleep(0.05)
+        assert decoy.poll() is None, "stop() killed unrelated reused process group"
+        os.killpg(decoy.pid, 0)
+    finally:
+        proc.pid = orig_pid
+        try: os.killpg(decoy.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        try: decoy.wait(timeout=5)
+        except Exception: pass
+
+cap_own = {}
+def agent_capture(c):
+    cc = CaptureCtx(c)
+    cap_own["cc"] = cc
+    proc = own_pinned_child(cc, DATA["nodeBin"], DATA["nodeSha"], ["-e", "process.exit(0)"], allow_self_owned=True, lasting=True)
+    proc.wait(timeout=5)
+    return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"agent": agent_capture}) == refusal("agent", "prerequisite-unavailable", "stopped")
+verify_pgid_reuse(*cap_own["cc"].calls[0])
+
+cap_hlp = {}
+def dir_capture(c):
+    cc = CaptureCtx(c)
+    cap_hlp["cc"] = cc
+    rc, out, _err = run_pinned_helper(
+        cc, DATA["nodeBin"], DATA["nodeSha"],
+        ["-e", "const fs=require('node:fs'); const st=fs.statSync(process.argv[1]); const hits=fs.readdirSync('/proc/self/fd').filter(n=>{try{const f=fs.statSync('/proc/self/fd/'+n);return f.dev===st.dev&&f.ino===st.ino;}catch{return false;}}); process.stdout.write(JSON.stringify(hits));", DATA["nodeBin"]],
+        allow_self_owned=True,
+        timeout_s=10,
+    )
+    assert rc == 0 and json.loads(out.decode("utf8")) == [], out
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"directories": dir_capture}) == refusal("directories", "prerequisite-unavailable", "not-started")
+verify_pgid_reuse(*cap_hlp["cc"].calls[0])
+`);
+});
