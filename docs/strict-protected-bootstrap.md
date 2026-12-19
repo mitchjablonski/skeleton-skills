@@ -300,11 +300,11 @@ state answer against the selected binding, and revokes that tab.
 
 | From | Value | Why |
 | --- | --- | --- |
-| `preflight` or host configuration | Verified absolute Node path | Required: without it the phase refuses. Never looked up in `PATH` |
+| `preflight` or host configuration | Verified absolute Node path | Required: without it, or if it can't be run, the phase refuses with `prerequisite-unavailable`. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
-| `authority` | `updates`, the read descriptor of the update pipe | See "Updates" below. The phase refuses anything but the read end of a pipe |
+| `authority` | `updates`, the read end of the update pipe, as an unbuffered file object | See "Updates" below. The phase refuses anything else, and closes the launcher's copy once the worker has its own. Then a write after the listener dies fails at once |
 | `readiness` | That generation's latest `Report`, answering a challenge | The binding is a startup snapshot and can already be stale. The phase refuses unless phase, revision and both selected versions match and admissions are `live` |
 
 The report's age isn't checked, so the selector must pass the latest one. The phase
@@ -332,7 +332,8 @@ for the writer:
   startup binding and the first message. Only the authority holds the write end.
   No other process may inherit it, or the listener never sees end of file.
 - **Closing:** the authority closes the pipe when admissions are revoked or a
-  write fails. Neither case has a message.
+  write fails. Neither case has a message. The revision tracks the ten binding
+  fields only, so revoking admissions doesn't change it.
 
 What the listener does:
 - **On a change** it loads the new capture and revokes the live tab and any unused

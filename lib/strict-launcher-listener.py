@@ -12,9 +12,11 @@ import fcntl
 import hashlib
 import hmac
 from http.client import HTTPConnection
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import secrets
 import signal
 import socket
@@ -23,6 +25,7 @@ import subprocess
 import time
 
 _WORKER = Path(__file__).resolve().with_name("strict-launcher-listener-worker.mjs")
+_is_canonical_abs = runpy.run_path(str(_WORKER.with_name("strict-pinned-exec.py")))["is_canonical_abs"]
 _LIBC = ctypes.CDLL(None, use_errno=True)  # Loaded here, not between fork and exec.
 _PR_SET_PDEATHSIG = 1
 _MAX_REPLY = 8192
@@ -102,9 +105,10 @@ def _start(node, link, updates):
     # Its own session: no controlling terminal and no terminal signals. Popen closes
     # every descriptor but the link and the update pipe. Ids and paths go over the link, not through argv.
     child = subprocess.Popen([node, str(_WORKER)], stdin=link.child, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True, pass_fds=(updates,),
+                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True, pass_fds=(updates.fileno(),),
                              start_new_session=True, preexec_fn=die_with_launcher)
     link.child.close()
+    updates.close()  # Only the worker has the read end now, so the authority sees a dead listener at once.
     return child
 
 
@@ -173,9 +177,10 @@ def _confirmed(state, report, generation):
 def _one_way(updates):
     """Whether this is the read end of a pipe, so the listener can't answer on it."""
     try:
-        return (type(updates) is int and updates > 2 and stat.S_ISFIFO(os.fstat(updates).st_mode)
-                and fcntl.fcntl(updates, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
-    except OSError:
+        return (type(updates) is io.FileIO and updates.fileno() > 2
+                and stat.S_ISFIFO(os.fstat(updates.fileno()).st_mode)
+                and fcntl.fcntl(updates.fileno(), fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
+    except (OSError, ValueError):  # ValueError: already closed.
         return False
 
 
@@ -183,10 +188,11 @@ def make_adapter(select):
     """select(context) returns exactly node, captures, state, generation, report and
     updates: a verified absolute Node path, the absolute capture store directory, the
     binding the authority attachment returned, the console's generation, the latest
-    Report that generation gave to a challenge (its age isn't checked), and the read descriptor of the
-    pipe on which the authority sends its full binding after each commit. The phase
-    that made the pipe still owns it. Only the authority may hold the write end: the
-    listener takes end of file as a lost authority."""
+    Report that generation gave to a challenge (its age isn't checked), and the read end of the
+    pipe on which the authority sends its full binding after each commit. That is an
+    unbuffered file object, not a number: this phase closes it once the worker has its
+    copy, and the phase that made it can still close it safely. Only the authority may
+    hold the write end: the listener takes end of file as a lost authority."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
@@ -198,10 +204,13 @@ def make_adapter(select):
         updates = chosen["updates"]
         if node is None:
             return refuse("prerequisite-unavailable")
-        if (any(type(path) is not str or not path.startswith("/") for path in (node, captures))
+        if (not _is_canonical_abs(node) or not _is_canonical_abs(captures)
                 or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])
                 or not _one_way(updates)):
             return refuse("evidence-invalid")
+        if not os.path.isfile(node):
+            return refuse("prerequisite-unavailable")
+        pipe = updates.fileno()  # The worker's copy has the same number.
 
         def start():
             try:
@@ -210,8 +219,11 @@ def make_adapter(select):
                 raise context.NotAcquired() from error  # Popen reaped whatever it forked.
 
         link = context.own(_Link, _Link.close)
-        child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
-        port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": updates},
+        try:
+            child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
+        except context.NotAcquired:
+            return refuse("prerequisite-unavailable")
+        port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": pipe},
                         context.remaining())["port"]
         if type(port) is not int or not 1 <= port <= 65535:
             return refuse("evidence-invalid")
