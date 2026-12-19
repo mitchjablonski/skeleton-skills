@@ -27,6 +27,7 @@ _MAX_REPLY = 8192
 _PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
 _STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
                "captureVersion", "approvedVersion", "approvedCaptureVersion", "revision"}
+_SEEN_KEYS = ("phase", "revision", "reviewVersion", "captureVersion")
 
 
 class _Link:
@@ -152,22 +153,33 @@ def _page_binding(state):
     return page
 
 
+def _confirmed(state, report, generation):
+    """Whether this console generation's challenged report still shows the state
+    the authority attached with. Only the report carries admissions."""
+    seen = getattr(report, "state", None)
+    return (generation is not None and getattr(report, "origin", None) is generation
+            and type(getattr(report, "requested_at", None)) is int  # None: not an answer to a challenge.
+            and type(seen) is dict and type(seen.get("revision")) is int
+            and seen == {**{key: state[key] for key in _SEEN_KEYS}, "admissions": "live"})
+
+
 def make_adapter(select):
-    """select(context) returns exactly node, captures, state and generation: a
-    verified absolute Node path, the absolute capture store directory, the binding
-    the authority attachment returned, and the generation it came from."""
+    """select(context) returns exactly node, captures, state, generation and report:
+    a verified absolute Node path, the absolute capture store directory, the binding
+    the authority attachment returned, the console's generation, and the Report that
+    generation gave to the readiness challenge."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
         chosen = select(context)
-        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation"}:
+        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "report"}:
             return refuse("evidence-invalid")
         node, captures, binding = chosen["node"], chosen["captures"], _page_binding(chosen["state"])
         if node is None:
             return refuse("prerequisite-unavailable")
         if (any(type(path) is not str or not path.startswith("/") for path in (node, captures))
-                or binding is None or chosen["generation"] is None):
+                or binding is None or not _confirmed(chosen["state"], chosen["report"], chosen["generation"])):
             return refuse("evidence-invalid")
 
         def start():

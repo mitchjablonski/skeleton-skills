@@ -297,7 +297,12 @@ state answer against the selected binding, and revokes that tab.
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
-| `readiness` | A report from that generation that matches the authority's revision, phase, review and capture | Otherwise the page could show a different state from the console |
+| `readiness` | That generation's `Report`, answering the readiness challenge | The binding is a startup snapshot and can already be stale. The phase refuses unless phase, revision and both selected versions match and admissions are `live` |
+
+The report has no round or approved pair. Those come only from the binding, and
+are trusted because the revision matches within the pinned authority. A commit
+after the report isn't caught here. The agent phase rechecks before the agent
+starts, and updates (below) will cover the page.
 
 The authority publishes its own phase names. The adapter maps `skeleton` to the
 page's `scaffold` and `finalized` to `done`, and refuses any other name.

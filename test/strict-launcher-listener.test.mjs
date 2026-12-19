@@ -38,6 +38,11 @@ m = runpy.run_path("lib/strict-launcher.py")
 a = runpy.run_path("lib/strict-launcher-listener.py")
 chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
 generation = chosen["generation"] = object()
+Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
+seen = {**{k: chosen["state"][k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
+def report(origin=generation, requested_at=1, **changes):
+    return Report(origin, {**seen, **changes}, requested_at=requested_at)
+chosen["report"] = report()
 page = {**chosen["state"], "phase": "scaffold", "pendingNotes": True}
 del page["revision"]
 pids, started = [], a["_start"]
@@ -167,10 +172,34 @@ for state in ({**good, "phase": "scaffold"}, {**good, "phase": "done"}, {**good,
 assert pids == []
 for state in ({**good, "captureVersion": "0" * 64}, {**good, "reviewVersion": "0" * 64}, {**good, "phase": "fill"},
               {**good, "approvedVersion": "0" * 64}):
-    refused("step-failed", state=state)
+    refused("step-failed", state=state, report=report(**{k: state[k] for k in seen if k in state}))
 assert len(pids) == 4
 convert = a["_page_binding"]
 assert [convert({**good, "phase": p})["phase"] for p in ("skeleton", "fill", "finalized")] == ["scaffold", "fill", "done"]
+assert [convert({**good, "revision": r}) for r in (True, 1.0, "1", None, -1, 1 << 53)] == [None] * 6
+`);
+});
+
+test("a startup binding the fresh console report no longer matches is never served", linux, (t) => {
+  python(selection(t), String.raw`
+def refused(name, value, **changes):
+    refusal = launch(report=value, **changes)
+    assert (refusal["phase"], refusal["code"], pids) == ("listener", "evidence-invalid", []), (name, refusal)
+for name, value in dict(phase="fill", revision=1, reviewVersion="0" * 64, captureVersion="0" * 64).items():
+    refused(name, report(**{name: value}))
+for admissions in ("closed", "revoked", None, True):
+    refused("admissions", report(admissions=admissions))
+refused("other generation", report(origin=object()))
+refused("no generation", report(origin=None), generation=None)
+refused("not challenged", report(requested_at=None))
+refused("loose revision", report(revision=False))
+refused("extra field", report(extra=1))
+for name in seen:
+    refused("missing " + name, Report(generation, {k: v for k, v in seen.items() if k != name}, requested_at=1))
+refused("no report", None)
+refused("plain state", seen)
+# A commit after attachment: the report moved on, the binding did not.
+refused("commit", report(phase="fill", revision=1))
 `);
 });
 
