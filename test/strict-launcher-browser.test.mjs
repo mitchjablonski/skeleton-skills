@@ -177,6 +177,8 @@ for changes in (dict(browser="browser"), dict(browser=3), dict(private="private"
 refused("step-failed", browser="/nonexistent/browser")
 os.chmod(private, 0o750)
 refused("evidence-invalid", lambda: os.chmod(private, 0o700))
+os.chmod(private, 0o500)  # Private, but nothing can be made in it, so nothing was.
+refused("step-failed", lambda: os.chmod(private, 0o700))
 os.symlink(private, base + "/link")
 refused("evidence-invalid", private=base + "/link")
 for key in ("scratch", "project", "storeParent"):
