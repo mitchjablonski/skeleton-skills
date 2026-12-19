@@ -11,8 +11,9 @@ import path from 'node:path';
 import { createAuthorityStore, openAuthorityStore } from '../lib/strict-authority-store.mjs';
 import { captureStrictManifest } from '../lib/strict-capture.mjs';
 import { createCaptureStore } from '../lib/strict-capture-store.mjs';
+import { createRecaptureCoordinator } from '../lib/strict-recapture-coordinator.mjs';
 import { createStrictStopReceiptStore } from '../lib/strict-stop-receipt-store.mjs';
-import { processStartTime, recaptureAfterStop, stageHolders } from './fixtures/strict-recapture-after-stop.mjs';
+import { bindStage, processStartTime, recaptureAfterStop, stageHolders } from './fixtures/strict-recapture-after-stop.mjs';
 
 const test = (name, fn) => storeTest(name, { skip: process.platform !== 'linux' }, fn);
 const CONTEXT = { projectId: 'p', sessionId: 's', reviewRoundId: 'round' };
@@ -46,6 +47,8 @@ async function fixture(t) {
     reviewVersion: old.shapeVersion, captureVersion: old.captureVersion, approvedVersion: null, approvedCaptureVersion: null });
   const authorityStore = openAuthorityStore(path.join(root, 'authority'));
   const stopStore = createStrictStopReceiptStore(stopDirectory, CONTEXT);
+  const stageHandle = bindStage(stage, { ...CONTEXT, generationSequence: 1 });
+  t.after(() => stageHandle.close());
   stopStore.registerGeneration(1);
   const init = await startWriter(t, plan), worker = await startWriter(t, plan);
   const identity = { ...CONTEXT, generationSequence: 1, bootId: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
@@ -62,7 +65,7 @@ async function fixture(t) {
         nextReviewRoundId: null, completionVerified: false });
     },
     stop: async () => { await init.stop(); await worker.stop(); },
-    recapture: (change = {}) => recaptureAfterStop({ stopDirectory, stage, authorityStore, captureStore, intent: f.intent('recapture', old),
+    recapture: (change = {}) => recaptureAfterStop({ stopDirectory, stageHandle, authorityStore, captureStore, intent: f.intent('recapture', old),
       retirement,
       readQuiescence: key => {
         f.reads++;
@@ -135,7 +138,11 @@ test('a stop proof goes stale when a newer generation registers', async t => {
   const intent = f.intent('recapture', f.old, { requestId: 'later' });
   refusesUnchanged(f, 'generation', { intent });
   // Retiring generation 2 doesn't bring generation 1's proof back.
-  assert.notEqual(f.recapture({ intent, retirement: { ...f.retirement, generationSequence: 2 } }).kind, 'refused');
+  const retirement = { ...f.retirement, generationSequence: 2 };
+  refusesUnchanged(f, 'stage', { intent, retirement }); // Generation 1's stage can't stand in for generation 2's.
+  const stageHandle = bindStage(f.stage, retirement);
+  t.after(() => stageHandle.close());
+  assert.notEqual(f.recapture({ intent, retirement, stageHandle }).kind, 'refused');
   refusesUnchanged(f, 'generation', { intent });
 });
 
@@ -163,6 +170,33 @@ test('a request naming a superseded capture, another round or an approved skelet
   assert.equal(f.approve(first, { expectedRevision: 1 }).kind, 'committed');
   const late = f.recapture({ intent: f.intent('recapture', first, { requestId: 'late', expectedRevision: 2 }) });
   assert.deepEqual([late.kind, late.code], ['rejected', 'invalid-transition']);
+});
+
+test('the capture follows the bound stage, not whatever is at its path', async t => {
+  const f = await fixture(t);
+  await f.stop();
+  const text = fs.readFileSync(f.plan, 'utf8');
+  fs.renameSync(f.stage, f.stage + '-moved');
+  fs.mkdirSync(f.stage, { mode: 0o700 });
+  fs.writeFileSync(f.plan, PLAN.replace('initial', 'substituted'));
+  const result = f.recapture();
+  assert.equal(f.captureStore.get(result.captureVersion).files[0].text, text);
+  refusesUnchanged(f, 'stage', { stageHandle: undefined });
+});
+
+test('a lost acknowledgment is answered by retry after the stage is gone', async t => {
+  const f = await fixture(t);
+  await f.stop();
+  const lossy = { submit: (...args) => { f.authorityStore.submit(...args); throw Error('lost reply'); } };
+  assert.deepEqual(f.recapture({ authorityStore: lossy }), { kind: 'rejected', code: 'unavailable' });
+  fs.rmSync(f.stage, { recursive: true });
+  const before = [f.blobs(), f.authority()];
+  const captureStore = { get: id => f.captureStore.get(id), put: () => assert.fail('retry published a capture') };
+  const result = createRecaptureCoordinator({ authorityStore: f.authorityStore, captureStore }).retry(f.intent('recapture', f.old));
+  assert.deepEqual([result.kind, result.changed, result.revision], ['recaptured', true, 1]);
+  assert.match(f.captureStore.get(result.captureVersion).files[0].text, /written by the worker/);
+  assert.deepEqual([f.blobs(), f.authority()], before);
+  refusesUnchanged(f, 'capture'); // The stage itself can no longer be read.
 });
 
 test('a stage that cannot be captured refuses', async t => {
