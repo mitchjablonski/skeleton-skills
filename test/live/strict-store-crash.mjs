@@ -59,8 +59,10 @@ function writer(kind, target, args) {
       fs.fsyncSync(fd);
       if (!temp) return;
       const file = location(fd);
-      if (file === root) mark('parent');
-      else if (file === dir) mark(kind === 'authority' && !fs.existsSync(path.join(dir, '.authority-lock'))
+      if (file === root) mark(kind === 'journal' && !fs.existsSync(path.join(dir, '.publication-lock'))
+        ? 'unlock-parent' : 'parent');
+      else if (file === dir) mark((kind === 'authority' && !fs.existsSync(path.join(dir, '.authority-lock')))
+        || (kind === 'journal' && !fs.existsSync(path.join(dir, '.publication-lock')))
         ? 'unlock-directory' : 'directory');
       else if (file === installed) mark('installed-file');
       else if (file === temp && kind === 'version') mark('stage');
