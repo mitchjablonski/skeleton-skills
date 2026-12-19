@@ -203,15 +203,26 @@ class Window:
 
 
 class _Profile:
-    """A new directory for this launch. The scope normally removes it; this is for a
+    """This launch's new directory. The scope normally removes it; this is for a
     scope that never started or failed to."""
 
-    def __init__(self, private):
-        self.root = tempfile.mkdtemp(prefix="b-", dir=private)  # New, mode 0700.
+    def __init__(self, root):
+        self.root = root
         self.made = os.lstat(self.root)
 
     def remove(self):
         return _remove(self.root, self.made)
+
+
+def _missing(path):
+    """Only a file that isn't there. One that can't be looked up fails at the start."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def _overlaps(a, b):
@@ -238,18 +249,18 @@ class _Scope:
 
     def __init__(self, browser, profile):
         self.profile, self.members = profile, []
-        self.link, theirs = socket.socketpair()
+        self.link, self.theirs = socket.socketpair()
         try:
             self.process = subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, profile.root],
-                                            stdin=theirs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            stdin=self.theirs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             cwd="/", env={}, start_new_session=True)
         except BaseException:
             self.link.close()
+            self.theirs.close()
             raise
-        finally:
-            theirs.close()
 
     def open(self, url):
+        self.theirs.close()  # Not in __init__: after the start, nothing may fail before the scope is owned.
         self.link.sendall(url.encode() + b"\n")
 
     def receive(self):
@@ -320,7 +331,7 @@ def make_adapter(select_browser):
             return refuse("evidence-invalid")
         if not _is_canonical_abs(browser) or not _is_canonical_abs(private) or not _private(private, plan):
             return refuse("evidence-invalid")
-        if not os.path.exists(browser):
+        if _missing(browser):
             return refuse("prerequisite-unavailable")
         listener = context.published("listener")
 
@@ -330,7 +341,10 @@ def make_adapter(select_browser):
             except OSError as error:
                 raise context.NotAcquired() from error  # mkdtemp and Popen leave nothing behind.
 
-        profile = context.own(lambda: acquire(lambda: _Profile(private)), _Profile.remove)
+        def make_profile():  # If it fails after mkdtemp, the directory is there and not owned.
+            return _Profile(acquire(lambda: tempfile.mkdtemp(prefix="b-", dir=private)))  # Mode 0700.
+
+        profile = context.own(make_profile, _Profile.remove)
         scope = context.own_child(lambda: acquire(lambda: _Scope(browser, profile)), _Scope.stop, _Scope.exited)
         scope.open(listener.mint(context.remaining()))
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
