@@ -157,8 +157,13 @@ def _page_binding(state):
 
 def _confirmed(state, report, generation):
     """Whether this console generation's challenged report still shows the state
-    the authority attached with. Only the report carries admissions."""
-    seen = getattr(report, "state", None)
+    the authority attached with. Only the report carries admissions. A generation
+    answers two challenges, once each. Answering the second closes it, and the first
+    answer is then too old."""
+    seen, sequence = getattr(report, "state", None), getattr(report, "sequence", None)
+    second = getattr(generation, "restart", None)
+    if type(sequence) is not int or (sequence == 0 and second is not None and second.request.closed):
+        return False
     return (generation is not None and getattr(report, "origin", None) is generation
             and type(getattr(report, "requested_at", None)) is int  # None: not an answer to a challenge.
             and type(seen) is dict and type(seen.get("revision")) is int
@@ -177,8 +182,8 @@ def _one_way(updates):
 def make_adapter(select):
     """select(context) returns exactly node, captures, state, generation, report and
     updates: a verified absolute Node path, the absolute capture store directory, the
-    binding the authority attachment returned, the console's generation, the Report
-    that generation gave to the readiness challenge, and the read descriptor of the
+    binding the authority attachment returned, the console's generation, the latest
+    Report that generation gave to a challenge (its age isn't checked), and the read descriptor of the
     pipe on which the authority sends its full binding after each commit. The phase
     that made the pipe still owns it. Only the authority may hold the write end: the
     listener takes end of file as a lost authority."""

@@ -44,8 +44,8 @@ def commit(state):
 generation = chosen["generation"] = object()
 Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
 seen = {**{k: chosen["state"][k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
-def report(origin=generation, requested_at=1, **changes):
-    return Report(origin, {**seen, **changes}, requested_at=requested_at)
+def report(origin=generation, requested_at=1, sequence=0, **changes):
+    return Report(origin, {**seen, **changes}, sequence=sequence, requested_at=requested_at)
 chosen["report"] = report()
 page = {**chosen["state"], "phase": "scaffold", "pendingNotes": True}
 del page["revision"]
@@ -99,6 +99,17 @@ const python = (chosen, code) => {
   assert.equal(result.stdout, "done\n");
 };
 
+// Every static import form, from Node's own parser.
+function staticImports(source) {
+  const code = `const m = new (require("node:vm").SourceTextModule)(require("node:fs").readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify(m.moduleRequests?.map((r) => r.specifier) ?? m.dependencySpecifiers));`;
+  const result = spawnSync(process.execPath, ["--no-warnings", "--experimental-vm-modules", "-e", code], { input: source, encoding: "utf8", env: {}, timeout: 30_000 });
+  assert.equal(result.status, 0, result.stderr);
+  return [...new Set(JSON.parse(result.stdout))].sort();
+}
+// Ways to load code or write output that the parser can't list. process.exit() is the only use of process allowed.
+const INDIRECT = /\bimport\s*(?:\(|\.|\/\*)|\bprocess\b(?!\.exit\()|\brequire\b|\beval\b|\bFunction\b|\bglobalThis\b|\bconsole\b/;
+
 // Three older guards exempt the worker by name, so this pins what they relied on.
 test("the listener slot is empty and nothing else in the product names the adapter or worker", () => {
   const read = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
@@ -110,9 +121,15 @@ test("the listener slot is empty and nothing else in the product names the adapt
       if (entry.isFile() && !own.includes(file)) assert.ok(!read(file).includes("strict-launcher-listener"), file);
     }
   }
-  assert.deepEqual([...read(own[1]).matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]),
-    ["node:net", "./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs"]);
-  assert.doesNotMatch(read(own[1]), /import\(|require\(|review-decision/);
+  const worker = read(own[1]);
+  const allowed = ["./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "node:net"];
+  assert.deepEqual(staticImports(worker), allowed);
+  assert.doesNotMatch(worker.replace(/^\s*\/\/.*$/gm, ""), INDIRECT); // Comments may say "process".
+  // The pin itself: each of these would load something without the text check above it noticing.
+  for (const line of ['import "./x.mjs";', "import x from './x.mjs';", 'import {\n  x,\n} from "./x.mjs";', 'export * from "./x.mjs";', 'export { x } from "./x.mjs";'])
+    assert.deepEqual(staticImports(`${worker}\n${line}\n`), ["./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "./x.mjs", "node:net"], line);
+  for (const line of ['await import("./x.mjs")', "import /* x */ ('./x.mjs')", 'process.getBuiltinModule("fs")', 'process["getBuiltinModule"]("fs")',
+    "const { getBuiltinModule } = process;", "globalThis.process", 'require("fs")', 'eval("1")', 'new Function("1")', 'console.error("x")', "import.meta.resolve"]) assert.match(line, INDIRECT, line);
 });
 
 test("the phase owns a checked listener with one live tab, and teardown proves its exit", linux, (t) => {
@@ -160,6 +177,11 @@ def browser(c):
         except FileNotFoundError:
             pass  # A finished connection just closed. An inherited descriptor would stay.
     assert held and secret not in held
+    assert [os.readlink(proc + "fd/%d" % fd) for fd in (1, 2)] == ["/dev/null"] * 2, "no output reaches the launcher's terminal"
+    inodes = {name[8:-1] for name in held if name.startswith("socket:[")}
+    bound = [row.split()[1] for kind in ("tcp", "tcp6", "udp", "udp6") for row in open("/proc/net/" + kind).readlines()[1:]
+             if row.split()[9] in inodes and (kind[0] == "u" or row.split()[3] == "0A")]
+    assert bound == ["0100007F:%04X" % c.published("listener").port], "127.0.0.1 and nothing else"
     pipe = os.readlink("/proc/self/fd/%d" % chosen["updates"])
     ours = [fd for fd in os.listdir(proc + "fd") if fd == str(chosen["updates"])]
     assert held.count(pipe) == len(ours) == 1, "the pipe is held once, for reading"
@@ -219,6 +241,13 @@ refused("extra field", report(extra=1))
 for name in seen:
     refused("missing " + name, Report(generation, {k: v for k, v in seen.items() if k != name}, requested_at=1))
 refused("no report", None)
+refused("no sequence", report(sequence=None))
+# Once a generation has answered its second challenge, its first answer is too old.
+from types import SimpleNamespace
+for answered in (False, True):
+    console = SimpleNamespace(restart=SimpleNamespace(request=SimpleNamespace(closed=answered)))
+    for sequence in (0, 1):
+        assert a["_confirmed"](chosen["state"], report(origin=console, sequence=sequence), console) is not (answered and sequence == 0)
 refused("plain state", seen)
 # A commit after attachment: the report moved on, the binding did not.
 refused("commit", report(phase="fill", revision=1))
@@ -450,6 +479,22 @@ assert child.wait(timeout=5) == 1
 assert link.parent.recv(100) == b"", "no reply to either request"
 link.close()
 `);
+  // It has no fixed error codes to report, so anything on either stream is a leak.
+  const chosen = selection(t);
+  const open = (state) => `${JSON.stringify({ op: "open", captures: chosen.captures, state, updates: 3 })}\n`;
+  for (const [request, update] of [[open(chosen.state), "{}\n"], [open(chosen.state), ""], [open({ ...chosen.state, captureVersion: "0".repeat(64) })],
+    [open({ ...chosen.state, reviewVersion: "0".repeat(64) })], [open(null)], ["not json\n"]]) {
+    const child = spawn(process.execPath, [WORKER], { env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    for (const end of [child.stdin, child.stdio[3]]) end.on("error", () => {});
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
+    if (update !== undefined) child.stdio[3].end(update);
+    child.stdin.write(request);
+    assert.deepEqual(await once(child, "close"), [1, null], request);
+    clearTimeout(timer);
+    assert.equal(output, "");
+  }
   for (const [input, status] of [["", 0], ["{\"op\":\"mint\",\"phrase\":null}\n", 1], ["not json\n", 1], ["{}\n{}\n", 1]]) {
     const child = spawn(process.execPath, [WORKER], { env: {}, stdio: ["pipe", "ignore", "ignore"] });
     const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
