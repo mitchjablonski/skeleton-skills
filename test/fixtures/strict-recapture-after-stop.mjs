@@ -8,10 +8,14 @@
 //      generation must still be the latest, and no new one can register while
 //      the stage is being read.
 //   3. No other process may hold the stage open when the capture starts.
-//   4. The fixture captures the stage itself. Callers can't supply a capture.
+//   4. The fixture captures the stage itself, through the descriptor the host
+//      bound to that generation before it started. Callers can't supply a
+//      capture, and the stage path is not resolved again.
 //   5. The recapture coordinator publishes the capture, then asks the authority.
 //
-// A `recaptured` answer is never an approval.
+// A `recaptured` answer is never an approval. After an `unavailable` answer the
+// host calls the coordinator's retry with the same intent. It must not call
+// recaptureAfterStop again, which would read the stage a second time.
 import fs from 'node:fs';
 import path from 'node:path';
 import { stopReceiptFile } from '../../lib/strict-authority-file.mjs';
@@ -49,21 +53,30 @@ export function stageHolders(stage) {
   }).map(Number);
 }
 
-function captureStage(stage) {
+const GENERATION_KEYS = [...CONTEXT_KEYS, 'generationSequence'];
+const stages = new WeakMap();
+
+/** Open the stage for one generation, before that generation starts. The host keeps the handle and closes it. */
+export function bindStage(stage, generation) {
   const fd = fs.openSync(stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
-  try { return captureStrictManifest(fd, enumerateStrictManifest(fd).manifest); } finally { fs.closeSync(fd); }
+  const handle = Object.freeze({ close() { if (stages.delete(handle)) fs.closeSync(fd); } });
+  stages.set(handle, { fd, generation: Object.fromEntries(GENERATION_KEYS.map(key => [key, generation[key]])) });
+  return handle;
 }
 
 /**
  * -> the coordinator's answer, or { kind: 'refused', code }:
  *   context           the intent and the stopped generation name different sessions or rounds
+ *   stage             the stage handle is closed, or bound to another generation
  *   teardown-unproven the stop store would not retire the generation
  *   generation        another generation has been registered since, or the store is locked or unreadable
  *   writer-alive      another process holds the stage open
  *   capture           the stage could not be captured
  */
-export function recaptureAfterStop({ stopDirectory, retirement, readQuiescence, stage, authorityStore, captureStore, intent }) {
+export function recaptureAfterStop({ stopDirectory, retirement, readQuiescence, stageHandle, authorityStore, captureStore, intent }) {
   if (CONTEXT_KEYS.some(key => typeof intent?.[key] !== 'string' || intent[key] !== retirement?.[key])) return refused('context');
+  const stage = stages.get(stageHandle);
+  if (!stage || GENERATION_KEYS.some(key => stage.generation[key] !== retirement[key])) return refused('stage');
   const context = Object.fromEntries(CONTEXT_KEYS.map(key => [key, retirement[key]]));
   let retired;
   try { retired = openStrictStopReceiptRetirement(stopDirectory, context, { readQuiescence }).retireGeneration(retirement); }
@@ -79,9 +92,9 @@ export function recaptureAfterStop({ stopDirectory, retirement, readQuiescence, 
     } catch { return refused('generation'); }
     let capture;
     try {
-      const root = fs.realpathSync(stage);
-      if (stageHolders(root).length) return refused('writer-alive');
-      capture = captureStage(root);
+      // Where the bound directory is now, even if it was renamed.
+      if (stageHolders(fs.readlinkSync(`/proc/self/fd/${stage.fd}`)).length) return refused('writer-alive');
+      capture = captureStrictManifest(stage.fd, enumerateStrictManifest(stage.fd).manifest);
     } catch { return refused('capture'); }
     return createRecaptureCoordinator({ authorityStore, captureStore }).recapture(intent, capture);
   } finally { release(); }
