@@ -120,7 +120,8 @@ class ClientDescriptors:
     The earlier --version process and any CLI helper are checked but not counted.
     The CLI holds a pidfd for each shell it runs. One passes only with proof that its target is in this sandbox.
     Once the shell exits there is no proof, until the CLI closes the pidfd. Every exited one looks the same, so
-    two such samples count only if the process held one under the same number each of two times in a row.
+    two such samples count only if the process held one under the same number each of two times in a row. One
+    such sample counts with any sample, before or after, that found something unexplained under that number.
     """
 
     EXITED = 'pidfd for an exited process'
@@ -129,6 +130,7 @@ class ClientDescriptors:
         self.namespace = namespace  # the sandbox init's PID namespace, as the host reads it
         self.client, self.main, self.seen, self.unexplained, self.samples = os.stat(client), None, set(), set(), 0
         self.exited = {}  # by process: its pidfds without a target, when last sampled
+        self.ever_exited = set()
 
     @staticmethod
     def pidfd_target(pid, name):
@@ -190,10 +192,12 @@ class ClientDescriptors:
                     exited.add((pid, name, link))
                 elif pid == self.main:
                     self.seen.add((int(name), kind))
-            refused = unexplained & self.unexplained | exited & self.exited.get(pid, set())
+            refused = (unexplained & (self.unexplained | self.ever_exited)
+                       | exited & (self.unexplained | self.exited.get(pid, set())))
             check(not refused, 'unexpected client descriptors: ' + json.dumps(sorted(refused)))
             self.unexplained |= unexplained
             self.exited[pid] = exited
+            self.ever_exited |= exited
             self.samples += pid == self.main
 
     def report(self):

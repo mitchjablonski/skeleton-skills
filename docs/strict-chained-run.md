@@ -87,8 +87,9 @@ the two samples that refuse. The same goes for a descriptor replaced during the 
 A target that has exited is not proof either, but every exited one looks the same, and the CLI
 may be seen twice just before it closes a finished shell's pidfd. So this refuses only if a
 process holds one under the same number in two samples in a row. That can still be two
-shells, and refuse a good run. A host pidfd whose target has exited passes if it is never seen
-twice in a row. Nothing can be signalled through it.
+shells, and refuse a good run. It also refuses if any other sample, earlier or later, found a pidfd
+under that number that is not explained, such as one for a running host process. A host pidfd only ever
+seen after its target exited passes if it is never seen twice in a row. Nothing can be signalled through it.
 
 An accepted handle lets the CLI signal only a process that
 shares its sandbox, which it can already do.
@@ -288,11 +289,14 @@ extra descriptor, and applies the same check. Every process is the probe's own.
 | a pidfd whose target has exited, in two samples in a row | refused |
 | the same, in the first and third of three samples | passes |
 | a pidfd for a host process, in the first and third of three samples | refused |
+| a pidfd for a host process that has exited in one of two samples, in either order | refused |
+| the same for its own child | passes |
 | a pidfd whose target can't be read or changes during the check, or that is replaced by another descriptor (by substitution) | refused |
 | a pipe from the host | refused, as before |
 
 In the rows with three samples, the second is a substitution that shows a process in the sandbox.
-Nine deliberate breaks of the rule, as it is now, each made this case fail.
+In the two rows with one exited sample, that sample is a substitution.
+Eleven deliberate breaks of the rule, as it is now, each made this case fail.
 
 Observed on 2026-12-18 with the versions above, before the `pidfds` case was added: three runs passed, in 10.5 to 11.0 seconds. Ten
 deliberate breaks each made the run fail. The times given above for the six cases and the two

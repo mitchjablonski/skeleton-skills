@@ -188,6 +188,14 @@ def pidfds(root):
         checker.pidfd_target = lambda pid, name: checker.init if checker.turn == 1 else real(pid, name)
         return checker
 
+    def exited_at(turn):
+        def wrap(checker):
+            # In that one sample the target has exited. In the other it is the real one, running.
+            real = checker.pidfd_target
+            checker.pidfd_target = lambda pid, name: -1 if checker.turn == turn else real(pid, name)
+            return checker
+        return wrap
+
     def replaced(checker):
         # The number is listed as a pidfd, then read as standard input: no longer one.
         real = checker.pidfd_target
@@ -224,6 +232,9 @@ def pidfds(root):
         verdict('host-apart', held=handles[:1], wrap=apart, samples=3)
         verdict('exits-once', 'own', wrap=exits, samples=1)
         verdict('exits-twice', 'own', wrap=exits)
+        for label, turn in (('live-then-exited', 1), ('exited-then-live', 0)):
+            verdict('host-' + label, held=handles[:1], wrap=exited_at(turn))
+            verdict('own-' + label, 'own', wrap=exited_at(turn))
         verdict('replaced', 'own', wrap=replaced)
         verdict('replaced-apart', 'own', wrap=lambda checker: apart(replaced(checker)), samples=3)
         verdict('host-exits-apart', held=handles[:1], wrap=lambda checker: apart(exits(checker)), samples=3)
@@ -244,7 +255,8 @@ def pidfds(root):
     refused = ['anon_inode:[pidfd]']
     check(found == {'nothing-extra': 'passed', 'own-child': 'passed', 'host-process': refused, 'other-sandbox': refused,
                     'exited-child': refused, 'exited-apart': 'passed', 'host-apart': refused, 'exits-once': 'passed',
-                    'exits-twice': refused, 'replaced': refused, 'replaced-apart': refused,
+                    'exits-twice': refused, 'host-live-then-exited': refused, 'own-live-then-exited': 'passed',
+                    'host-exited-then-live': refused, 'own-exited-then-live': 'passed', 'replaced': refused, 'replaced-apart': refused,
                     'host-exits-apart': refused, 'target-changes': refused, 'target-unreadable': refused}, f'pidfds: {found}')
     return {'passed': [label for label in found if found[label] == 'passed'],
             'refused': [*(label for label in found if found[label] != 'passed'), 'pipe']}
