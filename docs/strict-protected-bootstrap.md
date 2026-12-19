@@ -219,8 +219,29 @@ and all other slots are empty, so it stops at `preflight` with
 `skel` starts it. Run it as `/usr/bin/python3 -I -S lib/strict-launcher.py`.
 
 **Published phase records (`sts-eezz`).**
-- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
+- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
 - `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`.
+
+**The browser binary (`sts-ilrg`).** The host names the program itself, such as
+`/opt/google/chrome/chrome`. `/usr/bin/google-chrome` is refused: it is a link to a
+shell script that picks the real program. Two ways to trust that file:
+
+| | Misses | Cost |
+| --- | --- | --- |
+| Approve one SHA-256 | Everything else Chrome loads from its directory: libraries, resources, the crash handler and the sandbox helper | Every update refuses until someone approves the new digest. Updates are frequent, so that becomes a habit |
+| Accept a root-owned file | Anything root installs: another program at that path, an old or vulnerable version, a bad update | None on an update |
+
+**Preflight uses ownership.** The agent runs without root, so it can't replace the file
+or add to its directory. An approved digest would add protection only against root,
+which can also change the launcher. The check is the one Node gets: canonical path, a
+regular file owned by root, and not writable by others, with real root-owned
+directories above it, outside the excluded roots. It must also be ELF. That is
+prerequisite (a) in `docs/strict-real-desktop-launcher.md`.
+
+Preflight also publishes the digest it saw. It isn't compared with an approved one. It
+ties the launch to one file, so an update partway through refuses, and the next launch
+accepts it. Not checked: that the file is a browser, its version, or the owner of each
+file beside it.
 
 **Long-lived pinned spawn (`sts-wump`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables. Process-group `stop`/`exited` callbacks latch each handle once exit is proven so a later `stop` never signals a reused PGID. Process-group exit proof covers members of the child's session/process group only; descendants that call `setsid()` escape group tracking.
 
