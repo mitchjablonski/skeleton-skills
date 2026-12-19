@@ -348,12 +348,10 @@ These are deliberate fault runs. Each gets its own B1 or B2 entry.
   be incomplete for worker N. The filter ended inside KIND with N withheld
   bytes." Record the witness as incomplete. The expected reply and the final
   result decide it. A missing notice leaves completeness unverified.
-  Decided, not implemented: [option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309) of the
-  [idle-output notice](strict-idle-output-notice.md). If an idle notice fired
-  while the reply question was open, the launcher would show it after the
-  operator's yes, with the exact withheld byte count, and ask again within
-  the time each step has left. With too little time left it would refuse the
-  witness.
+  Implemented in the relay/launcher fixture path per [option D](https://github.com/mitchjablonski/skeleton-skills/issues/78#issuecomment-7684094309) of the
+  [idle-output notice](strict-idle-output-notice.md) (manual check in real terminal emulators stays open under N6; strict remains `unverified`). When the relay's host filter stays inside a withheld sequence with no new PTY bytes for 2 s, the relay emits a single snapshot `idle` record for that generation. If an idle notice fired
+  while the reply question was open, after the operator's first `yes` the launcher first requires stdin to stay quiet for 50 ms (`REASK_QUIET_MS`) before printing or re-asking; if any buffered or new byte arrives (or input is unavailable), it refuses the witness immediately without discarding pending input or re-asking. Otherwise the control tab prints "The agent pane may be hiding output for worker N: the filter was inside KIND (N withheld bytes) when output paused. Check the pane, then answer again." (omitting the parenthetical byte count for 0 withheld bytes) and re-asks requiring `confirm` (`"Type confirm to continue."`) rather than `yes` — so both an unfinished `yes` held by a cooked terminal before Enter and a reflexive `yes` are refused — within the time each step has left (130 s for step 1, 250 s for step 2, less the elapsed wait including the quiet check and a 10 s safety margin, capped at 120 s). With under 5 s left it prints the notice and refuses the
+  witness without re-asking.
 - **Decision page connection lost.** The page shows the R7 copy ("The
   connection to the decision page failed, so nothing is shown and Re-read is
   held. …"). Reopen only from the terminal tab showing the SKELETON STRICT
