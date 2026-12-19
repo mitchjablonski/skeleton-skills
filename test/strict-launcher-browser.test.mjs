@@ -82,8 +82,11 @@ def updates():  # The listener phase closes it, so each launch needs its own.
     return os.fdopen(read, "rb", buffering=0)
 ends = []
 listening = runpy.run_path("lib/strict-launcher-listener.py")["make_adapter"](lambda c: {
-    "node": given["node"], "captures": base + "/captures", "state": state, "generation": generation, "updates": updates(),
-    "report": Report(generation, {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}, requested_at=1)})
+    "node": given["node"], "captures": base + "/captures", "state": state, "generation": generation, "updates": updates()})
+report = Report(generation, {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}, -1, 1)
+def readiness(c):
+    c.publish(report)
+    return ok(c)
 urls = []
 def listener(c):
     reply = listening(c)
@@ -126,7 +129,7 @@ def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
     def directories(c):
         c.publish(record)
         return ok(c)
-    steps = {**{p: ok for p in m["PHASES"]}, "directories": directories, "listener": listener, "browser": b["make_adapter"](lambda c: browser), "agent": shown(agent)}
+    steps = {**{p: ok for p in m["PHASES"]}, "directories": directories, "readiness": readiness, "listener": listener, "browser": b["make_adapter"](lambda c: browser), "agent": shown(agent)}
     return m["rehearse_launcher"](steps, {"browser": seconds}, exit_seconds=exit_seconds)
 def check(refusal, phase, code, cleanup="stopped"):
     assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
@@ -257,7 +260,7 @@ def real(c):
     seen.append(os.path.isfile(fresh + "/" + name + "/data/Default/Preferences"))
     return agent(c)
 def run(end, cleanup):
-    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "listener": listener,
+    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener,
              "browser": b["make_adapter"](lambda c: base + "/bin/browser"), "agent": end}
     check(m["rehearse_launcher"](steps, exit_seconds=3), "agent", "prerequisite-unavailable", cleanup)
 run(real, "stopped")
