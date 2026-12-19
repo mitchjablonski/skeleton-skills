@@ -475,6 +475,33 @@ with any field this phase doesn't know, so a list under another name can't be mi
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
 
+## Offline rehearsal
+
+`test/strict-launcher-rehearsal.test.mjs` runs every real phase in one launch, in the
+real order: `preflight`, `directories`, `history`, `readiness`, `listener` and
+`browser`. Each select in it only picks published fields, so a phase that doesn't fit
+the one before it fails there. It covers a clean run and a restart, a refusal in each
+real phase, a child lost before the next phase, a phase that runs out of time, and
+teardown in reverse order. The launcher's own slots are unchanged, and it still
+refuses without the injected phases.
+
+**It doesn't prove** that a launch works, and strict stays `unverified`:
+- The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
+  sandbox starts, no real authority opens the store, and no stop is saved.
+- The browser is a script, not Chrome. Preflight's observations and the operator's
+  mount policy are made up.
+
+**What doesn't fit yet:**
+- `stage_generation` starts the authority and the console in one call, so neither
+  phase can use it. The stand-ins build the `Generation` by hand, from private parts.
+- The directory paths are fixed by the host. After a launch that keeps its files
+  (`retained` or `unproven`), the next one refuses at `directories`. Nothing clears
+  them or picks new names.
+- Preflight publishes a path and digest for Node but nothing for the browser, so the
+  browser phase takes a path that no phase has checked.
+- Each phase has its own limit, but a whole launch has none. Startup can take up to
+  200 seconds, plus any wait for a person.
+
 ## Connection lifetime
 
 **Channel bounds** come from #145, as prototype values rather than adopted
