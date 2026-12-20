@@ -1178,6 +1178,27 @@ assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
 });
 
+t("an unused gate closes after proven exits, even when a possible write keeps the files", (node, base) => {
+  runPy(String.raw`
+for opened in (False, True):
+    base, sp, pj, sc, pr = make_dirs()
+    kept = []
+    def unused(c):
+        gen = c.published("console")
+        cells = dict(zip(gen.accept_input.__code__.co_freevars, gen.accept_input.__closure__))
+        kept.append((gen, cells["gate"].cell_contents))
+        assert not kept[0][1]["write"].closed and not kept[0][1]["flush"].closed
+        # The attempt counts even if the signal never reaches the console's own gate.
+        assert not opened or c.accept_input(lambda: False) is False
+        return {"phase": "readiness", "ok": False, "code": "step-failed"}
+    res = rehearse(make_adapters(base, readiness_fn=unused))
+    assert (res["phase"], res["code"], res["cleanup"]) == (
+        ("readiness", "store-outcome-unknown", "retained") if opened else ("readiness", "step-failed", "stopped")), res
+    assert bool(os.listdir(sc)) == opened and bool(os.listdir(pr)) == opened, "only a possible write keeps the files"
+    assert all(kept[0][1][key].closed for key in ("read", "write", "flush")), ("the gate stayed open", opened)
+`, node, base);
+});
+
 t("refused readiness, dead-peer accept_input, malformed gate frames, and premature gate leave input closed", (node, base) => {
   runPy(String.raw`
 before = held_fds()

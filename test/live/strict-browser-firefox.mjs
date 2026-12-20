@@ -83,7 +83,7 @@ const rows = [];
 // `passLabel` marks a pass that rests on less than the Chrome row (B7 without Trusted Types).
 const row = (id, name, ok, evidence, passLabel = "PASS") => { rows.push({ id, name, result: ok === null ? "NOT-APPLICABLE" : ok ? passLabel : "FAIL", evidence }); };
 const statusText = (p) => p.eval("document.getElementById('status')?.textContent ?? document.body.innerText");
-const until = async (pred, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (pred()) return true; await new Promise((r) => setTimeout(r, 100)); } return pred(); };
+const until = async (pred, ms = 10000) => { const end = performance.now() + ms; while (performance.now() < end) { if (pred()) return true; await new Promise((r) => setTimeout(r, 100)); } return pred(); };
 const logSince = (n) => log.slice(n).map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`);
 
 
@@ -118,7 +118,7 @@ function sandboxSnapshot(groupId) {
 async function sandboxState(groupId) {
   const key = (ps) => JSON.stringify(ps);
   let prev = sandboxSnapshot(groupId), samples = 1, stable = false;
-  for (const end = Date.now() + 10000; Date.now() < end;) {
+  for (const end = performance.now() + 10000; performance.now() < end;) {
     await new Promise((r) => setTimeout(r, 500));
     const next = sandboxSnapshot(groupId); samples += 1;
     if (key(next) === key(prev)) { stable = true; prev = next; break; }

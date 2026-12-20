@@ -62,6 +62,7 @@ def ok(c):
 
 def exercise(case, root):
     events, children, runs, workspaces, listeners = [], [], [], [], []
+    odd_exit, reached = [], []  # What exited() says once, straight after prove(); the odd cases that got there.
     group = case in ('active-loss', 'outside-reap')
     group_stop, group_exited = load('pinned-exec')['_make_group_controls']()
     selection = dict(projectId='project', sessionId='session', reviewRoundId='round', revision=1,
@@ -187,7 +188,7 @@ def exercise(case, root):
         def start(self, g, workspace):
             assert workspace.capture_ready() and g.launch.reader.closed
             events.append('start')
-            child = subprocess.Popen(sleep if group else ['/bin/true'], env={}, start_new_session=group)
+            child = subprocess.Popen(sleep if group or case == 'no-returncode' else ['/bin/true'], env={}, start_new_session=group)
             children.append(child)
             runs.append(g)
             return SimpleNamespace(wrapper=child)
@@ -198,7 +199,9 @@ def exercise(case, root):
             ns.wrapper.kill()
 
         def exited(self, ns):
-            if group and listeners[-1].poll() is None:
+            if odd_exit:
+                return odd_exit.pop()
+            if (group or case == 'no-returncode') and listeners[-1].poll() is None:
                 listeners[-1].kill()
                 listeners[-1].wait(timeout=2)
             return group_exited(ns.wrapper) if group else ns.wrapper.poll() is not None
@@ -217,7 +220,20 @@ def exercise(case, root):
             events.append('prove')
             if group:
                 return True  # Separate namespace evidence, no wrapper wait.
-            return self.exited(ns) and case != 'unproven'
+            if case == 'no-returncode':  # Says it exited, but nobody has reaped the wrapper.
+                os.kill(ns.wrapper.pid, signal.SIGKILL)
+                os.waitid(os.P_PID, ns.wrapper.pid, os.WEXITED | os.WNOWAIT)
+                assert ns.wrapper.returncode is None
+                odd_exit.append(True)
+                reached.append(case)
+                return True
+            if case in ('truthy-prove', 'truthy-exit'):
+                ns.wrapper.wait(timeout=2)
+                reached.append(case)
+            proved = self.exited(ns) and case != 'unproven'
+            if case == 'truthy-exit':
+                odd_exit.append(1)
+            return 1 if case == 'truthy-prove' and proved else proved
 
         def retire(self, c, g):
             assert c.published('agent').closed and runs[-1] is g
@@ -289,10 +305,11 @@ def exercise(case, root):
         workspaces[0].close()
     elif case in ('changed-pin', 'changed-project', 'reused-enrollment', 'wrong-token'):
         assert result['phase'] == 'agent' and events == cycle + ['check'], (result, events)
-    elif case in ('unproven', 'bad-stop', 'unknown', 'lost-ack', 'truthy-lease', *bad_proofs):
+    elif case in (*bad_exits, 'bad-stop', 'unknown', 'lost-ack', 'truthy-lease', *bad_proofs):
         assert result['phase'] == 'stop' and result['cleanup'] == 'retained', (result, events)
-        assert events == cycle[:{'bad-stop': 5, 'unproven': 6}.get(case, 7 if case in bad_proofs else 8)], events
+        assert events == cycle[:{'bad-stop': 5, **dict.fromkeys(bad_exits, 6)}.get(case, 7 if case in bad_proofs else 8)], events
         assert result['code'] == 'store-outcome-unknown'
+        assert bool(reached) == (case in bad_exits[1:]) and not odd_exit, (case, reached, odd_exit)
         assert workspaces[0].capture_ready(), 'the launcher must keep the stage on stop failure'
         workspaces[0].close()
     else:
@@ -301,6 +318,7 @@ def exercise(case, root):
         assert events == cycle[:1 if case in before_copy else 2 if case == 'unsettled' else 3], events
 
 
+bad_exits = ('unproven', 'truthy-prove', 'truthy-exit', 'no-returncode')
 bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'changed-binding', 'boolean-revision',
               'unsettled-worker', 'unclean-close', 'not-true', 'extra-field')
 
@@ -308,7 +326,7 @@ bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'cha
 if __name__ == '__main__':
     assert all(launcher['_ADAPTERS'][phase] is None for phase in make_phases())
     for scenario in ('good', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
-                     'window-lost', 'peer-loss', 'active-loss', 'unproven', 'bad-stop', 'unknown', 'lost-ack',
+                     'window-lost', 'peer-loss', 'active-loss', *bad_exits, 'bad-stop', 'unknown', 'lost-ack',
                      'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', 'truthy-current',
                      'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', 'outside-reap',
                      *bad_proofs):

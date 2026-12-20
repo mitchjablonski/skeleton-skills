@@ -7,6 +7,27 @@ import { fileURLToPath } from "node:url";
 
 const probe = fileURLToPath(new URL("./live/strict-lifecycle-fault-probe.py", import.meta.url));
 
+test("the endpoint probes count a process whose name isn't UTF-8", { skip: process.platform !== "linux" }, () => {
+  const script = String.raw`
+import runpy, subprocess, sys
+NAMED = "import ctypes, time; ctypes.CDLL(None).prctl(15, b'\\xff\\xfe', 0, 0, 0); print(flush=True); time.sleep(30)"
+named = subprocess.Popen(["/usr/bin/python3", "-c", NAMED], stdout=subprocess.PIPE, start_new_session=True)
+try:
+    named.stdout.readline()
+    with open("/proc/%d/comm" % named.pid, "rb") as source:
+        assert source.read().startswith(b"\xff\xfe")
+    for probe in sys.argv[1:]:
+        assert runpy.run_path(probe)["session_pids"](named.pid) == [named.pid], probe
+finally:
+    named.kill()
+    named.wait()
+`;
+  const probes = ["browser", "firefox"].map((name) =>
+    fileURLToPath(new URL(`./live/strict-${name}-endpoint-probe.py`, import.meta.url)));
+  const child = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", script, ...probes], { encoding: "utf8", timeout: 30000 });
+  assert.equal(child.status, 0, child.stderr);
+});
+
 test("the owned namespace scan excludes unreadable proc-root peers and refuses ambiguity", { skip: process.platform !== "linux" }, () => {
   const script = String.raw`
 import io, json, os, runpy, sys

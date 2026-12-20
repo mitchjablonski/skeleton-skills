@@ -955,6 +955,8 @@ def check_console_reason(node):
             launcher.listener_ready = lambda _: True
             answer(state)
             initial = launcher.initial_report(generation)
+            if fault is not None:  # An earlier failed read is not the reason for this one.
+                (root / 'console.err').write_text('state read failed: an-earlier-read\n')
             later = {None: lambda: answer(state), 'silent': lambda: None, 'closed': answer, 'gone': lambda: None,
                      'refuses': lambda: answer({'kind': 'rejected', 'code': 'unavailable'})}[fault]
             if fault == 'gone':  # The console can notice before it asks, or only as it asks.

@@ -135,8 +135,8 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
   // any failure on the way (a throw, a socket error, a close before open, the
   // child exiting) kills the process group and removes the profile.
   try {
-    const deadline = Date.now() + timeoutMs;
-    const remaining = () => Math.max(0, deadline - Date.now());
+    const deadline = performance.now() + timeoutMs;
+    const remaining = () => Math.max(0, deadline - performance.now());
     const wsUrl = await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error(`no BiDi listening line within ${timeoutMs} ms: ${stderr.slice(-400)}`)), remaining());
       proc.stderr.on("data", (c) => {
@@ -239,8 +239,8 @@ export async function launchFirefox(firefox, { profile: keepProfile = null, time
         return s === undefined ? undefined : JSON.parse(s);
       },
       async waitUntil(expression, ms = 10000) {
-        const end = Date.now() + ms;
-        while (Date.now() < end) { if (await page.eval(expression).catch(() => false)) return true; await new Promise((r) => setTimeout(r, 100)); }
+        const end = performance.now() + ms;
+        while (performance.now() < end) { if (await page.eval(expression).catch(() => false)) return true; await new Promise((r) => setTimeout(r, 100)); }
         return false;
       },
       async close() { try { await send("browsingContext.close", { context }); } catch {} },
