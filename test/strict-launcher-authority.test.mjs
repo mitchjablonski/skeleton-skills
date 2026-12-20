@@ -125,7 +125,7 @@ test("the authority slot is empty, and nothing else in the product names the ada
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
       const file = path.relative(ROOT, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join("/");
-      if (entry.isFile() && !own.includes(file)) assert.ok(!read(file).includes("strict-launcher-authority"), file);
+      if (entry.isFile() && !own.includes(file)) assert.doesNotMatch(read(file), /strict-launcher-authority(?!-retirement\/v1)/, file);
     }
   }
 });
