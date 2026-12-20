@@ -125,6 +125,49 @@ propagation. The descriptor check refused an ordinary process holding an extra p
 a socket missing from its network tables, and samples taken only from a process that
 was not the fill.
 
+## Killing the launcher
+
+`test/live/strict-launcher-kill-probe.py` takes the same arguments. It runs the
+chained flow in a child process, waits for it to report a named point, and kills
+only that process with SIGKILL through its pidfd. Everything the launcher started
+must then exit by itself within 2 seconds on the monotonic clock, and no
+descendant may remain. If a check fails first, the probe kills and reaps everything it
+started, through pidfds. A `failed-early` case tests that, with every process still
+running and one that would outlive the launcher. Otherwise a fresh process then reads what is on disk. An
+uninterrupted run is the control.
+
+| Killed | Left on disk | A fresh host |
+| --- | --- | --- |
+| `client-done`: the CLI has exited, its writer is still writing | admissions live, generation 1 active, no receipt | cannot finalize (`COMPLETION_STOP`) or register generation 2 |
+| `admissions-revoked`: before the stop | admissions revoked, otherwise the same | the same |
+| `stop-proven`: before the capture | as above | the same |
+| `capture-stored`: before the stop request is kept | also one unreferenced capture | the same |
+| `request-retained`: before the receipt is sent | also the kept request | the same; nothing resends it |
+| `receipt-stored`: before the launcher uses it | generation closed, one receipt | finalizes from it and publishes sequence 1, with the control's output version |
+
+In every row the approved capture was unchanged, no store lock was left, and nothing
+had been published. The fresh host tries to finalize on a copy of the session, after
+capturing the leftover stage, so the refusal comes from the missing receipt alone.
+
+**The first five rows end in a session that only an operator can close.** The stop
+proof and the namespace's identity were only in the launcher's memory, so a restarted
+host cannot prove the stop again.
+
+Observed on 2026-12-18 with the versions above: three runs passed, in 16.3 to 17.1 seconds. The
+wrapper, init, writer, console, listener and authority each exited within 13 ms of
+the kill, and the listener's supervisor within 64 ms. Nine deliberate breaks each made the run
+fail.
+
+- This is the fixture's authority. The real launcher has no authority worker yet.
+  At first this one stayed alive for 44 seconds after the launcher died, held only by
+  its own lifetime timer. That is fixed, and `test/strict-launcher-worker-lifetime.test.mjs`
+  guards it. The timer still ends an authority that something else keeps alive, but it
+  cannot end one whose event loop is blocked, because then no timer runs.
+- The authority exits because the console does. A console that outlives the launcher,
+  such as one in the human's terminal, is untested and belongs to #75.
+- These are process kills, not power loss. Kills inside a store write, and during
+  finalization and publication, are not covered yet.
+
 ## What it does not show
 
 - No human approved anything, and nothing authenticates one.
@@ -134,5 +177,5 @@ was not the fill.
   moment.
 - The stop was forced. This run has no graceful stop or recapture. Recapture has its
   own [live fixture](strict-recapture-coordinator.md#recapture-over-a-live-stopped-stage-99).
-- Stores, pins and request custody are disposable. Crash recovery, rollback
+- Stores, pins and request custody are disposable. Crashes after the receipt, rollback
   protection and the real launcher are not exercised.
