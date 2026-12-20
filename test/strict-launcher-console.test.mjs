@@ -191,6 +191,8 @@ def make_ok_preflight(node_bin=None, node_sha=None, allow_self=True):
         observe_isolation=lambda c: valid_isolation(),
         node_path=nb,
         allow_self_owned_node=allow_self,
+        browser_path=nb,
+        allow_self_owned_browser=True,
     )
 
 def make_ok_directories(store_parent, project, scratch, private):
@@ -590,7 +592,7 @@ with open(child_script, "w", encoding="utf-8") as fh:
         "enr = object()\n"
         "def ok(c): return {'phase': c.phase, 'ok': True}\n"
         "ad = {p: ok for p in launcher['PHASES']}\n"
-        "ad['preflight'] = preflight_mod['make_preflight'](expected_receipt=rc, observe_runtime=lambda p,c: rc, observe_seccomp=lambda c: sc_obs, observe_isolation=lambda c: iso, node_path=DATA['nodeBin'], allow_self_owned_node=True)\n"
+        "ad['preflight'] = preflight_mod['make_preflight'](expected_receipt=rc, observe_runtime=lambda p,c: rc, observe_seccomp=lambda c: sc_obs, observe_isolation=lambda c: iso, node_path=DATA['nodeBin'], allow_self_owned_node=True, browser_path=DATA['nodeBin'], allow_self_owned_browser=True)\n"
         "ad['directories'] = dirs_mod['make_directories'](store_parent=DATA['sp'], project=DATA['pj'], scratch_parent=DATA['sc'], private_parent=DATA['pr'], first_enrollment=True, check_history=lambda *a: None)\n"
         "ad['history'] = lambda c: (c.publish({'enrollment':enr,'selection':SEL}), ok(c))[1]\n"
         "def auth(c):\n"
