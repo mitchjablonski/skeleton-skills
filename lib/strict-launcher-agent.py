@@ -148,9 +148,12 @@ def make_phases(host=None):
                 return False
             # The registered owner must reap and latch group exit first.
             # StopHandoff.wait() can then only read the cached return code.
+            # None isn't an answer yet: the wrapper may be dead while the rest
+            # of its group is still ending. It can also be final, if other code
+            # reaped the wrapper. Nothing here can tell, so both wait.
             while time.monotonic() < deadline:
                 exited = host.exited(namespace)
-                if exited is not False:
+                if exited is not False and exited is not None:
                     return exited is True and type(namespace.wrapper.returncode) is int
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
             return False
