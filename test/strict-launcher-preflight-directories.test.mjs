@@ -1023,11 +1023,16 @@ assert open(kept[0] + "/evidence").read() == kept[0] and not os.path.exists(runs
 
 # The parents: each refusal, then the same launch with only its cause put right.
 os.symlink(runs, base + "/link")
+os.makedirs(base + "/open/inside", 0o700)
+os.chmod(base + "/open", 0o777)
 for key in ("scratch_parent", "private_parent"):
     refused("prerequisite-unavailable", **{key: None})
     refused("prerequisite-unavailable", **{key: base + "/missing"})
     for bad in (runs + "/", "/" + runs, "runs", "/", base + "/link", DATA["nodeBin"], "/usr", base + "/store", base + "/project"):
         refused("evidence-invalid", **{key: bad})
+    if os.geteuid() and os.stat("/root").st_mode & 0o777 == 0o700:
+        refused("evidence-invalid", **{key: "/root"})  # Private, but another user's.
+    refused("evidence-invalid", **{key: base + "/open/inside"})  # Private, but anyone can replace it.
     for mode in (0o750, 0o701, 0o1777):
         os.chmod(base + "/hidden", mode)
         refused("evidence-invalid", **{key: base + "/hidden"})
