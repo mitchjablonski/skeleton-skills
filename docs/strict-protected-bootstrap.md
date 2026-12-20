@@ -753,8 +753,10 @@ the socket.
 - `X0` must be a socket, and the same file through both paths, on the device that the mount
   table names.
 - No socket in `/proc/net/unix` may have the abstract address `@/tmp/.X11-unix/X0`, listening
-  or not. X clients may try it before the file. WSLg's own server is in another network
-  namespace, so one listed here isn't WSLg's.
+  or not. X clients may try it before the file. WSLg's server is in the same network
+  namespace, but on the WSLg we checked it has no abstract socket. So one listed here is
+  unexpected, and the check refuses. If a later WSLg adds one, every window launch refuses
+  until this rule is reviewed.
 - Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
   not have changed. Any file added to or removed from the X directory counts as a change. For
   `/mnt/wslg` itself only a replacement does, because WSLg's audio sockets and logs are there too.
@@ -767,7 +769,9 @@ A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else i
 - who listens on the socket, or that anyone does;
 - which server Chrome reached. The list shows only this network namespace, and only at the
   moment it's read. An abstract listener that starts later, or comes and goes between the two
-  checks, isn't seen. One could also be missed while other sockets open and close;
+  checks, isn't seen. One could also be missed while other sockets open and close. And if
+  the socket file can't be connected to, libxcb tries TCP `localhost:6000` for `:0`, which
+  this check doesn't look at;
 - that nothing else changed and changed back between the two checks, or changed after the second;
 - that the window is visible, on the right screen, or the only one that looks like it;
 - who else uses the display, captures the screen, or watches from Windows.

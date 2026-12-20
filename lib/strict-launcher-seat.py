@@ -69,10 +69,13 @@ class Seat:
 
     def _no_abstract(self):
         """An X client may try the abstract address of the same name before the file. WSLg's
-        own is in another network namespace, so any socket with that name here is wrong,
-        listening or not. The kernel prints a NUL as "@" and every other byte as it is, so a
-        name can hold spaces and newlines. Only a row's end is compared. Such a name can
-        cause a refusal, but can't hide a socket."""
+        server is in this network namespace too, but on the WSLg we checked it has no
+        abstract socket. So any socket with that name is unexpected, listening or not. If a
+        later WSLg adds one, every window launch refuses until this rule is reviewed.
+
+        The kernel prints a NUL as "@" and every other byte as it is, so a name can hold
+        spaces and newlines. Only a row's end is compared. Such a name can cause a refusal,
+        but can't hide a socket."""
         with open(self._sockets, "rb") as file:
             header, *rows = file.read().split(b"\n")
         if header.split() != b"Num RefCount Protocol Flags Type St Inode Path".split():
