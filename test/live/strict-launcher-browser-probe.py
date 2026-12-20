@@ -140,6 +140,7 @@ class Probe:
         self.state = json.loads(made.stdout)
         load = lambda name: runpy.run_path(str(ROOT / "lib" / name))
         self.launcher, self.browser = load("strict-launcher.py"), load("strict-launcher-browser.py")
+        self.checked = load("strict-launcher-preflight.py")["_check_browser"]
         listener, report = load("strict-launcher-listener.py"), load("strict-protected-generation.py")["Report"]
         listener["_start"].__globals__["_WORKER"] = base + "/worker.mjs"
         generation = object()
@@ -152,7 +153,7 @@ class Probe:
         self.plan = {"scratch": base + "/scratch", "project": base + "/project", "storeParent": base + "/captures",
                      "writableBinds": (base + "/scratch",)}
         self.nonce, self.scans = None, {"samples": 0, "processes": 0, "exposed": [], "display": [], "outside": [], "loopback": 0, "ownFiles": 0, "strayFiles": [],
-                                  "unreadableArgv": 0, "unreadableEnviron": [], "unreadableSockets": []}
+                                  "unreadableArgv": 0, "unreadableEnviron": [], "unreadableMaps": [], "unreadableSockets": []}
 
     def requests(self, start=0):
         return [json.loads(line) for line in Path(self.log).read_text().splitlines()][start:]
@@ -174,7 +175,11 @@ class Probe:
                 self.unreadable(pid, "unreadableEnviron", kind)
             elif re.search(rb"(^|\0)(WAYLAND_)?DISPLAY=", environ):
                 self.scans["display"].append(pid)
-            self.files(re.findall(rb" (/.*)", read(f"/proc/{pid}/maps") or b""))
+            maps = read(f"/proc/{pid}/maps")
+            if maps is None:
+                self.unreadable(pid, "unreadableMaps", kind)
+            else:
+                self.files(re.findall(rb" (/.*)", maps))
             try:
                 for fd in os.listdir(f"/proc/{pid}/fd"):
                     inodes.add(link := os.readlink(f"/proc/{pid}/fd/{fd}"))
@@ -228,6 +233,10 @@ class Probe:
             published.mint, published.viewed = minted, watched
             return reply
 
+        def preflight(context):
+            context.publish({"browser": self.checked(self.chrome, (), False)})  # The real check, as root's file.
+            return ok(context)
+
         def directories(context):
             context.publish({"privatePath": self.private, "storePlan": self.plan})
             return ok(context)
@@ -235,11 +244,11 @@ class Probe:
         def readiness(context):
             context.publish(self.report)
             return ok(context)
-        steps = {**{p: ok for p in self.launcher["PHASES"]}, "directories": directories, "readiness": readiness, "listener": listener, "browser": browser, "agent": agent or refuse}
+        steps = {**{p: ok for p in self.launcher["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener, "browser": browser, "agent": agent or refuse}
         return self.launcher["rehearse_launcher"](steps, {"browser": 60, "agent": 60})
 
     def phase(self):
-        return self.browser["make_adapter"](lambda c: self.chrome)
+        return self.browser["make_adapter"]()
 
     def visit(self, context, url, done):
         """One browser through the same scope, until done(new requests) or 15 seconds."""
@@ -343,21 +352,32 @@ def main(node, *rest):
 
         def lose_scope(context):
             scope = context.published("browser").process
-            time.sleep(1)  # Let Chrome settle, and the scope report it.
+            time.sleep(30)  # Chrome copies the URL into its history after several seconds.
             forced.extend(family(scope.pid) - {scope.pid})
             scope.kill()
             scope.wait()
+            time.sleep(0.5)  # For the browser itself to end.
+            # The control: the cleanup this had before, on a copy. It removed two names.
+            old = base + "/old"
+            subprocess.run(["/bin/cp", "-a", probe.private, old], check=True, stderr=subprocess.DEVNULL)
+            (name,) = os.listdir(old)
+            shutil.rmtree(f"{old}/{name}/data/Default/Sessions", ignore_errors=True)
+            os.unlink(f"{old}/{name}/data/Default/Preferences")
+            out["oldCleanupLeft"] = files_with(old, probe.nonce)[0]
             return {"phase": context.phase, "ok": False, "code": "prerequisite-unavailable"}
         out["scopeKilled"] = {**probe.run(probe.phase(), lose_scope), "processes": len(forced)}
         until = time.monotonic() + 5
         while (running := set(forced) & set(processes())) and time.monotonic() < until:
             time.sleep(0.05)
-        kept = [p for p in Path(probe.private).rglob("*") if p.is_file() and not p.is_symlink()]
+        checks["the old cleanup left the token"] = bool(out.get("oldCleanupLeft"))
         held, unread = files_with(probe.private, probe.nonce)
+        (profile,) = os.listdir(probe.private)  # Kept, so the launch can be seen to have kept it.
+        empty = os.listdir(Path(probe.private, profile)) == []
         out["scopeKilled"].update(filesWithToken=held, unreadableFiles=unread)
         checks["lost scope: no file left holds the token"] = bool(probe.nonce) and held == unread == []
-        # The control: the same search finds the token once it is planted beside Chrome's own files.
-        (profile,) = os.listdir(probe.private)
+        # The control: the same search finds the token once it is planted there.
+        os.chmod(Path(probe.private, profile), 0o700)
+        os.makedirs(Path(probe.private, profile, "data/Default"), exist_ok=True)
         planted = f"{profile}/data/Default/planted"
         Path(probe.private, planted).write_bytes(b"before" + probe.nonce + b"after")
         checks["the file search finds a planted token"] = files_with(probe.private, probe.nonce) == ([planted], [])
@@ -365,9 +385,9 @@ def main(node, *rest):
         os.mkdir(Path(probe.private, hidden), 0)
         checks["the file search reports an unreadable directory"] = files_with(probe.private, probe.nonce) == ([planted], [hidden])
         os.rmdir(Path(probe.private, hidden))
-        checks["lost scope: unproven, nothing runs on, URL file gone"] = (
-            out["scopeKilled"]["cleanup"] == "unproven" and len(forced) > 2 and not running and bool(kept)
-            and not any(p.name == "Preferences" for p in kept))
+        checks["lost scope: unproven, nothing runs on, profile empty"] = (
+            out["scopeKilled"]["cleanup"] == "unproven" and len(forced) > 2 and not running and empty
+            and "reviewUrl" not in out["scopeKilled"])
         out["scans"].append(probe.scans)
 
         # 4. A killed launcher.
