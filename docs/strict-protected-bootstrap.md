@@ -512,11 +512,14 @@ refuses without the injected phases.
 **What doesn't fit yet:**
 - `stage_generation` starts the authority and the console in one call, so neither
   phase can use it. The stand-ins build the `Generation` by hand, from private parts.
+  A split into two calls is drafted and waits for Codex
+  ([#75 comment](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7877138852)).
 - The directory paths are fixed by the host. After a launch that keeps its files
   (`retained` or `unproven`), the next one refuses at `directories`. Nothing clears
-  them or picks new names.
+  them or picks new names. New names for each launch are in progress (`sts-w55t`).
 - Preflight publishes a path and digest for Node but nothing for the browser, so the
-  browser phase takes a path that no phase has checked.
+  browser phase takes a path that no phase has checked. The check is built and in
+  review (`sts-ilrg`).
 
 ## Connection lifetime
 

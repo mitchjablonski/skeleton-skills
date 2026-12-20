@@ -41,8 +41,9 @@ time.sleep(60)
 `;
 
 function setup(t) {
-  const base = fs.mkdtempSync(path.join(storeRoot(), "skr-")); // Short: the browser's private path has a limit.
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const base = fs.mkdtempSync(path.join(storeRoot(), "skr-"));
+  const home = fs.mkdtempSync("/tmp/skp-"); // The private path has a limit, so it can't sit under a store root of any length.
+  t.after(() => [base, home].forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
   const at = (name) => path.join(base, name);
   for (const name of ["store", "project", "scratch", "tools"]) fs.mkdirSync(at(name), { mode: 0o700 });
   const operator = mockOperatorMetadata(t.mock, at("store"));
@@ -79,7 +80,7 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   selection.authorityInstanceId = humanRecordInstanceId(JSON.parse(fs.readFileSync(record)));
   fs.rmdirSync(at("scratch")); // directories makes it for each launch.
   const { dev, ino } = fs.statSync(at("project")), before = fs.readFileSync(record);
-  return { base, unchanged: () => assert.deepEqual(fs.readFileSync(record), before, "no launch changes the authority record"), node, nodeSha: createHash("sha256").update(fs.readFileSync(node)).digest("hex"), nodeVersion: process.versions.node,
+  return { base, home, unchanged: () => assert.deepEqual(fs.readFileSync(record), before, "no launch changes the authority record"), node, nodeSha: createHash("sha256").update(fs.readFileSync(node)).digest("hex"), nodeVersion: process.versions.node,
     pins: { selection, projectIdentity: { path: at("project"), dev, ino }, savedStop: null } };
 }
 
@@ -164,7 +165,7 @@ def restart(c):
 
 def real(**host):
     """The real phases, with the host's configuration. Nothing here changes a published value."""
-    host = {"receipt": receipt, "private": base + "/private", "pins": D["pins"], "browser": tools + "/browser", **host}
+    host = {"receipt": receipt, "private": D["home"] + "/private", "pins": D["pins"], "browser": tools + "/browser", **host}
     seen = lambda c: (c.published("preflight"), c.published("history"), c.published("authority"), c.published("console"))
     def for_readiness(c):
         _, history, authority, generation = seen(c)
@@ -233,7 +234,7 @@ def launch(deadlines=None, restarts=0, host=None, kept=(), **changes):
     for pid in left:
         os.kill(pid, signal.SIGKILL)  # Started by this test.
     assert left == [], (left, result)
-    assert sorted(os.listdir(base)) == sorted(["project", "store", "tools", *kept]), (os.listdir(base), result, trouble)
+    assert sorted(os.listdir(base) + os.listdir(D["home"])) == sorted(["project", "store", "tools", *kept]), (kept, result, trouble)
     launch.trouble = "\n".join(trouble)
     return result
 def refused(phase, code, cleanup="stopped", **options):
@@ -322,8 +323,8 @@ refused("history", "store-outcome-unknown", "retained", kept=kept)
 assert events == []
 os.unlink(lock)
 refused("directories", "evidence-invalid", "not-started", kept=kept)  # A finding: the host's paths are fixed, and nothing clears them.
-for name in kept:
-    os.rmdir(base + "/" + name)
+os.rmdir(base + "/scratch")
+os.rmdir(D["home"] + "/private")
 assert launch() is None, launch.trouble
 `);
 });
