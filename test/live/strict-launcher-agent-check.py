@@ -65,8 +65,8 @@ def exercise(case, root):
                      phase='fill', reviewVersion='a' * 64, captureVersion=digest(root / 'approved'),
                      authorityInstanceId='b' * 64)
 
-    def own(c, args=sleep, fds=()):
-        child = c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=subprocess.DEVNULL),
+    def own(c, args=sleep, fds=(), stdin=subprocess.DEVNULL):
+        child = c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=stdin),
                             subprocess.Popen.kill, lambda p: p.poll() is not None)
         children.append(child)
         return child
@@ -85,6 +85,8 @@ def exercise(case, root):
 
     def history(c):
         selected = dict(selection)
+        if case == 'skeleton':
+            selected['phase'] = 'skeleton'
         if case == 'changed-pin' and runs:
             selected['authorityInstanceId'] = 'c' * 64
         enrollment = dict(authorityInstanceId=selected['authorityInstanceId'], captureDirectory='store',
@@ -102,7 +104,36 @@ def exercise(case, root):
                        approvedCaptureVersion=state['captureVersion'])
         if case == 'wrong-approval':
             binding['approvedCaptureVersion'] = 'c' * 64
-        c.publish(dict(binding=binding, process=own(c)))
+        worker = own(c, ['/bin/cat'], stdin=subprocess.PIPE)
+
+        def retire(seconds):
+            assert 0 < seconds <= 30 and events[-1] == 'prove'
+            events.append('drain')
+            if case != 'still-running':
+                if case == 'abnormal-exit':
+                    worker.kill()
+                worker.stdin.close()
+                worker.wait(timeout=seconds)
+            if case == 'lost-proof':
+                raise OSError('worker reply lost')
+            if case == 'changed-binding':
+                binding['revision'] += 1
+                h['selection']['revision'] += 1
+            if case == 'boolean-revision':
+                binding['revision'] = True
+            proof = dict(schema='strict-launcher-authority-retirement/v1', settled=True,
+                         binding=binding, code=None)
+            if case == 'unsettled-worker':
+                proof.update(settled=False, binding=None, code='history-unsettled')
+            if case == 'unclean-close':
+                proof['code'] = 'updates-close-failed'
+            if case == 'not-true':
+                proof['settled'] = 1
+            if case == 'extra-field':
+                proof['other'] = True
+            return proof
+
+        c.publish(dict(binding=binding, process=worker, retire=retire if case != 'no-retire' else None))
         return ok(c)
 
     def control(c):
@@ -144,6 +175,8 @@ def exercise(case, root):
             return manifest
 
         def current(self, c, g):
+            if case == 'truthy-current':
+                return 1
             if case == 'late-change':
                 (c.published('directories')['workspaceStage'].path / 'source').write_bytes(b'other')
             return case != 'window-lost' and c.published('console') is g
@@ -167,7 +200,7 @@ def exercise(case, root):
 
         def request_stop(self, ns, started, deadline):
             events.append('request')
-            assert started < deadline
+            assert 0 < deadline - started <= 20.001  # Leave 10 of 30 s for writer retirement.
             if case == 'active-loss':
                 assert ns.wrapper.poll() is None
                 ns.wrapper.kill()
@@ -180,9 +213,12 @@ def exercise(case, root):
 
         def retire(self, c, g):
             assert c.published('agent').closed and runs[-1] is g
+            assert events[-1] == 'drain' and g.authority.returncode == 0
             events.append('retire')
             if case == 'lost-ack':
                 raise OSError('retirement response lost')
+            if case == 'truthy-lease':
+                return 1
             return case != 'unknown'
 
     def select(c):
@@ -192,6 +228,31 @@ def exercise(case, root):
 
     steps = dict(preflight=ok, directories=directories, history=history, authority=authority, console=control,
                  readiness=readiness(select), listener=peer, browser=peer, **make_phases(Host()))
+    agent = steps['agent']
+
+    def challenge_agent(c):
+        if case == 'wrong-token' and runs:
+            c.reopen_proof = object
+        if case in ('wrong-origin', 'wrong-sequence'):
+            ready = c.published('readiness')
+            altered = SimpleNamespace(origin=object() if case == 'wrong-origin' else ready.origin,
+                                      sequence=0 if case == 'wrong-sequence' else ready.sequence,
+                                      requested_at=ready.requested_at, state=ready.state)
+            published = c.published
+            c.published = lambda key: altered if key == 'readiness' else published(key)
+        return agent(c)
+
+    steps['agent'] = challenge_agent
+    if case == 'late-proof':
+        stop = steps['stop']
+
+        def expire_on_reply(c):
+            remaining = c.remaining
+            c.remaining = lambda: 0 if 'drain' in events else remaining()
+            return stop(c)
+
+        steps['stop'] = expire_on_reply
+
     restart = steps['restart']
     def check_restart(c):
         result = restart(c)
@@ -203,30 +264,38 @@ def exercise(case, root):
     steps['restart'] = check_restart
     result = launcher['rehearse_launcher'](steps, {}, restarts=1)
     assert all(p.returncode is not None for p in children), case
-    cycle = ['check', 'check', 'copy', 'start', 'request', 'prove', 'retire']
+    for child in children:
+        if child.stdin is not None:
+            child.stdin.close()
+    cycle = ['check', 'check', 'copy', 'start', 'request', 'prove', 'drain', 'retire']
     if case == 'good':
         assert result is None and events == cycle * 2 and runs[0] is not runs[1], (result, events)
     elif case == 'active-loss':
         assert result['phase'] == 'restart' and result['code'] == 'evidence-invalid' and events == cycle, (result, events)
-    elif case in ('changed-pin', 'changed-project', 'reused-enrollment'):
+    elif case in ('changed-pin', 'changed-project', 'reused-enrollment', 'wrong-token'):
         assert result['phase'] == 'agent' and events == cycle + ['check'], (result, events)
-    elif case in ('unproven', 'bad-stop', 'unknown', 'lost-ack'):
-        uncertain = case in ('unknown', 'lost-ack')
-        assert result['phase'] == 'stop' and result['cleanup'] == ('retained' if uncertain else 'unproven'), (result, events)
-        assert events == cycle[:{'bad-stop': 5, 'unproven': 6}.get(case, 7)], events
-        assert result['code'] == ('store-outcome-unknown' if uncertain else 'step-failed')
+    elif case in ('unproven', 'bad-stop', 'unknown', 'lost-ack', 'truthy-lease', *bad_proofs):
+        assert result['phase'] == 'stop' and result['cleanup'] == 'retained', (result, events)
+        assert events == cycle[:{'bad-stop': 5, 'unproven': 6}.get(case, 7 if case in bad_proofs else 8)], events
+        assert result['code'] == 'store-outcome-unknown'
         assert workspaces[0].capture_ready(), 'the launcher must keep the stage on stop failure'
         workspaces[0].close()
     else:
         assert result['phase'] == 'agent' and result['cleanup'] == 'stopped' and not runs, (case, result, events)
-        assert events == cycle[:{'wrong-approval': 1, 'drift': 1, 'unsettled': 2}.get(case, 3)], events
+        before_copy = ('wrong-approval', 'no-retire', 'drift', 'skeleton', 'wrong-origin', 'wrong-sequence')
+        assert events == cycle[:1 if case in before_copy else 2 if case == 'unsettled' else 3], events
+
+
+bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'changed-binding', 'boolean-revision',
+              'unsettled-worker', 'unclean-close', 'not-true', 'extra-field')
 
 
 if __name__ == '__main__':
     assert all(launcher['_ADAPTERS'][phase] is None for phase in make_phases())
     for scenario in ('good', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
                      'window-lost', 'peer-loss', 'active-loss', 'unproven', 'bad-stop', 'unknown', 'lost-ack',
-                     'changed-pin', 'changed-project', 'reused-enrollment'):
+                     'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', 'truthy-current',
+                     'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', *bad_proofs):
         with tempfile.TemporaryDirectory() as tmp:
             exercise(scenario, Path(tmp))
     print('launcher agent checks passed')
