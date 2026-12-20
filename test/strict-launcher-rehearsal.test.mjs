@@ -187,16 +187,11 @@ def real(**host):
             browser_path=host["browser"], allow_self_owned_browser=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
             scratch_parent=D["home"], private_parent=host["private"]),
-        "history": patient(load("launcher-history")["make_history"])(lambda c: host["pins"], helper=tools + "/helper.mjs"),
+        "history": load("launcher-history")["make_history"](lambda c: host["pins"], helper=tools + "/helper.mjs"),
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness, noninteractive=True),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
         "browser": load("launcher-browser")["make_adapter"]()}
 
-# A busy disk can hold the syncs that close the lease for longer than the launcher's 2 s.
-m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-def patient(make_history):
-    make_history.__globals__["_RELEASE_SECONDS"] = 7.5
-    return make_history
 def lease(status=None):
     """The project's enrollment record, after settling it as an operator would if it has this status."""
     name, = os.listdir(tools + "/index")

@@ -438,7 +438,7 @@ is proven would let another launcher in too early.
   refuses if it holds anything else.
 - **An approval run that failed after input opened,** or whose `stop` proved nothing, even if
   nobody approved.
-- **A close that fails** or takes more than 1.8 seconds. It is never retried. After a failed
+- **A close that fails** or takes more than 9.8 seconds. It is never retried. After a failed
   startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
   `unproven` cleanup.
 
