@@ -35,6 +35,9 @@ os.rename(here + "/pids.new", here + "/pids")
 if mode == "exits":
     sys.exit(0)
 url = json.load(open(data + "/Default/Preferences"))["session"]["startup_urls"][0]
+os.mkdir(data + "/Default/Sessions")
+with open(data + "/Default/Sessions/Session_1", "w") as f:
+    f.write(url)  # As Chrome does now and then.
 origin, nonce = url.split("/#n=")
 def call(method, path, body=None, **headers):
     c = http.client.HTTPConnection(origin[7:], timeout=5)
@@ -360,7 +363,7 @@ def forced(act, late):
     for pid in left:
         os.kill(pid, signal.SIGKILL)  # Started by this test.
     assert left == []
-    assert os.listdir(profile() + "/data") == ["Default"] and not os.path.lexists(profile() + url_file)
+    assert [name for _, *names in os.walk(profile()) for name in sum(names, [])] == ["data", "Default"], "no file with the URL"
     shutil.rmtree(profile())
     passes()
 def stuck(scope):

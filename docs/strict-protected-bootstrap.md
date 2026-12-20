@@ -504,8 +504,9 @@ launcher kills it and every process it recorded:
 - A forced stop is always `unproven`. If the scope dies, nothing records new processes
   after it. A helper started at any time from just before that until teardown isn't
   stopped, and keeps running.
-- `Preferences` is unlinked in every case. The rest of the profile stays unless exit
-  is proven. A helper that survived could still write to it.
+- `Preferences` and Chrome's saved tabs (`Sessions`) are removed in every case. The
+  saved tabs sometimes held the whole URL, though its token was spent by then. The
+  rest of the profile stays unless exit is proven. A helper that survived could still write to it.
 
 **Inputs:** the listener phase's published value, the `browser` record from `preflight`,
 and `privatePath` and `storePlan` from `directories`. The phase checks the binary again
