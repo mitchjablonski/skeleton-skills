@@ -326,6 +326,27 @@ check(rehearse(steps(readiness=open_gate, agent=ending, restart=fail), restarts=
 `);
 });
 
+test("a refusal before input is attempted stays a plain refusal", linux, () => {
+  python(String.raw`
+sent = []
+def hides(stopped):
+    """Swallow the launcher's interruption, then try to open input anyway."""
+    def adapter(c):
+        try:
+            stopped()
+            time.sleep(30)
+        except BaseException:
+            pass
+        c.accept_input(lambda: sent.append(c.phase) or True)
+        return ok(c)
+    return adapter
+check(rehearse(steps(readiness=hides(lambda: None)), {"readiness": 0.2}), "readiness", "deadline-exceeded", "stopped")
+check(rehearse(steps(readiness=hides(signal_self))), "readiness", "step-failed", "stopped")
+check(rehearse(steps(readiness=lambda c: c.accept_input(None))), "readiness", "step-failed", "stopped")
+assert not sent and log.count("remove:scratch") == 3, (sent, log)
+`);
+});
+
 test("exceptions, bad replies, a lost peer and signals refuse and tear down", linux, () => {
   python(String.raw`
 for adapter, code in ((fail, "step-failed"), (lambda c: sys.exit(0), "step-failed"), (lambda c: None, "evidence-invalid"),
