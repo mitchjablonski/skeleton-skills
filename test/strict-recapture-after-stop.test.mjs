@@ -172,6 +172,26 @@ test('a request naming a superseded capture, another round or an approved skelet
   assert.deepEqual([late.kind, late.code], ['rejected', 'invalid-transition']);
 });
 
+test('an approval of the old capture cannot finalize the new one', async t => {
+  const f = await fixture(t);
+  assert.equal(f.approve(f.old).kind, 'committed');
+  await f.stop();
+  // The approval still stands, so the stage is captured but the authority refuses the recapture.
+  const known = f.blobs();
+  const answer = f.recapture({ intent: f.intent('recapture', f.old, { expectedRevision: 1 }) });
+  assert.deepEqual([answer.kind, answer.code], ['rejected', 'invalid-transition']);
+  const [blob] = f.blobs().filter(name => !known.includes(name));
+  const fresh = f.captureStore.get(blob.match(/[a-f0-9]{64}/)[0]);
+  const submit = (action, pair, change, nextReviewRoundId = null) => f.authorityStore.submit(f.intent(action, pair, change),
+    { contentVersion: fresh.shapeVersion, captureVersion: fresh.captureVersion, nextReviewRoundId, completionVerified: action === 'finalize' });
+  assert.equal(submit('finalize', fresh, { requestId: 'standing', expectedRevision: 1 }).code, 'stale-review');
+  assert.equal(submit('reshape', f.old, { expectedRevision: 1 }, 'next').kind, 'committed');
+  const next = expectedRevision => ({ reviewRoundId: 'next', requestId: `next-${expectedRevision}`, expectedRevision });
+  assert.equal(submit('finalize', fresh, { ...next(2), requestId: 'unapproved' }).code, 'stale-review');
+  assert.equal(submit('approve', fresh, next(2)).kind, 'committed');
+  assert.equal(submit('finalize', fresh, next(3)).kind, 'committed');
+});
+
 test('the capture follows the bound stage, not whatever is at its path', async t => {
   const f = await fixture(t);
   await f.stop();
@@ -203,6 +223,29 @@ test('a live writer is found after the stage is renamed', async t => {
   refusesUnchanged(f, 'writer-alive');
   await extra.stop();
   assert.equal(f.recapture().kind, 'recaptured');
+});
+
+test('a live writer is found by file, even through a path outside the stage', async t => {
+  const f = await fixture(t);
+  const link = path.join(f.root, 'outside.js');
+  fs.linkSync(f.plan, link);
+  const extra = await startWriter(t, link);
+  await f.stop();
+  refusesUnchanged(f, 'writer-alive');
+  await extra.stop();
+  fs.unlinkSync(link);
+  assert.equal(f.recapture().kind, 'recaptured');
+});
+
+test('an inherited stage descriptor is bound like a path, and only if it is a directory', async t => {
+  const f = await fixture(t);
+  await f.stop();
+  const file = fs.openSync(f.plan, 'r');
+  t.after(() => fs.closeSync(file));
+  assert.throws(() => bindStage(file, f.retirement), /not a directory/);
+  const stageHandle = bindStage(fs.openSync(f.stage, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY), f.retirement);
+  t.after(() => stageHandle.close());
+  assert.equal(f.recapture({ stageHandle }).kind, 'recaptured');
 });
 
 test('a lost acknowledgment is answered by retry after the stage is gone', async t => {

@@ -43,7 +43,9 @@ function boundFixtureLifetime(stream) {
 
 function boundRestartLifetime(operator = false) {
   // Cover 510 s of operator phases plus listener startup and namespace teardown.
-  setTimeout(() => process.exit(1), operator ? 720_000 : 45_000);
+  // Unref'd: it ends a peer that something else keeps alive, but must not itself
+  // keep a peer alive once the launcher is gone (#99).
+  setTimeout(() => process.exit(1), operator ? 720_000 : 45_000).unref();
 }
 
 function seatMatched(seat) {
