@@ -68,9 +68,20 @@ selection["authorityInstanceId"] = "c" * 64
 shown = {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
 def ok(c):
     return {"phase": c.phase, "ok": True}
+class Recorded(m["rehearse_launcher"].__globals__["_Supervisor"]):
+    """Notes the phase's report and time once step() has disarmed the deadline's alarm. The
+    adapter can end just before its alarm, which would then interrupt any note made there."""
+    ended = None
+    def step(self, phase):
+        began = time.monotonic()
+        code = super().step(phase)
+        if phase == "readiness":
+            Recorded.ended = self.published.get("readiness"), time.monotonic() - began
+        return code
+m["rehearse_launcher"].__globals__["_Supervisor"] = Recorded
 def run(faults=None, seconds=5, staging=None, listener=None, whole=None, noninteractive=True, **changes):
     """(refusal code, or None once the listener phase was reached; report or None; how long it took)."""
-    made, seen, took = {}, [], []
+    made, called, Recorded.ended = {}, [], None
     def console(c):
         def start(role):
             def launch(fds):
@@ -85,27 +96,24 @@ def run(faults=None, seconds=5, staging=None, listener=None, whole=None, noninte
         made.update(enrollment=enrollment, selection=selection, authority=generation.authority, state=state, generation=generation)
         return ok(c)
     def readiness(c):
-        began = time.monotonic()
-        try:
-            select = lambda _: whole(made) if whole else {**made, **{k: v(made) if callable(v) else v for k, v in changes.items()}}
-            return r["make_adapter"](select, noninteractive=noninteractive)(c)
-        finally:
-            took.append(time.monotonic() - began)
-            seen.append(c._supervisor.published.get("readiness"))
+        called.append(True)
+        select = lambda _: whole(made) if whole else {**made, **{k: v(made) if callable(v) else v for k, v in changes.items()}}
+        return r["make_adapter"](select, noninteractive=noninteractive)(c)
     def stop_here(c):
         if listener:
             listener(c, made)
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
     steps = {**{p: ok for p in m["PHASES"]}, "console": console, "readiness": readiness, "listener": stop_here}
     refusal = m["rehearse_launcher"](steps, {"readiness": seconds})
+    assert called and Recorded.ended, ("the readiness adapter never ran", refusal)
     unknown = refusal["code"] == "store-outcome-unknown"
     assert refusal["cleanup"] == ("retained" if unknown else "stopped"), refusal
     if refusal["phase"] == "listener":
         expected = "store-outcome-unknown" if hasattr(made["generation"], "accept_input") else "prerequisite-unavailable"
         assert refusal["code"] == expected, refusal
-        return None, seen[0], took[0]
+        return None, *Recorded.ended
     assert refusal["phase"] == "readiness", refusal
-    return refusal["code"], seen[0], took[0]
+    return refusal["code"], *Recorded.ended
 def refused(code, faults=None, control=None, within=None, **options):
     """Refused and unpublished with the cause; accepted without it."""
     found, report, took = run(faults, **options)
