@@ -383,7 +383,7 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
     const right = new Duplex({ read() {}, write(b, _, done) { replied(); left.push(b); done(); } });
     const server = serveSelectedAuthority(right, plan, selected, observer, writer);
     assert.ok(Object.isFrozen(server) && Object.isFrozen(server.binding));
-    assert.deepEqual(Object.keys(server).sort(), ["binding", "close"]);
+    assert.deepEqual(Object.keys(server).sort(), ["binding", "close", "uncertain"]);
     return { binding: server.binding, client: createHumanCommandClient(left), close() {
       server.close();
       assert.equal(right.destroyed, true);
