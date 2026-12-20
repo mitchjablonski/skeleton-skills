@@ -209,14 +209,14 @@ test("the browser slot is empty and nothing else in the product names the adapte
 test("the phase completes once the page is connected, hides its URL, and cleanup leaves nothing", linux, (t) => {
   python(setup(t), String.raw`
 os.environ["LEAK"] = "1"
-def opened(pid):
+def opened(pid, path=base + "/bin/browser"):
     links = []
     for fd in os.listdir("/proc/%s/fd" % pid):
         try:
             links.append(os.readlink("/proc/%s/fd/%s" % (pid, fd)))
         except FileNotFoundError:
             pass  # The one that listed them.
-    return base + "/bin/browser" in links
+    return path in links
 seen, handles = [], []
 class Scope(b["_Scope"]):
     def __init__(self, *args):
@@ -244,6 +244,7 @@ def agent(c):
     assert held == ["/dev/null"] * 3
     assert opened("self"), "the control: the launcher still has the binary open"
     assert not opened(window.process.pid) and not opened(main), "the scope and the browser don't keep it"
+    assert opened(window.process.pid, profile()) and not opened(main, profile()), "only the scope gets the open profile"
     (handle,) = handles
     wait(lambda: handle.exited() is False and len(handle.members) >= 2)  # Each check takes in what was reported.
     assert not any(map(os.get_inheritable, handle.members))

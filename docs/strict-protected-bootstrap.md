@@ -538,7 +538,9 @@ launcher kills it and every process it recorded:
 - The launcher opens the profile when it makes it. The launcher and the scope write and
   clean up through that open directory, so swapping the path, or a link above it, can't
   send them elsewhere. Chrome can only be given the path. It isn't started if that leads
-  to another directory, but a swap just after that check isn't seen.
+  to another directory, but a later swap isn't seen, whether just after that check or
+  while Chrome runs. What Chrome then writes to the replacement, which can include the
+  URL, isn't cleaned up or reported. Only a process of the same user could swap it.
 - A process that survived could write to the profile again. So the directory is made
   read-only before the last look inside it, and writing there by path then fails. A
   process of the same user could undo that, but Chrome isn't known to.
