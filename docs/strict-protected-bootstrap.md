@@ -349,6 +349,71 @@ Can wait:
 - **8.** `bind_stop_reconciliation` runs Node by path, not through `run_pinned_helper`. Should it change?
 - **10.** Should the project identity leave out the device number, as the mount approval does?
 
+## Console phase
+
+`lib/strict-launcher-console.py` and `lib/strict-launcher-console-worker.mjs`
+are provisional adapters (**`sts-r6in`**). **`lib/strict-launcher.py` still
+has `None` in its `console` slot**, nothing in `skel` imports them, and
+strict status remains `unverified`.
+
+**What it does.** It validates the published `preflight` Node pin, `directories`
+excluded roots, the staged `AuthorityStage` (`#75` comment `7877138852`,
+`stage_console` on `claude/75-generation-split` at `53b67cc`), and a host-supplied raw PTY
+descriptor. It then calls `stage_console(stage, launch_console, refresh=True,
+launch_check=True)` and starts `strict-launcher-console-worker.mjs` through
+`own_pinned_child(..., lasting=True)` with `make_pdeathsig_preexec()` (`PR_SET_PDEATHSIG`
+= `SIGKILL`), empty environment, `cwd="/"`, and only the six staging descriptors
+plus the terminal descriptor inherited.
+- **Published value:** the `Generation` returned by `stage_console`, with its
+  initial report unread and both `restart` (readiness) and `launch` (agent
+  admission) challenge pipes open. `generation.close_reports()` is owned on the
+  launcher's teardown stack before validation finishes.
+- **Non-destructive liveness check:** checks console survival with
+  `os.waitid(WEXITED | WNOHANG | WNOWAIT)` rather than `proc.poll()`, so
+  `own_pinned_child`'s exit-proof latch is preserved and teardown reports
+  `stopped` (not `unproven`) when an already-exited console is proven gone.
+- **Parent-death cascade (`#75` comment `7860463153`):** if the launcher dies
+  (even while the console is `SIGSTOP`ped), `PR_SET_PDEATHSIG` kills the
+  console, closing the unnamed socketpair so the authority reads EOF and exits.
+- **Bootstrap gating:** the console worker sends its single bootstrap `state()`
+  report on `initialReportFd` and immediately drains and discards any terminal
+  bytes until the readiness challenge (`restartSignalFd`) finishes after a live
+  initial report. Only then does it print `CONTROL_BANNER` and pass terminal
+  bytes into `createControlSession`. Authority EOF or terminal hangup (`SIGHUP`
+  or EOF) ends the console and closes remaining report descriptors.
+
+**Terminal boundary checks.** The adapter requires an open, unbuffered
+`io.FileIO` wrapping a character device under `/dev/pts/<N>` (fd `> 2`,
+`os.isatty`, owned by `os.geteuid()`, not overlapping `/mnt` or excluded roots),
+opened `O_RDWR` without `O_NONBLOCK`, in raw mode (`ECHO | ICANON | ISIG` all
+cleared). When `acquireCtty=True` (Candidate B, launcher-created
+`PrivateTerminal`), mode must be owner-only (`st_mode & 0o077 == 0`) and
+`TIOCSCTTY` runs in `preexec_fn` after `setsid()`. When `acquireCtty=False`
+(Candidate A), world access is refused (`st_mode & 0o007 == 0`).
+
+**What is not proven here.** This adapter does not attach a visible terminal
+emulator window, does not defend against `TIOCSTI` or hostile same-UID
+processes, does not prove human origin for typed input, and does not provide
+durable pending-request recovery across console loss.
+
+**Open questions for Codex review:**
+1. **Candidate A vs Candidate B:** which control window mechanism is adopted,
+   and under Candidate B how does a human attach to the launcher-created PTY?
+2. **Candidate A session model:** `own_pinned_child` always uses
+   `start_new_session=True`, which detaches from the parent shell's controlling
+   terminal; confirm whether Candidate A should keep `acquireCtty=False` on an
+   inherited `0620` TTY or pass a different session arrangement.
+3. **Pre-readiness PTY input policy:** the worker silently discards terminal
+   bytes received before readiness completes (so pre-submitted bytes cannot
+   execute later). Confirm whether discarding is preferred over refusing the
+   session on premature input.
+4. **`stage_authority` / `stage_console` split:** confirm the interface in `#75`
+   comment `7877138852` (and cross-copy `_take` acceptance in `53b67cc`) before
+   attaching either slot.
+5. **Non-terminal residuals:** confirm the list of unproven items above and
+   whether `console` should keep `allowSelfOwned` gated strictly by
+   `preflight["node"]["allowSelfOwned"]`.
+
 ## Listener phase
 
 `lib/strict-launcher-listener.py` is a draft adapter. **Its slot is still
