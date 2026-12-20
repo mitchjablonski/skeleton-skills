@@ -821,7 +821,8 @@ def check_refusal_names():
     workspace = admission['capture']['WorkspaceStage']
     cases = {
         None: None, 'peer-fault': 'an earlier peer fault', 'finalization': 'finalization has closed', 'no-report': 'no report',
-        'enrollment': 'another enrollment is staged', 'listener': 'listener-exited',
+        'enrollment': 'another enrollment is staged',
+        'gate-enrollment': 'another enrollment is staged', 'listener': 'listener-exited',
         'history': 'history: not settled', 'unknown-stop': 'history: the outcome of a stop is unknown',
         'active': 'the previous fill is not proven stopped',
         'no-gate': 'no admission gate', 'stop': 'stop receipt with nothing running', 'closed': 'admission gate: already closed',
@@ -837,10 +838,10 @@ def check_refusal_names():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for fault, name in cases.items():
-            launcher = NamespaceLauncher('node', root, None, protected=fault not in ('no-gate', 'stop'))
+            launcher = NamespaceLauncher('node', root, None, protected=fault not in ('no-gate', 'stop', 'gate-enrollment'))
             selected = SimpleNamespace(expected=state, identity='selected', directory=root / 'history')
             owner = launcher.current = SimpleNamespace(
-                enrollment=object() if fault == 'enrollment' else selected, reconcile_history=launcher.reconcile_history)
+                enrollment=object() if fault in ('enrollment', 'gate-enrollment') else selected, reconcile_history=launcher.reconcile_history)
             launcher.initial = initial = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
             faults = (fault or '').split('+')
             owner.launch_report = lambda: SimpleNamespace(
