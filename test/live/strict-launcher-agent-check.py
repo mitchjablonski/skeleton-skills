@@ -312,7 +312,7 @@ def exercise(case, root):
         return result
     steps['restart'] = check_restart
     late = case in ('outside-reap', 'none-until-late')  # These use up the stop budget, so make it small.
-    result = launcher['rehearse_launcher'](steps, {'stop': 1.5} if late else {}, restarts=1,
+    result = launcher['rehearse_launcher'](steps, {'stop': 3} if late else {}, restarts=1,
                                           exit_seconds=0.25 if case == 'outside-reap' else 10)
     assert all(p.returncode is not None for p in children), case
     for child in children:
@@ -323,7 +323,8 @@ def exercise(case, root):
         # None might still become True, so the whole budget goes by before the refusal.
         # For 'outside-reap' it never can: the shared exited() lost its proof to the other reaper.
         (until, said), = proofs
-        assert stop_ended[0] >= until and said.count(None) > 1, (case, stop_ended[0] - until, said)
+        # A third of the budget, 1 s, is left then. Near its end the launcher's own deadline would have stopped it.
+        assert 0 <= stop_ended[0] - until < 0.9 and said.count(None) > 1, (case, stop_ended[0] - until, said)
     if case in ('good', 'none-then-true', 'group-ending'):
         assert result is None and events == cycle * 2 and runs[0] is not runs[1], (result, events)
         for _, said in proofs if case != 'good' else ():
@@ -339,7 +340,7 @@ def exercise(case, root):
         assert result['phase'] == 'agent' and events == cycle + ['check'], (result, events)
     elif case in (*bad_exits, 'none-until-late', 'bad-stop', 'unknown', 'lost-ack', 'truthy-lease', *bad_proofs):
         assert result['phase'] == 'stop' and result['cleanup'] == 'retained', (result, events)
-        assert events == cycle[:{'bad-stop': 5, **dict.fromkeys((*bad_exits, 'none-until-late'), 6)}.get(case, 7 if case in bad_proofs else 8)], events
+        assert events == cycle[:{'bad-stop': 5, 'none-until-late': 6, **dict.fromkeys(bad_exits, 6)}.get(case, 7 if case in bad_proofs else 8)], events
         assert result['code'] == 'store-outcome-unknown'
         assert bool(reached) == (case in bad_exits[1:]) and not odd_exit, (case, reached, odd_exit)
         assert workspaces[0].capture_ready(), 'the launcher must keep the stage on stop failure'
