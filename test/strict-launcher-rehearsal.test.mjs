@@ -276,7 +276,7 @@ result = launch()
 assert result is None and reached == list(REAL), (result, launch.trouble)
 stops, releases = [[phase for kind, phase in events if kind == wanted] for wanted in ("stop", "release")]
 assert stops == ["browser", "listener", "console", "authority"], stops  # The agent had already exited.
-assert releases == ["browser", "listener", "console", "authority", "authority", "directories", "directories", "directories"], releases
+assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "directories", "directories", "directories"], releases
 result = launch(restarts=1)
 assert result is None and reached == list(REAL) * 2, (result, launch.trouble)
 `);
@@ -308,7 +308,7 @@ for last, next_phase, children in (("listener", "browser", ("authority", "consol
         def then_lose(c):
             reply, process = adapter(c), process_of(c, lost)
             process.kill()
-            process.wait()
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # Only the phase may reap it.
             return reply
         refused(next_phase, "step-failed", **{last: then_lose})
         assert reached == [], lost

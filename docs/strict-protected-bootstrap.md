@@ -565,10 +565,11 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
 - It doesn't test a person pressing reload. The page has dropped the token by then.
 
 **Before the slot is filled:**
-- Only Chrome's first process is sure to run the file that was checked. Chrome finds
-  its libraries, resources and crash handler through its own path, and starts helpers
-  from there. A root-owned update while it runs can mix versions. Ownership still
-  keeps the agent out.
+- Not everything in Chrome runs from the checked descriptor. In one run of Chrome 143,
+  the first process did, and the network helper started from `/proc/self/exe`, which is
+  the same file. The zygotes, which the page's processes come from, and the crash
+  handler were started by path. Libraries and resources are found by path too. So an
+  update while it starts can mix versions. Ownership still keeps the agent out.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
 
