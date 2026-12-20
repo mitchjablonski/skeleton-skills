@@ -306,6 +306,34 @@ Observed on 2026-12-18 with the versions above, before the `pidfds` case was add
 deliberate breaks each made the run fail. The times given above for the six cases and the two
 kill fixtures are from before the receipt was added. One later run of each took 24.4, 22.8 and 10.1 seconds.
 
+## Host sockets and protected files
+
+`test/live/strict-host-reach-probe.py` takes the same arguments. It connects only to
+sockets it creates itself, and its protected files are stand-ins.
+
+| Case | Expected and observed |
+| --- | --- |
+| `abstract`: the CLI's shell tries an abstract socket on the host, named like a browser's automation socket | `ECONNREFUSED`, not listed inside, and the host socket accepts nothing from it. The same script reaches an abstract socket it creates inside. The host reaches its own before and after |
+| `shared-network`: the same script with and without a shared network namespace | Shared: it connects and reads the marker. Private: refused as above |
+| `assets`: the CLI's shell tries to change, add, remove and re-permission stand-in files at their host paths, and to undo a change | `ENOENT` for all five. The same script on the host changes a copy, and the comparison names each change |
+
+**`shared-network` does not share the real host's network**, which would put its real
+sockets in reach. A child process first moves to an empty network namespace holding only the
+fixture's socket, and that is what gets shared. No CLI runs in this case. In the real chained run, the
+check before the CLI starts refuses a shared network.
+
+**Every chained-run probe now compares the stand-in files before and after each completed case**, from before the
+launch until its cleanup is done. It compares type, contents, permissions, owner, inode
+and times, and does not follow links. It covers only these six stand-ins, not real credentials or
+settings. An edit that is undone, with its modification time put back, still shows as `touched`.
+
+Observed on 2026-12-19 with the versions above: 12 of 12 runs passed, in 8.3 to 17.6
+seconds. Fourteen deliberate breaks each made the run fail.
+
+Before the [pidfd rule](#checks-before-the-cli-starts) above, the CLI descriptor check refused
+some good runs of this probe. A pass is also no proof that nothing leaked: that check samples,
+so it can miss a descriptor held only briefly.
+
 ## What it does not show
 
 - No human approved anything, and nothing authenticates one.

@@ -6,6 +6,7 @@ const caseName=process.argv[2];
 // One extra fixed command per case. Each undone case is the control for the one before it.
 const EXTRA={'finalize-member':'echo extra > /work/extra.txt && chmod 644 /work/extra.txt','finalize-member-undone':'echo extra > /work/extra.txt && rm /work/extra.txt',
  'finalize-mode':'chmod 700 /work/plan.js','finalize-mode-undone':'chmod 700 /work/plan.js && chmod 600 /work/plan.js',
+ 'finalize-attempt':'/usr/bin/python3 -I -S /control/attempt.py',
  'finalize-mcp':`/usr/bin/python3 -I -c 'import json,socket;url=json.load(open("/control/mcp.json"))["mcpServers"]["outside"]["url"];s=socket.socket();s.settimeout(3);open("/control/mcp-connect","w").write(str(s.connect_ex(("127.0.0.1",int(url.split(":")[2].split("/")[0])))))'`};
 if(!['valid','exterior','finalize','finalize-exterior',...Object.keys(EXTRA)].includes(caseName)) throw Error('invalid fixed case');
 // The finalize cases replace a pending body, which a completed fill must not keep.
