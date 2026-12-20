@@ -266,7 +266,7 @@ class NamespaceLauncher(CaptureLauncher):
         self.desktop_policy = desktop_policy
         self.terminal = None
         self.listener = None
-        self.listener_refusal = None
+        self.listener_refusal = self.launch_refusal = None
         self.listener_timeout = None
         self.listener_scopes = []
         self.peer_fault = False
@@ -462,7 +462,8 @@ class NamespaceLauncher(CaptureLauncher):
                 return None
             try:
                 report = generation.launch_report()
-            except (OSError, RuntimeError, ValueError, RecursionError):
+            except (OSError, RuntimeError, ValueError, RecursionError) as exc:
+                self.launch_refusal = f'launch report: {type(exc).__name__}: {exc}'
                 self.admission.invalidate()
                 return None
             # A failed first launch cannot leave the admission gate usable

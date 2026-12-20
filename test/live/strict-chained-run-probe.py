@@ -308,7 +308,12 @@ def admit(launcher, selected, stage):
     terminal_host['read_console_status'](terminal.master, selected.expected, terminal=terminal, phase='initial-status')
     launcher.stage_listener(selected)
     launcher.require_listener(generation)
-    return launcher.admit_capture(selected, initial, stage)
+    admitted = launcher.admit_capture(selected, initial, stage)
+    if admitted is None:  # A slow check refuses as well, so say which one it was.
+        raise RuntimeError('not admitted: ' + str(
+            launcher.launch_refusal or launcher.listener_refusal
+            or ('a peer exited' if not launcher.peers_live(generation) else 'launch state, history or stage')))
+    return admitted
 
 
 def exercise(client, node, scratch, case, check_pins):
