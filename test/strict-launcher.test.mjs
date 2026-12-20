@@ -262,6 +262,48 @@ check(rehearse(steps(console=budget, readiness=None)), "readiness", "prerequisit
 `);
 });
 
+test("only history release can opt into more time, after proof and without retries", linux, () => {
+  python(String.raw`
+limits = []
+supervisor = m["_Supervisor"]
+bounded = supervisor.bounded
+def measure(self, seconds, call, *, hold):
+    self.measured_limit = seconds
+    return bounded(self, seconds, call, hold=hold)
+supervisor.bounded = measure
+
+def history(c):
+    def release(name):
+        limits.append((name, c._supervisor.measured_limit))
+        if name == "index" and expire:
+            raise m["_Expired"]()
+        return True
+    c.own(lambda: "index", release, release_seconds=10, on_retain=lambda _: release("kept"))
+    c.own(lambda: "other", release)
+    c.own_stream(lambda: "stream", release)
+    return ok(c)
+for expire in (False, True):
+    limits.clear()
+    check(rehearse(steps(history=history, authority=fail)), "authority", "step-failed",
+          "retained" if expire else "stopped")
+    assert limits == [("stream", 2), ("other", 2), ("index", 10)], limits
+limits.clear()
+def exposed(c):
+    c.accept_input(lambda: True)
+    return fail(c)
+check(rehearse(steps(history=history, readiness=exposed)), "readiness", "store-outcome-unknown", "retained")
+assert limits == [("stream", 2), ("kept", 2)], limits
+
+def invalid(c):
+    c.own(lambda: log.append("acquired"), lambda _: True, release_seconds=limit)
+    return ok(c)
+for phase, limit in [("directories", 10), *(("history", n) for n in (0, -1, True, 1.5, 11, "10"))]:
+    check(rehearse(steps(**{phase: invalid})), phase, "step-failed",
+          "not-started" if phase == "directories" else "stopped")
+assert "acquired" not in log
+`);
+});
+
 test("input can commit before the launcher hears back, until a proven stop", linux, () => {
   python(String.raw`
 def open_gate(c):
