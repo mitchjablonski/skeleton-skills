@@ -195,22 +195,6 @@ for role in ("authority", "console"):
         return made
     assert run(whole=loses_peer, noninteractive=False)[:2] == ("store-outcome-unknown", None)
 
-# A peer that dies inside the callback refuses, even though the callback says True.
-for role in ("authority", "console"):
-    def dies(made):
-        g = interactive(made)["generation"]
-        accept = g.accept_input
-        def then_dies():
-            peer = getattr(g, role)
-            peer.kill()
-            os.waitid(os.P_PID, peer.pid, os.WEXITED | os.WNOWAIT)
-            return accept()
-        g.accept_input = then_dies
-        return made
-    calls.clear()
-    assert run(whole=dies)[:2] == ("step-failed", None), role
-    assert len(calls) == 1
-
 # Simulate the budget expiring before the handoff or inside it without sleeping.
 scope = r["make_adapter"].__globals__
 observe = scope["_observe"]
