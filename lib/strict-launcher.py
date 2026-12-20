@@ -462,14 +462,19 @@ def rehearse_launcher(adapters, deadlines=None, *, restarts=0, exit_seconds=_EXI
     return _Supervisor(adapters, {**_DEADLINES, **(deadlines or {})}, exit_seconds, phases).run(restarts)
 
 
-def launch(argv, usage, adapters, phases):
+def launch(argv, usage, adapters, phases, report=None):
     """The whole command, for this file and strict-launcher-approve.py. Each passes its
-    own fixed table."""
+    own fixed table. After a proven stop, report(what `stop` published) gives the exit
+    code in place of 0."""
     # Isolated mode keeps PYTHONPATH and user site code out of the launcher.
     if argv or not sys.flags.isolated or not sys.flags.no_site or sys.platform != "linux":
         print(usage, file=sys.stderr)
         return 2
-    return _finish(_Supervisor(adapters, _DEADLINES, phases=phases).run())
+    supervisor = _Supervisor(adapters, _DEADLINES, phases=phases)
+    refusal = supervisor.run()
+    if refusal is None and report is not None:
+        return report(supervisor.published.get("stop"))
+    return _finish(refusal)
 
 
 def main(argv):

@@ -542,13 +542,13 @@ worker. It returns exactly:
 ### Stopping an approval
 
 `lib/strict-launcher-approval-stop.py` is the `stop` phase for a run that approves a skeleton
-with no agent. **Nothing is attached**, and that command isn't built yet. An ordinary launch
-keeps its own `stop`, which must prove the agent's exit first.
+with no agent. **Its slot is still empty.** An ordinary launch keeps its own `stop`,
+which must prove the agent's exit first.
 
 1. It checks that the run opened a skeleton, at the selection that `history` published.
 2. It retires the authority, as above. That also ends the console's channel and the listener.
-3. It publishes `schema` (`strict-launcher-approval-stop/v1`), `selection`, the final state with
-   the same eight fields as `history`'s, and `approved`, `True` if that state is a fill.
+3. It publishes `schema` (`strict-launcher-approval-stop/v1`) and `selection`, the final state with
+   the same eight fields as `history`'s.
 
 **Accepted final states:** the one the run opened, or a higher revision of the same project,
 session, round and authority instance. That is a recapture if it is still a skeleton, and an
@@ -556,6 +556,16 @@ approval if it is a fill.
 
 **Not proven here:** that any process other than the authority has exited. The launcher proves
 that next, and only then may the history lease be closed with `selection`.
+
+**What the command then says.** One fixed line, chosen only from the phase in `selection`, so
+it's the same however the session ended, Ctrl-C included:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Approved: the final state is a fill |
+| 1 | A refusal, or the result couldn't be read. Never assume an approval |
+| 2 | Wrong usage. Nothing was started |
+| 3 | Stopped cleanly, but not approved |
 
 | Refusal | Cause |
 | --- | --- |

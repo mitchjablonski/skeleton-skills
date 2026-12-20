@@ -57,11 +57,11 @@ def fake(proof, *, opened=None, returncode=0):
     process = Process()
     process.returncode = returncode
     return {"binding": opened or binding(), "process": process, "retire": lambda seconds: proof}
-def accepted(proof, approved):
+def accepted(proof):
     result, published = run(fake(proof))
     state = {k: proof["binding"][k] for k in FIRST if k != "authorityInstanceId"}
     assert result is None and removed == ["scratch"], (result, removed)
-    assert published == {"schema": "strict-launcher-approval-stop/v1", "approved": approved,
+    assert published == {"schema": "strict-launcher-approval-stop/v1",
                          "selection": {**state, "authorityInstanceId": FIRST["authorityInstanceId"]}}, published
 def unknown(authority, label):
     found = run(authority)
@@ -76,10 +76,10 @@ test("the approval stop is unattached and nothing else in the product names it",
 
 test("it publishes the final state after an approval, a recapture or nothing", t => {
   fixture(t).python(String.raw`${PRELUDE}
-accepted(settled(), False)
-accepted(settled(revision=1, captureVersion="b" * 64), False)
-accepted(settled(revision=1, phase="fill"), True)
-accepted(settled(revision=2, captureVersion="b" * 64, reviewVersion="c" * 64, phase="fill"), True)
+accepted(settled())
+accepted(settled(revision=1, captureVersion="b" * 64))
+accepted(settled(revision=1, phase="fill"))
+accepted(settled(revision=2, captureVersion="b" * 64, reviewVersion="c" * 64, phase="fill"))
 result = None`);
 });
 
@@ -158,7 +158,7 @@ def authority(operation, **args):
 replies = []
 found, published = run(authority("verifyAndCommit", action="approve", requestId="miss", code="0000-0000"))
 assert replies == ["mismatch"] and found is None and removed == ["scratch"], (replies, found)
-assert published["selection"] == FIRST and published["approved"] is False
+assert published["selection"] == FIRST
 # Nothing can settle an ended session, so this command must never offer it.
 found, published = run(authority("endSession", requestId="end"))
 assert replies[1:] == ["admissions-revoked"] and published is None and not removed, (replies, published)

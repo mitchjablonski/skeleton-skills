@@ -56,5 +56,5 @@ def stop(context):
         final = _state(proof["binding"], first["authorityInstanceId"])
         if final is None or not _follows(final, first):
             raise RuntimeError("another history")
-    context.publish({"schema": SCHEMA, "selection": final, "approved": final["phase"] == "fill"})
+    context.publish({"schema": SCHEMA, "selection": final})
     return {"phase": "stop", "ok": True}
