@@ -134,7 +134,7 @@ def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
     record = {"privatePath": private, "storePlan": plan, **changes}
     program = record.pop("browser", base + "/bin/browser")
     def preflight(c):
-        c.publish({"browser": program if type(program) is dict else checked(program)} if program else {})
+        c.publish({"browser": program if type(program) in (dict, list) else checked(program)} if program else {})
         return ok(c)
     record = {name: value for name, value in record.items() if value is not ...}
     def directories(c):
@@ -221,6 +221,7 @@ refused("evidence-invalid", browser=None)
 good = checked(base + "/bin/browser")
 for key in good:
     refused("evidence-invalid", browser={k: v for k, v in good.items() if k != key})
+refused("evidence-invalid", browser=[good])
 refused("evidence-invalid", browser={**good, "allowSelfOwned": False})  # It isn't root's.
 # An update between preflight and this phase.
 with open(good["path"], "a") as f:

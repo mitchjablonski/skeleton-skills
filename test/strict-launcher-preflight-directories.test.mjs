@@ -309,7 +309,7 @@ for name, expected in (("link", INVALID), ("inner/chrome", INVALID), ("wrapper",
     assert browser_pf(browser_dir + "/" + name) == expected, name
 for path in ("/" + elf, "chrome", 3, browser_dir, "/mnt/c/chrome"):
     assert browser_pf(path) == INVALID, path
-for target, bad, good in ((elf, 0o775, 0o755), (elf, 0o757, 0o755), (elf, 0o644, 0o755), (browser_dir, 0o770, 0o700), (browser_dir, 0o1777, 0o755)):
+for target, bad, good in ((elf, 0o775, 0o755), (elf, 0o757, 0o755), (elf, 0o644, 0o755), (browser_dir, 0o770, 0o700), (browser_dir, 0o1777, 0o755), (browser_dir, 0o1770, 0o700)):
     os.chmod(target, bad)
     assert browser_pf() == INVALID, (target, oct(bad))
     os.chmod(target, good)
@@ -352,10 +352,23 @@ assert browser_pf() == INVALID
 # No time left after Node: the browser isn't even read.
 looked, open_node = [], check["_open_pinned_executable"]
 check["_digest_now"] = lambda path: (looked.append(path), digest_now(path))[1]
-for pause, expected in ((1.1, []), (0, [elf])):
-    check["_open_pinned_executable"] = lambda *a, **k: (time.sleep(pause), open_node(*a, **k))[1]
-    result = run_with({"preflight": make_ok_preflight(browser_path=elf), "directories": look}, deadlines={"preflight": 1})
-    assert looked == expected and (result["code"] == "deadline-exceeded") == (pause > 0), result
+class Late:  # The launcher's context, with the time gone as soon as Node is checked.
+    def __init__(self, context, left):
+        self.context, self.left, self.node_done = context, left, False
+    def __getattr__(self, name):
+        return getattr(self.context, name)
+    def remaining(self):
+        return self.left if self.node_done else self.context.remaining()
+for left, expected in ((0, []), (5, [elf])):
+    def late(c):
+        context = Late(c, left)
+        def node_checked(*args, **kwargs):
+            context.node_done = True
+            return open_node(*args, **kwargs)
+        check["_open_pinned_executable"] = node_checked
+        return make_ok_preflight(browser_path=elf)(context)
+    result = run_with({"preflight": late, "directories": look})
+    assert looked == expected and (result["phase"], result["code"]) == (("preflight", "deadline-exceeded") if left == 0 else ("directories", "prerequisite-unavailable")), (looked, result)
 check["_open_pinned_executable"], check["_digest_now"] = open_node, digest_now
 accepted()
 
