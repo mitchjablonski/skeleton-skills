@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
+import { readPinnedApproval } from "../lib/strict-human-authority-store.mjs";
 import { ROOT, fixture, key, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
 const url = name => JSON.stringify(pathToFileURL(path.join(ROOT, name)).href);
@@ -112,7 +113,9 @@ function authority(t, fault, approved = true) {
   const extra = { worker: path.join(tools, "worker.mjs"), lock: path.join(store, "history-v1/authority-v1/.authority-lock"),
     binding: { ...state, protocolVersion: 2, approvedVersion: approved ? state.reviewVersion : null,
       approvedCaptureVersion: approved ? state.captureVersion : null } };
-  extra.code = deriveHumanCode(extra.binding, approved ? "reshape" : "approve", key);
+  extra.code = approved ? deriveHumanCode(extra.binding, "reshape", key) :
+    readPinnedApproval(path.dirname(f.record), { projectId: state.projectId, sessionId: state.sessionId },
+      { captureStore: f.captures }, authorityInstanceId, extra.binding).code;
   extra.approved = { ...extra.binding, phase: "fill", revision: state.revision + 1,
     approvedVersion: state.reviewVersion, approvedCaptureVersion: state.captureVersion };
   // The real worker, after the same synthetic operator metadata and at most one fault.
@@ -1046,25 +1049,27 @@ result = [approval(phase=a["approval_authority"])[0][:2], started]`), [refused, 
 result = [approval(phase=a["authority"])[0][:2], started]`), [refused, []], "a skeleton");
 });
 
-// Today's behaviour. Codex has been asked to change both.
-test("a failed capture and an ended session both leave an operator to settle it", t => {
-  const unsettled = `[["stop", "store-outcome-unknown", "unproven"], None, "open", None]`;
+test("an unreadable project or refused end leaves a skeleton that can still be approved", t => {
   const f = approval(t);
   f.approval(String.raw`
 def unreadable(c, made, console):
     os.symlink("plan.js", ${JSON.stringify(path.join(f.places.project, "link"))})
     with open(${JSON.stringify(f.record)}) as file:
         before = file.read()
-    assert approve(console) == UNAVAILABLE
+    assert approve(console) == {"kind": "refused", "reason": "capture-failed", "requestId": "approve"}
     with open(${JSON.stringify(f.record)}) as file:
-        assert file.read() == before, "nothing was written, though the answer can't say so"
+        assert file.read() == before
     os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})
-    assert approve(console) == UNAVAILABLE, "and this run can't approve any more"
 found = approval(unreadable)
-assert found == ${unsettled}, found
+assert found == [None, FIRST, "closed", None], found
 def ends(c, made, console):
-    assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
+    assert console.call("endSession", requestId="end") == {"kind": "rejected", "code": "invalid-transition", "requestId": "end"}
 found = approval(ends)
-assert found == ${unsettled}, found
+assert found == [None, FIRST, "closed", None], found
+def retry(c, made, console):
+    unreadable(c, made, console)
+    assert approve(console)["kind"] == "committed"
+found = approval(retry)
+assert found == COMMITTED, found
 result = None`);
 });

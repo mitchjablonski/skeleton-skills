@@ -186,10 +186,9 @@ assert replies[1:] == ["committed"] and found is None and removed == ["scratch"]
 assert published["selection"] == {**FIRST, "phase": "fill", "revision": 1}, published`);
 });
 
-test("a real authority whose session ended can't be settled", t => {
+test("the real approval authority refuses permanent end and settles unchanged", t => {
   real(t, String.raw`
-# Nothing can settle an ended session, so this command must never offer it.
 found, published = run(authority("endSession", requestId="end"))
-assert replies == ["admissions-revoked"] and published is None and not removed, (replies, published)
-assert found == ["stop", "store-outcome-unknown", "unproven"], found`);
+assert replies == ["rejected"] and published["selection"] == FIRST, (replies, published)
+assert found is None and removed == ["scratch"], found`);
 });
