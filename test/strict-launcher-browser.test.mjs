@@ -65,7 +65,7 @@ function setup(t) {
 }
 
 const prelude = (given) => String.raw`
-import json, os, runpy, shutil, signal, socket, subprocess, sys, threading, time, traceback
+import hashlib, json, os, runpy, shutil, signal, socket, subprocess, sys, threading, time, traceback
 m = runpy.run_path("lib/strict-launcher.py")
 b = runpy.run_path("lib/strict-launcher-browser.py")
 Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
@@ -122,14 +122,25 @@ def shown(adapter):  # The launcher hides details, and a failing test needs them
             traceback.print_exc()
             raise
     return call
+def checked(path):
+    """What preflight publishes. Its ELF rule is its own: the fake browser is a script."""
+    try:
+        with open(path, "rb") as f:
+            sha256 = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        sha256 = "0" * 64
+    return {"path": path, "sha256": sha256, "allowSelfOwned": True}
 def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
     record = {"privatePath": private, "storePlan": plan, **changes}
-    browser = record.pop("browser", base + "/bin/browser")
+    program = record.pop("browser", base + "/bin/browser")
+    def preflight(c):
+        c.publish({"browser": program if type(program) is dict else checked(program)} if program else {})
+        return ok(c)
     record = {name: value for name, value in record.items() if value is not ...}
     def directories(c):
         c.publish(record)
         return ok(c)
-    steps = {**{p: ok for p in m["PHASES"]}, "directories": directories, "readiness": readiness, "listener": listener, "browser": b["make_adapter"](lambda c: browser), "agent": shown(agent)}
+    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener, "browser": b["make_adapter"](), "agent": shown(agent)}
     return m["rehearse_launcher"](steps, {"browser": seconds}, exit_seconds=exit_seconds)
 def check(refusal, phase, code, cleanup="stopped"):
     assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
@@ -206,17 +217,32 @@ def refused(code, undo=lambda: None, **changes):
     assert (refusal["phase"], refusal["code"], refusal["cleanup"]) == ("browser", code, "stopped"), (changes, refusal)
     undo()
     passes()
-refused("prerequisite-unavailable", browser=None)
+refused("evidence-invalid", browser=None)
+good = checked(base + "/bin/browser")
+for key in good:
+    refused("evidence-invalid", browser={k: v for k, v in good.items() if k != key})
+refused("evidence-invalid", browser={**good, "allowSelfOwned": False})  # It isn't root's.
+# An update between preflight and this phase.
+with open(good["path"], "a") as f:
+    f.write("# updated\n")
+refused("evidence-invalid", browser=good)  # The control checks the file afresh.
+# In a directory the agent or this launch can write. Read-only for the agent is fine.
+for place in ("scratch", "root", "captures", "bound"):
+    shutil.copy2(good["path"], base + "/" + place + "/browser")
+    refused("evidence-invalid", lambda: os.unlink(base + "/" + place + "/browser"), browser=base + "/" + place + "/browser")
+os.symlink(base + "/bin", base + "/bin-link")
+refused("evidence-invalid", storePlan={**plan, "writableBinds": [base + "/bin-link"]})
+check(launch(storePlan={**plan, "readOnlyBinds": [base + "/bin"]}), "agent", "prerequisite-unavailable")
 refused("evidence-invalid", privatePath=...)
 refused("evidence-invalid", storePlan=...)
 for changes in (dict(browser="browser"), dict(browser=3), dict(privatePath="private"), dict(privatePath=None),
                 dict(browser="/" + base + "/bin/browser"), dict(browser="/usr/.." + base + "/bin/browser"), dict(privatePath="/" + private), dict(privatePath=private + "/"), dict(privatePath=base + "/missing")):
     refused("evidence-invalid", **changes)
-refused("prerequisite-unavailable", browser="/nonexistent/browser")
-os.mkdir(base + "/hidden", 0)  # It can't be searched, so nothing shows that the file is missing.
-refused("step-failed", lambda: os.chmod(base + "/hidden", 0o700), browser=base + "/hidden/browser")
+refused("prerequisite-unavailable", browser=base + "/bin/missing")
+os.mkdir(base + "/hidden", 0)  # It can't be searched.
+refused("prerequisite-unavailable", lambda: os.chmod(base + "/hidden", 0o700), browser=base + "/hidden/browser")
 refused("prerequisite-unavailable", browser=base + "/hidden/browser")
-refused("step-failed", browser=base + "/bin/mode")  # There, but it can't be started.
+refused("evidence-invalid", browser=base + "/bin/mode")  # Not executable.
 os.chmod(private, 0o750)
 refused("evidence-invalid", lambda: os.chmod(private, 0o700))
 os.chmod(private, 0o500)  # Private, but nothing can be made in it, so nothing was.
@@ -254,7 +280,7 @@ class Stage:
     def prepare(self): return True
     def close(self): pass
 def preflight(c):
-    c.publish({"schema": "strict-launcher-preflight/v1", "node": {"path": given["node"], "sha256": digest, "allowSelfOwned": True}})
+    c.publish({"schema": "strict-launcher-preflight/v1", "browser": checked(base + "/bin/browser"), "node": {"path": given["node"], "sha256": digest, "allowSelfOwned": True}})
     return ok(c)
 fresh, seen = base + "/fresh", []
 directories = runpy.run_path("lib/strict-launcher-directories.py")["make_directories"](store_parent=base + "/captures", project=base + "/root",
@@ -265,7 +291,7 @@ def real(c):
     return agent(c)
 def run(end, cleanup):
     steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener,
-             "browser": b["make_adapter"](lambda c: base + "/bin/browser"), "agent": end}
+             "browser": b["make_adapter"](), "agent": end}
     check(m["rehearse_launcher"](steps, exit_seconds=3), "agent", "prerequisite-unavailable", cleanup)
 run(real, "stopped")
 assert seen == [True] and not os.path.exists(fresh) and not os.path.exists(base + "/work")

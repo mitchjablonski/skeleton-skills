@@ -27,7 +27,8 @@ import sys
 import tempfile
 import time
 
-_is_canonical_abs = runpy.run_path(str(Path(__file__).resolve().with_name("strict-pinned-exec.py")))["is_canonical_abs"]
+_EXEC = runpy.run_path(str(Path(__file__).resolve().with_name("strict-pinned-exec.py")))
+_is_canonical_abs = _EXEC["is_canonical_abs"]
 _PYTHON = "/usr/bin/python3"  # Runs the launcher too.
 _PR_SET_PDEATHSIG, _PR_SET_CHILD_SUBREAPER = 1, 36
 _WALL = 0x40000000  # Wait for every kind of child, or "no children left" could be wrong.
@@ -214,17 +215,6 @@ class _Profile:
         return _remove(self.root, self.made)
 
 
-def _missing(path):
-    """Only a file that isn't there. One that can't be looked up fails at the start."""
-    try:
-        os.stat(path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        pass
-    return False
-
-
 def _overlaps(a, b):
     return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
 
@@ -315,24 +305,37 @@ class _Scope:
             time.sleep(0.01)
 
 
-def make_adapter(select_browser):
-    """select_browser(context) returns the verified absolute path of the Chrome binary,
-    or None. The profile goes in the privatePath that `directories` publishes."""
+def _same_browser(browser, places):
+    """None if the binary is still the one preflight checked, else a refusal code. It
+    starts by path afterwards, so a change after this isn't seen (_start_browser)."""
+    try:
+        _EXEC["open_pinned_executable"](browser["path"], browser["sha256"], excluded_roots=[*map(os.path.realpath, places)],
+                                        allow_self_owned=browser["allowSelfOwned"]).close()
+    except (KeyError, TypeError):
+        return "evidence-invalid"
+    except _EXEC["PinnedExecError"] as error:
+        return error.code
+    return None
+
+
+def make_adapter():
+    """Nothing is selected: the browser is the one `preflight` published, and the profile
+    goes in the privatePath that `directories` published."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
-        browser, directories = select_browser(context), context.published("directories")
-        if browser is None:
-            return refuse("prerequisite-unavailable")
+        preflight, directories = context.published("preflight"), context.published("directories")
         try:
-            private, plan = directories["privatePath"], directories["storePlan"]
+            browser, private, plan = preflight["browser"], directories["privatePath"], directories["storePlan"]
         except (KeyError, TypeError):
             return refuse("evidence-invalid")
-        if not _is_canonical_abs(browser) or not _is_canonical_abs(private) or not _private(private, plan):
+        if not _is_canonical_abs(private) or not _private(private, plan):
             return refuse("evidence-invalid")
-        if _missing(browser):
-            return refuse("prerequisite-unavailable")
+        # Not readOnlyBinds: the agent may well see /usr or /opt, and can't write there.
+        code = _same_browser(browser, (private, plan["scratch"], plan["project"], plan["storeParent"], *plan["writableBinds"]))
+        if code is not None:
+            return refuse(code)
         listener = context.published("listener")
 
         def acquire(call):
@@ -345,7 +348,7 @@ def make_adapter(select_browser):
             return _Profile(acquire(lambda: tempfile.mkdtemp(prefix="b-", dir=private)))  # Mode 0700.
 
         profile = context.own(make_profile, _Profile.remove)
-        scope = context.own_child(lambda: acquire(lambda: _Scope(browser, profile)), _Scope.stop, _Scope.exited)
+        scope = context.own_child(lambda: acquire(lambda: _Scope(browser["path"], profile)), _Scope.stop, _Scope.exited)
         scope.open(listener.mint(context.remaining()))
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
         while not listener.viewed(context.remaining()):

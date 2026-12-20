@@ -405,10 +405,11 @@ launcher kills it and every process it recorded:
 - `Preferences` is unlinked in every case. The rest of the profile stays unless exit
   is proven. A helper that survived could still write to it.
 
-**Inputs:** the listener phase's published value, a verified absolute path of the
-Chrome binary (required, never from `PATH`), and `privatePath` and `storePlan` from
-`directories`. A missing binary is `prerequisite-unavailable`. The phase refuses
-unless the private directory:
+**Inputs:** the listener phase's published value, the `browser` record from `preflight`,
+and `privatePath` and `storePlan` from `directories`. The phase checks the binary again
+against that record, and that it is outside every directory the agent or this launch
+can write. An update since preflight refuses. A missing binary is
+`prerequisite-unavailable`. The phase also refuses unless the private directory:
 - is owned by this user with mode 0700, and has no symlink in its path;
 - is apart from the plan's scratch, project and store directories and every
   `writableBinds` entry;
@@ -420,7 +421,8 @@ ever has a `readOnlyBinds` list, an overlap with that refuses too. So does a pla
 with any field this phase doesn't know, so a list under another name can't be missed.
 
 **Before the slot is filled:**
-- Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
+- Chrome must start from the pinned descriptor. It is checked just before, but then
+  starts by path, so a change in between isn't seen. `_start_browser()` is
   the one place to change.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
