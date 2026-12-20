@@ -662,8 +662,8 @@ def own_pinned_child(
     with its own `stop()` and `exited()`. It's for a child with a cleaner way to
     end, or that knows of processes the group doesn't. It runs before the child
     is owned, and it gets the two callbacks above because only they may reap the
-    process. If it raises, the process is stopped here and the error goes on, so
-    cleanup is `unproven`.
+    process. If it raises, the process is stopped here and cleanup is `unproven`,
+    even for `NotAcquired`: that would say nothing was created.
     """
     if type(lasting) is not bool:
         raise PinnedExecError("evidence-invalid", "invalid lasting")
@@ -689,10 +689,13 @@ def own_pinned_child(
     def wrapped():
         process = start()
         try:
-            return wrap(process, stop, exited)
-        except BaseException:
-            stop(process)
-            raise
+            try:
+                return wrap(process, stop, exited)
+            except BaseException:
+                stop(process)
+                raise
+        except context.NotAcquired as error:
+            raise RuntimeError("wrap failed after the process started") from error
 
     if wrap is not None:
         return context.own_child(wrapped, lambda handle: handle.stop(),

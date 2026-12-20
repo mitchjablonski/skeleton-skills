@@ -888,21 +888,41 @@ for killed, code in ((True, "step-failed"), (False, "prerequisite-unavailable"))
 
 from types import SimpleNamespace
 # A wrap that raises leaves its child owned by nobody, so it is stopped and reaped first.
-def wraps(fails):
+# The result is unproven, so nothing is released. NotAcquired would say nothing was made.
+names = exec_mod["_make_group_controls"].__globals__
+def wraps(error, stop_error=None, digest=DATA["nodeSha"]):
     def listener(c):
+        c.own(lambda: 1, lambda _: released.append(1) is None)
         def wrap(process, stop, exited):
             seen.append(process)
-            if fails:
-                raise KeyboardInterrupt()
+            if error is not None:
+                raise error("from wrap")
             return SimpleNamespace(stop=lambda: stop(process), exited=lambda: exited(process))
-        own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "setInterval(() => {}, 1000)"], allow_self_owned=True, wrap=wrap)
+        def controls():
+            stop, exited = real_controls()
+            def fails(process):
+                stop(process)
+                raise stop_error("from stop")
+            return (fails if stop_error else stop), exited
+        real_controls, names["_make_group_controls"] = names["_make_group_controls"], controls
+        try:
+            own_pinned_child(c, DATA["nodeBin"], digest, ["-e", "setInterval(() => {}, 1000)"], allow_self_owned=True, wrap=wrap)
+        finally:
+            names["_make_group_controls"] = real_controls
         assert seen[0].returncode is None  # Still running once it is owned.
         return ok(c)
     return listener
-for fails, expected in ((True, refusal("listener", "step-failed", "unproven")), (False, refusal("agent", "prerequisite-unavailable", "stopped"))):
-    seen = []
-    assert run_with({"listener": wraps(fails), "browser": ok, "agent": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}}) == expected
-    assert seen[0].returncode == -signal.SIGKILL, seen[0].returncode
+NotAcquired = launcher["NotAcquired"]
+UNPROVEN, AGENT = refusal("listener", "step-failed", "unproven"), refusal("agent", "prerequisite-unavailable", "stopped")
+for args, expected, spawned, releases in (
+        ((None,), AGENT, 1, 1),
+        ((KeyboardInterrupt,), UNPROVEN, 1, 0),
+        ((NotAcquired,), UNPROVEN, 1, 0),
+        ((ValueError, NotAcquired), UNPROVEN, 1, 0),
+        ((NotAcquired, None, "0" * 64), refusal("listener", "step-failed", "stopped"), 0, 1)):  # Refused before any spawn.
+    seen, released = [], []
+    assert run_with({"listener": wraps(*args), "browser": ok, "agent": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}}) == expected, args
+    assert [process.returncode for process in seen] == [-signal.SIGKILL] * spawned and len(released) == releases, (args, seen, released)
 # A wrapped helper may finish, like any other, unless it is a lasting one.
 def finishes(lasting):
     def listener(c):
@@ -916,7 +936,6 @@ for lasting, phase, code in ((False, "agent", "prerequisite-unavailable"), (True
     result = run_with({"listener": finishes(lasting), "browser": ok, "agent": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}})
     assert result == refusal(phase, code, "stopped"), result
 
-names = exec_mod["_make_group_controls"].__globals__
 def dead_leader():
     child = subprocess.Popen(["/bin/true"], start_new_session=True)
     os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
