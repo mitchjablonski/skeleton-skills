@@ -95,9 +95,11 @@ test("the launcher refuses at preflight, whatever the environment or directory o
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("one slot per phase, all empty, and nothing in skel reaches the launcher", linux, () => {
+test("one slot per phase, preflight and directories default-refusing, and nothing in skel reaches the launcher", linux, () => {
   python(String.raw`
-assert tuple(m["_ADAPTERS"]) == PHASES and set(m["_ADAPTERS"].values()) == {None}
+assert tuple(m["_ADAPTERS"]) == PHASES
+assert callable(m["_ADAPTERS"]["preflight"]) and callable(m["_ADAPTERS"]["directories"])
+assert all(v is None for k, v in m["_ADAPTERS"].items() if k not in ("preflight", "directories"))
 assert tuple(m["_DEADLINES"]) == PHASES and all(0 < s <= 60 for s in m["_DEADLINES"].values())
 assert m["_NODES"] == ("/usr/bin/node", "/usr/local/bin/node"), "never looked up in PATH"
 assert "rehearse_launcher" not in m["main"].__code__.co_names
@@ -109,6 +111,19 @@ assert "rehearse_launcher" not in m["main"].__code__.co_names
   for (const dir of ["bin", "hooks", "skills", "agents", ".claude-plugin"]) for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
     if (entry.isFile()) assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").includes("strict-launcher.py"), entry.name);
   }
+});
+
+test("every phase has a limit, and the doc states what they add up to", linux, () => {
+  const doc = fs.readFileSync(path.join(ROOT, "docs/strict-protected-bootstrap.md"), "utf8").replace(/\s+/g, " ");
+  const stated = /the (\w+) phase limits add up to (\d+) seconds\..* at most (\d+) seconds each\..* restart:\*\* (\d+) and (\d+) seconds.* (\d+) seconds for all exit proofs together\. Added to that, at most (\d+) seconds/.exec(doc);
+  assert.ok(stated, "the doc states the limits");
+  assert.equal(stated[1], "nine");
+  python(String.raw`
+limits = m["_DEADLINES"]
+assert set(limits) == set(PHASES) and all(type(s) is int and s > 0 for s in limits.values()), limits
+found = [sum(limits[p] for p in m["STARTUP"]), m["_HUMAN_SECONDS"], limits["stop"], limits["restart"], m["_EXIT_SECONDS"], m["_CALL_SECONDS"]]
+assert len(m["STARTUP"]) == 9 and found == ${JSON.stringify(stated.slice(2).map(Number))}, found
+`);
 });
 
 test("an empty slot refuses at its own phase, after tearing down what came before", linux, () => {

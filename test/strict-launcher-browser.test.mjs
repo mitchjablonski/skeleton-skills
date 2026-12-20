@@ -1,0 +1,500 @@
+// #75: the unattached browser phase adapter with the real listener and a fake
+// browser process. No real browser, display or desktop. Strict stays unverified.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { captureStrictManifest } from "../lib/strict-capture.mjs";
+import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
+
+// Reads its startup page as Chrome would, and leaves a detached helper behind.
+// The file "mode" beside it says what to get wrong.
+const FAKE = String.raw`#!/usr/bin/python3 -IS
+import http.client, json, os, signal, subprocess, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+mode = open(here + "/mode").read()
+data = [a.partition("=")[2] for a in sys.argv if a.startswith("--user-data-dir=")][0]
+def spawn():  # Its SIGTERM stays ignored across the exec.
+    return subprocess.Popen(["/bin/sleep", "60"], start_new_session=True, preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+def another(*_):
+    with open(here + "/late.new", "w") as f:
+        f.write(str(spawn().pid))
+    os.rename(here + "/late.new", here + "/late")
+signal.signal(signal.SIGUSR1, another)
+helper = spawn()
+with open(here + "/pids.new", "w") as f:
+    json.dump([os.getpid(), helper.pid], f)
+os.rename(here + "/pids.new", here + "/pids")
+if mode == "exits":
+    sys.exit(0)
+url = json.load(open(data + "/Default/Preferences"))["session"]["startup_urls"][0]
+origin, nonce = url.split("/#n=")
+def call(method, path, body=None, **headers):
+    c = http.client.HTTPConnection(origin[7:], timeout=5)
+    c.request(method, path, body, {"Sec-Fetch-Site": "same-origin", **{k.replace("_", "-"): v for k, v in headers.items()}})
+    return json.loads(c.getresponse().read())
+if mode != "silent":
+    tab = call("POST", "/api/bind", json.dumps({"nonce": nonce}), Origin=origin, Content_Type="application/json")["tab"]
+    if mode != "no view":
+        call("GET", "/api/view", x_skel_tab=tab, x_skel_req="R" * 43)
+until = time.monotonic() + 60
+while time.monotonic() < until:
+    time.sleep(1)
+`;
+
+function setup(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-browser-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  for (const name of ["root", "private", "bin", "scratch", "bound"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
+  fs.writeFileSync(path.join(base, "bin/browser"), FAKE, { mode: 0o755 });
+  fs.writeFileSync(path.join(base, "bin/mode"), "good");
+  fs.writeFileSync(path.join(base, "root/a.js"), "const a = 1;\n");
+  const fd = fs.openSync(path.join(base, "root"), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  let capture;
+  try { capture = createCaptureStore(path.join(base, "captures")).put(captureStrictManifest(fd, [{ path: "a.js", mode: "whole" }])); } finally { fs.closeSync(fd); }
+  return { base, node: process.execPath, state: { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
+    reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
+    approvedVersion: null, approvedCaptureVersion: null, revision: 0 } };
+}
+
+const prelude = (given) => String.raw`
+import json, os, runpy, shutil, signal, socket, subprocess, sys, threading, time, traceback
+m = runpy.run_path("lib/strict-launcher.py")
+b = runpy.run_path("lib/strict-launcher-browser.py")
+Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
+given = json.loads(${JSON.stringify(JSON.stringify(given))})
+base, state, generation = given["base"], given["state"], object()
+private = base + "/private"
+plan = {"storeParent": base + "/captures", "project": base + "/root", "scratch": base + "/scratch", "writableBinds": [base + "/scratch", base + "/bound"]}
+def profile():
+    (name,) = os.listdir(private)
+    return private + "/" + name
+def updates():  # The listener phase closes it, so each launch needs its own.
+    read, write = os.pipe()
+    ends.append(write)
+    return os.fdopen(read, "rb", buffering=0)
+ends = []
+listening = runpy.run_path("lib/strict-launcher-listener.py")["make_adapter"](lambda c: {
+    "node": given["node"], "captures": base + "/captures", "state": state, "generation": generation, "updates": updates()})
+report = Report(generation, {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}, -1, 1)
+def readiness(c):
+    c.publish(report)
+    return ok(c)
+urls = []
+def listener(c):
+    reply = listening(c)
+    l = c.published("listener")
+    mint = l.mint
+    l.mint = lambda *args: urls.append(mint(*args)) or urls[-1]
+    return reply
+def ok(c):
+    return {"phase": c.phase, "ok": True}
+def agent(c):
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+def mode(value):
+    with open(base + "/bin/mode", "w") as f:
+        f.write(value)
+def pids():
+    with open(base + "/bin/pids") as f:
+        return json.load(f)
+def alive(pid):
+    try:
+        return open("/proc/%d/stat" % pid).read().rpartition(")")[2].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+def wait(done):
+    until = time.monotonic() + 5
+    while not done():
+        assert time.monotonic() < until, "too late"
+        time.sleep(0.01)
+def shown(adapter):  # The launcher hides details, and a failing test needs them.
+    def call(c):
+        try:
+            return adapter(c)
+        except Exception:
+            traceback.print_exc()
+            raise
+    return call
+def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
+    record = {"privatePath": private, "storePlan": plan, **changes}
+    browser = record.pop("browser", base + "/bin/browser")
+    record = {name: value for name, value in record.items() if value is not ...}
+    def directories(c):
+        c.publish(record)
+        return ok(c)
+    steps = {**{p: ok for p in m["PHASES"]}, "directories": directories, "readiness": readiness, "listener": listener, "browser": b["make_adapter"](lambda c: browser), "agent": shown(agent)}
+    return m["rehearse_launcher"](steps, {"browser": seconds}, exit_seconds=exit_seconds)
+def check(refusal, phase, code, cleanup="stopped"):
+    assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
+def passes():
+    """The control: the same launch gets past the browser phase and leaves nothing."""
+    check(launch(), "agent", "prerequisite-unavailable")
+    assert os.listdir(private) == [] and not any(map(alive, pids()))
+`;
+const args = (given, code) => ["-I", "-S", "-B", "-c", `${prelude(given)}\n${code}`];
+const python = (given, code) => {
+  const result = spawnSync("/usr/bin/python3", args(given, `${code}\nprint("done")`),
+    { cwd: ROOT, encoding: "utf8", env: {}, timeout: 240_000, killSignal: "SIGKILL" });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([result.stdout, result.stderr], ["done\n", ""]);
+};
+
+test("the browser slot is empty and nothing else in the product names the adapter", () => {
+  const read = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
+  assert.match(read("lib/strict-launcher.py"), /"browser": None,/);
+  for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
+    for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
+      const file = path.join(entry.parentPath ?? entry.path, entry.name);
+      if (entry.isFile() && entry.name !== "strict-launcher-browser.py") assert.ok(!fs.readFileSync(file, "utf8").includes("strict-launcher-browser"), file);
+    }
+  }
+  const source = read("lib/strict-launcher-browser.py");
+  assert.doesNotMatch(source, /time\.time\(|datetime|environ\b|which\(|webbrowser|print\(/, "steady clock, no lookup, no output");
+});
+
+test("the phase completes once the page is connected, hides its URL, and cleanup leaves nothing", linux, (t) => {
+  python(setup(t), String.raw`
+os.environ["LEAK"] = "1"
+seen, handles = [], []
+class Scope(b["_Scope"]):
+    def __init__(self, *args):
+        super().__init__(*args)
+        handles.append(self)
+b["make_adapter"].__globals__["_Scope"] = Scope
+def agent(c):
+    window = c.published("browser")
+    main, helper = pids()
+    url = urls[-1]
+    assert len(urls) == 1 and alive(window.process.pid) and alive(main) and alive(helper)
+    nonce = url.partition("#n=")[2].encode()
+    for pid in (os.getpid(), window.process.pid, main, helper):
+        for name in ("cmdline", "environ"):
+            assert nonce not in open("/proc/%d/%s" % (pid, name), "rb").read(), (pid, name)
+    argv = open("/proc/%d/cmdline" % main).read().split("\0")[:-1]
+    assert "--disable-dev-shm-usage" in argv, "shared memory belongs in the profile"
+    assert "--headless=new" in argv and "--user-data-dir=" + profile() + "/data" in argv
+    assert not [a for a in argv if "debug" in a or "sandbox" in a or "http" in a], argv
+    names = {row.partition("=")[0] for row in open("/proc/%d/environ" % main).read().split("\0") if row}
+    assert names == {"HOME", "TMPDIR", "PATH", "DBUS_SESSION_BUS_ADDRESS"}, names
+    modes = [os.stat(profile() + name).st_mode & 0o777 for name in ("", "/data", "/data/Default", "/data/Default/Preferences")]
+    assert modes == [0o700, 0o700, 0o700, 0o600], modes
+    held = [os.readlink("/proc/%d/fd/%d" % (main, fd)) for fd in (0, 1, 2)]
+    assert held == ["/dev/null"] * 3
+    (handle,) = handles
+    wait(lambda: handle.exited() is False and len(handle.members) >= 2)  # Each check takes in what was reported.
+    assert not any(map(os.get_inheritable, handle.members))
+    seen.extend([window.process, main, helper])
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+check(launch(agent), "agent", "prerequisite-unavailable")
+scope, main, helper = seen
+assert scope.returncode == 0 and not alive(main) and not alive(helper) and os.listdir(private) == []
+`);
+});
+
+test("each bad input refuses, and passes once only that is put right", linux, (t) => {
+  python(setup(t), String.raw`
+def refused(code, undo=lambda: None, **changes):
+    refusal = launch(**changes)
+    assert (refusal["phase"], refusal["code"], refusal["cleanup"]) == ("browser", code, "stopped"), (changes, refusal)
+    undo()
+    passes()
+refused("prerequisite-unavailable", browser=None)
+refused("evidence-invalid", privatePath=...)
+refused("evidence-invalid", storePlan=...)
+for changes in (dict(browser="browser"), dict(browser=3), dict(privatePath="private"), dict(privatePath=None),
+                dict(browser="/" + base + "/bin/browser"), dict(browser="/usr/.." + base + "/bin/browser"), dict(privatePath="/" + private), dict(privatePath=private + "/"), dict(privatePath=base + "/missing")):
+    refused("evidence-invalid", **changes)
+refused("prerequisite-unavailable", browser="/nonexistent/browser")
+os.mkdir(base + "/hidden", 0)  # It can't be searched, so nothing shows that the file is missing.
+refused("step-failed", lambda: os.chmod(base + "/hidden", 0o700), browser=base + "/hidden/browser")
+refused("prerequisite-unavailable", browser=base + "/hidden/browser")
+refused("step-failed", browser=base + "/bin/mode")  # There, but it can't be started.
+os.chmod(private, 0o750)
+refused("evidence-invalid", lambda: os.chmod(private, 0o700))
+os.chmod(private, 0o500)  # Private, but nothing can be made in it, so nothing was.
+refused("step-failed", lambda: os.chmod(private, 0o700))
+os.symlink(private, base + "/link")
+refused("evidence-invalid", privatePath=base + "/link")
+for key in ("scratch", "project", "storeParent"):
+    for path in (private, private + "/inner", base, "/", base + "/link"):  # Same, inside, around, and by symlink.
+        refused("evidence-invalid", storePlan={**plan, key: path})
+    refused("evidence-invalid", storePlan={k: v for k, v in plan.items() if k != key})
+for binds in ([base + "/bound", private], [base], None, [3], ["bound"]):
+    refused("evidence-invalid", storePlan={**plan, "writableBinds": binds})
+refused("evidence-invalid", storePlan=None)
+for binds in ([private], [base], [base + "/link"], None, ["bound"]):
+    refused("evidence-invalid", storePlan={**plan, "readOnlyBinds": binds})
+refused("evidence-invalid", storePlan={**plan, "otherBinds": []})
+check(launch(storePlan={**plan, "agentHome": "fresh-tmpfs", "readOnlyBinds": ["/usr", base + "/bound"]}), "agent", "prerequisite-unavailable")
+# The longest path that Chrome's socket allows, and one byte more.
+limit = b["_MAX_PRIVATE"]
+for length in (limit, limit + 1):
+    long = base + "/" + "x" * (length - len(base) - 1)
+    os.mkdir(long, 0o700)
+    refusal = launch(privatePath=long)
+    assert (refusal["phase"], refusal["code"]) == (("agent", "prerequisite-unavailable") if length == limit else ("browser", "evidence-invalid")), refusal
+root = "/b-" + "x" * 8
+assert limit + len(root + "/.org.chromium.Chromium.XXXXXX/SingletonSocket") == 107
+`);
+});
+
+test("the profile goes in the privatePath of the real directories phase", linux, (t) => {
+  python(setup(t), String.raw`
+digest = __import__("hashlib").sha256(open(given["node"], "rb").read()).hexdigest()
+class Stage:
+    def __init__(self, scratch, stage): pass
+    def prepare(self): return True
+    def close(self): pass
+def preflight(c):
+    c.publish({"schema": "strict-launcher-preflight/v1", "node": {"path": given["node"], "sha256": digest, "allowSelfOwned": True}})
+    return ok(c)
+made, seen = [], []
+directories = runpy.run_path("lib/strict-launcher-directories.py")["make_directories"](store_parent=base + "/captures", project=base + "/root",
+    scratch_parent=base, private_parent=base, check_history=lambda *a: None, stage_factory=Stage)
+def noted(c):
+    reply = directories(c)
+    made.append(c.published("directories")["privatePath"])
+    return reply
+def real(c):
+    fresh = made[-1]
+    (name,) = os.listdir(fresh)
+    seen.append(os.path.isfile(fresh + "/" + name + "/data/Default/Preferences"))
+    return agent(c)
+def run(end, cleanup):
+    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": noted, "readiness": readiness, "listener": listener,
+             "browser": b["make_adapter"](lambda c: base + "/bin/browser"), "agent": end}
+    check(m["rehearse_launcher"](steps, exit_seconds=3), "agent", "prerequisite-unavailable", cleanup)
+run(real, "stopped")
+assert seen == [True] and not os.path.exists(made[0]) and not [name for name in os.listdir(base) if name[:2] in ("s-", "p-")]
+def lost(c):
+    c.published("browser").process.kill()
+    return agent(c)
+run(lost, "unproven")
+fresh = made[1]
+assert os.listdir(fresh) and not [f for _, _, files in os.walk(fresh) for f in files], "kept without its URL file"
+`);
+});
+
+test("a browser whose page never connects, or that exits, refuses and is cleared away", linux, (t) => {
+  python(setup(t), String.raw`
+for name, code in {"silent": "deadline-exceeded", "no view": "deadline-exceeded", "exits": "step-failed"}.items():
+    mode(name)
+    started = time.monotonic()
+    check(launch(seconds=3), "browser", code)
+    assert code == "step-failed" or time.monotonic() - started >= 3
+    assert not any(map(alive, pids())) and os.listdir(private) == [], name
+    mode("good")
+    passes()
+`);
+});
+
+test("losing the browser ends the launch", linux, (t) => {
+  python(setup(t), String.raw`
+def agent(c):
+    os.kill(pids()[0], signal.SIGKILL)
+    assert c.published("browser").process.wait(timeout=5) == 0
+    return ok(c)
+steps = launch(agent)
+assert (steps["phase"], steps["code"], steps["cleanup"]) == ("agent", "evidence-invalid", "stopped"), steps
+assert not any(map(alive, pids())) and os.listdir(private) == []
+`);
+});
+
+test("cleanup wakes a stopped scope, and forces one that stays stuck or is gone", linux, (t) => {
+  python(setup(t), String.raw`
+url_file = "/data/Default/Preferences"
+def ignores_term(pid):
+    (row,) = [row for row in open("/proc/%d/status" % pid) if row.startswith("SigIgn")]
+    return bool(int(row.split()[1], 16) >> signal.SIGTERM - 1 & 1)
+def refuse_after(act):
+    def agent(c):
+        assert os.path.isfile(profile() + url_file) and ignores_term(pids()[1])
+        started.append(c.published("browser").process)
+        act(started[-1])
+        return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+    return agent
+started = []
+def stopped(scope):
+    scope.send_signal(signal.SIGSTOP)
+    wait(lambda: open("/proc/%d/stat" % scope.pid).read().rpartition(")")[2].split()[0] == "T")
+check(launch(refuse_after(stopped)), "agent", "prerequisite-unavailable")
+assert os.listdir(private) == [] and not any(map(alive, pids())) and started[-1].returncode == 0
+
+def forced(act, late):
+    """Never called stopped. Every process and the URL are gone, and the rest of the profile stays."""
+    check(launch(refuse_after(act), exit_seconds=3), "agent", "prerequisite-unavailable", "unproven")
+    assert started[-1].returncode == -signal.SIGKILL
+    left = [pid for pid in pids() + late() if alive(pid)]
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)  # Started by this test.
+    assert left == []
+    assert os.listdir(profile() + "/data") == ["Default"] and not os.path.lexists(profile() + url_file)
+    shutil.rmtree(profile())
+    passes()
+def stuck(scope):
+    """Stopped again as soon as anything wakes it."""
+    stopped(scope)
+    def hold():
+        while scope.returncode is None:
+            scope.send_signal(signal.SIGSTOP)
+    threading.Thread(target=hold, daemon=True).start()
+    os.kill(pids()[0], signal.SIGUSR1)  # The browser starts a helper that the scope can't report.
+    wait(lambda: os.path.exists(base + "/bin/late"))
+forced(stuck, lambda: [int(open(base + "/bin/late").read())])
+def killed(scope):
+    time.sleep(0.5)  # It reports new processes every 0.2 seconds.
+    scope.kill()
+    scope.wait(timeout=5)
+    main, helper = pids()
+    wait(lambda: not alive(main))
+    assert alive(helper), "only the launcher can end it now"
+forced(killed, list)
+`);
+});
+
+test("a failure right after the scope or profile is made never leaves it unowned", linux, (t) => {
+  python(setup(t), String.raw`
+names, made = b["make_adapter"].__globals__, []
+class Stuck:
+    """The scope's end of the link, whose close fails."""
+    def __init__(self, end):
+        self.fileno, self.end = end.fileno, end
+    def close(self):
+        raise OSError("close failed")
+class Sockets:
+    def __getattr__(self, name):
+        return getattr(socket, name)
+    def socketpair(self):
+        ours, theirs = socket.socketpair()
+        return ours, Stuck(theirs)
+class Scope(b["_Scope"]):
+    def __init__(self, *args):
+        super().__init__(*args)
+        made.append(self.process)
+names.update(socket=Sockets(), _Scope=Scope)
+check(launch(), "browser", "step-failed")
+(process,) = made
+assert process.returncode == 0 and os.listdir(private) == []
+names.update(socket=socket, _Scope=b["_Scope"])
+passes()
+class Profile(b["_Profile"]):
+    def __init__(self, root):
+        raise OSError("lstat failed")
+names["_Profile"] = Profile
+check(launch(), "browser", "step-failed", "unproven")
+os.rmdir(profile())  # There, and reported as such.
+names["_Profile"] = b["_Profile"]
+passes()
+`);
+});
+
+test("only processes under the scope are recorded, and a reused pid is not", linux, (t) => {
+  python(setup(t), String.raw`
+record = b["_record"]
+inner = "import subprocess, sys; p = subprocess.Popen(['/bin/sleep', '60']); print(p.pid, flush=True); sys.stdin.read(); p.kill(); p.wait()"
+start = lambda: subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-c", inner], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+scope, other = start(), start()
+child, outside = int(scope.stdout.readline()), int(other.stdout.readline())
+held = {}
+assert len(record(scope.pid, held)) == 1 and list(held) == [child]
+assert record(scope.pid, held) == [], "reported once"
+real, asked = b["_parent"], []
+def reused(times):
+    """outside looks like a child of the scope for that many reads."""
+    def parent(pid):
+        if pid != outside:
+            return real(pid)
+        asked.append(pid)
+        return scope.pid if len(asked) <= times else real(pid)
+    return parent
+for times, expected in ((1, {child}), (2, {child, outside})):
+    asked.clear()
+    record.__globals__["_parent"] = reused(times)
+    held = {}
+    record(scope.pid, held)
+    assert set(held) == expected, (times, held)
+# A held parent that has ended by the second look can't vouch for a child.
+ended = b["_ended"]
+for looks, expected in ((1, {child}), (9, {child, outside})):
+    held = {child: os.pidfd_open(child)}
+    parent_fd, asked = held[child], []
+    def lost(pidfd):
+        if pidfd != parent_fd:
+            return ended(pidfd)
+        asked.append(pidfd)
+        return len(asked) > looks
+    record.__globals__.update(_ended=lost, _parent=lambda pid: child if pid == outside else real(pid))
+    record(scope.pid, held)
+    assert set(held) == expected, (looks, held)
+record.__globals__.update(_ended=ended, _parent=real)
+for process in (scope, other):
+    process.communicate()
+record(scope.pid, held)
+assert held == {}, "ended processes are dropped"
+`);
+});
+
+test("cleanup never removes a directory it didn't make, and a scope that can't clear says so", linux, (t) => {
+  python(setup(t), String.raw`
+def agent(c):
+    path = profile()
+    os.rename(path, base + "/moved")
+    os.makedirs(path + "/data/Default")
+    open(path + "/data/Default/Preferences", "w").close()
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+check(launch(agent), "agent", "prerequisite-unavailable", "retained")
+assert os.path.exists(profile() + "/data/Default/Preferences")
+shutil.rmtree(profile())
+passes()
+mode("exits")
+code = """
+import runpy, sys
+b = runpy.run_path("lib/strict-launcher-browser.py")
+b["_scope"].__globals__["_CLEAR_SECONDS"] = float(sys.argv[1])
+sys.exit(b["_scope"](*sys.argv[2:]))
+"""
+for seconds, status in (("5", 0), ("-1", 1)):
+    os.unlink(base + "/bin/pids")
+    own = private + "/own"
+    os.mkdir(own, 0o700)
+    link, theirs = socket.socketpair()
+    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", own], stdin=theirs)
+    link.sendall(b"http://127.0.0.1:1/#n=x\n")
+    ended = scope.wait(timeout=20)
+    main, helper = pids()
+    assert ended == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, ended)
+    assert not os.path.lexists(own + "/data/Default/Preferences"), "the URL goes either way"
+os.kill(helper, signal.SIGKILL)  # Started by this test.
+`);
+});
+
+test("a killed launcher leaves no browser or helper running", linux, async (t) => {
+  const given = setup(t);
+  const child = spawn("/usr/bin/python3", args(given, String.raw`
+def agent(c):
+    print(json.dumps([c.published("browser").process.pid, *pids()]), flush=True)
+    time.sleep(60)
+m["rehearse_launcher"].__globals__["_DEADLINES"]["agent"] = 60
+launch(agent)`), { cwd: ROOT, env: {}, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  const started = JSON.parse(String((await once(child.stdout, "data"))[0]));
+  const running = () => started.filter((pid) => { try { return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } });
+  assert.equal(running().length, 3);
+  child.kill("SIGKILL");
+  await once(child, "exit");
+  const deadline = performance.now() + 8000;
+  while (running().length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  const left = running();
+  for (const pid of left) process.kill(pid, "SIGKILL"); // started by this test
+  assert.deepEqual(left, []);
+  while (fs.readdirSync(path.join(given.base, "private")).length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(fs.readdirSync(path.join(given.base, "private")), [], "the URL file is gone too");
+});

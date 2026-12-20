@@ -26,11 +26,14 @@ PHASES, _outcome, _cleanup = _PLAN["PHASES"], _PLAN["_outcome"], _PLAN["_cleanup
 _STORE_PHASES, render_host_fallback = _PLAN["_STORE_PHASES"], _PLAN["render_host_fallback"]
 STARTUP = PHASES[:PHASES.index("stop")]
 
+_PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))["preflight"]
+_DIRECTORIES = runpy.run_path(str(_LIB / "strict-launcher-directories.py"))["directories"]
+
 # The only place an adapter can come from. Attach one by editing this table in a
 # reviewed change; None refuses. Never fill it from argv, env, a project or a file.
 _ADAPTERS = {
-    "preflight": None,
-    "directories": None,
+    "preflight": _PREFLIGHT,
+    "directories": _DIRECTORIES,
     "history": None,
     "authority": None,
     "console": None,

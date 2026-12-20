@@ -227,6 +227,12 @@ root there. Each point gets a fresh writer and store. The writer sends
 itself SIGKILL after the named operation. The parent requires the exact
 trace prefix and signal, checks the store before cleanup and removes only
 that trial's scratch tree. It never terminates a distribution or VM.
+While the full multi-store `strict-store-crash.mjs` process mode stays gated
+behind `--approved-disposable-distro`, the publication journal's seven
+`SIGKILL` barrier checks also run in plain `npm test`
+(`test/strict-store-boundaries.test.mjs`). That is safe because each trial
+spawns a fresh child targeting only itself against a disposable temp
+directory under `storeRoot()`, and never terminates a distribution or VM.
 
 | Adapter | Required observation |
 | --- | --- |
@@ -234,6 +240,7 @@ that trial's scratch tree. It never terminates a distribution or VM.
 | Authority | Exact old or committed record according to rename. A retained lock refuses reads of instance identity and submit. After unlock, the same request replays its committed result. |
 | Version | One flat file and its stage directory. No visible version before install. Access refuses while the version lock remains, including just after rename. After release, the installed manifest verifies. |
 | Current | The raw pointer adapter reads the old pointer before rename and the new one afterward. This excludes the coordinator's publication lock and journal. |
+| Journal | Seven barriers (`write`, `file`, `rename`, `directory`, `parent`, `unlock-directory`, `unlock-parent`) through the real publication store under `.publication-lock`. Exact old bytes before rename and new bytes afterward. While `.publication-lock` remains, `begin`, `resolve`, and `recover` all return `unavailable`. After outside-host unlock (and removing any pre-rename orphan `.tmp`), retrying `begin` succeeds idempotently and `recover` returns `{ kind: 'selection', current: next }`. |
 
 The process run, VM stop and full qualification remain open. The trace
 and process modes both report `strictState: unverified`.
