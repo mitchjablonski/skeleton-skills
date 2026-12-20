@@ -915,7 +915,7 @@ What the listener does:
 `lib/strict-launcher-browser.py` is a draft adapter. **Its slot is still empty.**
 
 **What it does.** It creates a fresh profile, mints the listener's one-time URL,
-starts headless Chrome on that profile, and publishes `process` only after the
+starts Chrome on that profile, headless by default, and publishes `process` only after the
 listener reports that the URL's tab loaded the selected capture. There is no
 other browser or profile to fall back to, and the URL is never printed.
 - **The URL** isn't in any command line, environment or refusal. The launcher sends
@@ -923,6 +923,9 @@ other browser or profile to fall back to, and the URL is never printed.
   `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
   of the same user can read that file until cleanup. A command line would be readable
   by every user on the machine. The token works once.
+- **What goes over that socket** is one line: `headless` or the display, then the URL. Nothing
+  in the URL can change the mode. The launcher also refuses a listener URL that isn't
+  exactly the loopback origin, `/#n=` and a 43-character token.
 - **What runs:** the phase opens Chrome once, checks that open file, and passes the
   descriptor to the scope, which starts Chrome from it. The scope itself is the system's
   Python, root-owned and started through `own_pinned_child`. No digest was approved for
@@ -933,6 +936,25 @@ other browser or profile to fall back to, and the URL is never printed.
 - **Outside hosts:** a Chrome resolver rule blocks every host name. It doesn't block a
   numeric address.
 - **Closing the browser ends the session,** as for any lasting child.
+
+**Window mode** (#231). Headless is the default. `make_window_adapter(phrase)` shows the
+page in a window instead, so a person can read it. Nothing calls it yet, and it has only
+been run with a stand-in browser that never opens a display.
+- **What differs:** `--ozone-platform=x11` replaces `--headless=new`, and Chrome also gets
+  `DISPLAY=:0` and `XAUTHORITY=/dev/null`. That is WSLg's X display, and it's fixed in the
+  code. No argument, environment variable or published value chooses the mode or the
+  display. Only tests name another one.
+- **The phrase** goes to the listener, which shows it to the URL's tab only. It isn't in
+  any command line or environment. The caller makes it, prints it in the person's terminal
+  first, and it stays the same after a restart. A malformed one is a `ValueError`.
+- **tmpfs only:** a window leaves more copies of the page on disk, so the new profile
+  must be on tmpfs. Otherwise the phase refuses before it mints a URL. Memory
+  can still be swapped to disk.
+- **Closing the window** ends the session through the normal stop, if Chrome exits with
+  its last window.
+- **Not checked yet:** that `:0` is the person's own WSLg display, that exactly one
+  window opened, and that it is gone afterwards. WSLg's display has no password, so any
+  program of the same user can read the page or imitate the window.
 
 **Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
 hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the

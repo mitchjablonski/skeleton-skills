@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
 import socket
@@ -81,7 +82,8 @@ class Listener:
         """A fresh one-time URL for the launcher-owned browser. It revokes every
         earlier URL and tab. It is a secret: never print it or put it in argv."""
         url = self._link.ask({"op": "mint", "phrase": phrase}, seconds)["url"]
-        if type(url) is not str or not url.startswith(f"http://127.0.0.1:{self.port}/#n="):
+        # Exactly that: the browser phase sends it on with the display it opens on.
+        if type(url) is not str or not re.fullmatch(f"http://127[.]0[.]0[.]1:{self.port}/#n=[A-Za-z0-9_-]{{43}}", url):
             raise RuntimeError("listener URL invalid")
         return url
 
