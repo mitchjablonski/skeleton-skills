@@ -366,6 +366,15 @@ and whether EOF was observed. It keeps the scratch directory and fails.
 Malformed reports and unproven cleanup remain errors. No receipt contents
 are included in the timeout report.
 
+During managed publication, a timeout can also include
+`publicationStageEnteredMs`. Each value is milliseconds since the Node worker
+started, measured when it entered that stage. The stages in order are
+`completion`, `output`, `record`, `begin`, `recover`, `resolve`, `readback` and
+`report`. The host samples a separate nonblocking pipe once on timeout.
+Missing, partial or inconsistent samples leave this field absent. The last
+entry cannot prove that a write completed. No stage extends the report
+deadline or authorizes a retry.
+
 The protected fixture also watches the owned control-console pidfd while
 it reads the terminal. A console that exits with the fixture watchdog
 status reports `terminal-watchdog-expired`; an owned console still running
