@@ -14,6 +14,7 @@ from pathlib import Path
 import platform
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,10 @@ checkpoint = actual['load']('chained_candidate', 'strict-candidate-probe.py').lo
 seccomp_program = runpy.run_path(str(HERE / 'strict-desktop-seccomp.py'))['seccomp_program']
 capture, lifecycle, terminal_host = (admission[name] for name in ('capture', 'lifecycle', 'terminal_host'))
 PENDING, FILLED = 'throw Error("SKEL_TODO");', 'return 2;'
-CASES = ('finalize', 'finalize-exterior')
+# Each refusal sits beside a control that takes the same steps and puts the change back.
+CASES = {'finalize': None, 'finalize-exterior': 'FILL_EXTERIOR',
+         'finalize-member': 'FILL_MEMBERS', 'finalize-member-undone': None,
+         'finalize-mode': 'FILL_MODE', 'finalize-mode-undone': None}
 
 
 def check(condition, message):
@@ -35,7 +39,50 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def isolation(fill):
+def mount_table(pid):
+    """{mount point: (ro or rw, filesystem type)} from the kernel's list. A stacked mount refuses."""
+    table = {}
+    for line in Path(f'/proc/{pid}/mountinfo').read_text().splitlines():
+        fields, source = (part.split() for part in line.split(' - ', 1))
+        check(pid == 'self' or fields[4] not in table, 'stacked mount at ' + fields[4])
+        table[fields[4]] = (fields[5].split(',')[0], source[0])
+    return table
+
+
+def mounts(pid, binds):
+    """Every mount in the namespace must be expected, with the expected access and source."""
+    found = mount_table(pid)
+    expected = {'/': ('rw', 'tmpfs'), '/proc': ('rw', 'proc'), '/dev': ('rw', 'tmpfs'),
+                '/dev/pts': ('rw', 'devpts'), '/tmp': ('rw', 'tmpfs')}
+    sources = {**binds, **{f'/dev/{name}': ('rw', f'/dev/{name}') for name in ('null', 'zero', 'full', 'random', 'urandom', 'tty')}}
+    for root in ('/usr', '/lib', '/lib64'):
+        if os.path.isdir(root):
+            sources[root] = ('ro', root)
+            # Bubblewrap binds recursively, so mounts the host has below these trees come too.
+            real = os.path.realpath(root)
+            for point, (_, kind) in mount_table('self').items():
+                if point.startswith(real + '/'):
+                    expected[root + point[len(real):]] = ('ro', kind)
+    for point, (access, source) in sources.items():
+        check(os.path.samestat(os.stat(f'/proc/{pid}/root{point}'), os.stat(source)), 'unexpected source at ' + point)
+        expected[point] = (access, found.get(point, (None, None))[1])
+    check(found == expected, 'unexpected mounts: ' + json.dumps(sorted(set(found.items()) ^ set(expected.items()))))
+    return {point: ' '.join(value) for point, value in sorted(found.items())}
+
+
+def descriptors(pid):
+    """The waiting init process holds only /dev/null, so the CLI can inherit nothing else."""
+    found = {}
+    for name in os.listdir(f'/proc/{pid}/fd'):
+        link = f'/proc/{pid}/fd/{name}'
+        info = os.stat(link)
+        null = stat.S_ISCHR(info.st_mode) and (os.major(info.st_rdev), os.minor(info.st_rdev)) == (1, 3)
+        found[name] = '/dev/null' if null else os.readlink(link)
+    check(found == dict.fromkeys('012', '/dev/null'), 'unexpected descriptors: ' + json.dumps(found))
+    return found
+
+
+def isolation(fill, binds):
     """Host-side view of the namespace before the client may start."""
     pid = fill.init_pid
     proc = Path('/proc') / str(pid)
@@ -48,10 +95,9 @@ def isolation(fill):
         'noInheritedEnvironment': environ <= {'PWD'},
         'onlyDisposableHome': (os.listdir(proc / 'root/home') == ['agent'] and os.listdir(proc / 'root/home/agent') == ['.claude']
                                and os.listdir(proc / 'root/home/agent/.claude') == []),
-        'noHostMounts': not any(os.path.lexists(proc / 'root' / name) for name in ('mnt', 'root', 'var')),
     }
     check(all(found.values()), 'isolation unavailable: ' + json.dumps(found))
-    return found
+    return {**found, 'mounts': mounts(pid, binds), 'descriptors': descriptors(pid)}
 
 
 class ChainedLauncher(admission['NamespaceLauncher']):
@@ -78,7 +124,10 @@ class ChainedLauncher(admission['NamespaceLauncher']):
         started = lifecycle['started_at']
         check(lifecycle['parent_of'](outer) == os.getpid() and lifecycle['parent_of'](init) == outer
               and since <= started(outer) <= started(init), 'namespace ancestry')
-        self.isolation = isolation(fill)
+        self.isolation = isolation(fill, {
+            '/work': ('rw', stage), '/home/agent': ('rw', host / 'home'), '/control': ('rw', host / 'control'),
+            '/etc/passwd': ('ro', host / 'passwd'), '/etc/group': ('ro', host / 'group'), '/opt/claude': ('ro', self.client),
+            '/opt/node': ('ro', self.node), '/opt/inner.mjs': ('ro', HERE / 'strict-actual-fill-inner.mjs')})
         self.identity = (boot_id, fill.namespace, since, outer, started(outer), outer_fd)
         namespace = {'pidNs': fill.namespace, 'since': since, 'process': fill.process, 'outer': outer, 'outerFd': outer_fd,
                      'members': {}, 'digests': {name: sha256((Path(f'/proc/{init}/root/work') / name).read_bytes()).hexdigest()
@@ -126,29 +175,30 @@ def exercise(client, node, scratch, case, check_pins):
         selected = launcher.prepare_approved(case, 'chained', finalization=True)
         directory = selected.directory.parent
         candidate, stage = directory / 'candidate', directory / 'stage-first'
-        approved = {name: (candidate / name).read_text() for name in capture['MEMBERS']}
+        approved = {name: [(candidate / name).read_text(), 0o600] for name in capture['MEMBERS']}
         (candidate / 'plan.js').write_text('changed after approval\n')
         admitted = admit(launcher, selected, stage)
-        check(admitted == {name: sha256(text.encode()).hexdigest() for name, text in approved.items()}, 'approved bytes not staged')
+        check(admitted == {name: sha256(text.encode()).hexdigest() for name, (text, _) in approved.items()}, 'approved bytes not staged')
         before = capture['snapshot']((selected,))
         active = launcher.active
         done = launcher.run_client(active)
         check(capture['snapshot']((selected,)) == before and launcher.peers_live(active.generation), 'host state changed during the fill')
-        refused = False
+        refused = None
         try:
             receipt = launcher.finalize_active(active)
-        except RuntimeError as exc:
-            check(case == 'finalize-exterior' and str(exc) == 'verify-finalization-receipt did not return a report', str(exc))
-            refused = True
-        check(refused == (case == 'finalize-exterior'), 'exterior drift was finalized')
+        except admission['FinalizationRefused'] as exc:
+            refused = str(exc)
+        check(refused == CASES[case], f'expected {CASES[case]}, got {refused}')
         check(launcher.active is None and launcher.supervisor.stop_proved(active.namespace), 'stop unproven')
         report = subprocess.run([node, HERE / 'strict-chained-run-check.mjs', directory], env={}, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=20, check=True)
         stores = json.loads(report.stdout)
-        expected_plan = approved['plan.js'].replace(PENDING, FILLED)
-        if refused:
-            expected_plan = expected_plan.replace('// fixture exterior', '// changed exterior')
-        final = {**approved, 'plan.js': expected_plan}
+        plan = approved['plan.js'][0].replace(PENDING, FILLED)
+        if case == 'finalize-exterior':
+            plan = plan.replace('// fixture exterior', '// changed exterior')
+        final = {**approved, 'plan.js': [plan, 0o700 if case == 'finalize-mode' else 0o600]}
+        if case == 'finalize-member':
+            final['extra.txt'] = ['extra\n', 0o644]
         check(stores['approvals'] == 1 and stores['approvedCaptureVersion'] == selected.expected['captureVersion']
               and stores['approved'] == approved, 'approved capture changed')
         check(stores['admissions'] == 'revoked' and stores['activeGeneration'] is None and stores['receipts'] == 1
@@ -156,7 +206,7 @@ def exercise(client, node, scratch, case, check_pins):
               and stores['stopKind'] == 'finalization-forced', 'stop record')
         check(stores['final'] == final, 'final capture')
         if refused:
-            check(stores['refusal'] == 'FILL_EXTERIOR' and not stores['outputsExist'] and stores['published'] is None, 'refusal')
+            check(stores['refusal'] == refused and not stores['outputsExist'] and stores['published'] is None, 'refusal')
         else:
             check(stores['refusal'] is None and stores['completion'] and stores['published']['files'] == final
                   and stores['finalCaptureVersion'] == receipt['finalCaptureVersion'], 'publication')
@@ -166,6 +216,26 @@ def exercise(client, node, scratch, case, check_pins):
                 'outputVersion': None if refused else stores['published']['outputVersion']}
     finally:
         launcher.cleanup()
+
+
+def run_cases(scratch, run):
+    """Run every case. A late finalization worker is reported as it is in the admission probe:
+    it is never a refusal, so a case that expects one fails too."""
+    runs = []
+    try:
+        for case in CASES:
+            runs.append(run(case))
+    except admission['FinalizationReportTimeout'] as exc:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        if hasattr(exc, 'cleanup_error'):
+            raise
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.role, **exc.progress}))
+        raise SystemExit(1)
+    except BaseException:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        raise
+    return runs
 
 
 def main():
@@ -197,11 +267,7 @@ def main():
         parser.error(str(exc))
     scratch = Path(tempfile.mkdtemp(prefix='strict-chained-run-')).resolve()
     started = time.monotonic()
-    try:
-        runs = [exercise(executables['client'], executables['node'], scratch, case, check_pins) for case in CASES]
-    except BaseException:
-        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
-        raise
+    runs = run_cases(scratch, lambda case: exercise(executables['client'], executables['node'], scratch, case, check_pins))
     shutil.rmtree(scratch)
     print(json.dumps({'ok': True, 'strictState': 'unverified', 'approval': 'mock', 'runs': runs, 'scratchRemoved': not scratch.exists(),
                       'seconds': round(time.monotonic() - started, 1), 'kernel': platform.release(),

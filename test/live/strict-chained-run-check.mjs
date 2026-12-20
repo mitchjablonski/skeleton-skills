@@ -15,7 +15,7 @@ const { context, current, authority: { state, journal } } = read('history', 'aut
 const stop = read('stop-evidence', 'stop-evidence.json');
 const [receipt] = stop.receipts;
 const stopContext = { ...context, reviewRoundId: state.reviewRoundId };
-const texts = version => Object.fromEntries(openCaptureStore(paths.captures).get(version).files.map(file => [file.path, file.text]));
+const texts = version => Object.fromEntries(openCaptureStore(paths.captures).get(version).files.map(file => [file.path, [file.text, file.unixMode]]));
 
 let completion = null, refusal = null;
 try {
@@ -31,7 +31,8 @@ if (fs.existsSync(publication)) {
   const { current: selected } = openStrictProtectedPublicationStore(publication, { projectId: context.projectId, outputDirectory: outputs,
     lookupEnrollment: () => ({ authorityDirectory: paths.authority, captureDirectory: paths.captures }) }).resolve();
   const root = path.join(outputs, selected.outputVersion);
-  published = { ...selected, files: Object.fromEntries(['context.txt', 'plan.js'].map(name => [name, fs.readFileSync(path.join(root, name), 'utf8')])) };
+  published = { ...selected, files: Object.fromEntries(fs.readdirSync(root).map(name => [name,
+    [fs.readFileSync(path.join(root, name), 'utf8'), fs.statSync(path.join(root, name)).mode & 0o7777]])) };
 }
 process.stdout.write(JSON.stringify({
   approvals: journal.filter(entry => entry.result.kind === 'committed' && entry.result.action === 'approve').length,

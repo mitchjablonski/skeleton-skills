@@ -10,6 +10,7 @@ from math import ceil
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import select
 import shutil
@@ -33,6 +34,12 @@ ReportTimeout = capture['binding']['ReportTimeout']
 handoff = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-supervisor-handoff.py'))
 x11_slot = runpy.run_path(str(HERE / 'strict-x11-slot.py'))
 StopHandoff, StopUnproven = handoff['StopHandoff'], handoff['StopUnproven']
+
+
+class FinalizationRefused(StopUnproven):
+    """The stop is recorded, but the host worker refused the final capture with this code."""
+
+
 runtime_policy = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-runtime-policy.py'))
 MAX_RECEIPT_BYTES = runtime_policy['MAX_RECEIPT_BYTES']
 RUNTIME_ROLE = 'node-channel-control'
@@ -695,6 +702,8 @@ class NamespaceLauncher(CaptureLauncher):
             if self.supervisor.stop_proved(namespace):
                 self.active = None
         result = self.finalization_worker(fill.generation, 'verify-finalization-receipt', json.dumps(receipt))
+        if type(result) is dict and set(result) == {'refused'} and re.fullmatch('(FILL|COMPLETION)_[A-Z_]+', str(result['refused'])):
+            raise FinalizationRefused(result['refused'])
         if result != {key: receipt[key] for key in ('finalCaptureVersion', 'stopEvidenceVersion')}:
             raise StopUnproven('finalization-record-unavailable')
         return receipt
