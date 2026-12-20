@@ -117,10 +117,6 @@ def _refuse(code):
     return {"phase": "console", "ok": False, "code": code}
 
 
-def _call_release(release_fn):
-    return release_fn() is True
-
-
 def _release_terminal(spec):
     if isinstance(spec, PrivateTerminal):
         return spec.close() is True
@@ -128,7 +124,7 @@ def _release_terminal(spec):
         rel = spec.get("release")
         if callable(rel):
             return rel() is True
-    return True
+    return False
 
 
 def _close_reports(generation):
@@ -277,13 +273,14 @@ def _child_exited_non_destructive(proc):
 def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
     """Build a console phase adapter.
 
-    `select(context)` returns exactly `{"stage": AuthorityStage, "terminal": ...}`,
-    where `terminal` is either a callable factory returning a `PrivateTerminal`
-    (or descriptor dict), a pre-opened descriptor dict `{"tty", "acquireCtty",
-    "closeAfterSpawn", "release"}`, or `None`. Pre-opened dicts with a callable
-    `release` are owned immediately on return from `select(context)`, including
-    on validation refusal paths. `stage_console` defaults to the merged
-    `strict-protected-generation.py` implementation (#602).
+    `select(context)` returns exactly `{"stage": AuthorityStage, "terminal": factory}`,
+    where `factory` is either a zero-argument callable returning a `PrivateTerminal`
+    or a descriptor dict `{"tty", "acquireCtty", "closeAfterSpawn", "release"}` with
+    a callable `release`, or `None`. Pre-opened dicts and `PrivateTerminal` instances
+    passed directly are refused so terminal ownership always starts inside
+    `context.own(...)`, including on interrupted acquisition. `_release_terminal`
+    returns `True` only after a proven release. `stage_console` defaults to the
+    merged `strict-protected-generation.py` implementation (#602).
     """
 
     def adapter(context):
@@ -352,13 +349,6 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
                 pinned.close()
 
         chosen = select(context)
-        # Single owner from the moment a pre-opened terminal descriptor is returned,
-        # including every validation refusal path below.
-        if type(chosen) is dict and type(chosen.get("terminal")) is dict:
-            early_release = chosen["terminal"].get("release")
-            if callable(early_release):
-                context.own(lambda: early_release, _call_release)
-
         if type(chosen) is not dict or frozenset(chosen) != _CHOSEN_KEYS:
             return _refuse("evidence-invalid")
         stage = chosen["stage"]
@@ -370,22 +360,22 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
         if _child_exited_non_destructive(stage.authority):
             return _refuse("step-failed")
 
-        if callable(terminal_spec):
-            def acquire_terminal():
-                try:
-                    return terminal_spec()
-                except OSError as err:
-                    raise context.NotAcquired("terminal-unavailable") from err
-
-            try:
-                acquired = context.own(acquire_terminal, _release_terminal)
-            except context.NotAcquired:
-                return _refuse("prerequisite-unavailable")
-            terminal = acquired.descriptor() if isinstance(acquired, PrivateTerminal) else acquired
-        elif type(terminal_spec) is dict:
-            terminal = terminal_spec
-        else:
+        # Factory-only contract: terminal ownership must live inside context.own
+        # so interrupted acquisition (e.g. SIGTERM inside factory) still releases.
+        if not callable(terminal_spec):
             return _refuse("evidence-invalid")
+
+        def acquire_terminal():
+            try:
+                return terminal_spec()
+            except OSError as err:
+                raise context.NotAcquired("terminal-unavailable") from err
+
+        try:
+            acquired = context.own(acquire_terminal, _release_terminal)
+        except context.NotAcquired:
+            return _refuse("prerequisite-unavailable")
+        terminal = acquired.descriptor() if isinstance(acquired, PrivateTerminal) else acquired
 
         if type(terminal) is not dict or frozenset(terminal) != _TERMINAL_KEYS:
             return _refuse("evidence-invalid")
@@ -395,7 +385,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
         release = terminal["release"]
         if type(acquire_ctty) is not bool or type(close_after_spawn) is not bool:
             return _refuse("evidence-invalid")
-        if release is not None and not callable(release):
+        if not callable(release):
             return _refuse("evidence-invalid")
 
         terminal_fd = _validate_terminal_tty(

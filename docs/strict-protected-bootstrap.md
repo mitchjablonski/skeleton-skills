@@ -387,10 +387,12 @@ strict status remains `unverified`.
 **What it does.** It validates the published `preflight` Node pin, `directories`
 excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
 `stage_console` from `#602` in `lib/strict-protected-generation.py`), and a
-host-supplied raw PTY (either a callable factory owned via `context.own` from
-acquisition, or a pre-opened descriptor dict whose callable `release` is
-registered immediately on return from `select(context)` before validating
-`stage`, `authority`, or `tty`, so refusal paths also close it). It also
+host-supplied raw PTY **factory** (zero-argument callable returning a
+`PrivateTerminal` or descriptor dict with a callable `release`, owned via
+`context.own` so even interrupted acquisition such as `SIGTERM` during setup
+releases it; ready-made dicts and `PrivateTerminal` instances passed directly
+are refused, and `_release_terminal` returns `True` only after a proven
+release — never falling through on a missing callback). It also
 allocates and owns a dedicated gate pipe plus a duplicate of the PTY slave
 descriptor for the readiness-side input admission signal (`#75` comment
 `7878656616`). It then calls `stage_console(stage, launch_console, refresh=True,

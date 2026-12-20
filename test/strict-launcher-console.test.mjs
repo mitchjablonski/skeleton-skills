@@ -329,10 +329,12 @@ def make_adapters(base, *, preflight_fn=None, dirs_fn=None, select_fn=None, cons
         })
         return {"phase": "authority", "ok": True}
     def default_select(c):
-        term = PrivateTerminal.open()
-        if ptys is not None:
-            ptys.append(term)
-        return {"stage": c.published("authority")["stage"], "terminal": term.descriptor()}
+        def open_term():
+            term = PrivateTerminal.open()
+            if ptys is not None:
+                ptys.append(term)
+            return term
+        return {"stage": c.published("authority")["stage"], "terminal": open_term}
     kwargs = {"stage_console": stage_console if stage_fn is None else stage_fn}
     if worker is not None:
         kwargs["worker"] = worker
@@ -489,12 +491,14 @@ def listener_check(c):
     return {"phase": c.phase, "ok": True}
 
 def pre_readiness_select(c):
-    term = PrivateTerminal.open()
-    ptys.append(term)
-    dup_holders.append(os.dup(term.slave.fileno()))
-    # Pre-spawn bytes (18 bytes) must stay queued unread until accept_input() flushes them.
-    write_all(term.master.fileno(), b"approve K7M2-QX9D\r")
-    return {"stage": c.published("authority")["stage"], "terminal": term.descriptor()}
+    def open_term():
+        term = PrivateTerminal.open()
+        ptys.append(term)
+        dup_holders.append(os.dup(term.slave.fileno()))
+        # Pre-spawn bytes (18 bytes) must stay queued unread until accept_input() flushes them.
+        write_all(term.master.fileno(), b"approve K7M2-QX9D\r")
+        return term
+    return {"stage": c.published("authority")["stage"], "terminal": open_term}
 
 real_readiness = make_readiness(lambda c: {
     "enrollment": c.published("history")["enrollment"],
@@ -593,7 +597,7 @@ with open(child_script, "w", encoding="utf-8") as fh:
         "    s = stage_authority(enr, lambda fd: subprocess.Popen([DATA['nodeBin'],'--input-type=module','-e',DATA['authorityJs'],str(fd),json.dumps({**STATE,'admissions':'live'}),'',''], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(fd,), cwd=os.getcwd(), env={}, start_new_session=True), reconcile_history=lambda e: e is enr)\n"
         "    c.publish({'schema':'strict-launcher-authority/v1','process':s.authority,'stage':s,'binding':STATE,'updates':None}); return ok(c)\n"
         "ad['authority'] = auth\n"
-        "ad['console'] = console_mod['make_console'](lambda c: {'stage':c.published('authority')['stage'],'terminal':{'tty':slave_io,'acquireCtty':True,'closeAfterSpawn':True,'release':None}}, stage_console=stage_console)\n"
+        "ad['console'] = console_mod['make_console'](lambda c: {'stage':c.published('authority')['stage'],'terminal':lambda: {'tty':slave_io,'acquireCtty':True,'closeAfterSpawn':True,'release':lambda: (slave_io.close(), True)[1]}}, stage_console=stage_console)\n"
         "ad['readiness'] = readiness_mod['make_adapter'](lambda c: {'enrollment':enr,'selection':SEL,'authority':c.published('authority')['process'],'state':STATE,'generation':c.published('console')})\n"
         "def wait_here(c):\n"
         "    g = c.published('console')\n"
@@ -699,15 +703,36 @@ for bad in (None, [], {"stage": None}, {"stage": object(), "terminal": object(),
     r = rehearse(make_adapters(base, select_fn=lambda c, b=bad: b))
     assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), (bad, r)
 
-# Pre-opened terminal with release is closed by launcher even when chosen has an extra key
+# Factory-only contract: pre-opened dicts and PrivateTerminal instances passed directly are refused.
+_release_fn = console_mod["make_console"].__globals__["_release_terminal"]
+assert _release_fn({}) is False
+assert _release_fn({"release": None}) is False
+assert _release_fn({"release": "nope"}) is False
+assert _release_fn({"release": lambda: 1}) is False
+assert _release_fn(object()) is False
+assert _release_fn({"release": lambda: True}) is True
+
+for direct_kind in ("dict", "instance"):
+    base, sp, pj, sc, pr = make_dirs()
+    _t_direct = PrivateTerminal.open()
+    try:
+        if direct_kind == "dict":
+            r = rehearse(make_adapters(base, select_fn=lambda c, t=_t_direct: {"stage": c.published("authority")["stage"], "terminal": t.descriptor()}))
+        else:
+            r = rehearse(make_adapters(base, select_fn=lambda c, t=_t_direct: {"stage": c.published("authority")["stage"], "terminal": t}))
+        assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), (direct_kind, r)
+    finally:
+        _t_direct.close()
+
+# Extra key in chosen dict refuses evidence-invalid without running factory.
 base, sp, pj, sc, pr = make_dirs()
-_t_extra = PrivateTerminal.open()
-try:
-    r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": c.published("authority")["stage"], "terminal": _t_extra.descriptor(), "extra": 1}))
-    assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
-    assert _t_extra.slave.closed and _t_extra.master.closed, "terminal not closed on extra-key refusal"
-finally:
-    _t_extra.close()
+_extra_called = []
+def _extra_factory():
+    _extra_called.append(True)
+    return PrivateTerminal.open()
+r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": c.published("authority")["stage"], "terminal": _extra_factory, "extra": 1}))
+assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+assert _extra_called == [], "factory must not run when chosen dict is invalid"
 
 base, sp, pj, sc, pr = make_dirs()
 r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": None, "terminal": None}))
@@ -717,31 +742,52 @@ base, sp, pj, sc, pr = make_dirs()
 r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": c.published("authority")["stage"], "terminal": None}))
 assert (r["phase"], r["code"]) == ("console", "prerequisite-unavailable"), r
 
-# Bad stage object (verify console owns and closes terminal before test cleanup)
+# Bad stage object refuses without calling factory.
 base, sp, pj, sc, pr = make_dirs()
-_t_bad_stage = PrivateTerminal.open()
-try:
-    r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": object(), "terminal": _t_bad_stage.descriptor()}))
-    assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
-    assert _t_bad_stage.slave.closed and _t_bad_stage.master.closed, "terminal not closed on bad stage"
-finally:
-    _t_bad_stage.close()
+_bad_stage_called = []
+def _bad_stage_factory():
+    _bad_stage_called.append(True)
+    return PrivateTerminal.open()
+r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": object(), "terminal": _bad_stage_factory}))
+assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+assert _bad_stage_called == [], "factory must not run on bad stage"
 
-# Already-used/closed stage (verify console owns and closes terminal before test cleanup)
+# Already-used/closed stage owns and closes any factory-acquired terminal before test cleanup.
 base, sp, pj, sc, pr = make_dirs()
 _terms = []
 def closed_stage_select(c):
     s = c.published("authority")["stage"]
     s.close()
-    t = PrivateTerminal.open()
-    _terms.append(t)
-    return {"stage": s, "terminal": t.descriptor()}
+    def open_t():
+        t = PrivateTerminal.open()
+        _terms.append(t)
+        return t
+    return {"stage": s, "terminal": open_t}
 try:
     r = rehearse(make_adapters(base, select_fn=closed_stage_select))
     assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
     assert _terms[0].slave.closed and _terms[0].master.closed, "terminal not closed on closed stage"
 finally:
     for _t in _terms:
+        _t.close()
+
+# Interrupted terminal acquisition (SIGTERM raised inside factory after opening PTY)
+# still closes the terminal via context.own and refuses cleanly.
+base, sp, pj, sc, pr = make_dirs()
+_sig_terms = []
+def sigterm_in_factory(c):
+    def open_then_sigterm():
+        t = PrivateTerminal.open()
+        _sig_terms.append(t)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return t
+    return {"stage": c.published("authority")["stage"], "terminal": open_then_sigterm}
+try:
+    r = rehearse(make_adapters(base, select_fn=sigterm_in_factory))
+    assert r["phase"] == "console" and r["cleanup"] == "stopped", r
+    assert _sig_terms and _sig_terms[0].slave.closed and _sig_terms[0].master.closed, "terminal leaked on SIGTERM during acquisition"
+finally:
+    for _t in _sig_terms:
         _t.close()
 
 # Helper: stand-in authority owned via own_pinned_child so external .poll() flips cleanup to "unproven"
@@ -785,16 +831,18 @@ def dead_auth_select(c):
     s = c.published("authority")["stage"]
     os.kill(s.authority.pid, signal.SIGKILL)
     assert wait_for_waitable_child(s.authority.pid, timeout=5.0)
-    t = PrivateTerminal.open()
-    _terms.append(t)
-    return {"stage": s, "terminal": t.descriptor()}
+    def open_t():
+        t = PrivateTerminal.open()
+        _terms.append(t)
+        return t
+    return {"stage": s, "terminal": open_t}
 try:
     ad = make_adapters(base, enrollment=_enr_pre, select_fn=dead_auth_select)
     ad["authority"] = make_pinned_authority_adapter(_enr_pre, rc_seen=_rc_pre)
     r = rehearse(ad)
     assert (r["phase"], r["code"], r["cleanup"]) == ("console", "step-failed", "stopped"), r
     assert _rc_pre and _rc_pre[0] is None, f"console reaped authority before teardown: {_rc_pre}"
-    assert _terms[0].slave.closed and _terms[0].master.closed, "terminal not closed on dead authority"
+    assert _terms == [], "factory must not run when authority already exited"
 finally:
     for _t in _terms:
         _t.close()
@@ -811,9 +859,11 @@ def mid_stage_kill(stage, launch_console, *, refresh=False, launch_check=False):
         return p
     return stage_console(stage, wrap, refresh=refresh, launch_check=launch_check)
 def mid_select(c):
-    t = PrivateTerminal.open()
-    _terms_mid.append(t)
-    return {"stage": c.published("authority")["stage"], "terminal": t.descriptor()}
+    def open_t():
+        t = PrivateTerminal.open()
+        _terms_mid.append(t)
+        return t
+    return {"stage": c.published("authority")["stage"], "terminal": open_t}
 try:
     ad = make_adapters(base, enrollment=_enr_mid, select_fn=mid_select, stage_fn=mid_stage_kill)
     ad["authority"] = make_pinned_authority_adapter(_enr_mid, rc_seen=_rc_mid)
@@ -825,42 +875,46 @@ finally:
     for _t in _terms_mid:
         _t.close()
 
-# Terminal descriptor shape & type checks
-def bad_term(mutate, expected="evidence-invalid", expect_closed=True):
+# Terminal descriptor shape & type checks (returned by factory)
+def bad_term(mutate, expected="evidence-invalid", expect_closed=True, expect_cleanup="stopped"):
     base, sp, pj, sc, pr = make_dirs()
     terms = []
     def sel(c):
-        t = PrivateTerminal.open()
-        terms.append(t)
-        d = mutate(t)
-        return {"stage": c.published("authority")["stage"], "terminal": d}
+        def open_t():
+            t = PrivateTerminal.open()
+            terms.append(t)
+            return mutate(t)
+        return {"stage": c.published("authority")["stage"], "terminal": open_t}
     try:
         r = rehearse(make_adapters(base, select_fn=sel))
-        assert (r["phase"], r["code"]) == ("console", expected), r
+        assert (r["phase"], r["code"], r["cleanup"]) == ("console", expected, expect_cleanup), r
         if expect_closed:
             assert terms[0].slave.closed and terms[0].master.closed, "terminal not closed before test cleanup"
     finally:
         for t in terms:
             t.close()
 
-bad_term(lambda t: None, expected="prerequisite-unavailable", expect_closed=False)
-bad_term(lambda t: [], expect_closed=False)
+# Missing or non-callable release must NOT be reported as cleanup="stopped".
+bad_term(lambda t: {**t.descriptor(), "release": None}, expect_closed=False, expect_cleanup="retained")
+bad_term(lambda t: {**t.descriptor(), "release": "nope"}, expect_closed=False, expect_cleanup="retained")
+bad_term(lambda t: None, expect_closed=False, expect_cleanup="retained")
+bad_term(lambda t: [], expect_closed=False, expect_cleanup="retained")
 bad_term(lambda t: {**t.descriptor(), "extra": 1})
 bad_term(lambda t: {**t.descriptor(), "acquireCtty": 1})
 bad_term(lambda t: {**t.descriptor(), "closeAfterSpawn": "yes"})
-bad_term(lambda t: {**t.descriptor(), "release": "nope"}, expect_closed=False)
 bad_term(lambda t: {**t.descriptor(), "tty": t.slave.fileno()})  # raw int, not FileIO
 bad_term(lambda t: (t.slave.close(), t.descriptor())[1])  # closed FileIO
 
 # Non-PTY FileIO (pipe)
 _pipe_rf = []
 def pipe_term(c):
-    rfd, wfd = os.pipe()
-    rf = os.fdopen(rfd, "rb", buffering=0)
-    _pipe_rf.append(rf)
-    os.close(wfd)
-    return {"stage": c.published("authority")["stage"],
-            "terminal": {"tty": rf, "acquireCtty": True, "closeAfterSpawn": True, "release": lambda: (rf.close(), True)[1]}}
+    def open_p():
+        rfd, wfd = os.pipe()
+        rf = os.fdopen(rfd, "rb", buffering=0)
+        _pipe_rf.append(rf)
+        os.close(wfd)
+        return {"tty": rf, "acquireCtty": True, "closeAfterSpawn": True, "release": lambda: (rf.close(), True)[1]}
+    return {"stage": c.published("authority")["stage"], "terminal": open_p}
 base, sp, pj, sc, pr = make_dirs()
 try:
     r = rehearse(make_adapters(base, select_fn=pipe_term))
@@ -907,12 +961,14 @@ bad_term(lambda t: (os.fchmod(t.slave.fileno(), 0o620), t.descriptor())[1])
 base, sp, pj, sc, pr = make_dirs()
 ptys_a = []
 def sel_a(c):
-    t = PrivateTerminal.open()
-    os.fchmod(t.slave.fileno(), 0o620)
-    ptys_a.append(t)
-    d = t.descriptor()
-    d["acquireCtty"] = False
-    return {"stage": c.published("authority")["stage"], "terminal": d}
+    def open_a():
+        t = PrivateTerminal.open()
+        os.fchmod(t.slave.fileno(), 0o620)
+        ptys_a.append(t)
+        d = t.descriptor()
+        d["acquireCtty"] = False
+        return d
+    return {"stage": c.published("authority")["stage"], "terminal": open_a}
 assert rehearse(make_adapters(base, select_fn=sel_a)) is None
 
 # 0o606 refused on Candidate A (world access)
@@ -947,7 +1003,7 @@ holder_mf = os.fdopen(holder_m, "r+b", buffering=0)
 try:
     def stolen_pty_select(c):
         return {"stage": c.published("authority")["stage"],
-                "terminal": {"tty": holder_sf, "acquireCtty": True, "closeAfterSpawn": True, "release": None}}
+                "terminal": lambda: {"tty": holder_sf, "acquireCtty": True, "closeAfterSpawn": True, "release": lambda: (holder_sf.close(), True)[1]}}
     r = rehearse(make_adapters(base, select_fn=stolen_pty_select))
     assert (r["phase"], r["code"], r["cleanup"]) == ("console", "step-failed", "stopped"), r
 finally:
@@ -985,8 +1041,9 @@ def spy_select(c):
         taken.append(True)
         return orig_take()
     s._take = spy
-    t = PrivateTerminal.open()
-    return {"stage": s, "terminal": t.descriptor()}
+    def open_t():
+        return PrivateTerminal.open()
+    return {"stage": s, "terminal": open_t}
 r = rehearse(make_adapters(base, preflight_fn=bad_sha_pf, dirs_fn=synth_dirs(sp, pj, sc, pr), select_fn=spy_select))
 assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
 assert taken == [], "bad Node sha256 must not consume stage"
@@ -1082,7 +1139,7 @@ base, sp, pj, sc, pr = make_dirs()
 def expired_console(c):
     time.sleep(0.2)
     return make_console(lambda ctx: {"stage": ctx.published("authority")["stage"],
-                                     "terminal": PrivateTerminal.open().descriptor()})(c)
+                                     "terminal": PrivateTerminal.open})(c)
 r = rehearse(make_adapters(base, console_fn=expired_console), deadlines={"console": 0.05})
 assert r["phase"] == "console" and r["code"] == "deadline-exceeded", r
 
@@ -1197,6 +1254,31 @@ def run_direct_gate(mode):
             assert fionread(dup_slave) == 18, "premature gate read terminal bytes"
             assert not os.path.exists(clog)
             return
+        if mode == "premature_split":
+            # Send 0x01 BEFORE readiness closes, then send EOF after readiness reply closes
+            # (or after the worker already exited 4 on the early byte).
+            os.write(gate_w, b"\x01")
+            try:
+                os.write(rs_w, os.urandom(32))
+            except BrokenPipeError:
+                pass
+            os.close(rs_w)
+            rs_w = None
+            while True:
+                try:
+                    chunk = os.read(rr_r, 1024)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+            os.close(gate_w)
+            gate_w = None
+            rc = worker_proc.wait(timeout=3.0)
+            assert rc == 4, (mode, rc)
+            assert select.select([term.master.fileno()], [], [], 0)[0] == [], "premature_split gate emitted banner"
+            assert fionread(dup_slave) == 18, "premature_split gate read terminal bytes"
+            assert not os.path.exists(clog)
+            return
         # Exchange readiness challenge and drain reply through EOF.
         os.write(rs_w, os.urandom(32))
         os.close(rs_w)
@@ -1248,7 +1330,7 @@ def run_direct_gate(mode):
                 pass
         term.close()
 
-for m in ("valid", "empty", "wrong_byte", "extra_bytes", "premature"):
+for m in ("valid", "empty", "wrong_byte", "extra_bytes", "premature", "premature_split"):
     run_direct_gate(m)
 
 assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
