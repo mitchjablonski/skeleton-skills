@@ -201,7 +201,7 @@ def exercise(case, root):
         def exited(self, ns):
             if odd_exit:
                 return odd_exit.pop()
-            if group and listeners[-1].poll() is None:
+            if (group or case == 'no-returncode') and listeners[-1].poll() is None:
                 listeners[-1].kill()
                 listeners[-1].wait(timeout=2)
             return group_exited(ns.wrapper) if group else ns.wrapper.poll() is not None
