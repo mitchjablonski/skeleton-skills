@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
-import { enrollProject, useStandIn } from "./fixtures/strict-launcher-enrollment.mjs";
+import { enrollProject } from "./fixtures/strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -57,7 +57,7 @@ function setup(t) {
   fs.writeFileSync(at("tools/browser.py"), BROWSER, { mode: 0o755 });
   fs.writeFileSync(at("tools/browser"), elfFor(at("tools/browser.py")), { mode: 0o755 });
   // The real history helper, after the same synthetic operator metadata.
-  fs.writeFileSync(at("tools/helper.mjs"), `${useStandIn}import { mock } from "node:test";
+  fs.writeFileSync(at("tools/helper.mjs"), `import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
 mockOperatorMetadata(mock, ${JSON.stringify(at("store"))});
 await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});

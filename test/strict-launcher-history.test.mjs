@@ -9,7 +9,8 @@ import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/stric
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { retainProtectedStopRequest } from "../lib/strict-protected-history.mjs";
 import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
-import { lockName, openLauncherEnrollment } from "./fixtures/strict-launcher-enrollment.mjs";
+import { openLauncherEnrollment } from "../lib/strict-launcher-enrollment.mjs";
+import { lockName } from "./fixtures/strict-launcher-enrollment.mjs";
 import { ROOT, enroll, fixture, key, sha256, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
 const EVIDENCE = "history evidence-invalid", UNAVAILABLE = "history prerequisite-unavailable";
