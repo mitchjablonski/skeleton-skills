@@ -959,12 +959,18 @@ been run with a stand-in browser that never opens a display.
 
 **Seat check** (`lib/strict-launcher-seat.py`, window mode only). Just before Chrome starts,
 and again once the page has loaded, the phase checks that `:0` has WSLg's layout and hasn't
-changed. After a launcher restart it must also match the first check. It stats
-files and reads the mount table. It never opens or connects to the socket.
+changed. After a launcher restart it must also match the first check. It only
+stats files and reads the mount table and `/proc/net/unix`. It never opens or connects to
+the socket.
 - `/mnt/wslg` and `/tmp/.X11-unix` must each be mounted once, from one tmpfs. The second must
   be the read-only view of `/mnt/wslg/.X11-unix`, with nothing mounted over it or the socket.
 - `X0` must be a socket, and the same file through both paths, on the device that the mount
   table names.
+- No socket in `/proc/net/unix` may have the abstract address `@/tmp/.X11-unix/X0`, listening
+  or not. X clients may try it before the file. WSLg's server is in the same network
+  namespace, but on the WSLg we checked it has no abstract socket. So one listed here is
+  unexpected, and the check refuses. If a later WSLg adds one, every window launch refuses
+  until this rule is reviewed.
 - Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
   not have changed. Any file added to or removed from the X directory counts as a change. For
   `/mnt/wslg` itself only a replacement does, because WSLg's audio sockets and logs are there too.
@@ -975,9 +981,12 @@ A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else i
 **What the seat check can't promise:**
 - that it is WSLg's own socket. The same user could replace `X0` before the first check;
 - who listens on the socket, or that anyone does;
-- which server Chrome reached. X clients may first try an abstract address of the same
-  name, which has no file to stat. Any program in this network namespace could listen there;
-- that nothing changed and changed back between the two checks, or changed after the second;
+- which server Chrome reached. The list shows only this network namespace, and only at the
+  moment it's read. An abstract listener that starts later, or comes and goes between the two
+  checks, isn't seen. One could also be missed while other sockets open and close. And if
+  the socket file can't be connected to, libxcb tries TCP `localhost:6000` for `:0`, which
+  this check doesn't look at;
+- that nothing else changed and changed back between the two checks, or changed after the second;
 - that the window is visible, on the right screen, or the only one that looks like it;
 - who else uses the display, captures the screen, or watches from Windows.
 
