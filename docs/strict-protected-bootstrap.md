@@ -229,9 +229,10 @@ restart, makes new directories under them, `s-` and `p-` plus eight random hex d
 A taken name refuses. `privatePath` can be 50 bytes in all, so its parent can be 39.
 
 A launch that keeps its files doesn't block the next one. `leftovers` lists the launch
-directories that were already there. Nothing opens, reuses or deletes them, so they
-pile up until a person removes them. No phase shows the list to a person yet. It can
-include a launch that is still running, because nothing here tells the two apart.
+directories that were already there, but not a file or link with such a name. Nothing
+opens, reuses or deletes them, so they pile up until a person removes them. No phase
+shows the list to a person yet. It can include a launch that is still running, because
+nothing here tells the two apart.
 
 **Long-lived pinned spawn (`sts-wump`, `sts-cg84`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, validate every descriptor in `pass_fds` with `os.fstat(fd)` before opening the executable (so a closed descriptor cannot collide with the executable fd), set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `own_pinned_child` always starts a new session (`start_new_session=True`). `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables and transfers stdio without reaping the leader early. Process-group `stop`/`exited` callbacks keep the leader unreaped via `os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)` until no other member belongs to the process group or session, send `SIGKILL` to the group and rescan before reaping (blocking forking descendants from slipping past the scan), and latch the handle so a later `stop` never signals a reused PGID. When other code calls `poll()` or `wait()` on the handle first, `exited()` returns `None` (so `lost_child()` detects the dead child and stops before the next phase), `stop()` skips signaling, and teardown reports `unproven`. Descendants that call `setpgid()` stay visible via session ID (`exited()` stays `False`, though `os.killpg` only signals the leader's process group); descendants that call `setsid()` escape group and session tracking.
 

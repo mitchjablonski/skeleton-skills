@@ -216,7 +216,9 @@ def _earlier_launches(parents):
             or not _safe_ancestors(parent)
         ):
             raise ValueError("unsafe parent")
-        found.update(os.path.join(parent, name) for name in os.listdir(parent) if _LAUNCH_NAME.fullmatch(name))
+        with os.scandir(parent) as entries:
+            found.update(entry.path for entry in entries
+                         if _LAUNCH_NAME.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False))
     return tuple(sorted(found))
 
 
@@ -231,7 +233,7 @@ def _make_private_dir_hooks(context, target_path, label):
             os.mkdir(target_path, 0o700)
         except FileExistsError:
             raise context.NotAcquired(f"{label}-exists")
-        except (FileNotFoundError, PermissionError):
+        except OSError:  # A missing or read-only parent, or a full disk. Nothing was made.
             raise context.NotAcquired("prerequisite-unavailable")
         # After mkdir succeeded, raise NotAcquired ONLY if removal is proven.
         fd = None

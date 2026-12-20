@@ -1000,11 +1000,15 @@ kept, _ = launch("store-outcome-unknown", "retained")
 for path in kept:
     with open(path + "/evidence", "w") as f:
         f.write(path)
-os.mkdir(runs + "/unrelated")
+for name in ("unrelated", "s-000000000", "xs-00000000", "s-0000000G"):  # Not quite a launch's name.
+    os.mkdir(runs + "/" + name)
+open(runs + "/s-00000001", "w").close()  # Not directories.
+os.symlink(kept[0], runs + "/p-00000001")
+others = {"unrelated", "s-000000000", "xs-00000000", "s-0000000G", "s-00000001", "p-00000001"}
 for _ in range(2):
     paths, leftovers = launch()
     assert leftovers == tuple(sorted(kept)) and not set(paths) & set(kept), (leftovers, kept)
-    assert sorted(os.listdir(runs)) == sorted([*map(os.path.basename, kept), "unrelated"])
+    assert sorted(os.listdir(runs)) == sorted([*map(os.path.basename, kept), *others])
     assert [open(path + "/evidence").read() for path in kept] == list(kept)
 # A restart gets new ones too, and the first launch's are gone by then.
 def agent(c):
@@ -1021,6 +1025,22 @@ names = {"s": os.path.basename(kept[0]), "p": "p-00000000"}
 assert run_with({"preflight": make_ok_preflight(), "directories": make(fresh_name=names.get)}) == refusal("directories", "evidence-invalid", "not-started")
 assert open(kept[0] + "/evidence").read() == kept[0] and not os.path.exists(runs + "/p-00000000")
 
+# A full disk at either directory: nothing was made, so nothing is kept or in doubt.
+mkdir = os.mkdir
+for kind, cleanup in (("s", "not-started"), ("p", "stopped")):
+    def full(path, *args, **options):
+        if os.path.basename(path).startswith(kind + "-"):
+            raise OSError(28, "No space left on device")
+        return mkdir(path, *args, **options)
+    before = sorted(os.listdir(runs))
+    os.mkdir = full
+    try:
+        assert run_with({"preflight": make_ok_preflight(), "directories": make()}) == refusal("directories", "prerequisite-unavailable", cleanup), kind
+    finally:
+        os.mkdir = mkdir
+    assert sorted(os.listdir(runs)) == before, kind
+launch()
+
 # The parents: each refusal, then the same launch with only its cause put right.
 os.symlink(runs, base + "/link")
 os.makedirs(base + "/open/inside", 0o700)
@@ -1036,6 +1056,9 @@ for key in ("scratch_parent", "private_parent"):
     for mode in (0o750, 0o701, 0o1777):
         os.chmod(base + "/hidden", mode)
         refused("evidence-invalid", **{key: base + "/hidden"})
+    if os.geteuid():
+        os.chmod(base + "/hidden", 0o300)  # It can't be listed, so nothing can say what is there.
+        assert run_with({"preflight": make_ok_preflight(), "directories": make(**{key: base + "/hidden"})}) == refusal("directories", "step-failed", "not-started")
     os.chmod(base + "/hidden", 0o700)
     launch(**{key: base + "/hidden"})
 # The private path may be 50 bytes in all.
