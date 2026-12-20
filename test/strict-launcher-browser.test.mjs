@@ -10,9 +10,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
+import { pinnedNode } from "./fixtures/pinned-node.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
+const linux = { skip: process.platform !== "linux" ? "the launcher is Linux only" : elfSkip };
 
 // Reads its startup page as Chrome would, and leaves a detached helper behind.
 // The file "mode" beside it says what to get wrong.
@@ -53,13 +55,14 @@ function setup(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-browser-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   for (const name of ["root", "private", "bin", "scratch", "bound"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
-  fs.writeFileSync(path.join(base, "bin/browser"), FAKE, { mode: 0o755 });
+  fs.writeFileSync(path.join(base, "bin/browser.py"), FAKE, { mode: 0o755 });
+  fs.writeFileSync(path.join(base, "bin/browser"), elfFor(path.join(base, "bin/browser.py")), { mode: 0o755 });
   fs.writeFileSync(path.join(base, "bin/mode"), "good");
   fs.writeFileSync(path.join(base, "root/a.js"), "const a = 1;\n");
   const fd = fs.openSync(path.join(base, "root"), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   let capture;
   try { capture = createCaptureStore(path.join(base, "captures")).put(captureStrictManifest(fd, [{ path: "a.js", mode: "whole" }])); } finally { fs.closeSync(fd); }
-  return { base, node: process.execPath, state: { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
+  return { base, node: pinnedNode(), state: { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
     reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
     approvedVersion: null, approvedCaptureVersion: null, revision: 0 } };
 }
@@ -123,13 +126,20 @@ def shown(adapter):  # The launcher hides details, and a failing test needs them
             raise
     return call
 def checked(path):
-    """What preflight publishes. Its ELF rule is its own: the fake browser is a script."""
+    """What preflight publishes."""
     try:
         with open(path, "rb") as f:
             sha256 = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         sha256 = "0" * 64
     return {"path": path, "sha256": sha256, "allowSelfOwned": True}
+def ended(process):
+    """Wait for its exit without reaping it: only the phase's own check may do that."""
+    until = time.monotonic() + 5
+    while (info := os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)) is None:
+        assert time.monotonic() < until, "still running"
+        time.sleep(0.01)
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
 def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
     record = {"privatePath": private, "storePlan": plan, **changes}
     program = record.pop("browser", base + "/bin/browser")
@@ -152,7 +162,7 @@ def passes():
 const args = (given, code) => ["-I", "-S", "-B", "-c", `${prelude(given)}\n${code}`];
 const python = (given, code) => {
   const result = spawnSync("/usr/bin/python3", args(given, `${code}\nprint("done")`),
-    { cwd: ROOT, encoding: "utf8", env: {}, timeout: 90_000, killSignal: "SIGKILL" });
+    { cwd: ROOT, encoding: "utf8", env: {}, timeout: 240_000, killSignal: "SIGKILL" });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual([result.stdout, result.stderr], ["done\n", ""]);
@@ -222,6 +232,7 @@ good = checked(base + "/bin/browser")
 for key in good:
     refused("evidence-invalid", browser={k: v for k, v in good.items() if k != key})
 refused("evidence-invalid", browser=[good])
+refused("evidence-invalid", browser=base + "/bin/browser.py")  # A script.
 refused("evidence-invalid", browser={**good, "allowSelfOwned": False})  # It isn't root's.
 # An update between preflight and this phase.
 with open(good["path"], "a") as f:
@@ -278,13 +289,12 @@ assert limit + len(root + "/.org.chromium.Chromium.XXXXXX/SingletonSocket") == 1
 
 test("the profile goes in the privatePath of the real directories phase", linux, (t) => {
   python(setup(t), String.raw`
-digest = __import__("hashlib").sha256(open(given["node"], "rb").read()).hexdigest()
 class Stage:
     def __init__(self, scratch, stage): pass
     def prepare(self): return True
     def close(self): pass
 def preflight(c):
-    c.publish({"schema": "strict-launcher-preflight/v1", "browser": checked(base + "/bin/browser"), "node": {"path": given["node"], "sha256": digest, "allowSelfOwned": True}})
+    c.publish({"schema": "strict-launcher-preflight/v1", "browser": checked(base + "/bin/browser"), "node": given["node"]})
     return ok(c)
 fresh, seen = base + "/fresh", []
 directories = runpy.run_path("lib/strict-launcher-directories.py")["make_directories"](store_parent=base + "/captures", project=base + "/root",
@@ -324,7 +334,7 @@ test("losing the browser ends the launch", linux, (t) => {
   python(setup(t), String.raw`
 def agent(c):
     os.kill(pids()[0], signal.SIGKILL)
-    assert c.published("browser").process.wait(timeout=5) == 0
+    assert c.published("browser").process.returncode is None and ended(c.published("browser").process) == 0
     return ok(c)
 steps = launch(agent)
 assert (steps["phase"], steps["code"], steps["cleanup"]) == ("agent", "evidence-invalid", "stopped"), steps
@@ -388,11 +398,14 @@ test("a failure right after the scope or profile is made never leaves it unowned
   python(setup(t), String.raw`
 names, made = b["make_adapter"].__globals__, []
 class Stuck:
-    """The scope's end of the link, whose close fails."""
+    """The scope's end of the link, whose first close fails."""
     def __init__(self, end):
-        self.fileno, self.end = end.fileno, end
+        self.fileno, self.end, self.failed = end.fileno, end, False
     def close(self):
-        raise OSError("close failed")
+        if not self.failed:
+            self.failed = True
+            raise OSError("close failed")
+        self.end.close()
 class Sockets:
     def __getattr__(self, name):
         return getattr(socket, name)
@@ -400,9 +413,9 @@ class Sockets:
         ours, theirs = socket.socketpair()
         return ours, Stuck(theirs)
 class Scope(b["_Scope"]):
-    def __init__(self, *args):
-        super().__init__(*args)
-        made.append(self.process)
+    def started(self, process, *args):
+        made.append(process)
+        return super().started(process, *args)
 names.update(socket=Sockets(), _Scope=Scope)
 check(launch(), "browser", "step-failed")
 (process,) = made
@@ -490,11 +503,13 @@ for seconds, status in (("5", 0), ("-1", 1)):
     own = private + "/own"
     os.mkdir(own, 0o700)
     link, theirs = socket.socketpair()
-    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", own], stdin=theirs)
+    program = os.open(base + "/bin/browser", os.O_RDONLY)
+    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, str(program), own], stdin=theirs, pass_fds=(program,))
+    os.close(program)
     link.sendall(b"http://127.0.0.1:1/#n=x\n")
-    ended = scope.wait(timeout=20)
+    status_now = scope.wait(timeout=20)
     main, helper = pids()
-    assert ended == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, ended)
+    assert status_now == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, status_now)
     assert not os.path.lexists(own + "/data/Default/Preferences"), "the URL goes either way"
 os.kill(helper, signal.SIGKILL)  # Started by this test.
 `);

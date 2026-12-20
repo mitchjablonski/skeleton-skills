@@ -30,7 +30,7 @@ import time
 _EXEC = runpy.run_path(str(Path(__file__).resolve().with_name("strict-pinned-exec.py")))
 _is_canonical_abs = _EXEC["is_canonical_abs"]
 _PYTHON = "/usr/bin/python3"  # Runs the launcher too.
-_PR_SET_PDEATHSIG, _PR_SET_CHILD_SUBREAPER = 1, 36
+_PR_SET_CHILD_SUBREAPER = 36
 _WALL = 0x40000000  # Wait for every kind of child, or "no children left" could be wrong.
 _CLEAR_SECONDS = 5
 _MAX_URL = 256
@@ -103,26 +103,22 @@ def _record(scope, held):
 
 # --- The scope process ---
 
-def _start_browser(browser, root, libc):
-    """The only place the browser starts. It must take the pinned descriptor from
-    lib/strict-pinned-exec.py instead of a path before the slot is filled."""
-    scope = os.getpid()
-
-    def die_with_scope():
-        if libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0 or os.getppid() != scope:
-            os._exit(127)
-
+def _start_browser(browser, root):
+    """The only place the browser starts: from the descriptor that the launcher checked."""
     # No debugging switch, no --no-sandbox and no URL: Chrome opens the one in its
     # Preferences. The resolver rule keeps it from looking up any outside host. TMPDIR
     # and --disable-dev-shm-usage keep its socket directory and shared memory inside the
     # profile, so a forced stop leaves nothing elsewhere.
-    command = [browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-               "--disable-extensions", "--disable-background-networking", "--disable-dev-shm-usage",
-               "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", f"--user-data-dir={root}/data"]
-    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            cwd="/", start_new_session=True, env={"HOME": root, "TMPDIR": root,
-                                "PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": "disabled:"},
-                            preexec_fn=die_with_scope)
+    switches = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                "--disable-extensions", "--disable-background-networking", "--disable-dev-shm-usage",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", f"--user-data-dir={root}/data"]
+    try:
+        return _EXEC["spawn_open_pinned"](
+            browser, switches, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(), cwd="/", start_new_session=True, preexec_fn=_EXEC["make_pdeathsig_preexec"](), cloexec_exe=True,
+            env={"HOME": root, "TMPDIR": root, "PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": "disabled:"})
+    finally:
+        os.close(browser)
 
 
 def _clear():
@@ -179,7 +175,7 @@ def _scope(browser, root):
         url = sys.stdin.buffer.readline(_MAX_URL)
         if url.endswith(b"\n"):
             _write_profile(root, url[:-1].decode("ascii"))
-            _watch(_start_browser(browser, root, libc))
+            _watch(_start_browser(int(browser), root))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
     finally:
@@ -237,20 +233,23 @@ def _private(directory, plan):
 class _Scope:
     """The launcher's handle on one scope process and on what it reported."""
 
-    def __init__(self, browser, profile):
+    def __init__(self, profile):
         self.profile, self.members = profile, []
         self.link, self.theirs = socket.socketpair()
-        try:
-            self.process = subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, profile.root],
-                                            stdin=self.theirs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                            cwd="/", env={}, start_new_session=True)
-        except BaseException:
-            self.link.close()
-            self.theirs.close()
-            raise
+
+    def started(self, process, _stop, exited):
+        """own_pinned_child()'s wrap. Only its exited() may reap the process. Its stop()
+        isn't used: it would give the scope no chance to clear up."""
+        self.process, self._exited = process, exited
+        return self
+
+    def close(self):
+        self.link.close()
+        self.theirs.close()
+        return True
 
     def open(self, url):
-        self.theirs.close()  # Not in __init__: after the start, nothing may fail before the scope is owned.
+        self.theirs.close()  # Only now: before the scope is owned, nothing may fail.
         self.link.sendall(url.encode() + b"\n")
 
     def receive(self):
@@ -270,52 +269,67 @@ class _Scope:
 
     def exited(self):
         """True only if the scope reported that nothing is left. Any other end is unknown."""
-        status = self.process.poll()
+        gone = self._exited(self.process)
         self.receive()
-        if status == 0:
-            self.link.close()
-        return False if status is None else True if status == 0 else None
+        return None if gone and self.process.returncode != 0 else gone
 
     def stop(self):
         """Ask, then force. Whatever happens, the file with the URL goes."""
         try:
-            self.process.send_signal(signal.SIGCONT)  # Does nothing once it has been reaped.
+            if self._exited(self.process) is False:  # Not reaped, so the pid is still its own.
+                os.kill(self.process.pid, signal.SIGCONT)
             try:
                 self.link.shutdown(socket.SHUT_RDWR)
-                self.process.wait(_ASK_SECONDS)
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError:
                 pass
-            if self.process.poll() != 0:
+            until = time.monotonic() + _ASK_SECONDS
+            while self._exited(self.process) is False and time.monotonic() < until:
+                time.sleep(0.01)
+            if self.exited() is not True:
                 self._force()
         finally:
             _forget(self.profile.root, self.profile.made)
 
     def _force(self):
         self.receive()
-        if self.process.poll() is None:
+        if self._exited(self.process) is False:
             self.members += _record(self.process.pid, {})  # What a stuck scope hasn't reported.
-            self.process.kill()
+            os.kill(self.process.pid, signal.SIGKILL)
         for pidfd in self.members:
             try:
                 signal.pidfd_send_signal(pidfd, signal.SIGKILL)
             except OSError:
                 pass  # Already gone.
         until = time.monotonic() + _FORCE_SECONDS
-        while time.monotonic() < until and (self.process.poll() is None or not all(map(_ended, self.members))):
+        while time.monotonic() < until and (self._exited(self.process) is False or not all(map(_ended, self.members))):
             time.sleep(0.01)
 
 
-def _same_browser(browser, places):
-    """None if the binary is still the one preflight checked, else a refusal code. It
-    starts by path afterwards, so a change after this isn't seen (_start_browser)."""
-    try:
-        _EXEC["open_pinned_browser"](browser["path"], browser["sha256"], excluded_roots=[*map(os.path.realpath, places)],
-                                        allow_self_owned=browser["allowSelfOwned"]).close()
-    except (KeyError, TypeError):
-        return "evidence-invalid"
-    except _EXEC["PinnedExecError"] as error:
-        return error.code
-    return None
+def _own_browser(context, browser, places):
+    """Open the binary that preflight checked, if it is still the same one, and own the
+    descriptor. Raises NotAcquired with the refusal code."""
+    def opened():
+        try:
+            pinned = _EXEC["open_pinned_browser"](browser["path"], browser["sha256"], excluded_roots=[*map(os.path.realpath, places)],
+                                                  allow_self_owned=browser["allowSelfOwned"])
+        except (KeyError, TypeError) as error:
+            raise context.NotAcquired("evidence-invalid") from error
+        except _EXEC["PinnedExecError"] as error:
+            raise context.NotAcquired(error.code) from error
+        if not pinned.is_elf:  # A script would need its path again to start.
+            pinned.close()
+            raise context.NotAcquired("evidence-invalid")
+        return pinned
+    return context.own(opened, lambda pinned: pinned.close() is None)
+
+
+def _own_scope(context, browser, profile, *, lasting=True):
+    """Start the scope, with the open browser, from a Python that only root can change."""
+    python = os.path.realpath(_PYTHON)
+    scope = context.own(lambda: _Scope(profile), _Scope.close)
+    return _EXEC["own_pinned_child"](
+        context, python, _EXEC["digest_now"](python), ["-I", "-S", "-B", str(Path(__file__).resolve()), str(browser.fd), profile.root],
+        stdin=scope.theirs, pass_fds=(browser.fd,), lasting=lasting, wrap=scope.started)
 
 
 def make_adapter():
@@ -333,9 +347,11 @@ def make_adapter():
         if not _is_canonical_abs(private) or not _private(private, plan):
             return refuse("evidence-invalid")
         # Not readOnlyBinds: the agent may well see /usr or /opt, and can't write there.
-        code = _same_browser(browser, (private, plan["scratch"], plan["project"], plan["storeParent"], *plan["writableBinds"]))
-        if code is not None:
-            return refuse(code)
+        places = (private, plan["scratch"], plan["project"], plan["storeParent"], *plan["writableBinds"])
+        try:
+            browser = _own_browser(context, browser, places)
+        except context.NotAcquired as error:
+            return refuse(str(error))
         listener = context.published("listener")
 
         def acquire(call):
@@ -348,7 +364,7 @@ def make_adapter():
             return _Profile(acquire(lambda: tempfile.mkdtemp(prefix="b-", dir=private)))  # Mode 0700.
 
         profile = context.own(make_profile, _Profile.remove)
-        scope = context.own_child(lambda: acquire(lambda: _Scope(browser["path"], profile)), _Scope.stop, _Scope.exited)
+        scope = _own_scope(context, browser, profile)
         scope.open(listener.mint(context.remaining()))
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
         while not listener.viewed(context.remaining()):

@@ -433,7 +433,7 @@ state answer against the selected binding, and revokes that tab.
 
 | From | Value | Why |
 | --- | --- | --- |
-| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`, including a file in a directory the launcher can't search. Never looked up in `PATH` |
+| `preflight` | Its `node` record: path, digest and `allowSelfOwned` | The worker runs from the open file that was checked against the digest, through `own_pinned_child`. No record, or a missing or unreadable file, is `prerequisite-unavailable`. Any other difference is `evidence-invalid`. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
@@ -496,6 +496,10 @@ other browser or profile to fall back to, and the URL is never printed.
   `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
   of the same user can read that file until cleanup. A command line would be readable
   by every user on the machine. The token works once.
+- **What runs:** the phase opens Chrome once, checks that open file, and passes the
+  descriptor to the scope, which starts Chrome from it. The scope itself is the system's
+  Python, root-owned and started through `own_pinned_child`. No digest was approved for
+  it: it is hashed just before. This file and the listener's worker are still read by path.
 - **Processes:** the scope process starts Chrome and adopts every helper it leaves
   behind. When the launcher hangs up or dies, or Chrome exits, it kills and reaps
   them all and then removes the profile. Its exit status 0 is the only exit proof.
@@ -560,9 +564,10 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
 - It doesn't test a person pressing reload. The page has dropped the token by then.
 
 **Before the slot is filled:**
-- Chrome must start from the pinned descriptor. It is checked just before, but then
-  starts by path, so a change in between isn't seen. `_start_browser()` is
-  the one place to change.
+- Only Chrome's first process is sure to run the file that was checked. Chrome finds
+  its libraries, resources and crash handler through its own path, and starts helpers
+  from there. A root-owned update while it runs can mix versions. Ownership still
+  keeps the agent out.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
 

@@ -91,6 +91,24 @@ def _stat_tuple(info):
     )
 
 
+def digest_now(path):
+    """The file's SHA-256 as it is now. Judges nothing: a file that can't be read gets
+    a digest that matches nothing, and the open that follows says why."""
+    digest = hashlib.sha256()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return "0" * 64
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "0" * 64
+        while chunk := os.read(fd, _HASH_CHUNK):
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
 class PinnedExecutable:
     """An open, hash-verified executable descriptor ready for `/proc/self/fd`."""
 
@@ -244,8 +262,8 @@ def _validate_spawn_args(args, pass_fds, cwd, start_new_session, preexec_fn):
         raise PinnedExecError("evidence-invalid", "invalid preexec_fn")
 
 
-def _spawn_open_pinned(
-    pinned,
+def spawn_open_pinned(
+    exe_fd,
     args,
     *,
     stdin,
@@ -256,9 +274,10 @@ def _spawn_open_pinned(
     start_new_session,
     preexec_fn,
     cloexec_exe,
+    env=None,
 ):
-    all_pass_fds = tuple(dict.fromkeys((pinned.fd, *pass_fds)))
-    exe_fd = pinned.fd
+    """Start the program open on `exe_fd`, which the caller has checked and closes."""
+    all_pass_fds = tuple(dict.fromkeys((exe_fd, *pass_fds)))
     child_preexec = None
     if cloexec_exe or preexec_fn is not None:
         def child_preexec():
@@ -267,14 +286,14 @@ def _spawn_open_pinned(
             if preexec_fn is not None:
                 preexec_fn()
     return subprocess.Popen(
-        [f"/proc/self/fd/{pinned.fd}", *args],
+        [f"/proc/self/fd/{exe_fd}", *args],
         stdin=stdin,
         stdout=stdout,
         stderr=stderr,
         pass_fds=all_pass_fds,
         close_fds=True,
         cwd=cwd,
-        env={},
+        env=env or {},
         start_new_session=start_new_session,
         preexec_fn=child_preexec,
     )
@@ -576,8 +595,8 @@ def spawn_pinned_executable(
         raise
 
     try:
-        return _spawn_open_pinned(
-            pinned,
+        return spawn_open_pinned(
+            pinned.fd,
             args,
             stdin=stdin,
             stdout=stdout,
@@ -611,6 +630,7 @@ def own_pinned_child(
     cwd="/",
     preexec_fn=None,
     lasting=True,
+    wrap=None,
 ):
     """Spawn a long-lived pinned ELF executable owned via `context.own_child`.
 
@@ -626,6 +646,12 @@ def own_pinned_child(
     reports `unproven`. `setpgid()` descendants stay visible via session ID
     (`exited()` never returns `True`), while `os.killpg()` only signals the leader's
     process group. Does not track `setsid()` descendants.
+
+    `wrap(process, stop, exited)`, if given, returns the handle to own instead,
+    with its own `stop()` and `exited()`. It's for a child with a cleaner way to
+    end, or that knows of processes the group doesn't. It runs before the child
+    is owned, so it must not fail, and it gets the two callbacks above because
+    only they may reap the process.
     """
     if type(lasting) is not bool:
         raise PinnedExecError("evidence-invalid", "invalid lasting")
@@ -648,6 +674,9 @@ def own_pinned_child(
             not_acquired=context.NotAcquired,
         )
 
+    if wrap is not None:
+        return context.own_child(lambda: wrap(start(), stop, exited), lambda handle: handle.stop(),
+                                 lambda handle: handle.exited(), lasting=lasting)
     return context.own_child(start, stop, exited, lasting=lasting)
 
 
@@ -685,8 +714,8 @@ def run_pinned_helper(
 
         def start():
             try:
-                return _spawn_open_pinned(
-                    pinned,
+                return spawn_open_pinned(
+                    pinned.fd,
                     args,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
