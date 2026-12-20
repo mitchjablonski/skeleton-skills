@@ -215,24 +215,14 @@ def wait_for_bytes(fd, expected, timeout=2.0):
         time.sleep(0.01)
     return fionread(fd)
 
-READINESS_HAS_ACCEPT_INPUT = "_NONINTERACTIVE" in readiness_mod
-
 def run_readiness_with_gate(real_readiness, c, *, on_before_accept=None):
     gen = c.published("console")
-    if READINESS_HAS_ACCEPT_INPUT:
-        if on_before_accept is not None:
-            orig = gen.accept_input
-            def wrapped_accept():
-                return on_before_accept(orig)
-            gen.accept_input = wrapped_accept
-        return real_readiness(c)
-    res = real_readiness(c)
-    if res.get("ok") is True:
-        if on_before_accept is not None:
-            assert on_before_accept(gen.accept_input) is True
-        else:
-            assert gen.accept_input() is True
-    return res
+    if on_before_accept is not None:
+        orig = gen.accept_input
+        def wrapped_accept():
+            return on_before_accept(orig)
+        gen.accept_input = wrapped_accept
+    return real_readiness(c)
 
 def spawn_authority(fd, *, commit_log="", accepted_code="", state=None):
     return subprocess.Popen(
@@ -352,14 +342,13 @@ def make_adapters(base, *, preflight_fn=None, dirs_fn=None, select_fn=None, cons
     adapters["history"] = history
     adapters["authority"] = authority
     adapters["console"] = console_fn or make_console(select_fn or default_select, **kwargs)
-    base_readiness = make_readiness(lambda c: {
+    adapters["readiness"] = readiness_fn or make_readiness(lambda c: {
         "enrollment": c.published("history")["enrollment"],
         "selection": c.published("history")["selection"],
         "authority": c.published("authority")["process"],
         "state": c.published("authority")["binding"],
         "generation": c.published("console"),
     })
-    adapters["readiness"] = readiness_fn or (lambda c: run_readiness_with_gate(base_readiness, c))
     adapters["listener"] = listener_fn or ok
     adapters["agent"] = agent_fn or (lambda c: (c.own_child(lambda: object(), lambda h: None, lambda h: True), ok(c))[1])
     return adapters
@@ -605,13 +594,7 @@ with open(child_script, "w", encoding="utf-8") as fh:
         "    c.publish({'schema':'strict-launcher-authority/v1','process':s.authority,'stage':s,'binding':STATE,'updates':None}); return ok(c)\n"
         "ad['authority'] = auth\n"
         "ad['console'] = console_mod['make_console'](lambda c: {'stage':c.published('authority')['stage'],'terminal':{'tty':slave_io,'acquireCtty':True,'closeAfterSpawn':True,'release':None}}, stage_console=stage_console)\n"
-        "_base_r = readiness_mod['make_adapter'](lambda c: {'enrollment':enr,'selection':SEL,'authority':c.published('authority')['process'],'state':STATE,'generation':c.published('console')})\n"
-        "def _run_r(c):\n"
-        "    res = _base_r(c)\n"
-        "    if res.get('ok') is True and '_NONINTERACTIVE' not in readiness_mod:\n"
-        "        assert c.published('console').accept_input() is True\n"
-        "    return res\n"
-        "ad['readiness'] = _run_r\n"
+        "ad['readiness'] = readiness_mod['make_adapter'](lambda c: {'enrollment':enr,'selection':SEL,'authority':c.published('authority')['process'],'state':STATE,'generation':c.published('console')})\n"
         "def wait_here(c):\n"
         "    g = c.published('console')\n"
         "    with open(info_path, 'w') as fh: fh.write(json.dumps({'console': g.console.pid, 'authority': g.authority.pid}))\n"
