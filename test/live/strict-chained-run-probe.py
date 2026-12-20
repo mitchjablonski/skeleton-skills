@@ -374,6 +374,16 @@ def run_cases(scratch, run, cases=CASES):
     try:
         for case in cases:
             runs.append(run(case))
+    except terminal_host['TerminalReadFailure'] as exc:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        if hasattr(exc, 'cleanup_error'):
+            raise
+        # Use only the original failure observation. Never sample a second
+        # time after cleanup, or include any terminal contents in the report.
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.phase, 'consoleAgeMs': exc.age_ms, 'consoleExitStatus': exc.status,
+                          **exc.read_progress}))
+        raise SystemExit(1)
     except admission['FinalizationReportTimeout'] as exc:
         print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
         if hasattr(exc, 'cleanup_error'):
