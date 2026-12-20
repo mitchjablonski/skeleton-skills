@@ -11,12 +11,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
+import { enrollProject } from "./fixtures/strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
 import { createHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -69,21 +71,28 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   const capture = observe(), plan = { storeParent: at("store"), project: at("project"), scratch: at("scratch"), agentHome: "fresh-tmpfs", writableBinds: [at("scratch")] };
   const selection = { projectId: "project", sessionId: "session", reviewRoundId: "round", phase: "skeleton", revision: 0,
     reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion };
+  const initial = { ...selection, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null }, key = Buffer.alloc(32, 7);
   let record;
   assert.equal(withProtectedHistory(plan, { operation: "enroll", prompt: (text) => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1], use(layout) {
     const captureStore = createCaptureStore(layout.captures);
     captureStore.put(capture);
-    createHumanAuthorityStore(layout.authority, { state: { ...selection, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null },
+    const authority = createHumanAuthorityStore(layout.authority, { state: initial,
       policy: { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10 } },
-    { captureStore, observeUnderLock: observe, keyBytes: () => Buffer.alloc(32, 7) });
+    { captureStore, observeUnderLock: observe, keyBytes: () => key });
+    const code = deriveHumanCode(initial, "approve", key);
+    assert.equal(authority.verifyAndCommit({ action: "approve", requestId: "approve", code }).kind, "committed");
+    Object.assign(selection, { phase: "fill", revision: 1 });
     record = path.join(layout.authority, "human-authority.json");
     return true;
   } }), "history-checked");
   selection.authorityInstanceId = humanRecordInstanceId(JSON.parse(fs.readFileSync(record)));
   fs.rmdirSync(at("scratch")); // directories makes one for each launch.
   const { dev, ino } = fs.statSync(at("project")), before = fs.readFileSync(record);
+  const pins = { selection, projectIdentity: { path: at("project"), dev, ino }, enrollmentIndex: at("tools/index") };
+  fs.mkdirSync(pins.enrollmentIndex, { mode: 0o700 });
+  enrollProject(pins.enrollmentIndex, { ...pins, storeParent: at("store") });
   return { base, home, unchanged: () => assert.deepEqual(fs.readFileSync(record), before, "no launch changes the authority record"), node, nodeSha: createHash("sha256").update(fs.readFileSync(node)).digest("hex"), nodeVersion: process.versions.node,
-    pins: { selection, projectIdentity: { path: at("project"), dev, ino }, savedStop: null } };
+    pins };
 }
 
 const PRELUDE = String.raw`
@@ -139,7 +148,7 @@ def authority(c, **binding):
     os.close(write)
     state = {k: v for k, v in selection.items() if k != "authorityInstanceId"}
     c.publish({"process": stage.authority, "stage": stage, "updates": updates,
-               "binding": {**state, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None, **binding}})
+               "binding": {**state, "protocolVersion": 2, "approvedVersion": state["reviewVersion"], "approvedCaptureVersion": state["captureVersion"], **binding}})
     return ok(c)
 def console(c, **changes):
     """A stand-in process on the real stage_console."""
@@ -182,6 +191,19 @@ def real(**host):
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness, noninteractive=True),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
         "browser": load("launcher-browser")["make_adapter"]()}
+
+def lease(status=None):
+    """The project's enrollment record, after settling it as an operator would if it has this status."""
+    name, = os.listdir(tools + "/index")
+    with open(tools + "/index/" + name, "r+") as file:
+        found = json.load(file)
+        if found["status"] == status:
+            found = {**found, "status": "closed"}
+            del found["launchId"]
+            file.seek(0)
+            file.truncate()
+            file.write(json.dumps(found, sort_keys=True, separators=(",", ":")) + "\n")
+    return found["status"]
 
 def updating(c):
     """The authority stand-in, with an update to the browser once preflight has seen it."""
@@ -274,7 +296,8 @@ result = launch()
 assert result is None and reached == list(REAL), (result, launch.trouble)
 stops, releases = [[phase for kind, phase in events if kind == wanted] for wanted in ("stop", "release")]
 assert stops == ["browser", "listener", "console", "authority"], stops  # The agent had already exited.
-assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "directories", "directories", "directories"], releases
+assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "history", "directories", "directories", "directories"], releases
+assert lease() == "closed"
 result = launch(restarts=1)
 assert result is None and reached == list(REAL) * 2, (result, launch.trouble)
 `);
@@ -286,8 +309,8 @@ other = {**D["pins"], "selection": {**D["pins"]["selection"], "authorityInstance
 refused("preflight", "evidence-invalid", "not-started", host={"receipt": {**receipt, "fingerprint_sha256": "0" * 64}})
 refused("directories", "evidence-invalid", "not-started", host={"private": "/usr"})
 refused("history", "evidence-invalid", host={"pins": other})
-refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=1))
-refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion="0" * 64))  # Readiness can't see this field.
+refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=2))
+refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion=None))  # Readiness can't see this field.
 refused("preflight", "prerequisite-unavailable", "not-started", host={"browser": tools + "/missing"})
 refused("preflight", "evidence-invalid", "not-started", host={"browser": tools + "/browser.py"})  # A script.
 refused("browser", "evidence-invalid", authority=updating)
@@ -342,6 +365,9 @@ refused("history", "store-outcome-unknown", "retained", kept=2, history=noting()
 assert events == []
 os.unlink(lock)
 refused("agent", "step-failed", "unproven", kept=4, agent=browser_dies)
+refused("history", "evidence-invalid", kept=4, history=noting())  # The lease is still open.
+records.pop()
+assert lease("open") == "closed"
 before = sorted(os.walk(runs))
 assert len(os.listdir(runs)) == 4 and not [f for _, _, files in before for f in files], "no URL is left"
 assert launch(kept=4, restarts=1, history=noting()) is None and reached == list(REAL) * 2, launch.trouble

@@ -5,23 +5,29 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { createHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
+import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { retainProtectedStopRequest } from "../lib/strict-protected-history.mjs";
 import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
+import { openLauncherEnrollment } from "../lib/strict-launcher-enrollment.mjs";
+import { lockName } from "./fixtures/strict-launcher-enrollment.mjs";
 import { ROOT, enroll, fixture, key, sha256, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
 const EVIDENCE = "history evidence-invalid", UNAVAILABLE = "history prerequisite-unavailable";
 const UNKNOWN = "history store-outcome-unknown";
 
-for (const approved of [false, true]) test(`history reopens an enrolled ${approved ? "approved fill" : "skeleton"} and publishes exactly what was checked`, t => {
-  const f = fixture(t, { approved });
+test("history reopens an enrolled approved fill and publishes exactly what was checked", t => {
+  const f = fixture(t);
   const { root, pin } = f;
   const before = fs.readFileSync(f.record);
   const result = f.python(`run(restarts=1); result = {"got": got, "proofs": proofs, "same": got[0]["selection"] is not D["pins"]["selection"]}`);
+  const leases = result.got.map(one => { const { launchId, ...lease } = one.lease; one.lease = lease; return launchId; });
+  assert.ok(leases.every(id => /^[a-f0-9]{64}$/.test(id)) && leases[0] !== leases[1], "a restart takes a new lease");
   const captures = path.join(root, "captures-v1");
   const published = { schema: "strict-launcher-history/v1", enrollment: { authorityInstanceId: pin.authorityInstanceId,
     authorityDirectory: path.join(root, "authority-v1"), captureDirectory: captures,
-    expectedContext: { projectId: "project", sessionId: "session" } }, selection: pin, projectIdentity: f.data.pins.projectIdentity, captures };
+    expectedContext: { projectId: "project", sessionId: "session" } }, selection: pin, projectIdentity: f.data.pins.projectIdentity, captures,
+    enrollmentIndex: f.places.index, holdsLease: "callable", lease: { selection: pin, projectIdentity: f.data.pins.projectIdentity, storeParent: f.places.store, savedStop: null } };
   assert.deepEqual(result, { got: [published, published], proofs: [null, "stopped"], same: true });
   assert.deepEqual(fs.readFileSync(f.record), before);
   assert.deepEqual(fs.readdirSync(path.join(root, "authority-v1")), ["human-authority.json"]);
@@ -38,8 +44,8 @@ test("history refuses host pins that don't match the enrolled session, and the s
     "another project": selection({ projectId: "other" }),
     "another session": selection({ sessionId: "other" }),
     "another round": selection({ reviewRoundId: "other" }),
-    "another revision": selection({ revision: 1 }),
-    "another phase": selection({ phase: "fill" }),
+    "another revision": selection({ revision: 2 }),
+    "another phase": selection({ phase: "skeleton" }),
     "another review": selection({ reviewVersion: zero }),
     "another capture": selection({ captureVersion: zero }),
     "a boolean revision": selection({ revision: false }),
@@ -47,7 +53,10 @@ test("history refuses host pins that don't match the enrolled session, and the s
     "an extra field": selection({ authorityDirectory: f.root }),
     "a missing project identity": f.pins({ projectIdentity: null }),
     "a project identity without its path": f.pins({ projectIdentity: f.data.identity }),
-    "an unstated saved stop": { pins: { selection: f.pin, projectIdentity: f.data.pins.projectIdentity } },
+    "no enrollment index": { pins: { selection: f.pin, projectIdentity: f.data.pins.projectIdentity } },
+    "a caller's saved stop": f.pins({ savedStop: null }),
+    "an index inside the store": f.pins({ enrollmentIndex: path.join(f.places.store, "index") }),
+    "a relative index": f.pins({ enrollmentIndex: "index" }),
     "another history root": { history: { root: f.places.project } },
     "another captures path": { history: { captures: f.places.project } },
   })) assert.equal(f.run(changes), EVIDENCE, name);
@@ -60,9 +69,11 @@ test("history refuses host pins that don't match the enrolled session, and the s
 test("the pin catches a new enrollment with the same public state", t => {
   const f = fixture(t), first = fs.readFileSync(f.record);
   const other = path.join(f.places.store, "other-authority");
-  const { authorityInstanceId, ...state } = f.pin;
-  createHumanAuthorityStore(other, { state: { ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null },
-    policy: JSON.parse(first).policy }, { captureStore: f.captures, observeUnderLock: () => f.capture, keyBytes: () => key });
+  const { authorityInstanceId, ...pin } = f.pin;
+  const state = { ...pin, phase: "skeleton", revision: 0, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null };
+  const again = createHumanAuthorityStore(other, { state, policy: JSON.parse(first).policy },
+    { captureStore: f.captures, observeUnderLock: () => f.capture, keyBytes: () => key });
+  assert.equal(again.verifyAndCommit({ action: "approve", requestId: "approve", code: deriveHumanCode(state, "approve", key) }).kind, "committed");
   fs.writeFileSync(f.record, fs.readFileSync(path.join(other, "human-authority.json")));
   assert.equal(f.run(), EVIDENCE);
   fs.writeFileSync(f.record, first);
@@ -106,6 +117,9 @@ test("a leftover lock, a saved stop request and a store that can't be read each 
     fs.mkdirSync(lock, { mode: 0o700 });
     assert.equal(f.run(), UNKNOWN, lock);
     assert.ok(fs.existsSync(lock), "never cleared");
+    // The first is found by reading. The second only once the lease is taken, so that one stays open.
+    assert.equal(f.index.read().status, lock.startsWith(authority) ? "closed" : "open");
+    f.settle();
     fs.rmdirSync(lock);
     assert.equal(f.run(), "opened");
   }
@@ -122,6 +136,7 @@ test("a leftover lock, a saved stop request and a store that can't be read each 
     const saved = fs.readFileSync(file);
     fs.writeFileSync(file, bytes);
     assert.equal(f.run(), code, file);
+    f.settle();
     fs.writeFileSync(file, saved);
     assert.equal(f.run(), "opened");
   }
@@ -164,22 +179,25 @@ test("an earlier session's saved stop request must be confirmed by its receipt",
     namespaceScanEmpty: true, provedAtBootNs: 987654321, stopKind: "finalization-graceful" };
   const bytes = Buffer.from(JSON.stringify({ format: 1, operation: "recordStopReceipt", receipt }));
   const pins = { ...context, generationSequence: 1, instanceId: receipts.readInstanceIdentity().instanceId, requestSha256: sha256(bytes) };
-  const saved = changes => f.pins({ savedStop: { storeParent, pins: { ...pins, ...changes } } });
+  const ended = changes => f.reenroll({ selection: old.pin, storeParent, stopPins: { ...pins, ...changes } });
   assert.equal(retainProtectedStopRequest(plan, pins, bytes), "history-checked");
-  assert.equal(f.run(saved()), UNKNOWN, "no receipt yet");
+  ended();
+  assert.equal(f.run(), UNKNOWN, "no receipt yet");
+  assert.equal(f.run(), EVIDENCE, "and the record stays open");
   receipts.recordStopReceipt(receipt);
-  assert.equal(f.run(saved()), "opened");
-  assert.equal(f.run(saved({ requestSha256: "0".repeat(64) })), UNKNOWN);
-  assert.equal(f.run(saved({ generationSequence: 0 })), EVIDENCE);
-  assert.equal(f.run(f.pins({ savedStop: { storeParent: f.places.store, pins } })), EVIDENCE, "not this session's own store");
-  assert.equal(f.run(saved()), "opened");
+  ended();
+  assert.equal(f.run(), "opened");
+  ended({ requestSha256: "0".repeat(64) });
+  assert.equal(f.run(), UNKNOWN);
+  ended();
+  assert.equal(f.run(), "opened");
 });
 
-test("a storage error or a lost answer is unknown, and a later good read doesn't clear it", t => {
+test("a storage error or a lost answer is unknown, and stays so for the next launch once the lease was taken", t => {
   const f = fixture(t), good = fs.readFileSync(f.helper, "utf8");
   // Three runs in one launcher process: the faulty helper, the good one, and the
   // good one through a new adapter.
-  const thrice = (fault, deadlines = "None") => {
+  const thrice = (fault, deadlines = "None", undo = () => {}) => {
     f.shim(fault);
     const answer = f.python(`
 first = run(deadlines=${deadlines})
@@ -187,12 +205,17 @@ with open(D["helper"], "w") as file:
     file.write(${JSON.stringify(good)})
 again = h["make_history"](lambda c: D["pins"], helper=D["helper"])
 result = [first, run(), run(again)]`);
-    assert.equal(f.run(), "opened", "a new process can't know, which is an open question");
-    return answer.map(one => one === "opened" ? one : one.join(" "));
+    undo();
+    // A new process knows only what the record says.
+    const { status } = f.index.read();
+    assert.equal(f.run(), status === "open" ? EVIDENCE : "opened");
+    f.settle();
+    assert.equal(f.run(), "opened");
+    return [...answer.map(one => one === "opened" ? one : one.join(" ")), status];
   };
-  const syncFails = on => `const sync = fs.fsyncSync;
+  const syncFails = (on, once = false) => `const sync = fs.fsyncSync; let failed = 0;
 mock.method(fs, "fsyncSync", fd => {
-  if (fs.readlinkSync("/proc/self/fd/" + fd) === ${JSON.stringify(on)}) throw Object.assign(Error("EIO"), { code: "EIO" });
+  if (!(${once} && failed) && fs.readlinkSync("/proc/self/fd/" + fd) === ${JSON.stringify(on)} && ++failed) throw Object.assign(Error("EIO"), { code: "EIO" });
   return sync(fd);
 });`;
   const listFails = code => `const list = fs.readdirSync;
@@ -200,18 +223,35 @@ mock.method(fs, "readdirSync", (name, ...args) => {
   if (name.endsWith("authority-v1")) throw Object.assign(Error(), { code: "${code}" });
   return list(name, ...args);
 });`;
-  const sticky = [UNKNOWN, UNKNOWN, UNKNOWN];
+  const sticky = [UNKNOWN, UNKNOWN, UNKNOWN, "open"], untaken = [UNKNOWN, UNKNOWN, UNKNOWN, "closed"];
   assert.deepEqual(thrice(syncFails(f.record)), sticky, "a failed sync of the record");
-  assert.deepEqual(thrice(listFails("EIO")), sticky, "a failed read");
-  assert.deepEqual(thrice(`if (step === "open") process.exit(1);`), sticky, "a crash once the store may be open");
+  assert.deepEqual(thrice(syncFails(f.record, true)), sticky, "one that only fails the first time");
+  const approvalLock = path.join(f.root, "mount-policy-v1", ".approval-lock");
+  assert.deepEqual(thrice(`const rename = fs.renameSync;
+mock.method(fs, "renameSync", (from, to) => { rename(from, to); if (to.startsWith(${JSON.stringify(f.places.index)})) fs.mkdirSync(${JSON.stringify(approvalLock)}); });`,
+    "None", () => fs.rmdirSync(approvalLock)), sticky, "a history that changes once the lease is taken");
+  assert.deepEqual(thrice(listFails("EIO")), untaken, "a failed read");
+  assert.deepEqual(thrice(`if (step === "open") process.exit(1);`), untaken, "a crash before the lease");
   assert.deepEqual(thrice(`if (step === "open") process.stdout.write('"history-checked" ');`), sticky, "a malformed answer");
   assert.deepEqual(thrice(`if (step === "open") process.exitCode = 1;`), sticky, "a good answer from a failed process");
-  assert.deepEqual(thrice(`if (step === "open") { setInterval(() => {}, 1000); await new Promise(() => {}); }`, `{"history": 6}`), sticky, "no answer in time");
+  assert.deepEqual(thrice(`if (step === "open") { setInterval(() => {}, 1000); await new Promise(() => {}); }`, `{"history": 6}`), untaken, "no answer in time");
+  // The mount's approval has to change, so "open" gives the lease back. Here that fails.
+  const approvalChanged = `state.source = state.observed = "/dev/other";`;
+  const closeFails = thrown => `${approvalChanged}
+const rename = fs.renameSync; let writes = 0;
+mock.method(fs, "renameSync", (from, to) => {
+  if (to.startsWith(${JSON.stringify(f.places.index)}) && ++writes === 2) throw ${thrown};
+  return rename(from, to);
+});`;
+  const unlock = () => fs.rmSync(path.join(f.places.index, lockName("project")), { recursive: true, force: true });
+  for (const thrown of [`Object.assign(Error(), { code: "EIO" })`, `Error("approval-change-required")`]) {
+    assert.deepEqual(thrice(closeFails(thrown), "None", unlock), sticky, thrown);
+  }
   // The same faults before anything is written, or with a definite reason, leave nothing in doubt.
-  assert.deepEqual(thrice(listFails("EACCES")), [EVIDENCE, "opened", "opened"]);
-  assert.deepEqual(thrice(`if (step === "inspect") process.exit(1);`), ["history step-failed", "opened", "opened"]);
-  assert.deepEqual(thrice(`state.source = state.observed = "/dev/other";`), [EVIDENCE, "opened", "opened"]);
-  assert.deepEqual(thrice(""), ["opened", "opened", "opened"]);
+  assert.deepEqual(thrice(listFails("EACCES")), [EVIDENCE, "opened", "opened", "closed"]);
+  assert.deepEqual(thrice(`if (step === "inspect") process.exit(1);`), ["history step-failed", "opened", "opened", "closed"]);
+  assert.deepEqual(thrice(approvalChanged), [EVIDENCE, "opened", "opened", "closed"]);
+  assert.deepEqual(thrice(""), ["opened", "opened", "opened", "closed"]);
 });
 
 test("Node runs only as the pinned file", t => {
@@ -220,18 +260,152 @@ test("Node runs only as the pinned file", t => {
   assert.equal(f.run({ node: { ...f.data.node, allowSelfOwned: false } }), EVIDENCE);
   // The same file, with the same digest, where it must not be trusted.
   const earlier = temporary(t, "earlier"), context = { projectId: "project", sessionId: "earlier", reviewRoundId: "round" };
-  const savedStop = { storeParent: earlier, pins: { ...context, generationSequence: 1, instanceId: "0".repeat(64), requestSha256: "0".repeat(64) } };
-  for (const [dir, changes] of [...["store", "project", "scratch", "private"].map(name => [f.places[name], {}]), [earlier, f.pins({ savedStop })]]) {
+  const stopPins = { ...context, generationSequence: 1, instanceId: "0".repeat(64), requestSha256: "0".repeat(64) };
+  f.reenroll({ selection: { ...f.pin, sessionId: "earlier" }, storeParent: earlier, stopPins });
+  for (const dir of [...["store", "project", "scratch", "private", "index"].map(name => f.places[name]), earlier]) {
     const copy = path.join(dir, "node");
     fs.copyFileSync(f.data.node.path, copy);
     fs.chmodSync(copy, 0o755);
-    assert.equal(f.run({ ...changes, node: { ...f.data.node, path: copy } }), EVIDENCE, dir);
+    assert.equal(f.run({ node: { ...f.data.node, path: copy } }), EVIDENCE, dir);
     fs.unlinkSync(copy);
   }
-  assert.equal(f.run(f.pins({ savedStop })), UNKNOWN, "with the pinned Node, this one fails only on its missing receipt");
+  assert.equal(f.run(), UNKNOWN, "with the pinned Node, this one fails only on its missing receipt");
+  f.reenroll();
   assert.equal(f.run(), "opened");
   const source = fs.readFileSync(path.join(ROOT, "lib/strict-launcher-history.py"), "utf8");
   assert.doesNotMatch(source, /subprocess|own_pinned_child|environ|except BaseException/);
+});
+
+test("the project's record is open while a launch may write, and a second launcher refuses", t => {
+  const f = fixture(t);
+  const other = JSON.stringify(`${f.prelude}\nprint(json.dumps(run()))`);
+  assert.deepEqual(f.python(String.raw`
+seen = []
+def authority(c):
+    held = c.published("history")["lease"]
+    child = subprocess.run(["/usr/bin/python3", "-I", "-S", "-B", "-c", ${other}], input=json.dumps(D), capture_output=True, text=True, env={}, timeout=30)
+    now = record()
+    seen.append([now["status"], now["launchId"] == held["launchId"], json.loads(child.stdout)])
+    got.append(1)
+    return ok(c)
+result = [run(), list(seen), record()["status"], run()]`), ["opened", [["open", true, ["history", "evidence-invalid"]]], "closed", "opened"]);
+});
+
+test("of two launchers at once, exactly one opens, and the record ends closed", t => {
+  const f = fixture(t), { tools } = f.places;
+  // Both helpers have passed "inspect" before either may go on with "open".
+  f.shim(`if (step === "open") {
+  fs.writeFileSync(${JSON.stringify(tools)} + "/ready-" + process.pid, "");
+  const until = Date.now() + 10_000;
+  while (fs.readdirSync(${JSON.stringify(tools)}).filter(name => name.startsWith("ready-")).length < 2 && Date.now() < until);
+}`);
+  const one = JSON.stringify(`${f.prelude}
+def authority(c):
+    got.append(1)
+    until = time.monotonic() + 20
+    while not os.path.exists(D["done"]) and time.monotonic() < until:
+        time.sleep(0.02)
+    return ok(c)
+print(json.dumps(run()))`);
+  for (let round = 0; round < 3; round++) {
+    const [answers, status] = f.python(String.raw`
+D["done"] = os.path.join(${JSON.stringify(tools)}, "done")
+children = [subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", ${one}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={}) for _ in range(2)]
+for child in children:
+    child.stdin.write(json.dumps(D)); child.stdin.close()
+until = time.monotonic() + 15
+while all(child.poll() is None for child in children) and time.monotonic() < until:
+    time.sleep(0.02)
+open(D["done"], "w").close()  # The winner holds the lease until the other has refused.
+result = [[json.loads(child.stdout.read()) for child in children], record()["status"]]
+for child in children:
+    child.wait()`);
+    const loser = answers.filter(answer => answer !== "opened");
+    assert.equal(loser.length, 1, JSON.stringify(answers));
+    assert.ok([EVIDENCE, UNAVAILABLE].includes(loser[0].join(" ")), loser[0].join(" "));
+    assert.equal(status, "closed");
+    for (const name of fs.readdirSync(tools)) if (name === "done" || name.startsWith("ready-")) fs.unlinkSync(path.join(tools, name));
+  }
+});
+
+test("the lease is closed only after a proven and certain end", t => {
+  const f = fixture(t), { authorityInstanceId, ...state } = f.pin;
+  const reshape = deriveHumanCode({ ...state, protocolVersion: 2, approvedVersion: state.reviewVersion,
+    approvedCaptureVersion: state.captureVersion }, "reshape", key);
+  const ends = body => {
+    const found = f.python(String.raw`
+def authority(c):
+    ${body}
+result = run()
+result = [result, record()["status"], subprocess.run(["/usr/bin/pgrep", "-P", str(os.getpid())], capture_output=True, text=True).stdout]`);
+    const next = f.run();
+    f.settle();
+    assert.equal(next, found[1] === "open" ? EVIDENCE : "opened");
+    return found;
+  };
+  const refuse = code => `return {"phase": c.phase, "ok": False, "code": "${code}"}`;
+  assert.deepEqual(ends(refuse("evidence-invalid")), [["authority", "evidence-invalid"], "closed", ""], "a failed startup");
+  assert.deepEqual(ends(`c.published("history")["selection"]["revision"] = 7
+    c.published("history")["lease"]["selection"]["revision"] = 7
+    ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "closed", ""], "a later phase that changes what it was given");
+  assert.deepEqual(ends(refuse("store-outcome-unknown")), [["authority", "store-outcome-unknown"], "open", ""], "an uncertain write");
+  assert.deepEqual(ends(`c.own_child(lambda: subprocess.Popen(["/bin/true"]), lambda p: None, lambda p: None if p.poll() is not None else False)
+    ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "open", ""], "an unproven exit");
+  const good = fs.readFileSync(f.helper, "utf8"), hangs = `if (step === "close") { setInterval(() => {}, 1000); await new Promise(() => {}); }`;
+  for (const [name, fault] of [["a crash", `if (step === "close") process.exit(1);`],
+    ["a false answer", `if (step === "close") { process.stdout.write('"history-refused"'); process.exit(0); }`],
+    ["no answer", hangs], ["no answer within the launcher's own limit", hangs]]) {
+    f.shim(fault);
+    assert.deepEqual(ends(`h["make_history"].__globals__["${name.endsWith("limit") ? "_LAUNCHER_SECONDS" : "_RELEASE_SECONDS"}"] = ${hangs === fault ? 1 : 9.8}
+    ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "open", ""], name);
+  }
+  fs.writeFileSync(f.helper, good);
+  // The history moved on and nobody told this phase, so it can't vouch for the new state.
+  assert.equal(f.authority.verifyAndCommit({ action: "reshape", requestId: "reshape", code: "00000000" }).kind, "mismatch");
+  assert.equal(f.run(), "opened", "a counted wrong code is no other selection");
+  const advance = JSON.stringify(path.join(f.places.tools, "advance")), record = JSON.stringify(f.record);
+  const before = fs.readFileSync(f.record);
+  const later = openHumanAuthorityStore(path.dirname(f.record), { projectId: "project", sessionId: "session" },  // Each round needs a new key.
+    { captureStore: f.captures, observeUnderLock: () => f.capture, keyBytes: () => Buffer.alloc(32, 8) });
+  assert.equal(later.verifyAndCommit({ action: "reshape", requestId: "reshape-2", code: reshape }).kind, "committed");
+  fs.writeFileSync(path.join(f.places.tools, "advance"), fs.readFileSync(f.record));
+  fs.writeFileSync(f.record, before);
+  const moved = f.python(String.raw`
+def authority(c):
+    with open(${advance}, "rb") as source, open(${record}, "wb") as file:
+        file.write(source.read())
+    ${refuse("evidence-invalid")}
+result = [run(), record()["status"]]`);
+  assert.deepEqual(moved, [["authority", "evidence-invalid"], "open"]);
+});
+
+test("only a closed record gives a lease, and a busy or leftover lock refuses without touching it", t => {
+  const f = fixture(t), { index } = f.places, lock = path.join(index, lockName("project"));
+  fs.mkdirSync(lock, { mode: 0o700 });
+  assert.equal(f.run(), UNAVAILABLE, "a lock");
+  assert.equal(f.run(), UNAVAILABLE, "still there, and never cleared");
+  fs.rmdirSync(lock);
+  assert.equal(f.run(), "opened", "nothing was written");
+  fs.writeFileSync(f.data.record, "{}");
+  assert.equal(f.run(), EVIDENCE, "unreadable");
+  fs.unlinkSync(f.data.record);
+  assert.equal(f.run(), UNAVAILABLE, "not enrolled");
+  openLauncherEnrollment(index, "project").beginEnrollment({ sessionId: "session", projectIdentity: f.data.pins.projectIdentity,
+    storeParent: f.places.store, predecessor: null });
+  assert.equal(f.run(), EVIDENCE, "enrolling");
+  f.reenroll();
+  const lease = f.index.take({ selection: f.pin, projectIdentity: f.data.pins.projectIdentity, storeParent: f.places.store });
+  const marker = path.join(f.places.tools, "open-ran");
+  f.shim(`if (step === "open") fs.writeFileSync(${JSON.stringify(marker)}, "");`);
+  assert.equal(f.run(), EVIDENCE, "open");
+  const locked = path.join(f.root, "authority-v1", ".authority-lock");
+  fs.mkdirSync(locked, { mode: 0o700 });
+  assert.equal(f.run(), EVIDENCE, "open, while its launcher is using the history");
+  fs.rmdirSync(locked);
+  assert.ok(!fs.existsSync(marker), "found by reading alone");
+  assert.equal(f.index.close(lease, f.pin), true);
+  assert.equal(f.run(), "opened");
+  assert.ok(fs.existsSync(marker));
 });
 
 test("the real directories adapter feeds history, and history feeds the real readiness adapter", t => {
@@ -260,7 +434,7 @@ def attempt(changes={}, copied=False):
     def console(c):
         selected = c.published("history")["selection"]
         state = {**{k: v for k, v in selected.items() if k != "authorityInstanceId"},
-                 "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None, **changes}
+                 "protocolVersion": 2, "approvedVersion": selected["reviewVersion"], "approvedCaptureVersion": selected["captureVersion"], **changes}
         shown = {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
         def start(*args):
             def launch(fds):
@@ -286,7 +460,7 @@ def attempt(changes={}, copied=False):
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": real_preflight, "directories": real,
         "history": adapter, "console": console, "readiness": r["make_adapter"](select, noninteractive=True), "listener": listener})
     return [result[k] for k in ("phase", "code", "cleanup")]
-result = [attempt(), attempt({"revision": 1}), attempt(copied=True), attempt()]
+result = [attempt(), attempt({"revision": 2}), attempt(copied=True), attempt()]
 `);
   const accepted = ["listener", "prerequisite-unavailable", "stopped"], refused = ["readiness", "evidence-invalid", "stopped"];
   assert.deepEqual(answer, [accepted, refused, refused, accepted]);

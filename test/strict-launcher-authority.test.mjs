@@ -48,12 +48,12 @@ def waiting(pipe):
 def inside(pid):
     return {int(fd): os.readlink("/proc/%d/fd/%s" % (pid, fd)) for fd in os.listdir("/proc/%d/fd" % pid)}
 UNAVAILABLE = {"kind": "rejected", "code": "unavailable"}
-host = {"reconcileHistory": lambda enrollment: enrollment is published["history"]["enrollment"]}
-phase = a["make_authority"](lambda c: host, worker=D["worker"])
+phase = a["make_authority"](worker=D["worker"])
 published = {}
 def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped", exposed=False):
     """What the launcher reports, or "opened" once use() ran in the console phase. No
     process may be left, whatever happened."""
+    settle()  # The launch before may have kept the project's lease.
     before = held()
     # A busy disk can hold a sync for longer than the launcher's 2 s a call. Only a case
     # that expects a clean end waits longer. The others keep the real limits.
@@ -78,6 +78,7 @@ def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup=
         fake = []
         generation = c.own_stream(lambda: stage_console(made["stage"], lambda fds: fake.append(Console(fds[0])), refresh=True, launch_check=True),
                            lambda g: g.close_reports() is None)
+        assert generation.reconcile_history is made["stage"].reconcile_history, "admission asks the same question"
         assert generation.enrollment is c.published("history")["enrollment"] and generation.authority is made["process"]
         try:
             if use:
@@ -111,7 +112,9 @@ function authority(t, fault, approved = true) {
   const extra = { worker: path.join(tools, "worker.mjs"), lock: path.join(store, "history-v1/authority-v1/.authority-lock"),
     binding: { ...state, protocolVersion: 2, approvedVersion: approved ? state.reviewVersion : null,
       approvedCaptureVersion: approved ? state.captureVersion : null } };
-  if (approved) extra.code = deriveHumanCode(extra.binding, "reshape", key);
+  extra.code = deriveHumanCode(extra.binding, approved ? "reshape" : "approve", key);
+  extra.approved = { ...extra.binding, phase: "fill", revision: state.revision + 1,
+    approvedVersion: state.reviewVersion, approvedCaptureVersion: state.captureVersion };
   // The real worker, after the same synthetic operator metadata and at most one fault.
   f.worker = (fault = "") => fs.writeFileSync(extra.worker, `import fs from "node:fs";
 import { mock } from "node:test";
@@ -137,7 +140,7 @@ await import(${url("lib/strict-launcher-authority-worker.mjs")});
 
 test("the authority slot is empty, and nothing else in the product names the adapter or its worker", () => {
   const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
-  assert.match(read("lib/strict-launcher.py"), /"authority": None,/);
+  for (const file of ["lib/strict-launcher.py", "lib/strict-launcher-approve.py"]) assert.match(read(file), /"authority": None,/, file);
   const own = ["lib/strict-launcher-authority.py", "lib/strict-launcher-authority-worker.mjs"];
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
@@ -242,7 +245,7 @@ test("it opens approved fills only, and never observes the workspace", t => {
   assert.deepEqual(refused.launch(String.raw`
 asked = []
 a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: asked.append("process")
-result = [launch(phase=a["make_authority"](lambda c: asked.append("host"), worker=D["worker"])), asked]`),
+result = [launch(), asked]`),
   [["authority", "evidence-invalid", "stopped"], []], "a skeleton starts nothing");
   const f = authority(t), files = () => fs.readdirSync(f.root, { recursive: true }).sort();
   const before = [fs.readFileSync(f.record), files()];
@@ -388,9 +391,9 @@ test("every refusal leaves no process, and the same launch without its cause ope
   const f = authority(t), { project } = f.places;
   const node = path.join(project, "node");
   const common = String.raw`
-def given(**changes):
-    return launch(phase=a["make_authority"](lambda c: {**host, **changes}, worker=D["worker"]))
-def raises(_):
+def answers(check):
+    return launch(between=lambda c: c.published("history").update(holdsLease=check))
+def raises():
     raise OSError("private")
 good = dict(D["node"])
 def publishes(phase, key, **changes):
@@ -404,16 +407,14 @@ def publishes(phase, key, **changes):
   // Three launchers, because one has a minute for all its launches.
   assert.deepEqual(f.launch(common + String.raw`
 result = {
-    "nothing configured": launch(phase=a["authority"]),
-    "an extra input": given(extra=1),
-    "no reconciliation": given(reconcileHistory=None),
+    "no lease check": answers(None),
     "none of these": launch(),
-}`), { "nothing configured": refused("prerequisite-unavailable"), "an extra input": invalid, "no reconciliation": invalid, "none of these": "opened" });
+}`), { "no lease check": invalid, "none of these": "opened" });
   assert.deepEqual(f.launch(common + String.raw`
 found = {
-    "unsettled history": given(reconcileHistory=lambda e: False),
-    "a truthy answer": given(reconcileHistory=lambda e: 1),
-    "a failed check": given(reconcileHistory=raises),
+    "another answer": answers(lambda: False),
+    "a truthy answer": answers(lambda: 1),
+    "a failed check": answers(raises),
     "another node file": publishes("preflight", "node", sha256="0" * 64),
 }
 __import__("shutil").copy(good["path"], ${JSON.stringify(node)})
@@ -421,7 +422,7 @@ found["node from the workspace"] = publishes("preflight", "node", path=${JSON.st
 os.unlink(${JSON.stringify(node)})
 D["node"] = good
 found["none of these"] = launch()
-result = found`), { "unsettled history": unsettled, "a truthy answer": unsettled, "a failed check": unsettled,
+result = found`), { "another answer": unsettled, "a truthy answer": unsettled, "a failed check": unsettled,
     "another node file": invalid, "node from the workspace": invalid, "none of these": "opened" });
   assert.deepEqual(f.launch(common + String.raw`
 found = {}
@@ -445,6 +446,161 @@ result = [found, launch()]`), [{ "another selection": unknown, "another instance
   }
 });
 
+test("the lease is checked before the authority starts, and any doubt keeps it open", t => {
+  const f = authority(t), good = fs.readFileSync(f.helper, "utf8");
+  // Only the check hangs. So if a doubt were forgotten, the close would succeed and show.
+  f.shim(`if (step === "check") { setInterval(() => {}, 1000); await new Promise(() => {}); }`);
+  const hangs = fs.readFileSync(f.helper, "utf8");
+  f.shim();
+  const found = f.launch(String.raw`
+started = []
+spawn = a["_EXEC"]["spawn_pinned_executable"]
+a["_EXEC"]["spawn_pinned_executable"] = lambda *args, **options: (started.append(1), spawn(*args, **options))[1]
+h["make_history"].__globals__["_CHECK_SECONDS"] = 2
+def write(name, text):
+    with open(name, "w") as file:
+        file.write(text)
+def after(change, seconds=15):
+    """The answer, whether an authority started, and whether the record was left as it was changed."""
+    started.clear()
+    left = []
+    def between(c):
+        change()
+        with open(D["record"]) as file:
+            left.append(file.read())
+    answer = launch(between=between, seconds=seconds)  # It also finds any helper left running.
+    with open(D["record"]) as file:
+        same = file.read() == left[0]
+    write(D["helper"], ${JSON.stringify(good)})
+    return [answer, len(started), same]
+def taken_over():
+    write(D["record"], open(D["record"]).read().replace(record()["launchId"], "0" * 64))
+module = h["make_history"].__globals__["_run_pinned_helper"].__globals__
+spawn_helper = module["spawn_open_pinned"]
+def signalled():
+    write(D["helper"], ${JSON.stringify(hangs)})
+    def once(*args, **options):
+        module["spawn_open_pinned"] = spawn_helper
+        child = spawn_helper(*args, **options)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0)  # Without the mask, it would arrive before anyone has the child.
+        return child
+    module["spawn_open_pinned"] = once
+result = {
+    "another launch holds it": after(taken_over),
+    "the record was closed": after(settle),
+    "unreadable": after(lambda: write(D["record"], "{}")),
+    "the check fails": after(lambda: write(D["helper"], "process.exit(1);")),
+    "another word": after(lambda: write(D["helper"], ${JSON.stringify(`process.stdout.write('"history-checked"');`)})),
+    "no answer": after(lambda: write(D["helper"], ${JSON.stringify(hangs)})),
+    "a signal right after the spawn": after(signalled),
+    "the phase ends first": after(lambda: write(D["helper"], ${JSON.stringify(hangs)}), seconds=1),
+    "none of these": after(lambda: None),
+}`);
+  const doubted = [["authority", "store-outcome-unknown", "retained"], 0, true];
+  assert.deepEqual(found, { "another launch holds it": doubted, "the record was closed": doubted, unreadable: doubted,
+    "the check fails": doubted, "another word": doubted, "no answer": doubted,
+    "a signal right after the spawn": [["authority", "step-failed", "retained"], 0, true],
+    "the phase ends first": [["authority", "deadline-exceeded", "retained"], 0, true], "none of these": ["opened", 1, false] });
+});
+
+test("admission checks the lease again, and after one doubt it is never asked again or closed", t => {
+  assert.deepEqual(authority(t).launch(String.raw`
+seen = []
+def use(c, made, console):
+    ask, enrollment = made["stage"].reconcile_history, c.published("history")["enrollment"]
+    seen.extend([ask(enrollment), ask(enrollment), ask(dict(enrollment))])
+    with open(D["record"]) as file:
+        held = file.read()
+    seen.append(record()["status"])
+    if change:
+        settle()
+        seen.append(ask(enrollment))
+        with open(D["record"], "w") as file:
+            file.write(held)
+        seen.append(ask(enrollment))  # The record is right again, but it wasn't all along.
+change = False
+result = [launch(use), record()["status"]]
+change = True
+result += [launch(use, cleanup="retained"), record()["status"], seen]`),
+  ["opened", "closed", "opened", "open", [true, true, false, "open", true, true, false, "open", false, false]]);
+});
+
+test("the real agent phase starts nothing unless the lease is still held, also after a restart", t => {
+  const f = authority(t);
+  assert.deepEqual(f.launch(String.raw`
+import shutil, types
+check = runpy.run_path("test/live/strict-launcher-agent-check.py")
+launcher = m["rehearse_launcher"].__globals__
+launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+phase.__globals__["_STOP_SECONDS"] = 6
+def child(c, args, fds=()):
+    return c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=subprocess.DEVNULL), subprocess.Popen.kill, lambda p: p.poll() is not None)
+def attempt(restarts=0, change_in=None):
+    """What the launcher reports, how many agents started, the record's status, and if it was left as changed."""
+    settle()
+    launches, started, changed = [], [], []
+    def directories(c):
+        launches.append(1)
+        plan, project = {**D["plan"], "writableBinds": tuple(D["plan"]["writableBinds"])}, D["identity"]
+        shutil.rmtree(plan["scratch"] + "/stage", ignore_errors=True)
+        stage = c.own(lambda: check["gate"]["WorkspaceStage"](plan["scratch"], plan["scratch"] + "/stage"), lambda s: s.close() is None)
+        assert stage.prepare()
+        root = plan["storeParent"] + "/history-v1"
+        c.publish({"storePlan": plan, "privatePath": D["privatePath"], "projectIdentity": project, "stagePath": str(stage.path), "workspaceStage": stage,
+                   "history": {"root": root, "captures": root + "/captures-v1", "firstEnrollment": False}})
+        return ok(c)
+    def console(c):
+        selected = c.published("history")["selection"]
+        shown = {**{name: selected[name] for name in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
+        spawn = lambda fds: child(c, [sys.executable, "-I", "-S", "-c", check["console"], *map(str, fds[1:]), json.dumps(shown), "good"], tuple(fds))
+        c.publish(c.own_stream(lambda: stage_console(c.published("authority")["stage"], spawn, refresh=True, launch_check=True), lambda g: g.close_reports() is None))
+        return ok(c)
+    def peer(c):
+        if c.phase == "browser" and len(launches) == change_in:
+            with open(D["record"]) as file:
+                text = file.read().replace(record()["launchId"], "0" * 64)
+            with open(D["record"], "w") as file:
+                file.write(text)
+            changed.append(text)
+        c.publish(types.SimpleNamespace(process=child(c, ["/bin/sleep", "60"]), generation=c.published("console")))
+        return ok(c)
+    class Host:
+        def materialize(self, c, store, review, capture, path):
+            shutil.copytree(D["plan"]["project"], path)
+            os.chmod(path, 0o700)
+            return (("plan.js", "fenced"),)
+        def current(self, c, generation):
+            return True
+        def start(self, generation, workspace):
+            started.append(1)
+            return types.SimpleNamespace(wrapper=subprocess.Popen(["/bin/true"], env={}))
+        def terminate(self, namespace):
+            namespace.wrapper.kill()
+        def exited(self, namespace):
+            return namespace.wrapper.poll() is not None
+        def request_stop(self, namespace, begun, deadline):
+            return "graceful"
+        def prove(self, namespace, deadline):
+            return True
+        def retire(self, c, generation):
+            return True
+    def select(c):
+        history, authority = c.published("history"), c.published("authority")
+        return {"selection": history["selection"], "enrollment": history["enrollment"], "authority": authority["process"],
+                "state": authority["binding"], "generation": c.published("console")}
+    steps = {"preflight": preflight, "directories": directories, "history": adapter, "authority": phase, "console": console,
+             "readiness": check["readiness"](select, noninteractive=True), "listener": peer, "browser": peer, **check["make_phases"](Host())}
+    result = m["rehearse_launcher"](steps, restarts=restarts)
+    assert children() == [], children()
+    with open(D["record"]) as file:
+        same = file.read() == changed[0] if changed else None
+    return [result and [result[name] for name in ("phase", "code", "cleanup")], len(started), record()["status"], same]
+result = [attempt(), attempt(restarts=1), attempt(change_in=1), attempt(restarts=1, change_in=2)]`),
+  [[null, 1, "closed", null], [null, 2, "closed", null],
+    [["agent", "evidence-invalid", "retained"], 0, "open", true], [["agent", "evidence-invalid", "retained"], 1, "open", true]]);
+});
+
 test("a deadline stops the phase with everything proven gone, and a dead authority never gets a console", t => {
   const f = authority(t);
   assert.deepEqual(f.launch(String.raw`
@@ -455,7 +611,7 @@ def slow(*args, **options):
     while time.monotonic() < until:
         time.sleep(0.05)
     return child
-def waits(_):
+def waits():
     time.sleep(5)
 def kills(c):
     result = phase(c)
@@ -464,7 +620,7 @@ def kills(c):
     # Not wait(): the launcher has to find the exit itself.
     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
     return result
-found = [launch(phase=a["make_authority"](lambda c: {**host, "reconcileHistory": waits}, worker=D["worker"]), seconds=1)]
+found = [launch(between=lambda c: c.published("history").update(holdsLease=waits), seconds=1)]
 a["_EXEC"]["spawn_pinned_executable"] = slow
 found.append(launch(seconds=1))
 a["_EXEC"]["spawn_pinned_executable"] = real
@@ -517,4 +673,398 @@ result = None`;
     assert.deepEqual(fs.readFileSync(f.record), before);
     assert.equal(f.launch("result = launch()"), "opened", "killed between commands, it leaves no lock");
   }
+});
+
+// The approval command's own phases, with the real history, authority and stop. The commands
+// are sent from the browser phase, once the launcher has opened input.
+const APPROVAL = String.raw`
+import contextlib, io
+command = runpy.run_path("lib/strict-launcher-approve.py")
+PHASES = command["PHASES"]
+make_directories = runpy.run_path("lib/strict-launcher-directories.py")["make_directories"]
+stop = runpy.run_path("lib/strict-launcher-approval-stop.py")["stop"]
+approving = a["make_authority"]("skeleton", worker=D["worker"])
+FIRST = D["pins"]["selection"]
+def approval(use=None, between=None, phase=approving, stop=stop, whole=False, directories=directories, fails=None):
+    """The refusal, the state that stop published, the record's status, and how the authority
+    ended by itself. With whole, the command's exit code and line instead of the refusal.
+    The phase that fails names does its work first, and then refuses."""
+    settle()
+    before, consoles, seen = held(), [], {}
+    launcher = m["rehearse_launcher"].__globals__
+    launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+    phase.__globals__["_STOP_SECONDS"] = 6
+    def opening(c):
+        c.own(lambda: "scratch", lambda _: True)
+        if between:
+            between(c)
+        return phase(c)
+    def console(c):
+        c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
+                                           refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+        return ok(c)
+    def readiness(c):
+        c.accept_input(lambda: True)
+        return ok(c)
+    def browser(c):
+        process = c.published("authority")["process"]
+        try:
+            if use:
+                use(c, c.published("authority"), consoles[0])
+            until = time.monotonic() + 1
+            while process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            seen["ended"] = process.returncode
+        except Exception:
+            traceback.print_exc()
+            raise
+        finally:
+            consoles[0].socket.close()  # As when the person closes the terminal.
+        return ok(c)
+    def stopping(c):
+        try:
+            return stop(c)
+        finally:
+            seen["final"] = c._supervisor.published.get("stop")
+    def pinned(c):
+        c.publish({"schema": "strict-launcher-preflight/v1", "node": D["node"]})
+        return ok(c)
+    table = {**{p: ok for p in PHASES}, "preflight": pinned, "directories": directories, "history": adapter,
+        "authority": opening, "console": console, "readiness": readiness, "browser": browser, "stop": stopping}
+    if fails:
+        work = table[fails]
+        def failing(c):
+            work(c)
+            consoles[0].socket.close()
+            return {"phase": c.phase, "ok": False, "code": "step-failed"}
+        table[fails] = failing
+    if whole:
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            code = m["launch"]([], "usage", table, PHASES, command["report"])
+        return [[code, said.getvalue().split(".")[0]], seen["final"] and seen["final"]["selection"], record()["status"]]
+    result = m["rehearse_launcher"](table, phases=PHASES)
+    assert (held().items() <= before.items() or result["cleanup"] == "unproven") and children() == [], (result, held(), before)
+    final = seen.get("final")
+    return [result and [result[name] for name in ("phase", "code", "cleanup")], final and final["selection"], record()["status"], seen.get("ended")]
+def approve(console, code=None):
+    return console.call("verifyAndCommit", action="approve", requestId="approve", code=code or D["code"])
+def send(console, operation, **args):
+    """A command whose reply nobody waits for."""
+    console.sequence += 1
+    body = json.dumps({"version": 1, "sequence": console.sequence, "operation": operation, "args": args}, separators=(",", ":")).encode()
+    console.socket.sendall(struct.pack(">I", len(body)) + body)
+APPROVED = {**FIRST, "phase": "fill", "revision": 1}
+COMMITTED = [None, APPROVED, "closed", 0]
+def ordinary(selection):
+    """An ordinary launch's history, with these pins and the record as it is."""
+    return run(h["make_history"](lambda c: {**D["pins"], "selection": selection}, helper=D["helper"]))
+`;
+const approval = (t, python, fault) => {
+  const f = authority(t, fault, false);
+  f.source = path.join(f.places.project, "plan.js");
+  f.approval = code => f.launch(`${APPROVAL}\n${code}`);
+  if (python) f.approval(`${python}\nresult = None`);
+  return f;
+};
+
+test("an approval ends the run by itself, and the stop phase proves the fill", t => {
+  approval(t, String.raw`
+def use(c, made, console):
+    assert made["binding"] == D["binding"], made["binding"]
+    files = [link for link in inside(made["process"].pid).values() if link.startswith("/") and link != "/dev/null"]
+    assert files == [D["plan"]["project"]], files
+    assert D["plan"]["project"] not in held().values(), "the launcher keeps no copy"
+    assert approve(console)["kind"] == "committed"
+    assert json.loads(made["updates"].read(65536)) == D["approved"] and made["updates"].read(1) == b""
+found = approval(use)
+assert found == COMMITTED, found`);
+});
+
+test("an approval stands when its reply or update is lost, and no command can follow it", t => {
+  approval(t, String.raw`
+def use(c, made, console):
+    made["updates"].close()
+    assert approve(console)["kind"] == "committed"
+found = approval(use)
+assert found == COMMITTED, found`);
+  approval(t, String.raw`
+def use(c, made, console):
+    send(console, "verifyAndCommit", action="approve", requestId="approve", code=D["code"])
+    console.socket.close()
+found = approval(use)
+assert found == COMMITTED, found`);
+  // The second command arrives while the approval is being written.
+  approval(t, String.raw`
+def use(c, made, console):
+    send(console, "verifyAndCommit", action="approve", requestId="approve", code=D["code"])
+    until = time.monotonic() + 5
+    while not os.path.lexists(D["lock"]):
+        assert time.monotonic() < until
+    time.sleep(0.1)
+    send(console, "endSession", requestId="end")
+found = approval(use)
+assert found == COMMITTED, found`, `const rename = fs.renameSync;
+mock.method(fs, "renameSync", (...args) => { const until = Date.now() + 500; while (Date.now() < until); rename(...args); });`);
+});
+
+test("a wrong or stale code, or a recapture, doesn't end the run or approve anything", t => {
+  const f = approval(t);
+  const source = JSON.stringify(f.source);
+  f.approval(String.raw`
+def alive(made, console):
+    assert console.call("state")["phase"] == "skeleton"
+def wrong(c, made, console):
+    assert approve(console, "00000000")["kind"] == "mismatch"
+    alive(made, console)
+found = approval(wrong)
+assert found == [None, FIRST, "closed", None], found
+def nothing(c, made, console):
+    alive(made, console)
+found = approval(nothing)
+assert found == [None, FIRST, "closed", None], found
+def stale(c, made, console):
+    with open(${source}, "a") as file:
+        file.write("// changed\n")
+    answer = approve(console)
+    assert answer["kind"] == "rejected" and answer["code"] != "unavailable", answer
+    alive(made, console)
+    answer = console.call("recapture", requestId="again")
+    assert answer["kind"] == "recaptured" and answer["changed"] is True, answer
+    alive(made, console)
+found = approval(stale)
+final = found[1]
+assert final["phase"] == "skeleton" and final["revision"] == 1 and final["captureVersion"] != FIRST["captureVersion"], found
+assert [found[0], found[2], found[3]] == [None, "closed", None], found
+assert record()["selection"] == final, record()
+result = None`);
+});
+
+test("it captures the enrolled directory itself, whatever its path names later", t => {
+  const f = approval(t), { project } = f.places, aside = `${project}-aside`;
+  t.after(() => fs.rmSync(aside, { recursive: true, force: true }));
+  const swap = String.raw`
+def swap():
+    os.rename(${JSON.stringify(project)}, ${JSON.stringify(aside)})
+    os.mkdir(${JSON.stringify(project)})
+    with open(${JSON.stringify(f.source)}, "w") as file:
+        file.write("// SKEL[1] other\nanother project\n// /SKEL[1]\n")
+def back():
+    os.unlink(${JSON.stringify(f.source)})
+    os.rmdir(${JSON.stringify(project)})
+    os.rename(${JSON.stringify(aside)}, ${JSON.stringify(project)})
+started = []
+spawn = a["_EXEC"]["spawn_pinned_executable"]
+a["_EXEC"]["spawn_pinned_executable"] = lambda *args, **options: (started.append(1), spawn(*args, **options))[1]`;
+  f.approval(String.raw`${swap}
+# Only the code: the record can't always be closed while the path names something else.
+refused = ["authority", "evidence-invalid"]
+found = approval(between=lambda c: swap())
+back()
+assert found[0][:2] == refused and not started, ("another directory at its path", found)
+def gone(c):
+    os.rename(${JSON.stringify(project)}, ${JSON.stringify(aside)})
+def link(c):
+    gone(c)
+    os.symlink(${JSON.stringify(aside)}, ${JSON.stringify(project)})
+def device(c):
+    c.published("history")["projectIdentity"]["dev"] += 1
+found = approval(between=device)
+assert found[0][:2] == refused and not started, ("the same inode on another device", found)
+for change in (gone, link):
+    found = approval(between=change)
+    if change is link:
+        os.unlink(${JSON.stringify(project)})
+    os.rename(${JSON.stringify(aside)}, ${JSON.stringify(project)})
+    assert found[0][:2] == refused and not started, (change.__name__, found)
+def use(c, made, console):
+    swap()
+    assert approve(console)["kind"] == "committed"
+    back()  # Or the record couldn't be closed.
+found = approval(use)
+assert found == COMMITTED and started == [1], found
+result = None`);
+});
+
+test("the approval phase opens skeletons only, and only while the lease is held", t => {
+  const started = String.raw`
+started = []
+a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: started.append(1)`;
+  const fill = authority(t);
+  assert.deepEqual(fill.launch(`${APPROVAL}${started}
+result = [approval(), started]`), [[["authority", "evidence-invalid", "stopped"], null, "closed", null], []]);
+  assert.deepEqual(approval(t).approval(`${started}
+result = [approval(between=lambda c: settle()), started]`), [[["authority", "store-outcome-unknown", "retained"], null, "closed", null], []]);
+});
+
+test("the approval command closes the record at what was proven, and the next ordinary launch opens it", t => {
+  const f = approval(t), steps = path.join(f.places.tools, "steps");
+  f.shim(`fs.appendFileSync(${JSON.stringify(steps)}, step + " ");`);
+  const told = f.approval(String.raw`
+told, theirs = os.pipe()
+kept = os.dup(2)
+os.dup2(theirs, 2)
+first = ordinary(FIRST)
+os.dup2(kept, 2); os.close(theirs)
+result = [first, os.read(told, 4096).decode(), record()["status"]]`);
+  assert.deepEqual(told, [["history", "prerequisite-unavailable"],
+    "This project's skeleton is not approved yet. Approve it with the approval-only command first.\n", "closed"]);
+  assert.equal(fs.readFileSync(steps, "utf8"), "inspect ", "refused before it takes the lease");
+  f.approval(String.raw`
+found = approval(whole=True)
+assert found == [[3, "The skeleton is not approved"], FIRST, "closed"] and record()["selection"] == FIRST, found
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+    assert record()["status"] == "open", "nothing closes it while a process may still write"
+found = approval(use, whole=True)
+assert found == [[0, "The skeleton is approved"], APPROVED, "closed"] and record()["selection"] == APPROVED, found
+assert ordinary(FIRST) == ("history", "evidence-invalid"), "the old pins"
+assert ordinary(APPROVED) == "opened" and record()["selection"] == APPROVED
+result = run(), record()["status"]
+assert result == (("history", "prerequisite-unavailable"), "closed"), ("already approved", result)`);
+});
+
+test("an approval that isn't proven leaves the record open and exits 1", t => {
+  const uncertain = `const rename = fs.renameSync, sync = fs.fsyncSync; let renamed = false;
+mock.method(fs, "renameSync", (...args) => { rename(...args); renamed = true; });
+mock.method(fs, "fsyncSync", fd => { if (renamed) { renamed = false; throw Error("sync failed"); } sync(fd); });`;
+  approval(t, String.raw`
+def use(c, made, console):
+    assert approve(console) == UNAVAILABLE
+found = approval(use, whole=True)
+assert found == [[1, ""], None, "open"], found`, uncertain);
+  // A stop that gives the release another state than the one in the locked history.
+  approval(t, String.raw`
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+def wrong(c):
+    assert c.published("authority")["retire"](10)["settled"] is True
+    c.published("history")["closeAt"](FIRST)
+    return ok(c)
+found = approval(use, stop=wrong, whole=True)
+assert found == [[1, ""], None, "open"], found`);
+});
+
+test("an approval run that fails early closes its record unchanged, and any later failure leaves it open", t => {
+  approval(t, String.raw`
+def breaks(c):
+    raise OSError("private")
+found = approval(between=breaks)
+assert found == [["authority", "step-failed", "stopped"], None, "closed", None] and record()["selection"] == FIRST, ("before the authority", found)
+found = approval(fails="console")
+assert found == [["console", "step-failed", "stopped"], None, "closed", None] and record()["selection"] == FIRST, ("no input yet", found)
+for late in ("readiness", "browser"):
+    found = approval(fails=late)
+    assert found[0][:2] == [late, "store-outcome-unknown"] and found[1:3] == [None, "open"], ("input had opened", found)
+def stop_fails(c):
+    raise OSError("private")
+found = approval(stop=stop_fails)
+assert found[0][0] == "stop" and found[1:3] == [None, "open"], ("nothing settled", found)
+def unproven(c):
+    c.own_child(object, lambda _: None, lambda _: None)
+    raise OSError("private")
+found = approval(between=unproven)
+assert found == [["authority", "step-failed", "unproven"], None, "open", None], ("an unproven exit", found)
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+assert approval(use) == COMMITTED, "the control"`);
+});
+
+test("a stop that never calls closeAt closes an unapproved record unchanged, and leaves an approved one open", t => {
+  approval(t, String.raw`
+def silent(c):
+    assert c.published("authority")["retire"](10)["settled"] is True
+    return ok(c)
+found = approval(stop=silent)
+assert found == [None, None, "closed", None] and record()["selection"] == FIRST, ("nobody approved", found)
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+found = approval(use, stop=silent)
+assert found == [["stop", "store-outcome-unknown", "unproven"], None, "open", 0], ("approved", found)`);
+});
+
+test("closeAt refuses an invalid selection and a second call", t => {
+  approval(t, String.raw`
+refused = []
+def stopping(c):
+    assert c.published("authority")["retire"](10)["settled"] is True
+    for given in ({**APPROVED, "phase": "other"}, None, APPROVED, APPROVED, FIRST):
+        try:
+            c.published("history")["closeAt"](given)
+            refused.append(False)
+        except RuntimeError as error:
+            refused.append(str(error) == "final selection refused")
+    return ok(c)
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+found = approval(use, stop=stopping)
+assert refused == [True, True, False, True, True], refused
+assert found == [None, None, "closed", 0] and record()["selection"] == APPROVED, found`);
+});
+
+test("after a failed close the launch's own folders are gone, but what settles the record is not", t => {
+  const f = approval(t), { scratch, index, store } = f.places, home = fs.mkdtempSync("/tmp/ska-"); // A private path can be 50 bytes.
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const all = dir => fs.readdirSync(dir, { recursive: true }).sort(), before = all(store), good = fs.readFileSync(f.helper);
+  f.shim(`if (step === "close") process.exit(1);`);
+  f.approval(String.raw`
+real = make_directories(store_parent=D["plan"]["storeParent"], project=D["plan"]["project"],
+                        scratch_parent=${JSON.stringify(scratch)}, private_parent=${JSON.stringify(home)})
+def use(c, made, console):
+    assert len(os.listdir(${JSON.stringify(scratch)})) == len(os.listdir(${JSON.stringify(home)})) == 1
+    assert approve(console)["kind"] == "committed"
+found = approval(use, whole=True, directories=real)
+assert found == [[1, ""], APPROVED, "open"], found
+result = None`);
+  assert.deepEqual([all(scratch), all(home)], [[], []]);
+  assert.deepEqual(all(store), before, "no lock and no lost file");
+  assert.equal(all(index).length, 1);
+  // What an operator command will need: who holds the lease, and what the history says now.
+  const { status, record } = f.index.read(), state = JSON.parse(fs.readFileSync(f.record)).authority.state;
+  assert.equal(status, "open");
+  assert.deepEqual(record.selection, f.pin, "the record still names the selection it was opened at");
+  const final = Object.fromEntries(Object.keys(f.pin).map(name => [name, state[name] ?? f.pin[name]]));
+  assert.deepEqual(final, { ...f.pin, phase: "fill", revision: 1 });
+  const { launchId, selection, projectIdentity, storeParent, savedStop } = record;
+  assert.equal(f.index.close({ launchId, selection, projectIdentity, storeParent, savedStop }, final), true);
+  fs.writeFileSync(f.helper, good);
+  f.approval(`assert ordinary(APPROVED) == "opened"\nresult = None`);
+});
+
+test("each exported adapter refuses the other command's phase and starts nothing", t => {
+  const shipped = String.raw`
+started = []
+a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: started.append(1)
+def opens(adapter):
+    """What make_history fixed. Without pins from a host, both refuse before they use it."""
+    return dict(zip(adapter.__code__.co_freevars, adapter.__closure__))["opens"].cell_contents
+assert [opens(h["history"]), opens(h["approval_history"])] == ["fill", "skeleton"]
+`;
+  const refused = ["authority", "evidence-invalid"];
+  assert.deepEqual(authority(t).launch(`${APPROVAL}${shipped}
+result = [approval(phase=a["approval_authority"])[0][:2], started]`), [refused, []], "a fill");
+  assert.deepEqual(approval(t).approval(`${shipped}
+result = [approval(phase=a["authority"])[0][:2], started]`), [refused, []], "a skeleton");
+});
+
+// Today's behaviour. Codex has been asked to change both.
+test("a failed capture and an ended session both leave an operator to settle it", t => {
+  const unsettled = `[["stop", "store-outcome-unknown", "unproven"], None, "open", None]`;
+  const f = approval(t);
+  f.approval(String.raw`
+def unreadable(c, made, console):
+    os.symlink("plan.js", ${JSON.stringify(path.join(f.places.project, "link"))})
+    with open(${JSON.stringify(f.record)}) as file:
+        before = file.read()
+    assert approve(console) == UNAVAILABLE
+    with open(${JSON.stringify(f.record)}) as file:
+        assert file.read() == before, "nothing was written, though the answer can't say so"
+    os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})
+    assert approve(console) == UNAVAILABLE, "and this run can't approve any more"
+found = approval(unreadable)
+assert found == ${unsettled}, found
+def ends(c, made, console):
+    assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
+found = approval(ends)
+assert found == ${unsettled}, found
+result = None`);
 });
