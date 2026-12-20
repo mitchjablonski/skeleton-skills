@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,8 @@ def ok(c):
 
 def exercise(case, root):
     events, children, runs, workspaces, listeners = [], [], [], [], []
+    group = case in ('active-loss', 'outside-reap')
+    group_stop, group_exited = load('pinned-exec')['_make_group_controls']()
     selection = dict(projectId='project', sessionId='session', reviewRoundId='round', revision=1,
                      phase='fill', reviewVersion='a' * 64, captureVersion=digest(root / 'approved'),
                      authorityInstanceId='b' * 64)
@@ -184,37 +187,43 @@ def exercise(case, root):
         def start(self, g, workspace):
             assert workspace.capture_ready() and g.launch.reader.closed
             events.append('start')
-            child = subprocess.Popen(sleep if case == 'active-loss' else ['/bin/true'], env={})
+            child = subprocess.Popen(sleep if group else ['/bin/true'], env={}, start_new_session=group)
             children.append(child)
             runs.append(g)
             return SimpleNamespace(wrapper=child)
 
         def terminate(self, ns):
+            if group:
+                return group_stop(ns.wrapper)
             ns.wrapper.kill()
 
         def exited(self, ns):
-            if case == 'active-loss' and listeners[-1].poll() is None:
+            if group and listeners[-1].poll() is None:
                 listeners[-1].kill()
                 listeners[-1].wait(timeout=2)
-            return ns.wrapper.poll() is not None
+            return group_exited(ns.wrapper) if group else ns.wrapper.poll() is not None
 
         def request_stop(self, ns, started, deadline):
             events.append('request')
             assert 0 < deadline - started <= 20.001  # Leave 10 of 30 s for writer retirement.
-            if case == 'active-loss':
-                assert ns.wrapper.poll() is None
-                ns.wrapper.kill()
-                ns.wrapper.wait(timeout=2)
+            if group:
+                assert ns.wrapper.returncode is None
+                os.kill(ns.wrapper.pid, signal.SIGKILL)
+                if case == 'outside-reap':
+                    ns.wrapper.wait(timeout=2)
             return 'forced' if case != 'bad-stop' else None
 
         def prove(self, ns, deadline):
             events.append('prove')
+            if group:
+                return True  # Separate namespace evidence, no wrapper wait.
             return self.exited(ns) and case != 'unproven'
 
         def retire(self, c, g):
             assert c.published('agent').closed and runs[-1] is g
-            assert events[-1] == 'drain' and g.authority.returncode == 0
+            assert events[-1] == 'drain'
             events.append('retire')
+            assert g.authority.returncode == 0
             if case == 'lost-ack':
                 raise OSError('retirement response lost')
             if case == 'truthy-lease':
@@ -262,7 +271,8 @@ def exercise(case, root):
             assert not stopped.handoff.consume_restart(stopped.namespace, c.published('stop'), 2**63)
         return result
     steps['restart'] = check_restart
-    result = launcher['rehearse_launcher'](steps, {}, restarts=1)
+    result = launcher['rehearse_launcher'](steps, {}, restarts=1,
+                                          exit_seconds=0.25 if case == 'outside-reap' else 10)
     assert all(p.returncode is not None for p in children), case
     for child in children:
         if child.stdin is not None:
@@ -272,6 +282,11 @@ def exercise(case, root):
         assert result is None and events == cycle * 2 and runs[0] is not runs[1], (result, events)
     elif case == 'active-loss':
         assert result['phase'] == 'restart' and result['code'] == 'evidence-invalid' and events == cycle, (result, events)
+    elif case == 'outside-reap':
+        assert result['phase'] == 'stop' and result['code'] == 'store-outcome-unknown', (result, events)
+        assert result['cleanup'] == 'unproven' and events == cycle[:6], (result, events)
+        assert workspaces[0].capture_ready()
+        workspaces[0].close()
     elif case in ('changed-pin', 'changed-project', 'reused-enrollment', 'wrong-token'):
         assert result['phase'] == 'agent' and events == cycle + ['check'], (result, events)
     elif case in ('unproven', 'bad-stop', 'unknown', 'lost-ack', 'truthy-lease', *bad_proofs):
@@ -295,7 +310,8 @@ if __name__ == '__main__':
     for scenario in ('good', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
                      'window-lost', 'peer-loss', 'active-loss', 'unproven', 'bad-stop', 'unknown', 'lost-ack',
                      'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', 'truthy-current',
-                     'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', *bad_proofs):
+                     'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', 'outside-reap',
+                     *bad_proofs):
         with tempfile.TemporaryDirectory() as tmp:
             exercise(scenario, Path(tmp))
     print('launcher agent checks passed')

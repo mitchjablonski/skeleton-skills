@@ -37,8 +37,10 @@ them. A single startup report cannot establish continuing liveness.
    live approval intact. Durable `endSession` would revoke it.
 2. `StopHandoff` calls `request_stop(namespace, started, deadline)` for a
    graceful or forced stop. `prove(namespace, deadline)` must independently
-   prove member exits and an empty namespace. The handoff also waits for
-   the owned wrapper within the same deadline. Physical stop gets two thirds
+   prove member exits and an empty namespace. Only the registered
+   `exited(namespace)` owner may reap the wrapper. It must record group exit
+   and cache the return code before the handoff waits on the same handle.
+   An unknown result stops the transition. Physical stop gets two thirds
    of the remaining phase budget, leaving at least a third for retirement if
    the stop meets its deadline. An unproved stop also leaves writer settlement
    unknown, because the launcher must force teardown without draining.
