@@ -218,6 +218,26 @@ def exercise(client, node, scratch, case, check_pins):
         launcher.cleanup()
 
 
+def run_cases(scratch, run):
+    """Run every case. A late finalization worker is reported as it is in the admission probe:
+    it is never a refusal, so a case that expects one fails too."""
+    runs = []
+    try:
+        for case in CASES:
+            runs.append(run(case))
+    except admission['FinalizationReportTimeout'] as exc:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        if hasattr(exc, 'cleanup_error'):
+            raise
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.role, **exc.progress}))
+        raise SystemExit(1)
+    except BaseException:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        raise
+    return runs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('client', 'node'):
@@ -247,11 +267,7 @@ def main():
         parser.error(str(exc))
     scratch = Path(tempfile.mkdtemp(prefix='strict-chained-run-')).resolve()
     started = time.monotonic()
-    try:
-        runs = [exercise(executables['client'], executables['node'], scratch, case, check_pins) for case in CASES]
-    except BaseException:
-        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
-        raise
+    runs = run_cases(scratch, lambda case: exercise(executables['client'], executables['node'], scratch, case, check_pins))
     shutil.rmtree(scratch)
     print(json.dumps({'ok': True, 'strictState': 'unverified', 'approval': 'mock', 'runs': runs, 'scratchRemoved': not scratch.exists(),
                       'seconds': round(time.monotonic() - started, 1), 'kernel': platform.release(),
