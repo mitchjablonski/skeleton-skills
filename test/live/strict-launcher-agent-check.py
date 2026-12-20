@@ -1,0 +1,232 @@
+"""Offline #75. Plain owned child processes, no namespace, browser, client or real store."""
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+
+def load(name):
+    return runpy.run_path('lib/strict-' + name + '.py')
+
+
+launcher, generation, gate = (load(name) for name in ('launcher', 'protected-generation', 'launch-admission'))
+make_phases = load('launcher-agent')['make_phases']
+readiness = load('launcher-readiness')['make_adapter']
+manifest = (('source', 'whole'),)
+payload = b'approved\n'
+sleep = ['/bin/sleep', '60']
+console = """
+import json, os, sys
+initial, refresh, reply, launch, answer = map(int, sys.argv[1:6])
+state = json.loads(sys.argv[6])
+def send(fd, obj):
+    os.write(fd, json.dumps(obj).encode())
+    os.close(fd)
+send(initial, state)
+for request, response in [(refresh, reply), (launch, answer)]:
+    with os.fdopen(request, 'rb') as f:
+        challenge = f.read()
+    if len(challenge) != 32:
+        sys.exit(1)
+    if request == launch and sys.argv[7] == 'drift':
+        state['revision'] += 1
+    send(response, {'challenge': challenge.hex(), 'state': state})
+os.execl('/bin/sleep', 'sleep', '60')
+"""
+
+
+def source(stage):
+    stage.mkdir(mode=0o700)
+    file = stage / 'source'
+    file.write_bytes(payload)
+    file.chmod(0o600)
+
+
+def digest(root):
+    source(root)
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        return gate['_staged_capture'](fd, {'source': 'whole'}, lambda _: True)[0]
+    finally:
+        os.close(fd)
+
+
+def ok(c):
+    return {'phase': c.phase, 'ok': True}
+
+
+def exercise(case, root):
+    events, children, runs, workspaces, listeners = [], [], [], [], []
+    selection = dict(projectId='project', sessionId='session', reviewRoundId='round', revision=1,
+                     phase='fill', reviewVersion='a' * 64, captureVersion=digest(root / 'approved'),
+                     authorityInstanceId='b' * 64)
+
+    def own(c, args=sleep, fds=()):
+        child = c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=subprocess.DEVNULL),
+                            subprocess.Popen.kill, lambda p: p.poll() is not None)
+        children.append(child)
+        return child
+
+    def directories(c):
+        if runs:
+            assert c.reopen_proof() is not None and all(p.returncode is not None for p in children)
+        scratch = root / str(len(runs))
+        scratch.mkdir(mode=0o700)
+        stage = c.own(lambda: gate['WorkspaceStage'](scratch, scratch / 'stage'), lambda s: s.close() is None)
+        workspaces.append(stage)
+        assert stage.prepare()
+        c.publish(dict(stagePath=str(stage.path), workspaceStage=stage,
+                       history={'captures': 'store'}, storePlan={'scratch': str(scratch)}))
+        return ok(c)
+
+    def history(c):
+        selected = dict(selection)
+        if case == 'changed-pin' and runs:
+            selected['authorityInstanceId'] = 'c' * 64
+        enrollment = dict(authorityInstanceId=selected['authorityInstanceId'], captureDirectory='store',
+                          expectedContext=dict(projectId='project', sessionId='session'))
+        if case == 'reused-enrollment' and runs:
+            enrollment = runs[0].enrollment
+        project = '2' if case == 'changed-project' and runs else '1'
+        c.publish(dict(selection=selected, enrollment=enrollment, captures='store', projectIdentity={'ino': project}))
+        return ok(c)
+
+    def authority(c):
+        h = c.published('history')
+        state = {k: v for k, v in h['selection'].items() if k != 'authorityInstanceId'}
+        binding = dict(state, protocolVersion=2, approvedVersion=state['reviewVersion'],
+                       approvedCaptureVersion=state['captureVersion'])
+        if case == 'wrong-approval':
+            binding['approvedCaptureVersion'] = 'c' * 64
+        c.publish(dict(binding=binding, process=own(c)))
+        return ok(c)
+
+    def control(c):
+        selected = c.published('history')['selection']
+        state = {k: selected[k] for k in ('phase', 'revision', 'reviewVersion', 'captureVersion')}
+        def spawn(fds):
+            return own(c, [sys.executable, '-I', '-S', '-c', console, *map(str, fds[1:]),
+                           json.dumps(dict(state, admissions='live')), case], fds)
+
+        owner = c.published('history')['enrollment']
+        def settled(e):
+            events.append('check')
+            return e is owner and not (case == 'unsettled' and events.count('check') == 2)
+
+        g = generation['stage_generation'](owner, lambda _: c.published('authority')['process'], spawn,
+                                           reconcile_history=settled, refresh=True, launch_check=True)
+        c.own(lambda: g, lambda item: item.close_reports() is None)
+        c.publish(g)
+        return ok(c)
+
+    def peer(c):
+        process = own(c)
+        if c.phase == 'listener':
+            listeners.append(process)
+        c.publish(SimpleNamespace(process=process, generation=c.published('console')))
+        return ok(c)
+
+    class Host:
+        def materialize(self, c, store, review, capture, path):
+            assert (store, review, capture) == ('store', selection['reviewVersion'], selection['captureVersion'])
+            events.append('copy')
+            source(path)
+            if case == 'wrong-copy':
+                (path / 'source').write_bytes(b'other')
+            if case == 'peer-loss':
+                listener = c.published('listener').process
+                listener.kill()
+                listener.wait(timeout=2)
+            return manifest
+
+        def current(self, c, g):
+            if case == 'late-change':
+                (c.published('directories')['workspaceStage'].path / 'source').write_bytes(b'other')
+            return case != 'window-lost' and c.published('console') is g
+
+        def start(self, g, workspace):
+            assert workspace.capture_ready() and g.launch.reader.closed
+            events.append('start')
+            child = subprocess.Popen(sleep if case == 'active-loss' else ['/bin/true'], env={})
+            children.append(child)
+            runs.append(g)
+            return SimpleNamespace(wrapper=child)
+
+        def terminate(self, ns):
+            ns.wrapper.kill()
+
+        def exited(self, ns):
+            if case == 'active-loss' and listeners[-1].poll() is None:
+                listeners[-1].kill()
+                listeners[-1].wait(timeout=2)
+            return ns.wrapper.poll() is not None
+
+        def request_stop(self, ns, started, deadline):
+            events.append('request')
+            assert started < deadline
+            if case == 'active-loss':
+                assert ns.wrapper.poll() is None
+                ns.wrapper.kill()
+                ns.wrapper.wait(timeout=2)
+            return 'forced' if case != 'bad-stop' else None
+
+        def prove(self, ns, deadline):
+            events.append('prove')
+            return self.exited(ns) and case != 'unproven'
+
+        def retire(self, c, g):
+            assert c.published('agent').closed and runs[-1] is g
+            events.append('retire')
+            if case == 'lost-ack':
+                raise OSError('retirement response lost')
+            return case != 'unknown'
+
+    def select(c):
+        return dict(**{k: c.published('history')[k] for k in ('selection', 'enrollment')},
+                    authority=c.published('authority')['process'], state=c.published('authority')['binding'],
+                    generation=c.published('console'))
+
+    steps = dict(preflight=ok, directories=directories, history=history, authority=authority, console=control,
+                 readiness=readiness(select), listener=peer, browser=peer, **make_phases(Host()))
+    restart = steps['restart']
+    def check_restart(c):
+        result = restart(c)
+        if result['ok']:
+            assert restart(c) == {'phase': 'restart', 'ok': False, 'code': 'evidence-invalid'}
+            stopped = c.published('agent')
+            assert not stopped.handoff.consume_restart(stopped.namespace, c.published('stop'), 2**63)
+        return result
+    steps['restart'] = check_restart
+    result = launcher['rehearse_launcher'](steps, {}, restarts=1)
+    assert all(p.returncode is not None for p in children), case
+    cycle = ['check', 'check', 'copy', 'start', 'request', 'prove', 'retire']
+    if case == 'good':
+        assert result is None and events == cycle * 2 and runs[0] is not runs[1], (result, events)
+    elif case == 'active-loss':
+        assert result['phase'] == 'restart' and result['code'] == 'evidence-invalid' and events == cycle, (result, events)
+    elif case in ('changed-pin', 'changed-project', 'reused-enrollment'):
+        assert result['phase'] == 'agent' and events == cycle + ['check'], (result, events)
+    elif case in ('unproven', 'bad-stop', 'unknown', 'lost-ack'):
+        uncertain = case in ('unknown', 'lost-ack')
+        assert result['phase'] == 'stop' and result['cleanup'] == ('retained' if uncertain else 'unproven'), (result, events)
+        assert events == cycle[:{'bad-stop': 5, 'unproven': 6}.get(case, 7)], events
+        assert result['code'] == ('store-outcome-unknown' if uncertain else 'step-failed')
+        assert workspaces[0].capture_ready(), 'the launcher must keep the stage on stop failure'
+        workspaces[0].close()
+    else:
+        assert result['phase'] == 'agent' and result['cleanup'] == 'stopped' and not runs, (case, result, events)
+        assert events == cycle[:{'wrong-approval': 1, 'drift': 1, 'unsettled': 2}.get(case, 3)], events
+
+
+if __name__ == '__main__':
+    assert all(launcher['_ADAPTERS'][phase] is None for phase in make_phases())
+    for scenario in ('good', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
+                     'window-lost', 'peer-loss', 'active-loss', 'unproven', 'bad-stop', 'unknown', 'lost-ack',
+                     'changed-pin', 'changed-project', 'reused-enrollment'):
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise(scenario, Path(tmp))
+    print('launcher agent checks passed')
