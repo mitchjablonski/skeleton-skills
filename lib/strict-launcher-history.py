@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import signal
 import time
 
 _LIB = Path(__file__).resolve().parent
@@ -30,6 +31,8 @@ _IDS = ("projectId", "sessionId", "reviewRoundId")
 _DIGESTS = ("reviewVersion", "captureVersion", "authorityInstanceId")
 _MAX_INT = 2 ** 53 - 1
 _RELEASE_SECONDS = 1.8  # The launcher stops waiting for a release after 2.
+_CHECK_SECONDS = 5
+_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 # Refusals known before anything is written. Any other word is an unknown outcome.
 _INSPECTED = {
     "no-mount-policy": "prerequisite-unavailable",
@@ -91,21 +94,27 @@ def _valid_stop(value, private):
             and not any(_overlaps(value["storeParent"], place) for place in private))
 
 
-class _AfterPhases:
-    """What run_pinned_helper needs of a context, for a release. The phases are over then,
-    so the launcher owns no new child, and this one is stopped here."""
+class _OwnTime:
+    """What run_pinned_helper needs of a context, outside the history phase: in a later phase
+    or in a release. The launcher doesn't own this child, so it is stopped here."""
 
     class NotAcquired(Exception):
         pass
 
-    def __init__(self):
-        self._until, self._child = time.monotonic() + _RELEASE_SECONDS, None
+    def __init__(self, seconds):
+        self._until, self._child = time.monotonic() + seconds, None
 
     def remaining(self):
         return max(0, self._until - time.monotonic())
 
     def own_child(self, start, stop, exited, *, lasting):
-        self._child = (start(), stop, exited)
+        # Nothing may interrupt this between the fork and the assignment, or nobody would own
+        # the helper. It inherits the blocked signals, but is only ever stopped with SIGKILL.
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            self._child = (start(), stop, exited)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
         return self._child[0]
 
     def finish(self):
@@ -171,14 +180,33 @@ def make_history(pins=None, *, helper=_HELPER):
                     and value["projectIdentity"] == identity and value["storeParent"] == plan["storeParent"]
                     and _valid_stop(value["savedStop"], (*private, index)))
 
+        doubted = []
+
+        def ask_later(step, seconds, lease):
+            own_time = _OwnTime(seconds)
+            try:
+                return ask(step, own_time, lease=lease)
+            finally:
+                own_time.finish()
+
+        def holds_lease():
+            """True only if the project's record holds this launch's lease right now. After any
+            other answer, or none, it is never asked again, and the lease is never closed."""
+            if doubted:
+                return False
+            doubted.append(True)  # Also if a deadline interrupts this.
+            try:
+                held = ask_later("check", _CHECK_SECONDS, opened["lease"]) == "held"
+            except Exception:
+                return False
+            if held:
+                doubted.clear()
+            return held
+
         def give_back(lease):
             """The launcher calls this only if every exit is proven and no write is uncertain.
             Any answer but `closed` leaves the record open, or unknown. It is never retried."""
-            after = _AfterPhases()
-            try:
-                return ask("close", after, lease=lease) == "closed"
-            finally:
-                after.finish()
+            return not doubted and ask_later("close", _RELEASE_SECONDS, lease) == "closed"
 
         try:
             found = ask("inspect")  # Reads only, so a failed run leaves nothing in doubt.
@@ -224,6 +252,7 @@ def make_history(pins=None, *, helper=_HELPER):
             "captures": history["captures"],
             "lease": json.loads(json.dumps(opened["lease"])),
             "enrollmentIndex": index,
+            "holdsLease": holds_lease,
         })
         return {"phase": "history", "ok": True}
 

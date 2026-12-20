@@ -425,7 +425,22 @@ is proven would let another launcher in too early.
 | `enrollmentIndex` | The host's one directory of project enrollment records, outside the stores, the project and the scratch space. An earlier session's saved stop comes from the record, never from the caller |
 
 **Published:** `enrollment` (the object every later phase must pass on), `selection`,
-`projectIdentity`, `captures` (the checked capture store path), `lease` and `enrollmentIndex`.
+`projectIdentity`, `captures` (the checked capture store path), `lease`, `enrollmentIndex` and
+`holdsLease()`.
+
+**`holdsLease()`** runs the helper again, only to read the record. It returns `True` only if the
+record holds this launch's lease. After any other answer, an error, or none within 5 seconds:
+- it always answers `False` and never looks again;
+- the lease is never closed, whatever happens later.
+
+The 5 seconds cover the helper itself. Hashing the pinned Node file comes first and can't be cut
+short by them, so a very slow disk can take longer. The phase's own limit still applies.
+
+**What it doesn't promise:**
+- **One moment only.** It takes no lock, so nothing stops a change right after it. Other launchers
+  are kept out because they can't take an `open` record, not because of this check.
+- **Nothing about the history itself.** That is checked under its own lock, when it is opened.
+- **Nothing about programs that ignore the record.**
 
 | Refusal | Cause |
 | --- | --- |
@@ -508,8 +523,8 @@ Can wait:
 
 ## Authority phase
 
-`lib/strict-launcher-authority.py` is an unattached adapter. **Its slot is still empty**, and
-by default it only refuses, because no host supplies its inputs.
+`lib/strict-launcher-authority.py` is an unattached adapter. **Its slot is still empty.**
+It needs no host inputs: everything comes from the earlier phases.
 
 **What it does.** It creates the update pipe, then uses `stage_authority` to start
 `lib/strict-launcher-authority-worker.mjs` as an owned lasting child with no console. The
@@ -529,15 +544,12 @@ launch runs, so nothing is captured then:
   every time, because the enrollment record is still `open`.
 - **No operator command exists for either case.** Settling the record by hand is A3's open part.
 
-**Blocker before the slot can be attached:**
-- **A3, history lease and stop proof.** `history` holds the lease, but this phase doesn't check
-  it yet, at its own start or at admission.
+**The history lease** is checked with `holdsLease()` before the worker starts, and by the agent
+phase's `LaunchAdmission` before every start. A failed check refuses, isn't retried and leaves
+the enrollment record `open`. See "History phase" for what a check doesn't promise.
 
-**Host input.** `host(context)` returns exactly this:
-
-| Input | Value |
-| --- | --- |
-| `reconcileHistory` | The callback `stage_authority` takes |
+**Before the slot can be attached,** the open record needs an operator command. See "When the record
+stays open".
 
 **Published:** `schema` (`strict-launcher-authority/v1`), `stage` (the `AuthorityStage`, for
 `stage_console`), `process`, `binding` (as opened), `updates` (the read end of the pipe) and
@@ -597,10 +609,10 @@ worker. It returns exactly:
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No host inputs, an earlier phase's record is missing, or no Node |
-| `evidence-invalid` | A skeleton, malformed host inputs, another Node file, or Node inside the workspace or store |
+| `prerequisite-unavailable` | An earlier phase's record is missing, or no Node |
+| `evidence-invalid` | A skeleton, no lease check from `history`, another Node file, or Node inside the workspace or store |
 | `step-failed` | Node didn't start |
-| `store-outcome-unknown` | History wasn't shown to be settled, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
+| `store-outcome-unknown` | The lease check didn't answer yes, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
 
 ### Stopping an approval
 

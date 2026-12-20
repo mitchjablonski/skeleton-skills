@@ -48,8 +48,7 @@ def waiting(pipe):
 def inside(pid):
     return {int(fd): os.readlink("/proc/%d/fd/%s" % (pid, fd)) for fd in os.listdir("/proc/%d/fd" % pid)}
 UNAVAILABLE = {"kind": "rejected", "code": "unavailable"}
-host = {"reconcileHistory": lambda enrollment: enrollment is published["history"]["enrollment"]}
-phase = a["make_authority"](lambda c: host, worker=D["worker"])
+phase = a["make_authority"](worker=D["worker"])
 published = {}
 def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped", exposed=False):
     """What the launcher reports, or "opened" once use() ran in the console phase. No
@@ -79,6 +78,7 @@ def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup=
         fake = []
         generation = c.own_stream(lambda: stage_console(made["stage"], lambda fds: fake.append(Console(fds[0])), refresh=True, launch_check=True),
                            lambda g: g.close_reports() is None)
+        assert generation.reconcile_history is made["stage"].reconcile_history, "admission asks the same question"
         assert generation.enrollment is c.published("history")["enrollment"] and generation.authority is made["process"]
         try:
             if use:
@@ -243,7 +243,7 @@ test("it opens approved fills only, and never observes the workspace", t => {
   assert.deepEqual(refused.launch(String.raw`
 asked = []
 a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: asked.append("process")
-result = [launch(phase=a["make_authority"](lambda c: asked.append("host"), worker=D["worker"])), asked]`),
+result = [launch(), asked]`),
   [["authority", "evidence-invalid", "stopped"], []], "a skeleton starts nothing");
   const f = authority(t), files = () => fs.readdirSync(f.root, { recursive: true }).sort();
   const before = [fs.readFileSync(f.record), files()];
@@ -389,9 +389,9 @@ test("every refusal leaves no process, and the same launch without its cause ope
   const f = authority(t), { project } = f.places;
   const node = path.join(project, "node");
   const common = String.raw`
-def given(**changes):
-    return launch(phase=a["make_authority"](lambda c: {**host, **changes}, worker=D["worker"]))
-def raises(_):
+def answers(check):
+    return launch(between=lambda c: c.published("history").update(holdsLease=check))
+def raises():
     raise OSError("private")
 good = dict(D["node"])
 def publishes(phase, key, **changes):
@@ -405,16 +405,14 @@ def publishes(phase, key, **changes):
   // Three launchers, because one has a minute for all its launches.
   assert.deepEqual(f.launch(common + String.raw`
 result = {
-    "nothing configured": launch(phase=a["authority"]),
-    "an extra input": given(extra=1),
-    "no reconciliation": given(reconcileHistory=None),
+    "no lease check": answers(None),
     "none of these": launch(),
-}`), { "nothing configured": refused("prerequisite-unavailable"), "an extra input": invalid, "no reconciliation": invalid, "none of these": "opened" });
+}`), { "no lease check": invalid, "none of these": "opened" });
   assert.deepEqual(f.launch(common + String.raw`
 found = {
-    "unsettled history": given(reconcileHistory=lambda e: False),
-    "a truthy answer": given(reconcileHistory=lambda e: 1),
-    "a failed check": given(reconcileHistory=raises),
+    "another answer": answers(lambda: False),
+    "a truthy answer": answers(lambda: 1),
+    "a failed check": answers(raises),
     "another node file": publishes("preflight", "node", sha256="0" * 64),
 }
 __import__("shutil").copy(good["path"], ${JSON.stringify(node)})
@@ -422,7 +420,7 @@ found["node from the workspace"] = publishes("preflight", "node", path=${JSON.st
 os.unlink(${JSON.stringify(node)})
 D["node"] = good
 found["none of these"] = launch()
-result = found`), { "unsettled history": unsettled, "a truthy answer": unsettled, "a failed check": unsettled,
+result = found`), { "another answer": unsettled, "a truthy answer": unsettled, "a failed check": unsettled,
     "another node file": invalid, "node from the workspace": invalid, "none of these": "opened" });
   assert.deepEqual(f.launch(common + String.raw`
 found = {}
@@ -446,6 +444,161 @@ result = [found, launch()]`), [{ "another selection": unknown, "another instance
   }
 });
 
+test("the lease is checked before the authority starts, and any doubt keeps it open", t => {
+  const f = authority(t), good = fs.readFileSync(f.helper, "utf8");
+  // Only the check hangs. So if a doubt were forgotten, the close would succeed and show.
+  f.shim(`if (step === "check") { setInterval(() => {}, 1000); await new Promise(() => {}); }`);
+  const hangs = fs.readFileSync(f.helper, "utf8");
+  f.shim();
+  const found = f.launch(String.raw`
+started = []
+spawn = a["_EXEC"]["spawn_pinned_executable"]
+a["_EXEC"]["spawn_pinned_executable"] = lambda *args, **options: (started.append(1), spawn(*args, **options))[1]
+h["make_history"].__globals__["_CHECK_SECONDS"] = 2
+def write(name, text):
+    with open(name, "w") as file:
+        file.write(text)
+def after(change, seconds=15):
+    """The answer, whether an authority started, and whether the record was left as it was changed."""
+    started.clear()
+    left = []
+    def between(c):
+        change()
+        with open(D["record"]) as file:
+            left.append(file.read())
+    answer = launch(between=between, seconds=seconds)  # It also finds any helper left running.
+    with open(D["record"]) as file:
+        same = file.read() == left[0]
+    write(D["helper"], ${JSON.stringify(good)})
+    return [answer, len(started), same]
+def taken_over():
+    write(D["record"], open(D["record"]).read().replace(record()["launchId"], "0" * 64))
+module = h["make_history"].__globals__["_run_pinned_helper"].__globals__
+spawn_helper = module["spawn_open_pinned"]
+def signalled():
+    write(D["helper"], ${JSON.stringify(hangs)})
+    def once(*args, **options):
+        module["spawn_open_pinned"] = spawn_helper
+        child = spawn_helper(*args, **options)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0)  # Without the mask, it would arrive before anyone has the child.
+        return child
+    module["spawn_open_pinned"] = once
+result = {
+    "another launch holds it": after(taken_over),
+    "the record was closed": after(settle),
+    "unreadable": after(lambda: write(D["record"], "{}")),
+    "the check fails": after(lambda: write(D["helper"], "process.exit(1);")),
+    "another word": after(lambda: write(D["helper"], ${JSON.stringify(`process.stdout.write('"history-checked"');`)})),
+    "no answer": after(lambda: write(D["helper"], ${JSON.stringify(hangs)})),
+    "a signal right after the spawn": after(signalled),
+    "the phase ends first": after(lambda: write(D["helper"], ${JSON.stringify(hangs)}), seconds=1),
+    "none of these": after(lambda: None),
+}`);
+  const doubted = [["authority", "store-outcome-unknown", "retained"], 0, true];
+  assert.deepEqual(found, { "another launch holds it": doubted, "the record was closed": doubted, unreadable: doubted,
+    "the check fails": doubted, "another word": doubted, "no answer": doubted,
+    "a signal right after the spawn": [["authority", "step-failed", "retained"], 0, true],
+    "the phase ends first": [["authority", "deadline-exceeded", "retained"], 0, true], "none of these": ["opened", 1, false] });
+});
+
+test("admission checks the lease again, and after one doubt it is never asked again or closed", t => {
+  assert.deepEqual(authority(t).launch(String.raw`
+seen = []
+def use(c, made, console):
+    ask, enrollment = made["stage"].reconcile_history, c.published("history")["enrollment"]
+    seen.extend([ask(enrollment), ask(enrollment), ask(dict(enrollment))])
+    with open(D["record"]) as file:
+        held = file.read()
+    seen.append(record()["status"])
+    if change:
+        settle()
+        seen.append(ask(enrollment))
+        with open(D["record"], "w") as file:
+            file.write(held)
+        seen.append(ask(enrollment))  # The record is right again, but it wasn't all along.
+change = False
+result = [launch(use), record()["status"]]
+change = True
+result += [launch(use, cleanup="retained"), record()["status"], seen]`),
+  ["opened", "closed", "opened", "open", [true, true, false, "open", true, true, false, "open", false, false]]);
+});
+
+test("the real agent phase starts nothing unless the lease is still held, also after a restart", t => {
+  const f = authority(t);
+  assert.deepEqual(f.launch(String.raw`
+import shutil, types
+check = runpy.run_path("test/live/strict-launcher-agent-check.py")
+launcher = m["rehearse_launcher"].__globals__
+launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+phase.__globals__["_STOP_SECONDS"] = 6
+def child(c, args, fds=()):
+    return c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=subprocess.DEVNULL), subprocess.Popen.kill, lambda p: p.poll() is not None)
+def attempt(restarts=0, change_in=None):
+    """What the launcher reports, how many agents started, the record's status, and if it was left as changed."""
+    settle()
+    launches, started, changed = [], [], []
+    def directories(c):
+        launches.append(1)
+        plan, project = {**D["plan"], "writableBinds": tuple(D["plan"]["writableBinds"])}, D["identity"]
+        shutil.rmtree(plan["scratch"] + "/stage", ignore_errors=True)
+        stage = c.own(lambda: check["gate"]["WorkspaceStage"](plan["scratch"], plan["scratch"] + "/stage"), lambda s: s.close() is None)
+        assert stage.prepare()
+        root = plan["storeParent"] + "/history-v1"
+        c.publish({"storePlan": plan, "privatePath": D["privatePath"], "projectIdentity": project, "stagePath": str(stage.path), "workspaceStage": stage,
+                   "history": {"root": root, "captures": root + "/captures-v1", "firstEnrollment": False}})
+        return ok(c)
+    def console(c):
+        selected = c.published("history")["selection"]
+        shown = {**{name: selected[name] for name in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
+        spawn = lambda fds: child(c, [sys.executable, "-I", "-S", "-c", check["console"], *map(str, fds[1:]), json.dumps(shown), "good"], tuple(fds))
+        c.publish(c.own_stream(lambda: stage_console(c.published("authority")["stage"], spawn, refresh=True, launch_check=True), lambda g: g.close_reports() is None))
+        return ok(c)
+    def peer(c):
+        if c.phase == "browser" and len(launches) == change_in:
+            with open(D["record"]) as file:
+                text = file.read().replace(record()["launchId"], "0" * 64)
+            with open(D["record"], "w") as file:
+                file.write(text)
+            changed.append(text)
+        c.publish(types.SimpleNamespace(process=child(c, ["/bin/sleep", "60"]), generation=c.published("console")))
+        return ok(c)
+    class Host:
+        def materialize(self, c, store, review, capture, path):
+            shutil.copytree(D["plan"]["project"], path)
+            os.chmod(path, 0o700)
+            return (("plan.js", "fenced"),)
+        def current(self, c, generation):
+            return True
+        def start(self, generation, workspace):
+            started.append(1)
+            return types.SimpleNamespace(wrapper=subprocess.Popen(["/bin/true"], env={}))
+        def terminate(self, namespace):
+            namespace.wrapper.kill()
+        def exited(self, namespace):
+            return namespace.wrapper.poll() is not None
+        def request_stop(self, namespace, begun, deadline):
+            return "graceful"
+        def prove(self, namespace, deadline):
+            return True
+        def retire(self, c, generation):
+            return True
+    def select(c):
+        history, authority = c.published("history"), c.published("authority")
+        return {"selection": history["selection"], "enrollment": history["enrollment"], "authority": authority["process"],
+                "state": authority["binding"], "generation": c.published("console")}
+    steps = {"preflight": preflight, "directories": directories, "history": adapter, "authority": phase, "console": console,
+             "readiness": check["readiness"](select, noninteractive=True), "listener": peer, "browser": peer, **check["make_phases"](Host())}
+    result = m["rehearse_launcher"](steps, restarts=restarts)
+    assert children() == [], children()
+    with open(D["record"]) as file:
+        same = file.read() == changed[0] if changed else None
+    return [result and [result[name] for name in ("phase", "code", "cleanup")], len(started), record()["status"], same]
+result = [attempt(), attempt(restarts=1), attempt(change_in=1), attempt(restarts=1, change_in=2)]`),
+  [[null, 1, "closed", null], [null, 2, "closed", null],
+    [["agent", "evidence-invalid", "retained"], 0, "open", true], [["agent", "evidence-invalid", "retained"], 1, "open", true]]);
+});
+
 test("a deadline stops the phase with everything proven gone, and a dead authority never gets a console", t => {
   const f = authority(t);
   assert.deepEqual(f.launch(String.raw`
@@ -456,7 +609,7 @@ def slow(*args, **options):
     while time.monotonic() < until:
         time.sleep(0.05)
     return child
-def waits(_):
+def waits():
     time.sleep(5)
 def kills(c):
     result = phase(c)
@@ -465,7 +618,7 @@ def kills(c):
     # Not wait(): the launcher has to find the exit itself.
     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
     return result
-found = [launch(phase=a["make_authority"](lambda c: {**host, "reconcileHistory": waits}, worker=D["worker"]), seconds=1)]
+found = [launch(between=lambda c: c.published("history").update(holdsLease=waits), seconds=1)]
 a["_EXEC"]["spawn_pinned_executable"] = slow
 found.append(launch(seconds=1))
 a["_EXEC"]["spawn_pinned_executable"] = real

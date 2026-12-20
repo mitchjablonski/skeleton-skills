@@ -1,9 +1,9 @@
 """#75 authority phase: own the human authority, with no console yet. Not attached.
 
-`lib/strict-launcher.py` still has None in its authority slot, and make_authority()
-refuses without a host(context). One thing blocks it: it doesn't check the history lease
-yet, at its start or at admission. It opens approved fills only, and never observes
-the workspace. See docs/strict-protected-bootstrap.md, "Authority phase".
+`lib/strict-launcher.py` still has None in its authority slot. This phase checks the
+history lease before it starts anything, and the agent phase checks it again at every
+admission. It opens approved fills only, and never observes the workspace.
+See docs/strict-protected-bootstrap.md, "Authority phase".
 
 It publishes the AuthorityStage that the console phase passes to stage_console(), and
 the retire() that the stop phase uses. Linux only.
@@ -141,9 +141,8 @@ def _close_both(files):
     return True
 
 
-def make_authority(host=None, *, worker=_WORKER):
-    """host(context) returns exactly `reconcileHistory`, the callback stage_authority takes.
-    `worker` is for tests."""
+def make_authority(*, worker=_WORKER):
+    """It takes everything from the earlier phases. `worker` is for tests."""
     def adapter(context):
         def refuse(code):
             return {"phase": "authority", "ok": False, "code": code}
@@ -153,16 +152,17 @@ def make_authority(host=None, *, worker=_WORKER):
             directories, history = context.published("directories"), context.published("history")
         except KeyError:
             return refuse("prerequisite-unavailable")
-        if host is None:
-            return refuse("prerequisite-unavailable")
         plan, selection = directories["storePlan"], history["selection"]
         # An agent starts after this phase. A skeleton is approved in a separate step with
         # no agent, so this rule is the phase's and not the worker's.
         if selection["phase"] != "fill":
             return refuse("evidence-invalid")
-        given = host(context)
-        if type(given) is not dict or set(given) != {"reconcileHistory"} or not callable(given["reconcileHistory"]):
+        holds_lease = history.get("holdsLease")
+        if not callable(holds_lease):
             return refuse("evidence-invalid")
+
+        def reconcile(enrollment):  # LaunchAdmission calls this too, before every start.
+            return enrollment is history["enrollment"] and holds_lease() is True
 
         # Made first, so no commit can fall between the binding and the first update.
         updates, writer = context.own_stream(_open_pipe, _close_both)
@@ -183,7 +183,7 @@ def make_authority(host=None, *, worker=_WORKER):
         # The child is owned first, then the stage. Nested the other way, a deadline in
         # this step would leave the launcher unable to prove what had been acquired.
         try:
-            staged = _stage_authority(history["enrollment"], launch, reconcile_history=given["reconcileHistory"])
+            staged = _stage_authority(history["enrollment"], launch, reconcile_history=reconcile)
             context.own_stream(lambda: staged, lambda staged: staged.close() is None)
         except context.NotAcquired as error:
             code = str(error)  # A pin refusal's own code, or that the start itself failed.
@@ -191,7 +191,7 @@ def make_authority(host=None, *, worker=_WORKER):
         except Exception:
             if controls:
                 raise
-            return refuse("store-outcome-unknown")  # History wasn't shown to be settled.
+            return refuse("store-outcome-unknown")  # The lease wasn't shown to be ours.
         pipe = writer.fileno()
         writer.close()  # The worker has the only copy now, so its death ends the updates.
         owned.theirs.close()
@@ -212,5 +212,4 @@ def make_authority(host=None, *, worker=_WORKER):
     return adapter
 
 
-# Default slot: always refuses, because no host supplies its inputs.
 authority = make_authority()
