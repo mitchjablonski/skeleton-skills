@@ -112,7 +112,9 @@ function authority(t, fault, approved = true) {
   const extra = { worker: path.join(tools, "worker.mjs"), lock: path.join(store, "history-v1/authority-v1/.authority-lock"),
     binding: { ...state, protocolVersion: 2, approvedVersion: approved ? state.reviewVersion : null,
       approvedCaptureVersion: approved ? state.captureVersion : null } };
-  if (approved) extra.code = deriveHumanCode(extra.binding, "reshape", key);
+  extra.code = deriveHumanCode(extra.binding, approved ? "reshape" : "approve", key);
+  extra.approved = { ...extra.binding, phase: "fill", revision: state.revision + 1,
+    approvedVersion: state.reviewVersion, approvedCaptureVersion: state.captureVersion };
   // The real worker, after the same synthetic operator metadata and at most one fault.
   f.worker = (fault = "") => fs.writeFileSync(extra.worker, `import fs from "node:fs";
 import { mock } from "node:test";
@@ -138,7 +140,7 @@ await import(${url("lib/strict-launcher-authority-worker.mjs")});
 
 test("the authority slot is empty, and nothing else in the product names the adapter or its worker", () => {
   const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
-  assert.match(read("lib/strict-launcher.py"), /"authority": None,/);
+  for (const file of ["lib/strict-launcher.py", "lib/strict-launcher-approve.py"]) assert.match(read(file), /"authority": None,/, file);
   const own = ["lib/strict-launcher-authority.py", "lib/strict-launcher-authority-worker.mjs"];
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
@@ -671,4 +673,220 @@ result = None`;
     assert.deepEqual(fs.readFileSync(f.record), before);
     assert.equal(f.launch("result = launch()"), "opened", "killed between commands, it leaves no lock");
   }
+});
+
+// The approval command's own phases, with the real history, authority and stop. The commands
+// are sent from the browser phase, once the launcher has opened input.
+const APPROVAL = String.raw`
+PHASES = runpy.run_path("lib/strict-launcher-approve.py")["PHASES"]
+stop = runpy.run_path("lib/strict-launcher-approval-stop.py")["stop"]
+approving = a["make_authority"]("skeleton", worker=D["worker"])
+FIRST = D["pins"]["selection"]
+def approval(use=None, between=None, phase=approving):
+    """The refusal, the state that stop published, the record's status, and how the authority ended by itself."""
+    settle()
+    before, consoles, seen = held(), [], {}
+    launcher = m["rehearse_launcher"].__globals__
+    launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+    phase.__globals__["_STOP_SECONDS"] = 6
+    def opening(c):
+        c.own(lambda: "scratch", lambda _: True)
+        if between:
+            between(c)
+        return phase(c)
+    def console(c):
+        c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
+                                           refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+        return ok(c)
+    def readiness(c):
+        c.accept_input(lambda: True)
+        return ok(c)
+    def browser(c):
+        process = c.published("authority")["process"]
+        try:
+            if use:
+                use(c, c.published("authority"), consoles[0])
+            until = time.monotonic() + 1
+            while process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            seen["ended"] = process.returncode
+        except Exception:
+            traceback.print_exc()
+            raise
+        finally:
+            consoles[0].socket.close()  # As when the person closes the terminal.
+        return ok(c)
+    def stopping(c):
+        try:
+            return stop(c)
+        finally:
+            seen["final"] = c._supervisor.published.get("stop")
+    result = m["rehearse_launcher"]({**{p: ok for p in PHASES}, "preflight": preflight, "directories": directories, "history": adapter,
+        "authority": opening, "console": console, "readiness": readiness, "browser": browser, "stop": stopping}, phases=PHASES)
+    assert (held().items() <= before.items() or result["cleanup"] == "unproven") and children() == [], (result, held(), before)
+    final = seen.get("final")
+    return [result and [result[name] for name in ("phase", "code", "cleanup")], final and final["selection"], record()["status"], seen.get("ended")]
+def approve(console, code=None):
+    return console.call("verifyAndCommit", action="approve", requestId="approve", code=code or D["code"])
+def send(console, operation, **args):
+    """A command whose reply nobody waits for."""
+    console.sequence += 1
+    body = json.dumps({"version": 1, "sequence": console.sequence, "operation": operation, "args": args}, separators=(",", ":")).encode()
+    console.socket.sendall(struct.pack(">I", len(body)) + body)
+APPROVED = {**FIRST, "phase": "fill", "revision": 1}
+# History closes only at the selection it opened, so after an approval the record still stays open.
+COMMITTED = [["stop", "store-outcome-unknown", "unproven"], APPROVED, "open", 0]
+`;
+const approval = (t, python, fault) => {
+  const f = authority(t, fault, false);
+  f.source = path.join(f.places.project, "plan.js");
+  f.approval = code => f.launch(`${APPROVAL}\n${code}`);
+  if (python) f.approval(`${python}\nresult = None`);
+  return f;
+};
+
+test("an approval ends the run by itself, and the stop phase proves the fill", t => {
+  approval(t, String.raw`
+def use(c, made, console):
+    assert made["binding"] == D["binding"], made["binding"]
+    files = [link for link in inside(made["process"].pid).values() if link.startswith("/") and link != "/dev/null"]
+    assert files == [D["plan"]["project"]], files
+    assert D["plan"]["project"] not in held().values(), "the launcher keeps no copy"
+    assert approve(console)["kind"] == "committed"
+    assert json.loads(made["updates"].read(65536)) == D["approved"] and made["updates"].read(1) == b""
+found = approval(use)
+assert found == COMMITTED, found`);
+});
+
+test("an approval stands when its reply or update is lost, and no command can follow it", t => {
+  approval(t, String.raw`
+def use(c, made, console):
+    made["updates"].close()
+    assert approve(console)["kind"] == "committed"
+found = approval(use)
+assert found == COMMITTED, found`);
+  approval(t, String.raw`
+def use(c, made, console):
+    send(console, "verifyAndCommit", action="approve", requestId="approve", code=D["code"])
+    console.socket.close()
+found = approval(use)
+assert found == COMMITTED, found`);
+  // The second command arrives while the approval is being written.
+  approval(t, String.raw`
+def use(c, made, console):
+    send(console, "verifyAndCommit", action="approve", requestId="approve", code=D["code"])
+    until = time.monotonic() + 5
+    while not os.path.lexists(D["lock"]):
+        assert time.monotonic() < until
+    time.sleep(0.1)
+    send(console, "endSession", requestId="end")
+found = approval(use)
+assert found == COMMITTED, found`, `const rename = fs.renameSync;
+mock.method(fs, "renameSync", (...args) => { const until = Date.now() + 500; while (Date.now() < until); rename(...args); });`);
+});
+
+test("a wrong or stale code, or a recapture, doesn't end the run or approve anything", t => {
+  const f = approval(t);
+  const source = JSON.stringify(f.source);
+  f.approval(String.raw`
+def alive(made, console):
+    assert console.call("state")["phase"] == "skeleton"
+def wrong(c, made, console):
+    assert approve(console, "00000000")["kind"] == "mismatch"
+    alive(made, console)
+found = approval(wrong)
+assert found == [None, FIRST, "closed", None], found
+def nothing(c, made, console):
+    alive(made, console)
+found = approval(nothing)
+assert found == [None, FIRST, "closed", None], found
+def stale(c, made, console):
+    with open(${source}, "a") as file:
+        file.write("// changed\n")
+    answer = approve(console)
+    assert answer["kind"] == "rejected" and answer["code"] != "unavailable", answer
+    alive(made, console)
+    answer = console.call("recapture", requestId="again")
+    assert answer["kind"] == "recaptured" and answer["changed"] is True, answer
+    alive(made, console)
+found = approval(stale)
+final = found[1]
+assert final["phase"] == "skeleton" and final["revision"] == 1 and final["captureVersion"] != FIRST["captureVersion"], found
+assert [found[0], found[2], found[3]] == [["stop", "store-outcome-unknown", "unproven"], "open", None], found
+result = None`);
+});
+
+test("it captures the enrolled directory itself, whatever its path names later", t => {
+  const f = approval(t), { project } = f.places, aside = `${project}-aside`;
+  t.after(() => fs.rmSync(aside, { recursive: true, force: true }));
+  const swap = String.raw`
+def swap():
+    os.rename(${JSON.stringify(project)}, ${JSON.stringify(aside)})
+    os.mkdir(${JSON.stringify(project)})
+    with open(${JSON.stringify(f.source)}, "w") as file:
+        file.write("// SKEL[1] other\nanother project\n// /SKEL[1]\n")
+def back():
+    os.unlink(${JSON.stringify(f.source)})
+    os.rmdir(${JSON.stringify(project)})
+    os.rename(${JSON.stringify(aside)}, ${JSON.stringify(project)})
+started = []
+spawn = a["_EXEC"]["spawn_pinned_executable"]
+a["_EXEC"]["spawn_pinned_executable"] = lambda *args, **options: (started.append(1), spawn(*args, **options))[1]`;
+  f.approval(String.raw`${swap}
+# Only the code: the record can't always be closed while the path names something else.
+refused = ["authority", "evidence-invalid"]
+found = approval(between=lambda c: swap())
+back()
+assert found[0][:2] == refused and not started, ("another directory at its path", found)
+def gone(c):
+    os.rename(${JSON.stringify(project)}, ${JSON.stringify(aside)})
+def link(c):
+    gone(c)
+    os.symlink(${JSON.stringify(aside)}, ${JSON.stringify(project)})
+for change in (gone, link):
+    found = approval(between=change)
+    if change is link:
+        os.unlink(${JSON.stringify(project)})
+    os.rename(${JSON.stringify(aside)}, ${JSON.stringify(project)})
+    assert found[0][:2] == refused and not started, (change.__name__, found)
+def use(c, made, console):
+    swap()
+    assert approve(console)["kind"] == "committed"
+found = approval(use)
+assert found == COMMITTED and started == [1], found
+result = None`);
+});
+
+test("the approval phase opens skeletons only, and only while the lease is held", t => {
+  const started = String.raw`
+started = []
+a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: started.append(1)`;
+  const fill = authority(t);
+  assert.deepEqual(fill.launch(`${APPROVAL}${started}
+result = [approval(), started]`), [[["authority", "evidence-invalid", "stopped"], null, "closed", null], []]);
+  assert.deepEqual(approval(t).approval(`${started}
+result = [approval(between=lambda c: settle()), started]`), [[["authority", "store-outcome-unknown", "retained"], null, "closed", null], []]);
+});
+
+// Today's behaviour. Codex has been asked to change both.
+test("a failed capture and an ended session both leave an operator to settle it", t => {
+  const unsettled = `[["stop", "store-outcome-unknown", "unproven"], None, "open", None]`;
+  const f = approval(t);
+  f.approval(String.raw`
+def unreadable(c, made, console):
+    os.symlink("plan.js", ${JSON.stringify(path.join(f.places.project, "link"))})
+    with open(${JSON.stringify(f.record)}) as file:
+        before = file.read()
+    assert approve(console) == UNAVAILABLE
+    with open(${JSON.stringify(f.record)}) as file:
+        assert file.read() == before, "nothing was written, though the answer can't say so"
+    os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})
+    assert approve(console) == UNAVAILABLE, "and this run can't approve any more"
+found = approval(unreadable)
+assert found == ${unsettled}, found
+def ends(c, made, console):
+    assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
+found = approval(ends)
+assert found == ${unsettled}, found
+result = None`);
 });

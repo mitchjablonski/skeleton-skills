@@ -533,9 +533,8 @@ the selection that `history` published.
 
 **It never observes the workspace.** Nothing proves that the workspace is quiet while a
 launch runs, so nothing is captured then:
-- **Approved fills only.** A skeleton is refused before the worker starts. Approving one needs
-  a separate step with no agent, which isn't built. The refusal belongs to this phase, not to
-  the worker, so that step can have its own rules.
+- **Approved fills only.** A skeleton is refused before the worker starts. The approval-only
+  command has its own rule. See "Approving a skeleton" below.
 - **A reshape is answered `unavailable`.** It changes nothing in the history, but it closes the
   updates. After that this launch can only end the session, and its cleanup is `unproven`.
 
@@ -556,8 +555,42 @@ stays open".
 `retire`.
 
 **What the process holds:** its console channel, a private link to the launcher and the
-pipe's only write end. It has no file or directory of the workspace open. It has no environment, terminal or identifying argument. It
+pipe's only write end. Only in the approval command it also holds the project directory. In an
+ordinary launch it has no file or directory of the workspace open. It has no environment, terminal or identifying argument. It
 starts no other process, so its own exit is the whole proof.
+
+### Approving a skeleton
+
+The approval-only command uses the same phase as `approval_authority`. **Its slot is still empty
+too.** Each command's table fixes in code which of the two it uses. These are the differences:
+- **Skeletons only.** Anything else is refused before the worker starts.
+- **It can observe the project.** The launcher opens the enrolled directory and checks its device
+  and inode against `history`'s `projectIdentity`. The worker inherits that handle and captures
+  from it, never from a path. So replacing the directory later can't change what is captured.
+  But the enrollment record can't be closed while that path names another directory, so it
+  then stays `open`.
+- **The first committed approval ends the run.** The worker sends the reply, reads no further
+  command, proves the history settled and exits. That ends the session loop, and `stop` runs.
+- **Nothing else ends it.** After a wrong or stale code, or a recapture, the worker waits for the
+  next command. If nobody approves, the run ends when the person closes the terminal.
+
+**The approval stands** even if its reply or the listener's update is lost. Only the state that
+`stop` publishes says what was recorded.
+
+**The project needn't be quiet,** because no agent runs and the fill is copied from the stored
+capture. An approval captures again and is refused as stale if anything changed.
+
+**The lease** is checked before the worker starts, in the same way. No agent is admitted here, so
+there is no second check.
+
+**What is still missing:**
+- **The record stays `open` after an approval or a recapture.** `history` closes it only at the
+  selection it opened, so the launcher reports `store-outcome-unknown` with `unproven` cleanup.
+- **A failed capture is reported as `unavailable`,** though nothing was written. For example, the
+  project may hold a link or an unreadable file. This run can't approve after that, and the
+  record stays `open`.
+- **`endSession` is still accepted.** It revokes the session for good, and the record stays `open`.
+- **Nothing gives the person a code yet.**
 
 ### Retiring the authority
 
@@ -610,7 +643,7 @@ worker. It returns exactly:
 | Refusal | Cause |
 | --- | --- |
 | `prerequisite-unavailable` | An earlier phase's record is missing, or no Node |
-| `evidence-invalid` | A skeleton, no lease check from `history`, another Node file, or Node inside the workspace or store |
+| `evidence-invalid` | A skeleton in an ordinary launch, or anything else in the approval command. A project directory that isn't the enrolled one. No lease check from `history`, another Node file, or Node inside the workspace or store |
 | `step-failed` | Node didn't start |
 | `store-outcome-unknown` | The lease check didn't answer yes, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
 

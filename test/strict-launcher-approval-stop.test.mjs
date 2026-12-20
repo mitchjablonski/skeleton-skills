@@ -159,7 +159,7 @@ def authority(operation, **args):
         owned.process = c.own_child(lambda: subprocess.Popen([D["node"]["path"], D["worker"]], stdin=owned.theirs, pass_fds=fds),
                                     owned.stop, owned.exited)
         pids.append(owned.process.pid)
-        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1], "stage": stage}, 10)
+        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1], "project": stage}, 10)
         theirs.close(); writer.close(); owned.theirs.close()
         body = json.dumps({"version": 1, "sequence": 1, "operation": operation, "args": args}, separators=(",", ":")).encode()
         console.settimeout(10)
