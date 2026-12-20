@@ -94,8 +94,8 @@ export async function launchChrome(chrome, { sandbox = true, extraArgs = [], env
         return r.result.value;
       },
       async waitUntil(expression, ms = 10000) {
-        const end = Date.now() + ms;
-        while (Date.now() < end) { if (await this.eval(expression).catch(() => false)) return true; await new Promise((r) => setTimeout(r, 100)); }
+        const end = performance.now() + ms;
+        while (performance.now() < end) { if (await this.eval(expression).catch(() => false)) return true; await new Promise((r) => setTimeout(r, 100)); }
         return false;
       },
       async close() { for (const off of offs) off(); try { await send("Target.closeTarget", { targetId }); } catch {} },

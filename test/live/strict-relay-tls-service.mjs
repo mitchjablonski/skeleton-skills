@@ -30,8 +30,8 @@ let resolves=0;
 const transport={resolve(...args){resolves++;return tls.resolve(...args);},connect(options){return tls.connect(scenario==='peer-mismatch'?{...options,address:'8.8.8.8'}:options);}};
 async function cancelSockets(){
  for(const socket of sockets)socket.destroy();
- const end=Date.now()+1000;
- while(sockets.size && Date.now()<end)await new Promise(r=>setTimeout(r,5));
+ const end=performance.now()+1000;
+ while(sockets.size && performance.now()<end)await new Promise(r=>setTimeout(r,5));
  if(sockets.size)throw Error('LAB_SOCKET_CLEANUP');
 }
 process.stdout.write(JSON.stringify({event:'ready',scenario,networkNamespace:fs.readlinkSync('/proc/self/ns/net'),pidNamespace:fs.readlinkSync('/proc/self/ns/pid')})+'\n');

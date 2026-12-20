@@ -56,7 +56,7 @@ const REBIND = `http://rebind.test:${LPORT}`;
 
 const rows = [];
 const row = (id, name, ok, evidence) => { rows.push({ id, name, result: ok ? "PASS" : "FAIL", evidence }); };
-const until = async (pred, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (pred()) return true; await new Promise((r) => setTimeout(r, 100)); } return pred(); };
+const until = async (pred, ms = 10000) => { const end = performance.now() + ms; while (performance.now() < end) { if (pred()) return true; await new Promise((r) => setTimeout(r, 100)); } return pred(); };
 const since = (n) => log.slice(n);
 const fmt = (es) => es.map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`);
 const resolverRules = "--host-resolver-rules=MAP evil.test 127.0.0.1, MAP rebind.test 127.0.0.1";
