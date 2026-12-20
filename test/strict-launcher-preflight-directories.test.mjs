@@ -1025,20 +1025,28 @@ names = {"s": os.path.basename(kept[0]), "p": "p-00000000"}
 assert run_with({"preflight": make_ok_preflight(), "directories": make(fresh_name=names.get)}) == refusal("directories", "evidence-invalid", "not-started")
 assert open(kept[0] + "/evidence").read() == kept[0] and not os.path.exists(runs + "/p-00000000")
 
-# A full disk at either directory: nothing was made, so nothing is kept or in doubt.
-mkdir = os.mkdir
-for kind, cleanup in (("s", "not-started"), ("p", "stopped")):
-    def full(path, *args, **options):
-        if os.path.basename(path).startswith(kind + "-"):
-            raise OSError(28, "No space left on device")
-        return mkdir(path, *args, **options)
-    before = sorted(os.listdir(runs))
-    os.mkdir = full
-    try:
-        assert run_with({"preflight": make_ok_preflight(), "directories": make()}) == refusal("directories", "prerequisite-unavailable", cleanup), kind
-    finally:
-        os.mkdir = mkdir
-    assert sorted(os.listdir(runs)) == before, kind
+# mkdir fails at either directory. Some errors prove that nothing was made. Any other,
+# such as EIO, proves nothing, so the launch stays in doubt and keeps what it has.
+mkdir, errno = os.mkdir, __import__("errno")
+certain = [(code, "prerequisite-unavailable") for code in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOSPC, errno.EDQUOT, errno.EROFS)]
+for code, refusal_code in (*certain, (errno.EIO, "step-failed"), (errno.ESTALE, "step-failed")):
+    for kind, clean in (("s", "not-started"), ("p", "stopped")):
+        def fails(path, *args, **options):
+            if os.path.basename(path).startswith(kind + "-"):
+                raise OSError(code, os.strerror(code))
+            return mkdir(path, *args, **options)
+        before = set(os.listdir(runs))
+        os.mkdir = fails
+        try:
+            result = run_with({"preflight": make_ok_preflight(), "directories": make()})
+        finally:
+            os.mkdir = mkdir
+        doubt = refusal_code == "step-failed"
+        assert result == refusal("directories", refusal_code, "unproven" if doubt else clean), (code, kind, result)
+        left = sorted(set(os.listdir(runs)) - before)
+        assert [name[:2] for name in left] == (["s-"] if doubt and kind == "p" else []), (code, kind, left)
+        for name in left:
+            os.rmdir(runs + "/" + name)
 launch()
 
 # The parents: each refusal, then the same launch with only its cause put right.

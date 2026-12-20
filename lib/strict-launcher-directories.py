@@ -10,6 +10,7 @@ directory with descriptor-based no-follow teardown, and runs `WorkspaceStage`
 (F3) as the last gate before `history`. Publishes
 `strict-launcher-directories/v1`. Strict remains unverified.
 """
+import errno
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,9 @@ _PinnedExecError = _EXEC["PinnedExecError"]
 SCHEMA = "strict-launcher-directories/v1"
 _PREFLIGHT_SCHEMA = "strict-launcher-preflight/v1"
 _PRIVATE_PATH_MAX_BYTES = 50
+# The mkdir errors that prove nothing was made: the parent is missing or forbidden, the
+# disk or quota is full, or the filesystem is read-only.
+_NOTHING_MADE = (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOSPC, errno.EDQUOT, errno.EROFS)
 _LAUNCH_NAME = re.compile(r"[sp]-[0-9a-f]{8}")  # s: scratch, p: private.
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
 
@@ -233,8 +237,10 @@ def _make_private_dir_hooks(context, target_path, label):
             os.mkdir(target_path, 0o700)
         except FileExistsError:
             raise context.NotAcquired(f"{label}-exists")
-        except OSError:  # A missing or read-only parent, or a full disk. Nothing was made.
-            raise context.NotAcquired("prerequisite-unavailable")
+        except OSError as error:
+            if error.errno in _NOTHING_MADE:
+                raise context.NotAcquired("prerequisite-unavailable")
+            raise  # After an I/O error, for one, the directory may be there.
         # After mkdir succeeded, raise NotAcquired ONLY if removal is proven.
         fd = None
         created = None
