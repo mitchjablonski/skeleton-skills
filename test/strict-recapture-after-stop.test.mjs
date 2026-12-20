@@ -187,6 +187,24 @@ test('the capture follows the bound stage, not whatever is at its path', async t
   refusesUnchanged(f, 'stage', { stageHandle: closed }); // Its descriptor number may already be reused.
 });
 
+test('a symlinked stage cannot be bound', async t => {
+  const f = await fixture(t);
+  await f.stop();
+  fs.symlinkSync(f.stage, f.stage + '-link');
+  assert.throws(() => bindStage(f.stage + '-link', f.retirement), { code: 'ENOTDIR' });
+});
+
+test('a live writer is found after the stage is renamed', async t => {
+  const f = await fixture(t);
+  const extra = await startWriter(t, f.plan);
+  await f.stop();
+  fs.renameSync(f.stage, f.stage + '-moved');
+  fs.mkdirSync(f.stage, { mode: 0o700 });
+  refusesUnchanged(f, 'writer-alive');
+  await extra.stop();
+  assert.equal(f.recapture().kind, 'recaptured');
+});
+
 test('a lost acknowledgment is answered by retry after the stage is gone', async t => {
   const f = await fixture(t);
   await f.stop();

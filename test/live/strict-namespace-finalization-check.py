@@ -1,4 +1,6 @@
 """Deterministic checks for the owned launcher's finalization path."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 from pathlib import Path
 import runpy
@@ -90,6 +92,8 @@ def run_finalization(case):
     def worker(candidate, role, value, *, owned_fds=()):
         assert candidate is generation and launcher.finalization_closed
         events.append(role)
+        if case == 'timeout:' + role:
+            raise probe['FinalizationReportTimeout'](role, {'reportEof': False})
         if role == 'revoke-finalization':
             assert json.loads(value) == {'reviewRoundId': 'round', 'captureVersion': 'a' * 64}
             if case == 'revoke-raises':
@@ -104,6 +108,10 @@ def run_finalization(case):
             return {'captureVersion': CAPTURE}
         assert role == 'verify-finalization-receipt' and json.loads(value) == REPLY
         assert launcher.active is None
+        if case == 'verify-refused':
+            return {'refused': 'FILL_MODE'}
+        if case == 'verify-unknown-refusal':
+            return {'refused': 'fixture path /private'}
         if case == 'verify-mismatch':
             return {'finalCaptureVersion': CAPTURE, 'stopEvidenceVersion': 'e' * 64}
         return {key: REPLY[key] for key in ('finalCaptureVersion', 'stopEvidenceVersion')}
@@ -164,10 +172,14 @@ def run_finalization(case):
             expect_error(OSError, 'revocation unavailable', action)
         elif case == 'revoke-interrupted':
             expect_error(KeyboardInterrupt, 'revocation interrupted', action)
+        elif case.startswith('timeout:'):
+            exc = expect_error(probe['FinalizationReportTimeout'], 'finalization-report-timeout', action)
+            assert exc.role == case.partition(':')[2] and not isinstance(exc, StopUnproven), 'a timeout became a refusal'
         else:
             errors = {'revoke-refuses': 'finalization-admissions-unavailable',
                       'local-close-refuses': 'finalization-admissions-unavailable',
                       'verify-mismatch': 'finalization-record-unavailable',
+                      'verify-refused': 'FILL_MODE', 'verify-unknown-refusal': 'finalization-record-unavailable',
                       'fault-proof-missing': 'namespace-proof-missing', 'different-pin': 'namespace-proof-missing',
                       'pre-close-refusal': 'finalization-enrollment-unavailable'}
             expect_error(StopUnproven, errors.get(case, 'finalization-fill-unavailable'), action)
@@ -182,7 +194,7 @@ def run_finalization(case):
     assert launcher.finalization_closed is (case != 'local-close-refuses')
     assert_no_restart()
     prefix = ['close'] if case == 'local-close-refuses' else ['close', 'revoke-finalization']
-    if case in ('success', 'verify-mismatch'):
+    if case in ('success', 'verify-mismatch', 'verify-refused', 'verify-unknown-refusal', 'timeout:verify-finalization-receipt'):
         assert not launcher.peer_fault
         assert events == prefix + ['planned', 'proof', 'reap', 'retain-finalization-capture',
                                    'custody', 'writer', 'verify-finalization-receipt']
@@ -192,6 +204,8 @@ def run_finalization(case):
         admission.invalidate.assert_called_once()
         if case == 'different-pin':
             assert events == prefix + ['planned', 'fault-stop']
+        elif case == 'timeout:retain-finalization-capture':  # The stop is already proved. Nothing is recorded.
+            assert events == prefix + ['planned', 'proof', 'reap', 'retain-finalization-capture'] and not retained
         else:
             expected = prefix + ['fault-stop', 'fault-proof']
             if case != 'fault-proof-missing':
@@ -346,14 +360,42 @@ def check_worker_cleanup():
         assert exc.__cause__ is cleanup_error
 
 
+def check_chained_run_timeout():
+    chained = runpy.run_path(str(Path(__file__).resolve().with_name('strict-chained-run-probe.py')))
+    run_cases, late = chained['run_cases'], chained['admission']['FinalizationReportTimeout']
+    progress = {'workerAgeMs': 6500, 'reportEof': False}
+
+    def failed(error):
+        def run(case):
+            if case == 'finalize-exterior':  # A case that expects a refusal.
+                raise error
+            return case
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            raised = expect_error(type(error) if hasattr(error, 'cleanup_error') else SystemExit,
+                                  str(error) if hasattr(error, 'cleanup_error') else '1', lambda: run_cases('/kept', run))
+        assert err.getvalue() == 'Fixture failed. Retained scratch at /kept\n'
+        return raised, out.getvalue()
+
+    _, out = failed(late('verify-finalization-receipt', progress))
+    assert json.loads(out) == {'ok': False, 'strictState': 'unverified', 'code': 'finalization-report-timeout',
+                               'case': 'finalize-exterior', 'phase': 'verify-finalization-receipt', **progress}
+    unproven = late('verify-finalization-receipt', progress)
+    unproven.cleanup_error = OSError('wait failed')
+    raised, out = failed(unproven)
+    assert raised is unproven and out == '', 'unproven cleanup stays an error'
+
+
 if __name__ == '__main__':
     if sys.flags.optimize:
         raise SystemExit(2)
-    for case in ('success', 'verify-mismatch', 'local-close-refuses', 'revoke-refuses', 'revoke-raises',
+    for case in ('success', 'verify-mismatch', 'verify-refused', 'verify-unknown-refusal', 'local-close-refuses', 'revoke-refuses', 'revoke-raises',
                  'revoke-interrupted',
+                 'timeout:revoke-finalization', 'timeout:retain-finalization-capture', 'timeout:verify-finalization-receipt',
                  'fault-proof-missing', 'wrong-enrollment', 'missing-stage', 'lost-peers', 'lost-listener',
                  'different-pin', 'borrowed-fill', 'stale-current', 'pre-close-refusal'):
         run_finalization(case)
     check_wrong_close_namespace()
     check_worker_cleanup()
+    check_chained_run_timeout()
     print('strict namespace finalization checks passed')
