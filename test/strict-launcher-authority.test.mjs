@@ -56,7 +56,8 @@ def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup=
     # A busy disk can hold a sync for longer than the launcher's 2 s a call. Only a case
     # that expects a clean end waits longer. The others keep the real limits.
     patient = cleanup == "stopped"
-    m["rehearse_launcher"].__globals__["_CALL_SECONDS"] = 8 if patient else 2
+    launcher = m["rehearse_launcher"].__globals__
+    launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8 if patient else 2
     phase.__globals__["_STOP_SECONDS"] = 6 if patient else 1.5
     def wrapped(c):
         published["history"] = c.published("history")
