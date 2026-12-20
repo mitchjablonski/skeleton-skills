@@ -42,7 +42,11 @@ seccomp_mod = runpy.run_path("lib/strict-desktop-seccomp.py")
 runtime_mod = runpy.run_path("lib/strict-runtime-policy.py")
 PHASES, rehearse = launcher["PHASES"], launcher["rehearse_launcher"]
 make_preflight = preflight_mod["make_preflight"]
-make_directories = dirs_mod["make_directories"]
+def make_directories(*, scratch_path=None, private_path=None, **options):
+    """The real factory, with the random names fixed so that a test can name the paths."""
+    paths = {"s": scratch_path, "p": private_path}
+    parents = {key: path and os.path.dirname(path) for key, path in (("scratch_parent", scratch_path), ("private_parent", private_path))}
+    return dirs_mod["make_directories"](**parents, fresh_name=lambda kind: os.path.basename(paths[kind]), **options)
 EXPECTED_BPF = seccomp_mod["seccomp_program"]()
 EXPECTED_BPF_SHA = seccomp_mod["EXPECTED_PROGRAM_SHA256"]
 receipt_from_obs = runtime_mod["receipt_from_observations"]
@@ -588,7 +592,7 @@ assert run_with({"preflight": pf_ok, "directories": d_unsafe_anc}) == refusal("d
 assert not os.path.exists(DATA["worldScratch"]) and not os.path.exists(DATA["privateDir"])
 world_priv = os.path.join(os.path.dirname(DATA["worldScratch"]), "private")
 d_unsafe_priv_anc = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=world_priv, check_history=lambda *a: None)
-assert run_with({"preflight": pf_ok, "directories": d_unsafe_priv_anc}) == refusal("directories", "evidence-invalid", "stopped")
+assert run_with({"preflight": pf_ok, "directories": d_unsafe_priv_anc}) == refusal("directories", "evidence-invalid", "not-started")
 assert not os.path.exists(world_priv) and not os.path.exists(DATA["scratch"])
 
 # Helper contract failures: exit code != 0, extra keys in JSON, invalid JSON.
@@ -951,4 +955,128 @@ d_bad_utf8 = make_directories(store_parent=DATA["storeParent"], project=DATA["pr
 assert run_with({"preflight": pf_ok, "directories": d_bad_utf8}) == refusal("directories", "evidence-invalid", "not-started")
 assert hist_calls == [] and not os.path.exists(DATA["scratch"])
 `, { base, storeParent, project, scratch, extDir, extFile, p50, p51 });
+});
+
+plainTest("each launch gets fresh directories under checked parents, and reports earlier ones without touching them", linux, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "dn-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  for (const name of ["store", "project", "runs", "hidden"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
+  runPy(String.raw`
+import re
+base, runs, seen = DATA["base"], DATA["base"] + "/runs", []
+class Stage:  # The real one refuses some test filesystems.
+    def __init__(self, scratch, stage): pass
+    def prepare(self): return True
+    def close(self): pass
+def make(**changes):
+    return dirs_mod["make_directories"](**{"store_parent": base + "/store", "project": base + "/project", "scratch_parent": runs,
+        "private_parent": runs, "check_history": lambda *a: None, "stage_factory": Stage, **changes})
+def look(code):
+    def history(c):
+        record = c.published("directories")
+        paths = (record["storePlan"]["scratch"], record["privatePath"])
+        assert record["storePlan"]["writableBinds"] == paths[:1]
+        assert all(os.stat(path).st_mode & 0o777 == 0o700 and os.listdir(path) == [] for path in paths)
+        seen.append((paths, record["leftovers"]))
+        return {"phase": "history", "ok": code is None, **({"code": code} if code else {})}
+    return history
+def launch(code="step-failed", cleanup="stopped", **changes):
+    result = run_with({"preflight": make_ok_preflight(), "directories": make(**changes), "history": look(code)})
+    assert result == refusal("history", code, cleanup), result
+    return seen[-1]
+def refused(code, **changes):
+    before = sorted(os.walk(base))
+    assert run_with({"preflight": make_ok_preflight(), "directories": make(**changes)}) == refusal("directories", code, "not-started"), changes
+    assert sorted(os.walk(base)) == before, changes
+
+# Two clean launches: nothing is left, and no name is used twice.
+for _ in range(2):
+    paths, leftovers = launch()
+    assert leftovers == () and os.listdir(runs) == []
+    assert re.fullmatch(re.escape(runs) + "/s-[0-9a-f]{8}", paths[0]) and re.fullmatch(re.escape(runs) + "/p-[0-9a-f]{8}", paths[1]), paths
+assert not set(seen[0][0]) & set(seen[1][0])
+# One that keeps its files doesn't block the next, which names them and leaves them alone.
+kept, _ = launch("store-outcome-unknown", "retained")
+for path in kept:
+    with open(path + "/evidence", "w") as f:
+        f.write(path)
+for name in ("unrelated", "s-000000000", "xs-00000000", "s-0000000G"):  # Not quite a launch's name.
+    os.mkdir(runs + "/" + name)
+open(runs + "/s-00000001", "w").close()  # Not directories.
+os.symlink(kept[0], runs + "/p-00000001")
+others = {"unrelated", "s-000000000", "xs-00000000", "s-0000000G", "s-00000001", "p-00000001"}
+for _ in range(2):
+    paths, leftovers = launch()
+    assert leftovers == tuple(sorted(kept)) and not set(paths) & set(kept), (leftovers, kept)
+    assert sorted(os.listdir(runs)) == sorted([*map(os.path.basename, kept), *others])
+    assert [open(path + "/evidence").read() for path in kept] == list(kept)
+# A restart gets new ones too, and the first launch's are gone by then.
+def agent(c):
+    c.own_child(lambda: subprocess.Popen(["/bin/true"]), lambda p: p.kill(), lambda p: p.poll() is not None)
+    return ok(c)
+def restart(c):
+    c.publish("stopped")
+    return ok(c)
+seen.clear()
+assert run_with({"preflight": make_ok_preflight(), "directories": make(), "history": look(None), "agent": agent, "restart": restart}, restarts=1) is None
+assert len(seen) == 2 and not set(seen[0][0]) & set(seen[1][0]) and seen[1][1] == tuple(sorted(kept)), seen
+# A name that is taken refuses, whatever holds it.
+names = {"s": os.path.basename(kept[0]), "p": "p-00000000"}
+assert run_with({"preflight": make_ok_preflight(), "directories": make(fresh_name=names.get)}) == refusal("directories", "evidence-invalid", "not-started")
+assert open(kept[0] + "/evidence").read() == kept[0] and not os.path.exists(runs + "/p-00000000")
+
+# mkdir fails at either directory. Some errors prove that nothing was made. Any other,
+# such as EIO, proves nothing, so the launch stays in doubt and keeps what it has.
+mkdir, errno = os.mkdir, __import__("errno")
+certain = [(code, "prerequisite-unavailable") for code in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOSPC, errno.EDQUOT, errno.EROFS)]
+for code, refusal_code in (*certain, (errno.EIO, "step-failed"), (errno.ESTALE, "step-failed")):
+    for kind, clean in (("s", "not-started"), ("p", "stopped")):
+        def fails(path, *args, **options):
+            if os.path.basename(path).startswith(kind + "-"):
+                raise OSError(code, os.strerror(code))
+            return mkdir(path, *args, **options)
+        before = set(os.listdir(runs))
+        os.mkdir = fails
+        try:
+            result = run_with({"preflight": make_ok_preflight(), "directories": make()})
+        finally:
+            os.mkdir = mkdir
+        doubt = refusal_code == "step-failed"
+        assert result == refusal("directories", refusal_code, "unproven" if doubt else clean), (code, kind, result)
+        left = sorted(set(os.listdir(runs)) - before)
+        assert [name[:2] for name in left] == (["s-"] if doubt and kind == "p" else []), (code, kind, left)
+        for name in left:
+            os.rmdir(runs + "/" + name)
+launch()
+
+# The parents: each refusal, then the same launch with only its cause put right.
+os.symlink(runs, base + "/link")
+os.makedirs(base + "/open/inside", 0o700)
+os.chmod(base + "/open", 0o777)
+for key in ("scratch_parent", "private_parent"):
+    refused("prerequisite-unavailable", **{key: None})
+    refused("prerequisite-unavailable", **{key: base + "/missing"})
+    for bad in (runs + "/", "/" + runs, "runs", "/", base + "/link", DATA["nodeBin"], "/usr", base + "/store", base + "/project"):
+        refused("evidence-invalid", **{key: bad})
+    if os.geteuid() and os.stat("/root").st_mode & 0o777 == 0o700:
+        refused("evidence-invalid", **{key: "/root"})  # Private, but another user's.
+    refused("evidence-invalid", **{key: base + "/open/inside"})  # Private, but anyone can replace it.
+    for mode in (0o750, 0o701, 0o1777):
+        os.chmod(base + "/hidden", mode)
+        refused("evidence-invalid", **{key: base + "/hidden"})
+    if os.geteuid():
+        os.chmod(base + "/hidden", 0o300)  # It can't be listed, so nothing can say what is there.
+        assert run_with({"preflight": make_ok_preflight(), "directories": make(**{key: base + "/hidden"})}) == refusal("directories", "step-failed", "not-started")
+    os.chmod(base + "/hidden", 0o700)
+    launch(**{key: base + "/hidden"})
+# The private path may be 50 bytes in all.
+room = 50 - len("/p-00000000") - len(base) - 1
+for extra in (0, 1):
+    parent = base + "/" + "x" * (room + extra)
+    os.mkdir(parent, 0o700)
+    if extra:
+        refused("evidence-invalid", private_parent=parent)
+    else:
+        assert len(launch(private_parent=parent)[0][1]) == 50
+`, { base });
 });

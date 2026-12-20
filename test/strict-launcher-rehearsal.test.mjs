@@ -78,7 +78,7 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
     return true;
   } }), "history-checked");
   selection.authorityInstanceId = humanRecordInstanceId(JSON.parse(fs.readFileSync(record)));
-  fs.rmdirSync(at("scratch")); // directories makes it for each launch.
+  fs.rmdirSync(at("scratch")); // directories makes one for each launch.
   const { dev, ino } = fs.statSync(at("project")), before = fs.readFileSync(record);
   return { base, home, unchanged: () => assert.deepEqual(fs.readFileSync(record), before, "no launch changes the authority record"), node, nodeSha: createHash("sha256").update(fs.readFileSync(node)).digest("hex"), nodeVersion: process.versions.node,
     pins: { selection, projectIdentity: { path: at("project"), dev, ino }, savedStop: null } };
@@ -159,7 +159,7 @@ def restart(c):
 
 def real(**host):
     """The real phases, with the host's configuration. Nothing here changes a published value."""
-    host = {"receipt": receipt, "private": D["home"] + "/private", "pins": D["pins"], "browser": tools + "/browser", **host}
+    host = {"receipt": receipt, "private": D["home"], "pins": D["pins"], "browser": tools + "/browser", **host}
     seen = lambda c: (c.published("preflight"), c.published("history"), c.published("authority"), c.published("console"))
     def for_readiness(c):
         _, history, authority, generation = seen(c)
@@ -174,7 +174,7 @@ def real(**host):
             observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, node_path=D["node"],
             excluded_roots=(base + "/store", base + "/project"), allow_self_owned_node=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
-            scratch_path=base + "/scratch", private_path=host["private"]),
+            scratch_parent=D["home"], private_parent=host["private"]),
         "history": load("launcher-history")["make_history"](lambda c: host["pins"], helper=tools + "/helper.mjs"),
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
@@ -208,7 +208,7 @@ def descendants():
         more = {pid for pid, parent in parents.items() if parent in more} - found
         found |= more
     return sorted(found)
-def launch(deadlines=None, restarts=0, host=None, kept=(), **changes):
+def launch(deadlines=None, restarts=0, host=None, kept=0, **changes):
     """The refusal, or None. Whatever happened, nothing this launch made is left."""
     events.clear()
     reached.clear()
@@ -228,7 +228,8 @@ def launch(deadlines=None, restarts=0, host=None, kept=(), **changes):
     for pid in left:
         os.kill(pid, signal.SIGKILL)  # Started by this test.
     assert left == [], (left, result)
-    assert sorted(os.listdir(base) + os.listdir(D["home"])) == sorted(["project", "store", "tools", *kept]), (kept, result, trouble)
+    assert sorted(os.listdir(base)) == ["project", "store", "tools"], (os.listdir(base), result, trouble)
+    assert len(os.listdir(D["home"])) == kept, (os.listdir(D["home"]), result, trouble)
     launch.trouble = "\n".join(trouble)
     return result
 def refused(phase, code, cleanup="stopped", **options):
@@ -271,7 +272,7 @@ test("a refusal in each real phase cleans up every phase before it", (t) => {
   python(setup(t), String.raw`
 other = {**D["pins"], "selection": {**D["pins"]["selection"], "authorityInstanceId": "0" * 64}}
 refused("preflight", "evidence-invalid", "not-started", host={"receipt": {**receipt, "fingerprint_sha256": "0" * 64}})
-refused("directories", "evidence-invalid", host={"private": "/usr"})  # It already exists, and the scratch was made first.
+refused("directories", "evidence-invalid", "not-started", host={"private": "/usr"})
 refused("history", "evidence-invalid", host={"pins": other})
 refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=1))
 refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion="0" * 64))  # Readiness can't see this field.
@@ -309,17 +310,32 @@ assert launch() is None, launch.trouble
 `);
 });
 
-test("an unknown store outcome keeps the launch's directories, and then blocks the next launch", (t) => {
+test("a launch that keeps its directories doesn't block the next, which lists them and leaves them alone", (t) => {
   python(setup(t), String.raw`
-lock, kept = base + "/store/history-v1/authority-v1/.authority-lock", ("scratch", "private")
+lock, runs, records = base + "/store/history-v1/authority-v1/.authority-lock", D["home"], []
+def noting():  # The phase remembers an unknown outcome, so each launch makes its own.
+    history = real()["history"]
+    def phase(c):
+        records.append(c.published("directories"))
+        return history(c)
+    return phase
+def browser_dies(c):  # The other way to keep them: an exit nobody can prove.
+    time.sleep(1)  # The scope reports what the browser started several times a second. Killed sooner, it may not have.
+    c.published("browser").process.kill()
+    return {"phase": c.phase, "ok": False, "code": "step-failed"}
 open(lock, "w").close()
-refused("history", "store-outcome-unknown", "retained", kept=kept)
+refused("history", "store-outcome-unknown", "retained", kept=2, history=noting())
 assert events == []
 os.unlink(lock)
-refused("directories", "evidence-invalid", "not-started", kept=kept)  # A finding: the host's paths are fixed, and nothing clears them.
-os.rmdir(base + "/scratch")
-os.rmdir(D["home"] + "/private")
-assert launch() is None, launch.trouble
+refused("agent", "step-failed", "unproven", kept=4, agent=browser_dies)
+before = sorted(os.walk(runs))
+assert len(os.listdir(runs)) == 4 and not [f for _, _, files in before for f in files], "no URL is left"
+assert launch(kept=4, restarts=1, history=noting()) is None and reached == list(REAL) * 2, launch.trouble
+assert sorted(os.walk(runs)) == before
+first, *later = records
+mine = lambda record: {record["storePlan"]["scratch"], record["privatePath"]}
+assert first["leftovers"] == () and len(later) == 2 and all(len(record["leftovers"]) == 4 and mine(first) <= set(record["leftovers"]) for record in later)
+assert len(set.union(*map(mine, records))) == 6, "no name is used twice"
 `);
 });
 
