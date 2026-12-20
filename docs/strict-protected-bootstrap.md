@@ -323,7 +323,7 @@ state answer against the selected binding, and revokes that tab.
 
 | From | Value | Why |
 | --- | --- | --- |
-| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`. Never looked up in `PATH` |
+| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`, including a file in a directory the launcher can't search. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
@@ -372,6 +372,58 @@ What the listener does:
 - **Update writer:** the authority side, above.
 - **Code issuance:** Codex owns it, and Claude owns the page side. The first version
   is read-only.
+
+## Browser phase
+
+`lib/strict-launcher-browser.py` is a draft adapter. **Its slot is still empty.**
+
+**What it does.** It creates a fresh profile, mints the listener's one-time URL,
+starts headless Chrome on that profile, and publishes `process` only after the
+listener reports that the URL's tab loaded the selected capture. There is no
+other browser or profile to fall back to, and the URL is never printed.
+- **The URL** isn't in any command line, environment or refusal. The launcher sends
+  it over a private socket to the scope process below, which writes it to Chrome's own
+  `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
+  of the same user can read that file until cleanup. A command line would be readable
+  by every user on the machine. The token works once.
+- **Processes:** the scope process starts Chrome and adopts every helper it leaves
+  behind. When the launcher hangs up or dies, or Chrome exits, it kills and reaps
+  them all and then removes the profile. Its exit status 0 is the only exit proof.
+- **Outside hosts:** a Chrome resolver rule blocks every host name. It doesn't block a
+  numeric address.
+- **Closing the browser ends the session,** as for any lasting child.
+
+**Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
+hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the
+launcher kills it and every process it recorded:
+- The scope looks for new processes every 0.2 seconds and sends the launcher a pidfd
+  for each, checked after opening, so a reused pid is never signalled. The launcher
+  also looks once itself before it kills a stuck scope.
+- A forced stop is always `unproven`. If the scope dies, nothing records new processes
+  after it. A helper started at any time from just before that until teardown isn't
+  stopped, and keeps running.
+- `Preferences` is unlinked in every case. The rest of the profile stays unless exit
+  is proven. A helper that survived could still write to it.
+
+**Inputs:** the listener phase's published value, a verified absolute path of the
+Chrome binary (required, never from `PATH`), and `privatePath` and `storePlan` from
+`directories`. A missing binary is `prerequisite-unavailable`. The phase refuses
+unless the private directory:
+- is owned by this user with mode 0700, and has no symlink in its path;
+- is apart from the plan's scratch, project and store directories and every
+  `writableBinds` entry;
+- has a path of at most 50 bytes. Chrome keeps a socket under it, and crashes when
+  that socket's path is too long.
+
+**Read-only agent binds aren't checked,** because the plan doesn't list them. If it
+ever has a `readOnlyBinds` list, an overlap with that refuses too. So does a plan
+with any field this phase doesn't know, so a list under another name can't be missed.
+
+**Before the slot is filled:**
+- Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
+  the one place to change.
+- A person can't see a headless page. The windowed start is left for the watched
+  session with Mitch.
 
 ## Connection lifetime
 

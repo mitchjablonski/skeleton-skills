@@ -105,12 +105,9 @@ def _start(node, link, updates):
 
     # Its own session: no controlling terminal and no terminal signals. Popen closes
     # every descriptor but the link and the update pipe. Ids and paths go over the link, not through argv.
-    child = subprocess.Popen([node, str(_WORKER)], stdin=link.child, stdout=subprocess.DEVNULL,
+    return subprocess.Popen([node, str(_WORKER)], stdin=link.child, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True, pass_fds=(updates.fileno(),),
                              start_new_session=True, preexec_fn=die_with_launcher)
-    link.child.close()
-    updates.close()  # Only the worker has the read end now, so the authority sees a dead listener at once.
-    return child
 
 
 def _decode(value):
@@ -172,6 +169,17 @@ def _confirmed(state, report, generation):
             and seen == {**{key: state[key] for key in _SEEN_KEYS}, "admissions": "live"})
 
 
+def _missing(path):
+    """Only a file that isn't there. One that can't be looked up fails at the start."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def _one_way(updates):
     """Whether this is the read end of a pipe, so the listener can't answer on it."""
     try:
@@ -206,7 +214,7 @@ def make_adapter(select):
                 or binding is None or not _confirmed(chosen["state"], context.published("readiness"), chosen["generation"])
                 or not _one_way(updates)):
             return refuse("evidence-invalid")
-        if not os.path.exists(node):
+        if _missing(node):
             return refuse("prerequisite-unavailable")
         pipe = updates.fileno()  # The worker's copy has the same number.
 
@@ -220,9 +228,13 @@ def make_adapter(select):
         try:
             child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
         except context.NotAcquired:
-            if not os.path.exists(node):  # Removed since the check above.
+            if _missing(node):  # Removed since the check above.
                 return refuse("prerequisite-unavailable")
             raise  # Node is there, so the start itself failed.
+        # Only once the worker is owned: a close can fail. Then only the worker has the
+        # read end, so the authority sees a dead listener at once.
+        link.child.close()
+        updates.close()
         port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": pipe},
                         context.remaining())["port"]
         if type(port) is not int or not 1 <= port <= 65535:
