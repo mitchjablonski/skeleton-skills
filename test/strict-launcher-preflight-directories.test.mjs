@@ -280,6 +280,7 @@ assert run_with({"preflight": make_ok_preflight(browser_path=None)}) == refusal(
 for bad_bool in ("no", 1, None):
     assert run_with({"preflight": make_ok_preflight(allow_self_owned_browser=bad_bool)}) == refusal("preflight", "evidence-invalid", "not-started"), bad_bool
 browser_dir = tempfile.mkdtemp(prefix="strict-browser-")
+__import__("atexit").register(__import__("shutil").rmtree, browser_dir, ignore_errors=True)
 elf, inner = browser_dir + "/chrome", browser_dir + "/inner"
 with open(elf, "wb") as f:
     f.write(b"\x7fELF and the rest")  # Never run.
@@ -304,11 +305,11 @@ os.mkfifo(browser_dir + "/pipe")
 with open(browser_dir + "/wrapper", "w") as f:
     f.write("#!/bin/bash\nexec " + elf + "\n")
 os.chmod(browser_dir + "/wrapper", 0o755)
-for name, expected in (("link", INVALID), ("inner/chrome", INVALID), ("wrapper", INVALID), ("pipe", INVALID), ("missing", MISSING), ("../x", INVALID)):
+for name, expected in (("link", INVALID), ("inner/chrome", INVALID), ("wrapper", INVALID), ("pipe", INVALID), ("missing", MISSING), ("no/folder", MISSING), ("../x", INVALID)):
     assert browser_pf(browser_dir + "/" + name) == expected, name
 for path in ("/" + elf, "chrome", 3, browser_dir, "/mnt/c/chrome"):
     assert browser_pf(path) == INVALID, path
-for target, bad, good in ((elf, 0o775, 0o755), (elf, 0o757, 0o755), (elf, 0o644, 0o755), (browser_dir, 0o770, 0o700)):
+for target, bad, good in ((elf, 0o775, 0o755), (elf, 0o757, 0o755), (elf, 0o644, 0o755), (browser_dir, 0o770, 0o700), (browser_dir, 0o1777, 0o755)):
     os.chmod(target, bad)
     assert browser_pf() == INVALID, (target, oct(bad))
     os.chmod(target, good)
@@ -325,6 +326,19 @@ if os.geteuid() != 0:
     system = os.path.realpath("/usr/bin/python3")
     found = browser_pf(system, allow_self_owned_browser=False)
     assert found["path"] == system and found["allowSelfOwned"] is False, found
+    # The same file, if others could write to a folder further up. A sticky bit doesn't help.
+    real_lstat = os.lstat
+    for folder in ("/usr", "/"):
+        def open_to_others(path):
+            info = real_lstat(path)
+            return os.stat_result((info.st_mode | 0o1777, *info[1:])) if path == folder else info
+        os.lstat = open_to_others
+        try:
+            assert browser_pf(system, allow_self_owned_browser=False) == INVALID, folder
+            accepted()  # A test's browser may sit somewhere under /tmp.
+        finally:
+            os.lstat = real_lstat
+    assert browser_pf(system, allow_self_owned_browser=False) == found
 # A file that changes between the digest and the check is refused.
 check = preflight_mod["make_preflight"].__globals__
 digest_now = check["_digest_now"]
@@ -335,9 +349,15 @@ def then_changed(path):
     return before
 check["_digest_now"] = then_changed
 assert browser_pf() == INVALID
-check["_digest_now"] = digest_now
+# No time left after Node: the browser isn't even read.
+looked, open_node = [], check["_open_pinned_executable"]
+check["_digest_now"] = lambda path: (looked.append(path), digest_now(path))[1]
+for pause, expected in ((1.1, []), (0, [elf])):
+    check["_open_pinned_executable"] = lambda *a, **k: (time.sleep(pause), open_node(*a, **k))[1]
+    result = run_with({"preflight": make_ok_preflight(browser_path=elf), "directories": look}, deadlines={"preflight": 1})
+    assert looked == expected and (result["code"] == "deadline-exceeded") == (pause > 0), result
+check["_open_pinned_executable"], check["_digest_now"] = open_node, digest_now
 accepted()
-__import__("shutil").rmtree(browser_dir)
 
 # Happy path publishes exact strict-launcher-preflight/v1 record with isolation checks.
 seen = {}

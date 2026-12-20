@@ -29,6 +29,7 @@ _select_runtime = _RUNTIME["select_runtime"]
 _canonical_receipt = _RUNTIME["canonical_receipt"]
 _is_canonical_abs = _EXEC["is_canonical_abs"]
 _open_pinned_executable = _EXEC["open_pinned_executable"]
+_open_pinned_browser = _EXEC["open_pinned_browser"]
 _PinnedExecError = _EXEC["PinnedExecError"]
 
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
@@ -63,7 +64,7 @@ def _evaluate_isolation(observation):
 
 def _digest_now(path):
     """The file's SHA-256 as it is now. Judges nothing: a file that can't be read gets
-    a digest that matches nothing, and open_pinned_executable() then says why."""
+    a digest that matches nothing, and open_pinned_browser() then says why."""
     digest = hashlib.sha256()
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -86,7 +87,7 @@ def _check_browser(path, excluded_roots, allow_self_owned):
     if not _is_canonical_abs(path):
         raise _PinnedExecError("evidence-invalid", "invalid browser path")
     sha256 = _digest_now(path)
-    pinned = _open_pinned_executable(path, sha256, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned)
+    pinned = _open_pinned_browser(path, sha256, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned)
     pinned.close()
     if not pinned.is_elf:  # A wrapper script runs a shell and chooses the real program itself.
         raise _PinnedExecError("evidence-invalid", "the browser must be ELF")

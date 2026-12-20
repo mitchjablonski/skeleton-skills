@@ -309,7 +309,7 @@ def _same_browser(browser, places):
     """None if the binary is still the one preflight checked, else a refusal code. It
     starts by path afterwards, so a change after this isn't seen (_start_browser)."""
     try:
-        _EXEC["open_pinned_executable"](browser["path"], browser["sha256"], excluded_roots=[*map(os.path.realpath, places)],
+        _EXEC["open_pinned_browser"](browser["path"], browser["sha256"], excluded_roots=[*map(os.path.realpath, places)],
                                         allow_self_owned=browser["allowSelfOwned"]).close()
     except (KeyError, TypeError):
         return "evidence-invalid"

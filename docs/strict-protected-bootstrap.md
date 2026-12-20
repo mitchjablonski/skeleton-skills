@@ -223,8 +223,12 @@ and all other slots are empty, so it stops at `preflight` with
 - `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
 
 **The browser binary (`sts-ilrg`).** The host names the program itself, such as
-`/opt/google/chrome/chrome`. `/usr/bin/google-chrome` is refused: it is a link to a
-shell script that picks the real program. Two ways to trust that file:
+`/opt/google/chrome/chrome`. `/usr/bin/google-chrome` is usually a link to a shell
+script that starts the real program. Both the link and the script are refused as
+`evidence-invalid`, and the refusal doesn't say why. The fix is to name the ELF file the
+script runs. A missing file or folder is `prerequisite-unavailable`.
+
+Two ways to trust that file:
 
 | | Misses | Cost |
 | --- | --- | --- |
@@ -238,10 +242,23 @@ regular file owned by root, and not writable by others, with real root-owned
 directories above it, outside the excluded roots. It must also be ELF. That is
 prerequisite (a) in `docs/strict-real-desktop-launcher.md`.
 
+One rule is stricter than Node's. No directory above the browser may be writable by its
+group or by others, even with the sticky bit, as `/tmp` has. Anyone could add a library
+beside a browser there.
+
+`allowSelfOwned` is for tests, which can't make root-owned files. It also accepts a
+file and directories owned by this user, and sticky directories further up. The host
+must leave it off, because the agent may run as the same user.
+
 Preflight also publishes the digest it saw. It isn't compared with an approved one. It
 ties the launch to one file, so an update partway through refuses, and the next launch
-accepts it. Not checked: that the file is a browser, its version, or the owner of each
-file beside it.
+accepts it.
+
+**Not checked:**
+- that the file is a browser, its version, or the owner of each file beside it;
+- the filesystem it is on. Ownership means something only if the agent can't mount,
+  remount or write to that filesystem by another route, such as a disk image it owns or
+  a Windows drive. Only paths under `/mnt` are refused.
 
 **Long-lived pinned spawn (`sts-wump`, `sts-cg84`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, validate every descriptor in `pass_fds` with `os.fstat(fd)` before opening the executable (so a closed descriptor cannot collide with the executable fd), set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `own_pinned_child` always starts a new session (`start_new_session=True`). `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables and transfers stdio without reaping the leader early. Process-group `stop`/`exited` callbacks keep the leader unreaped via `os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)` until no other member belongs to the process group or session, send `SIGKILL` to the group and rescan before reaping (blocking forking descendants from slipping past the scan), and latch the handle so a later `stop` never signals a reused PGID. When other code calls `poll()` or `wait()` on the handle first, `exited()` returns `None` (so `lost_child()` detects the dead child and stops before the next phase), `stop()` skips signaling, and teardown reports `unproven`. Descendants that call `setpgid()` stay visible via session ID (`exited()` stays `False`, though `os.killpg` only signals the leader's process group); descendants that call `setsid()` escape group and session tracking.
 
@@ -526,7 +543,7 @@ refuses without the injected phases.
 **It doesn't prove** that a launch works, and strict stays `unverified`:
 - The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
   sandbox starts, no real authority opens the store, and no stop is saved.
-- The browser is a script, not Chrome. Preflight's observations are made up, and so is
+- The browser is a small ELF program that runs a script, not Chrome. Preflight's observations are made up, and so is
   the operator metadata that history checks: its mount policy and the mount table.
 - The authority's binding comes from the host's pins, not from a store it opened. It
   never sends an update, so nothing crosses the update pipe.
@@ -540,9 +557,6 @@ refuses without the injected phases.
 - The directory paths are fixed by the host. After a launch that keeps its files
   (`retained` or `unproven`), the next one refuses at `directories`. Nothing clears
   them or picks new names. New names for each launch are in progress (`sts-w55t`).
-- Preflight publishes a path and digest for Node but nothing for the browser, so the
-  browser phase takes a path that no phase has checked. The check is built and in
-  review (`sts-ilrg`).
 
 ## Connection lifetime
 

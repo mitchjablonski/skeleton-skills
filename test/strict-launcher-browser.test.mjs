@@ -227,7 +227,7 @@ with open(good["path"], "a") as f:
     f.write("# updated\n")
 refused("evidence-invalid", browser=good)  # The control checks the file afresh.
 # In a directory the agent or this launch can write. Read-only for the agent is fine.
-for place in ("scratch", "root", "captures", "bound"):
+for place in ("scratch", "root", "captures", "bound", "private"):
     shutil.copy2(good["path"], base + "/" + place + "/browser")
     refused("evidence-invalid", lambda: os.unlink(base + "/" + place + "/browser"), browser=base + "/" + place + "/browser")
 os.symlink(base + "/bin", base + "/bin-link")
@@ -239,6 +239,9 @@ for changes in (dict(browser="browser"), dict(browser=3), dict(privatePath="priv
                 dict(browser="/" + base + "/bin/browser"), dict(browser="/usr/.." + base + "/bin/browser"), dict(privatePath="/" + private), dict(privatePath=private + "/"), dict(privatePath=base + "/missing")):
     refused("evidence-invalid", **changes)
 refused("prerequisite-unavailable", browser=base + "/bin/missing")
+refused("prerequisite-unavailable", browser="/nonexistent/browser")
+os.chmod(base + "/bin", 0o1777)  # Others could add a library beside it.
+refused("evidence-invalid", lambda: os.chmod(base + "/bin", 0o700))
 os.mkdir(base + "/hidden", 0)  # It can't be searched.
 refused("prerequisite-unavailable", lambda: os.chmod(base + "/hidden", 0o700), browser=base + "/hidden/browser")
 refused("prerequisite-unavailable", browser=base + "/hidden/browser")
