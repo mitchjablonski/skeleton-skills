@@ -384,7 +384,7 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
     const server = serveSelectedAuthority(right, plan, selected, observer, writer);
     assert.ok(Object.isFrozen(server) && Object.isFrozen(server.binding));
     assert.deepEqual(Object.keys(server).sort(), ["binding", "close", "uncertain"]);
-    return { binding: server.binding, client: createHumanCommandClient(left), close() {
+    return { binding: server.binding, client: createHumanCommandClient(left), uncertain: server.uncertain, close() {
       server.close();
       assert.equal(right.destroyed, true);
       left.destroy();
@@ -416,7 +416,7 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
     }
     const unavailable = { kind: "rejected", code: "unavailable" };
     assert.deepEqual(await before.client.state(), unavailable);
-    assert.deepEqual(await before.client.endSession({ requestId: "wrong-instance" }), unavailable);
+    assert.deepEqual(await before.client.recapture({ requestId: "wrong-instance" }), unavailable);
     assert.deepEqual(fs.readFileSync(record), second);
   } finally { fs.writeFileSync(record, first); }
   assert.equal(observations, 0);
@@ -464,11 +464,25 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
   }
   assert.equal(observations, 3);
   const live = connect(pin, writer, () => events.push("reply"));
+  // Exercise the command channel directly, independent of terminal policy.
+  async function refusedOperations(label) {
+    const bytes = fs.readFileSync(record);
+    const requestId = "end-" + label;
+    const rejection = { kind: "rejected", code: "invalid-transition" };
+    assert.deepEqual(await live.client.endSession({ requestId }), { ...rejection, requestId });
+    assert.deepEqual(await live.client.verifyAndCommit({ action: "reshape", requestId: "reshape-" + label,
+      code: "0000-0000" }), { ...rejection, requestId: "reshape-" + label });
+    assert.deepEqual(fs.readFileSync(record), bytes);
+    assert.deepEqual(events.splice(0), ["reply", "reply"]);
+    assert.equal(live.uncertain(), false);
+  }
+  await refusedOperations("before");
   const result = await live.client.verifyAndCommit(approval);
   assert.equal(result.kind, "committed");
   const approved = { ...state, phase: "fill", revision: 1, approvedVersion: pin.reviewVersion,
     approvedCaptureVersion: pin.captureVersion };
   assert.deepEqual(events.splice(0), [{ binding: approved, frozen: true, locked: false }, "reply"]);
+  await refusedOperations("after");
   assert.deepEqual(await live.client.verifyAndCommit(approval), result);
   assert.deepEqual(events.splice(0), ["reply"], "replay is not a new commit");
   assert.deepEqual(live.binding, state, "startup snapshot never becomes a live grant");
