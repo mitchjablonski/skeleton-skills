@@ -220,7 +220,19 @@ and all other slots are empty, so it stops at `preflight` with
 
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
-- `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
+- `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "leftovers", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
+
+**Directory names (`sts-w55t`).** The host gives two fixed parents, `scratch_parent` and
+`private_parent`, which can be the same directory. Each must exist, be owned by this
+user with mode 0700, and have safe real directories above it. Every launch, and every
+restart, makes new directories under them, `s-` and `p-` plus eight random hex digits.
+A taken name refuses. `privatePath` can be 50 bytes in all, so its parent can be 39.
+
+A launch that keeps its files doesn't block the next one. `leftovers` lists the launch
+directories that were already there, but not a file or link with such a name. Nothing
+opens, reuses or deletes them, so they pile up until a person removes them. No phase
+shows the list to a person yet. It can include a launch that is still running, because
+nothing here tells the two apart.
 
 **Where Node may be (`sts-p3cw`).** No folder above Node may be writable by its group
 or by others, even with the sticky bit, as `/tmp` has. Node and every folder above it
@@ -547,9 +559,6 @@ refuses without the injected phases.
 - A restart reuses the same selection, so a session that moved on isn't covered.
 
 **What doesn't fit yet:**
-- The directory paths are fixed by the host. After a launch that keeps its files
-  (`retained` or `unproven`), the next one refuses at `directories`. Nothing clears
-  them or picks new names. New names for each launch are in progress (`sts-w55t`).
 - Preflight publishes a path and digest for Node but nothing for the browser, so the
   browser phase takes a path that no phase has checked. The check is built and in
   review (`sts-ilrg`).

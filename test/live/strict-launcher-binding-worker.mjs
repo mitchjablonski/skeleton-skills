@@ -298,7 +298,13 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
     captureChain: [state.approvedCaptureVersion, finalCaptureVersion], fills: [{path: 'plan.js', fenceId: '1'}],
     coveragePolicyVersion});
   const requestId = 'fixture-finalize';
-  const completion = host.completion(requestId);
+  let completion;
+  try { completion = host.completion(requestId); } catch (error) {
+    // No output or publication store exists yet. Report only typed refusals.
+    if (!/^(?:FILL|COMPLETION)_[A-Z_]+$/.test(error?.code)) throw error;
+    writeReport(reportFd, {refused: error.code});
+    process.exit(0);
+  }
   assert.equal(completion.stopEvidenceVersion, stopEvidenceVersion);
   const final = openCaptureStore(paths.captures).get(finalCaptureVersion);
   const plan = final.files.find(file => file.path === 'plan.js');
