@@ -7,7 +7,6 @@ aren't attached yet (docs/strict-protected-bootstrap.md, "Listener phase"). The 
 Linux only. The worker starts no processes, so its own exit is the whole proof.
 """
 import base64
-import ctypes
 import fcntl
 import hashlib
 import hmac
@@ -18,16 +17,13 @@ import os
 from pathlib import Path
 import runpy
 import secrets
-import signal
 import socket
 import stat
-import subprocess
 import time
 
 _WORKER = Path(__file__).resolve().with_name("strict-launcher-listener-worker.mjs")
-_is_canonical_abs = runpy.run_path(str(_WORKER.with_name("strict-pinned-exec.py")))["is_canonical_abs"]
-_LIBC = ctypes.CDLL(None, use_errno=True)  # Loaded here, not between fork and exec.
-_PR_SET_PDEATHSIG = 1
+_EXEC = runpy.run_path(str(_WORKER.with_name("strict-pinned-exec.py")))
+_is_canonical_abs = _EXEC["is_canonical_abs"]
 _MAX_REPLY = 8192
 _PAGE_PHASES = {"skeleton": "scaffold", "fill": "fill", "finalized": "done"}  # By authority phase.
 _STATE_KEYS = {"protocolVersion", "projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion",
@@ -94,20 +90,14 @@ class Listener:
         return self._link.ask({"op": "viewed"}, seconds)["viewed"] is True
 
 
-def _start(node, link, updates):
-    launcher = os.getpid()
-
-    def die_with_launcher():
-        # A stopped or busy worker can't notice its link closing, so the kernel
-        # kills it. The second check covers a launcher that died before the prctl.
-        if _LIBC.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0 or os.getppid() != launcher:
-            os._exit(127)
-
-    # Its own session: no controlling terminal and no terminal signals. Popen closes
-    # every descriptor but the link and the update pipe. Ids and paths go over the link, not through argv.
-    return subprocess.Popen([node, str(_WORKER)], stdin=link.child, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, cwd="/", env={}, close_fds=True, pass_fds=(updates.fileno(),),
-                             start_new_session=True, preexec_fn=die_with_launcher)
+def _start(context, node, link, updates):
+    """Run the worker with the Node file that preflight checked, from its open descriptor.
+    It gets its own session, so no controlling terminal and no terminal signals, and only
+    the link and the update pipe. Ids and paths go over the link, not through argv. A
+    stopped or busy worker can't notice its link closing, so it dies with the launcher."""
+    return _EXEC["own_pinned_child"](context, node["path"], node["sha256"], [str(_WORKER)],
+                                     allow_self_owned=node["allowSelfOwned"], stdin=link.child,
+                                     pass_fds=(updates.fileno(),), preexec_fn=_EXEC["make_pdeathsig_preexec"]())
 
 
 def _decode(value):
@@ -169,17 +159,6 @@ def _confirmed(state, report, generation):
             and seen == {**{key: state[key] for key in _SEEN_KEYS}, "admissions": "live"})
 
 
-def _missing(path):
-    """Only a file that isn't there. One that can't be looked up fails at the start."""
-    try:
-        os.stat(path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        pass
-    return False
-
-
 def _one_way(updates):
     """Whether this is the read end of a pipe, so the listener can't answer on it."""
     try:
@@ -192,7 +171,7 @@ def _one_way(updates):
 
 def make_adapter(select):
     """select(context) returns exactly node, captures, state, generation and
-    updates: a verified absolute Node path, the absolute capture store directory, the
+    updates: the `node` record that preflight published, the absolute capture store directory, the
     binding the authority attachment returned, the console's generation, and the read end of the
     pipe on which the authority sends its full binding after each commit. That is an
     unbuffered file object, not a number: this phase closes it once the worker has its
@@ -210,27 +189,19 @@ def make_adapter(select):
         updates = chosen["updates"]
         if node is None:
             return refuse("prerequisite-unavailable")
-        if (not _is_canonical_abs(node) or not _is_canonical_abs(captures)
+        if (type(node) is not dict or not {"path", "sha256", "allowSelfOwned"} <= set(node) or not _is_canonical_abs(captures)
                 or binding is None or not _confirmed(chosen["state"], context.published("readiness"), chosen["generation"])
                 or not _one_way(updates)):
             return refuse("evidence-invalid")
-        if _missing(node):
-            return refuse("prerequisite-unavailable")
         pipe = updates.fileno()  # The worker's copy has the same number.
-
-        def start():
-            try:
-                return _start(node, link, updates)
-            except (OSError, subprocess.SubprocessError) as error:
-                raise context.NotAcquired() from error  # Popen reaped whatever it forked.
 
         link = context.own_stream(_Link, _Link.close)
         try:
-            child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
-        except context.NotAcquired:
-            if _missing(node):  # Removed since the check above.
-                return refuse("prerequisite-unavailable")
-            raise  # Node is there, so the start itself failed.
+            child = _start(context, node, link, updates)
+        except context.NotAcquired as error:
+            if str(error) in ("evidence-invalid", "prerequisite-unavailable"):  # Not the file preflight saw.
+                return refuse(str(error))
+            raise  # The start itself failed.
         # Only once the worker is owned: a close can fail. Then only the worker has the
         # read end, so the authority sees a dead listener at once.
         link.child.close()

@@ -10,9 +10,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
+import { pinnedNode } from "./fixtures/pinned-node.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
+const linux = { skip: process.platform !== "linux" ? "the launcher is Linux only" : elfSkip };
 
 // Reads its startup page as Chrome would, and leaves a detached helper behind.
 // The file "mode" beside it says what to get wrong.
@@ -22,7 +24,10 @@ here = os.path.dirname(os.path.abspath(__file__))
 mode = open(here + "/mode").read()
 data = [a.partition("=")[2] for a in sys.argv if a.startswith("--user-data-dir=")][0]
 def spawn():  # Its SIGTERM stays ignored across the exec.
-    return subprocess.Popen(["/bin/sleep", "60"], start_new_session=True, preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+    child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True, preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+    with open(here + "/helpers", "a") as f:
+        f.write("%d\n" % child.pid)
+    return child
 def another(*_):
     with open(here + "/late.new", "w") as f:
         f.write(str(spawn().pid))
@@ -57,17 +62,32 @@ while time.monotonic() < until:
     time.sleep(1)
 `;
 
+/** A scope killed early leaves helpers it never reported. End this test's own: the path
+ * in its environment shows that the pid is still the same process. */
+function endHelpers(base) {
+  let pids = [];
+  try { pids = fs.readFileSync(path.join(base, "bin/helpers"), "utf8").split("\n").filter(Boolean); } catch { /* None started. */ }
+  for (const pid of pids) {
+    try { if (fs.readFileSync(`/proc/${pid}/environ`, "utf8").includes(`${base}/`)) process.kill(Number(pid), "SIGKILL"); } catch { /* Already gone. */ }
+  }
+  return pids.length;
+}
+
 function setup(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-browser-"));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => {
+    endHelpers(base);
+    fs.rmSync(base, { recursive: true, force: true });
+  });
   for (const name of ["root", "private", "bin", "scratch", "bound"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
-  fs.writeFileSync(path.join(base, "bin/browser"), FAKE, { mode: 0o755 });
+  fs.writeFileSync(path.join(base, "bin/browser.py"), FAKE, { mode: 0o755 });
+  fs.writeFileSync(path.join(base, "bin/browser"), elfFor(path.join(base, "bin/browser.py")), { mode: 0o755 });
   fs.writeFileSync(path.join(base, "bin/mode"), "good");
   fs.writeFileSync(path.join(base, "root/a.js"), "const a = 1;\n");
   const fd = fs.openSync(path.join(base, "root"), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   let capture;
   try { capture = createCaptureStore(path.join(base, "captures")).put(captureStrictManifest(fd, [{ path: "a.js", mode: "whole" }])); } finally { fs.closeSync(fd); }
-  return { base, node: process.execPath, state: { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
+  return { base, node: pinnedNode(), state: { protocolVersion: 2, projectId: "example-project", sessionId: "example-session",
     reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion,
     approvedVersion: null, approvedCaptureVersion: null, revision: 0 } };
 }
@@ -131,13 +151,20 @@ def shown(adapter):  # The launcher hides details, and a failing test needs them
             raise
     return call
 def checked(path):
-    """What preflight publishes. Its ELF rule is its own: the fake browser is a script."""
+    """What preflight publishes."""
     try:
         with open(path, "rb") as f:
             sha256 = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         sha256 = "0" * 64
     return {"path": path, "sha256": sha256, "allowSelfOwned": True}
+def ended(process):
+    """Wait for its exit without reaping it: only the phase's own check may do that."""
+    until = time.monotonic() + 5
+    while (info := os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)) is None:
+        assert time.monotonic() < until, "still running"
+        time.sleep(0.01)
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
 def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
     record = {"privatePath": private, "storePlan": plan, **changes}
     program = record.pop("browser", base + "/bin/browser")
@@ -182,6 +209,14 @@ test("the browser slot is empty and nothing else in the product names the adapte
 test("the phase completes once the page is connected, hides its URL, and cleanup leaves nothing", linux, (t) => {
   python(setup(t), String.raw`
 os.environ["LEAK"] = "1"
+def opened(pid, path=base + "/bin/browser"):
+    links = []
+    for fd in os.listdir("/proc/%s/fd" % pid):
+        try:
+            links.append(os.readlink("/proc/%s/fd/%s" % (pid, fd)))
+        except FileNotFoundError:
+            pass  # The one that listed them.
+    return path in links
 seen, handles = [], []
 class Scope(b["_Scope"]):
     def __init__(self, *args):
@@ -207,6 +242,9 @@ def agent(c):
     assert modes == [0o700, 0o700, 0o700, 0o600], modes
     held = [os.readlink("/proc/%d/fd/%d" % (main, fd)) for fd in (0, 1, 2)]
     assert held == ["/dev/null"] * 3
+    assert opened("self"), "the control: the launcher still has the binary open"
+    assert not opened(window.process.pid) and not opened(main), "the scope and the browser don't keep it"
+    assert opened(window.process.pid, profile()) and not opened(main, profile()), "only the scope gets the open profile"
     (handle,) = handles
     wait(lambda: handle.exited() is False and len(handle.members) >= 2)  # Each check takes in what was reported.
     assert not any(map(os.get_inheritable, handle.members))
@@ -215,6 +253,7 @@ def agent(c):
 check(launch(agent), "agent", "prerequisite-unavailable")
 scope, main, helper = seen
 assert scope.returncode == 0 and not alive(main) and not alive(helper) and os.listdir(private) == []
+assert not opened("self"), "teardown closes the binary"
 `);
 });
 
@@ -230,6 +269,7 @@ good = checked(base + "/bin/browser")
 for key in good:
     refused("evidence-invalid", browser={k: v for k, v in good.items() if k != key})
 refused("evidence-invalid", browser=[good])
+refused("evidence-invalid", browser=base + "/bin/browser.py")  # A script.
 refused("evidence-invalid", browser={**good, "allowSelfOwned": False})  # It isn't root's.
 # An update between preflight and this phase.
 with open(good["path"], "a") as f:
@@ -272,6 +312,12 @@ for binds in ([private], [base], [base + "/link"], None, ["bound"]):
     refused("evidence-invalid", storePlan={**plan, "readOnlyBinds": binds})
 refused("evidence-invalid", storePlan={**plan, "otherBinds": []})
 check(launch(storePlan={**plan, "agentHome": "fresh-tmpfs", "readOnlyBinds": ["/usr", base + "/bound"]}), "agent", "prerequisite-unavailable")
+# The scope's Python must be root's. A copy works just as well, but this user could change it.
+if os.geteuid() != 0:
+    names = b["make_adapter"].__globals__
+    shutil.copy2(os.path.realpath(names["_PYTHON"]), base + "/bin/python3")
+    names["_PYTHON"], usual = base + "/bin/python3", names["_PYTHON"]
+    refused("step-failed", lambda: names.update(_PYTHON=usual))
 # The longest path that Chrome's socket allows, and one byte more.
 limit = b["_MAX_PRIVATE"]
 for length in (limit, limit + 1):
@@ -286,13 +332,12 @@ assert limit + len(root + "/.org.chromium.Chromium.XXXXXX/SingletonSocket") == 1
 
 test("the profile goes in the privatePath of the real directories phase", linux, (t) => {
   python(setup(t), String.raw`
-digest = __import__("hashlib").sha256(open(given["node"], "rb").read()).hexdigest()
 class Stage:
     def __init__(self, scratch, stage): pass
     def prepare(self): return True
     def close(self): pass
 def preflight(c):
-    c.publish({"schema": "strict-launcher-preflight/v1", "browser": checked(base + "/bin/browser"), "node": {"path": given["node"], "sha256": digest, "allowSelfOwned": True}})
+    c.publish({"schema": "strict-launcher-preflight/v1", "browser": checked(base + "/bin/browser"), "node": given["node"]})
     return ok(c)
 made, seen = [], []
 directories = runpy.run_path("lib/strict-launcher-directories.py")["make_directories"](store_parent=base + "/captures", project=base + "/root",
@@ -338,7 +383,7 @@ test("losing the browser ends the launch", linux, (t) => {
   python(setup(t), String.raw`
 def agent(c):
     os.kill(pids()[0], signal.SIGKILL)
-    assert c.published("browser").process.wait(timeout=5) == 0
+    assert c.published("browser").process.returncode is None and ended(c.published("browser").process) == 0
     return ok(c)
 steps = launch(agent)
 assert (steps["phase"], steps["code"], steps["cleanup"]) == ("agent", "evidence-invalid", "stopped"), steps
@@ -403,11 +448,14 @@ test("a failure right after the scope or profile is made never leaves it unowned
   python(setup(t), String.raw`
 names, made = b["make_adapter"].__globals__, []
 class Stuck:
-    """The scope's end of the link, whose close fails."""
+    """The scope's end of the link, whose first close fails."""
     def __init__(self, end):
-        self.fileno, self.end = end.fileno, end
+        self.fileno, self.end, self.failed = end.fileno, end, False
     def close(self):
-        raise OSError("close failed")
+        if not self.failed:
+            self.failed = True
+            raise OSError("close failed")
+        self.end.close()
 class Sockets:
     def __getattr__(self, name):
         return getattr(socket, name)
@@ -415,9 +463,9 @@ class Sockets:
         ours, theirs = socket.socketpair()
         return ours, Stuck(theirs)
 class Scope(b["_Scope"]):
-    def __init__(self, *args):
-        super().__init__(*args)
-        made.append(self.process)
+    def started(self, process, *args):
+        made.append(process)
+        return super().started(process, *args)
 names.update(socket=Sockets(), _Scope=Scope)
 check(launch(), "browser", "step-failed")
 (process,) = made
@@ -514,13 +562,14 @@ for seconds, status in (("5", 0), ("-1", 1)):
     own = private + "/own"
     os.mkdir(own, 0o700)
     link, theirs = socket.socketpair()
-    folder = b["_open_root"](own)
-    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", str(folder), own], stdin=theirs, pass_fds=(folder,))
+    program, folder = os.open(base + "/bin/browser", os.O_RDONLY), b["_open_root"](own)
+    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, str(program), str(folder), own], stdin=theirs, pass_fds=(program, folder))
+    os.close(program)
     os.close(folder)
     link.sendall(b"http://127.0.0.1:1/#n=x\n")
-    ended = scope.wait(timeout=20)
+    status_now = scope.wait(timeout=20)
     main, helper = pids()
-    assert ended == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, ended)
+    assert status_now == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, status_now)
     assert not os.path.lexists(own + "/data/Default/Preferences"), "the URL goes either way"
 os.kill(helper, signal.SIGKILL)  # Started by this test.
 `);
@@ -583,11 +632,11 @@ def scope(swap):
     fill(base + "/elsewhere/own")
     os.chmod(base + "/elsewhere/own", 0o751)
     root = base + "/link/own"
-    folder = b["_open_root"](root)
+    program, folder = os.open(base + "/bin/browser", os.O_RDONLY), b["_open_root"](root)
     open(base + "/parent/own/old", "w").close()  # Shows that the opened one was emptied.
     link, theirs = socket.socketpair()
     process = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", "import runpy, sys; b = runpy.run_path('lib/strict-launcher-browser.py'); sys.exit(b['_scope'](*sys.argv[1:]))",
-                                base + "/bin/browser", str(folder), root], stdin=theirs, pass_fds=(folder,))
+                                str(program), str(folder), root], stdin=theirs, pass_fds=(program, folder))
     theirs.close()
     swap()  # It waits for the URL, so this comes before any file is touched.
     before = everything(base + "/elsewhere")
@@ -598,6 +647,7 @@ def scope(swap):
     assert process.wait(timeout=20) == 0
     link.close()
     left = os.listdir("/proc/self/fd/%d" % folder)
+    os.close(program)
     os.close(folder)
     assert left == [], left
     return before
