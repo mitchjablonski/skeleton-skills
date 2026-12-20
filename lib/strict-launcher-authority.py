@@ -1,0 +1,220 @@
+"""#75 authority phase: own the human authority, with no console yet. Not attached.
+
+`lib/strict-launcher.py` still has None in its authority slot, and make_authority()
+refuses without a host(context). Two things block it: nothing proves that the workspace
+is quiet before an observation, and nothing holds the history lease and the earlier
+stop proof through admission. See docs/strict-protected-bootstrap.md, "Authority phase".
+
+It publishes the AuthorityStage that the console phase passes to stage_console(), and
+the retire() that the stop phase uses. Linux only.
+"""
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import stat
+import time
+
+_LIB = Path(__file__).resolve().parent
+_EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
+_stage_authority = runpy.run_path(str(_LIB / "strict-protected-generation.py"))["stage_authority"]
+
+SCHEMA, RETIREMENT = "strict-launcher-authority/v1", "strict-launcher-authority-retirement/v1"
+_WORKER = str(_LIB / "strict-launcher-authority-worker.mjs")
+_SELECTED = ("projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion", "captureVersion", "revision")
+_STATE_KEYS = {*_SELECTED, "protocolVersion", "approvedVersion", "approvedCaptureVersion"}
+_MAX_REPLY = 4096
+_STOP_SECONDS = 1.5  # The launcher stops waiting for a stop call after 2.
+
+
+class _Late(Exception):
+    pass
+
+
+class _Worker:
+    """The launcher's end of the link, and what the process proved when it retired."""
+
+    def __init__(self):
+        self.link, self.theirs = socket.socketpair()
+        self.process, self.opened, self._retired = None, False, None
+
+    def close(self):
+        self.link.close()
+        self.theirs.close()
+        return True
+
+    def _read(self, until, *, whole):
+        """One line, or everything up to end of file."""
+        data = b""
+        while whole or not data.endswith(b"\n"):
+            left = until - time.monotonic()
+            if left <= 0:
+                raise _Late
+            self.link.settimeout(left)
+            try:
+                chunk = self.link.recv(_MAX_REPLY + 1 - len(data))
+            except TimeoutError:
+                raise _Late from None
+            if not chunk and whole:
+                return data
+            data += chunk
+            if not chunk or len(data) > _MAX_REPLY:
+                raise RuntimeError("authority reply invalid")
+        return data
+
+    def open(self, request, seconds):
+        self.opened = True  # From here it may hold the store's lock.
+        self.link.settimeout(seconds)
+        self.link.sendall(json.dumps(request).encode() + b"\n")
+        return json.loads(self._read(time.monotonic() + seconds, whole=False))["binding"]
+
+    def retire(self, seconds):
+        """Ask the process to finish and prove it. Never signals it. The first answer is
+        final, even if a deadline interrupts this: a partly read reply proves nothing."""
+        if self._retired is None:
+            self._retired = (None, "late")
+            self._retired = self._retire(time.monotonic() + seconds)
+        binding, code = self._retired
+        return {"schema": RETIREMENT, "settled": code is None, "binding": binding and dict(binding), "code": code}
+
+    def _retire(self, until):
+        try:
+            try:
+                self.link.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass  # It is gone already. Its last words may still be here.
+            lines = self._read(until, whole=True).splitlines()
+            while self.exited(self.process) is False:
+                if time.monotonic() >= until:
+                    raise _Late
+                time.sleep(0.005)
+            if self.process.returncode != 0:
+                return None, "exit-failed"
+            replies = [json.loads(line) for line in lines]
+        except _Late:
+            return None, "late"
+        except (OSError, RuntimeError, ValueError):
+            return None, "link-failed"
+        if {"updates": "close-failed"} in replies:
+            return None, "updates-close-failed"
+        if len(replies) != 1 or type(replies[0]) is not dict or set(replies[0]) != {"history", "binding"}:
+            return None, "link-failed"
+        if replies[0]["history"] != "history-checked" or not _is_binding(replies[0]["binding"]):
+            return None, "history-unsettled"
+        return replies[0]["binding"], None
+
+    # What the launcher calls. The process starts no others, so its own exit is the
+    # whole proof. readiness and StopHandoff poll() it, so it can't be own_pinned_child,
+    # which can't prove an exit that a poll() has already reaped. Here only exited()
+    # decides that the process is gone, for retirement and teardown alike.
+
+    def stop(self, process):
+        try:
+            if self.opened:
+                self.retire(_STOP_SECONDS)
+        finally:
+            if self.exited(process) is False:
+                process.kill()
+
+    def exited(self, process):
+        """False while it runs. Once it is gone, True only if it left nothing open: one
+        that was killed or died may have left the lock or an unknown commit, which is None."""
+        if process.poll() is None:
+            return False
+        return True if not self.opened or self.retire(_STOP_SECONDS)["settled"] else None
+
+
+def _is_binding(value):
+    return type(value) is dict and set(value) == _STATE_KEYS
+
+
+def _open_pipe():
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)  # A listener that stops reading must never block a commit.
+    return os.fdopen(read_fd, "rb", buffering=0), os.fdopen(write_fd, "wb", buffering=0)
+
+
+def _close_both(files):
+    for file in files:
+        file.close()  # Closing twice is harmless: these are objects, not numbers.
+    return True
+
+
+def _is_directory(fd):
+    try:
+        return type(fd) is int and fd > 2 and stat.S_ISDIR(os.fstat(fd).st_mode)
+    except OSError:
+        return False
+
+
+def make_authority(host=None, *, worker=_WORKER):
+    """host(context) returns exactly `stage`, the host's open descriptor for the workspace
+    directory that approvals observe, and `reconcileHistory`, the callback stage_authority
+    takes. The host keeps and closes its descriptor. `worker` is for tests."""
+    def adapter(context):
+        def refuse(code):
+            return {"phase": "authority", "ok": False, "code": code}
+
+        try:
+            node = context.published("preflight")["node"]
+            directories, history = context.published("directories"), context.published("history")
+        except KeyError:
+            return refuse("prerequisite-unavailable")
+        if host is None:
+            return refuse("prerequisite-unavailable")
+        given, plan, selection = host(context), directories["storePlan"], history["selection"]
+        if (type(given) is not dict or set(given) != {"stage", "reconcileHistory"}
+                or not _is_directory(given["stage"]) or not callable(given["reconcileHistory"])):
+            return refuse("evidence-invalid")
+
+        # Made first, so no commit can fall between the binding and the first update.
+        updates, writer = context.own(_open_pipe, _close_both)
+        owned = context.own(_Worker, _Worker.close)
+        controls = []
+
+        def launch(control):
+            def start():  # The kernel kills it when the launcher dies, even if it is stopped.
+                return _EXEC["spawn_pinned_executable"](
+                    node["path"], node["sha256"], [worker], allow_self_owned=node.get("allowSelfOwned", False),
+                    excluded_roots=(plan["storeParent"], plan["project"], plan["scratch"], directories["privatePath"]),
+                    stdin=owned.theirs, pass_fds=(control, writer.fileno(), given["stage"]),
+                    preexec_fn=_EXEC["make_pdeathsig_preexec"](), not_acquired=context.NotAcquired)
+            controls.append(control)
+            owned.process = context.own_child(start, owned.stop, owned.exited)
+            return owned.process
+
+        # The child is owned first, then the stage. Nested the other way, a deadline in
+        # this step would leave the launcher unable to prove what had been acquired.
+        try:
+            staged = _stage_authority(history["enrollment"], launch, reconcile_history=given["reconcileHistory"])
+            context.own(lambda: staged, lambda staged: staged.close() is None)
+        except context.NotAcquired as error:
+            code = str(error)  # A pin refusal's own code, or that the start itself failed.
+            return refuse("step-failed" if code == "spawn-failed" else code)
+        except Exception:
+            if controls:
+                raise
+            return refuse("store-outcome-unknown")  # History wasn't shown to be settled.
+        pipe = writer.fileno()
+        writer.close()  # The worker has the only copy now, so its death ends the updates.
+        owned.theirs.close()
+
+        try:
+            # Opening takes the store's locks and syncs. Any other end leaves that unknown.
+            with context.mutation():
+                binding = owned.open({"op": "open", "plan": plan, "selection": selection, "stage": given["stage"],
+                                      "control": controls[0], "updates": pipe}, context.remaining())
+                if not _is_binding(binding) or any(binding[name] != selection[name] for name in _SELECTED):
+                    raise RuntimeError("the authority opened another state")
+        except Exception:
+            return refuse("store-outcome-unknown")
+        context.publish({"schema": SCHEMA, "process": owned.process, "stage": staged, "binding": binding,
+                         "updates": updates, "retire": owned.retire})
+        return {"phase": "authority", "ok": True}
+
+    return adapter
+
+
+# Default slot: always refuses, because no host supplies its inputs.
+authority = make_authority()
