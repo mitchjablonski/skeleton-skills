@@ -140,6 +140,7 @@ class Probe:
         self.state = json.loads(made.stdout)
         load = lambda name: runpy.run_path(str(ROOT / "lib" / name))
         self.launcher, self.browser = load("strict-launcher.py"), load("strict-launcher-browser.py")
+        self.checked = load("strict-launcher-preflight.py")["_check_browser"]
         listener, report = load("strict-launcher-listener.py"), load("strict-protected-generation.py")["Report"]
         listener["_start"].__globals__["_WORKER"] = base + "/worker.mjs"
         generation = object()
@@ -152,7 +153,7 @@ class Probe:
         self.plan = {"scratch": base + "/scratch", "project": base + "/project", "storeParent": base + "/captures",
                      "writableBinds": (base + "/scratch",)}
         self.nonce, self.scans = None, {"samples": 0, "processes": 0, "exposed": [], "display": [], "outside": [], "loopback": 0, "ownFiles": 0, "strayFiles": [],
-                                  "unreadableArgv": 0, "unreadableEnviron": [], "unreadableSockets": []}
+                                  "unreadableArgv": 0, "unreadableEnviron": [], "unreadableMaps": [], "unreadableSockets": []}
 
     def requests(self, start=0):
         return [json.loads(line) for line in Path(self.log).read_text().splitlines()][start:]
@@ -174,7 +175,11 @@ class Probe:
                 self.unreadable(pid, "unreadableEnviron", kind)
             elif re.search(rb"(^|\0)(WAYLAND_)?DISPLAY=", environ):
                 self.scans["display"].append(pid)
-            self.files(re.findall(rb" (/.*)", read(f"/proc/{pid}/maps") or b""))
+            maps = read(f"/proc/{pid}/maps")
+            if maps is None:
+                self.unreadable(pid, "unreadableMaps", kind)
+            else:
+                self.files(re.findall(rb" (/.*)", maps))
             try:
                 for fd in os.listdir(f"/proc/{pid}/fd"):
                     inodes.add(link := os.readlink(f"/proc/{pid}/fd/{fd}"))
@@ -228,6 +233,10 @@ class Probe:
             published.mint, published.viewed = minted, watched
             return reply
 
+        def preflight(context):
+            context.publish({"browser": self.checked(self.chrome, (), False)})  # The real check, as root's file.
+            return ok(context)
+
         def directories(context):
             context.publish({"privatePath": self.private, "storePlan": self.plan})
             return ok(context)
@@ -235,11 +244,11 @@ class Probe:
         def readiness(context):
             context.publish(self.report)
             return ok(context)
-        steps = {**{p: ok for p in self.launcher["PHASES"]}, "directories": directories, "readiness": readiness, "listener": listener, "browser": browser, "agent": agent or refuse}
+        steps = {**{p: ok for p in self.launcher["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener, "browser": browser, "agent": agent or refuse}
         return self.launcher["rehearse_launcher"](steps, {"browser": 60, "agent": 60})
 
     def phase(self):
-        return self.browser["make_adapter"](lambda c: self.chrome)
+        return self.browser["make_adapter"]()
 
     def visit(self, context, url, done):
         """One browser through the same scope, until done(new requests) or 15 seconds."""

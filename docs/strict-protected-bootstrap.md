@@ -543,8 +543,12 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
   elsewhere in `/tmp` or in `/dev/shm`.
 
 **What it can't show:**
-- The environments and open sockets of some helper processes couldn't be read, so
-  the token, outside-connection and temporary-file checks don't fully cover those.
+- The environments, memory maps and open files and sockets of some helper processes
+  couldn't be read, so the token, outside-connection and temporary-file checks don't
+  fully cover those. The output lists their types.
+- It samples about every 50 ms, so a process, socket or file that comes and goes in
+  between can be missed.
+- The profile search finds the token only as plain bytes, not compressed or encoded.
 - It doesn't test a person pressing reload. The page has dropped the token by then.
 
 **Before the slot is filled:**
