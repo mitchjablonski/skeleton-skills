@@ -378,10 +378,10 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
   const bytes = fs.readFileSync(blob);
   fs.writeFileSync(blob, "{}");
   try { refuses(pin); } finally { fs.writeFileSync(blob, bytes); }
-  const connect = selected => {
+  const connect = (selected, writer, replied = () => {}) => {
     const left = new Duplex({ read() {}, write(b, _, done) { right.push(b); done(); } });
-    const right = new Duplex({ read() {}, write(b, _, done) { left.push(b); done(); } });
-    const server = serveSelectedAuthority(right, plan, selected, observer);
+    const right = new Duplex({ read() {}, write(b, _, done) { replied(); left.push(b); done(); } });
+    const server = serveSelectedAuthority(right, plan, selected, observer, writer);
     assert.ok(Object.isFrozen(server) && Object.isFrozen(server.binding));
     assert.deepEqual(Object.keys(server).sort(), ["binding", "close"]);
     return { binding: server.binding, client: createHumanCommandClient(left), close() {
@@ -420,15 +420,64 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
     assert.deepEqual(fs.readFileSync(record), second);
   } finally { fs.writeFileSync(record, first); }
   assert.equal(observations, 0);
-  const result = await before.client.verifyAndCommit({ action: "approve", requestId: "approve",
-    code: deriveHumanCode(state, "approve", key) });
-  assert.equal(result.kind, "committed");
-  assert.deepEqual(before.binding, state, "startup snapshot never becomes a live grant");
   before.close();
+  const approval = { action: "approve", requestId: "approve", code: deriveHumanCode(state, "approve", key) };
+  const unavailable = { kind: "rejected", code: "unavailable" };
+  const events = [];
+  const writer = {
+    publish(binding) {
+      events.push({ binding, frozen: Object.isFrozen(binding), locked: fs.existsSync(lock) });
+      return true;
+    },
+    close() { events.push("closed"); },
+  };
+  assert.throws(() => connect({ ...pin, revision: 7 }, writer), /authority child unavailable/);
+  assert.deepEqual(events.splice(0), ["closed"]);
+
+  // A failed read or decision closes updates permanently, even after repair.
+  for (const call of [client => client.state(), client => client.verifyAndCommit(approval)]) {
+    const interrupted = connect(pin, writer);
+    fs.mkdirSync(lock, { mode: 0o700 });
+    try { assert.deepEqual(await call(interrupted.client), unavailable); }
+    finally { fs.rmdirSync(lock); }
+    assert.deepEqual(events, ["closed"]);
+    assert.equal((await interrupted.client.state()).phase, "skeleton");
+    assert.deepEqual(await interrupted.client.verifyAndCommit(approval), unavailable);
+    interrupted.close();
+    assert.deepEqual(events.splice(0), ["closed"]);
+  }
+
+  // An unchanged recapture still commits. Delivery failure never changes that
+  // answer or permits another decision through the same attachment.
+  const failedClose = () => { writer.close(); throw Error("close failed"); };
+  for (const [i, fail] of [() => false, () => { throw Error("pipe"); }, () => Promise.resolve(true)].entries()) {
+    const broken = connect(pin, { close: failedClose, publish(binding) { writer.publish(binding); return fail(); } },
+      () => events.push("reply"));
+    const saved = await broken.client.recapture({ requestId: "repeat-" + i });
+    assert.equal(saved.kind, "recaptured");
+    assert.equal(saved.changed, false);
+    assert.deepEqual(events.splice(0), [{ binding: state, frozen: true, locked: false }, "closed", "reply"]);
+    assert.deepEqual(await broken.client.verifyAndCommit(approval), unavailable);
+    assert.deepEqual(await broken.client.recapture({ requestId: "blocked" }), unavailable);
+    broken.close();
+    assert.deepEqual(events.splice(0), ["reply", "reply"]);
+  }
+  assert.equal(observations, 3);
+  const live = connect(pin, writer, () => events.push("reply"));
+  const result = await live.client.verifyAndCommit(approval);
+  assert.equal(result.kind, "committed");
+  const approved = { ...state, phase: "fill", revision: 1, approvedVersion: pin.reviewVersion,
+    approvedCaptureVersion: pin.captureVersion };
+  assert.deepEqual(events.splice(0), [{ binding: approved, frozen: true, locked: false }, "reply"]);
+  assert.deepEqual(await live.client.verifyAndCommit(approval), result);
+  assert.deepEqual(events.splice(0), ["reply"], "replay is not a new commit");
+  assert.deepEqual(live.binding, state, "startup snapshot never becomes a live grant");
+  live.close();
+  assert.deepEqual(events.splice(0), ["closed"]);
   refuses(pin);
   fs.unlinkSync(source);
   const fill = { ...pin, phase: "fill", revision: 1 };
-  const after = connect(fill);
+  const after = connect(fill, { ...writer, close: failedClose }, () => events.push("reply"));
   assert.deepEqual(after.binding, {
     ...state, phase: "fill", revision: 1, approvedVersion: pin.reviewVersion,
     approvedCaptureVersion: pin.captureVersion,
@@ -437,7 +486,8 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
   assert.equal((await after.client.endSession({ requestId: "end" })).kind, "admissions-revoked");
   after.close();
   refuses(fill);
-  assert.equal(observations, 1);
+  assert.deepEqual(events, ["reply", "closed", "reply"]);
+  assert.equal(observations, 4);
 });
 
 linux("F5 fill reopen checks the pinned live authority and stored bytes without enrollment", t => {
