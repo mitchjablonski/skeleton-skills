@@ -1,0 +1,520 @@
+// #75: the unattached authority phase adapter behind the real history phase, with
+// stand-ins for the rest. The store, socket, pipe and processes are real. The console
+// is this test speaking the real channel. Strict stays unverified.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
+import { ROOT, fixture, key, temporary, test } from "./fixtures/strict-launcher-history.mjs";
+
+const url = name => JSON.stringify(pathToFileURL(path.join(ROOT, name)).href);
+const PRELUDE = String.raw`
+import select, signal, socket, struct, traceback
+a = runpy.run_path("lib/strict-launcher-authority.py")
+stage_console = runpy.run_path("lib/strict-protected-generation.py")["stage_console"]
+def held():
+    return {fd: os.readlink("/proc/self/fd/" + fd) for fd in os.listdir("/proc/self/fd") if os.path.lexists("/proc/self/fd/" + fd)}
+def children():
+    with open("/proc/self/task/%d/children" % os.getpid()) as file:
+        return file.read().split()
+class Console:
+    """The console's end of the channel: one command at a time."""
+    def __init__(self, fd):
+        self.socket, self.sequence = socket.socket(fileno=os.dup(fd)), 0
+        self.socket.settimeout(5)
+    def exactly(self, size):
+        data = b""
+        while len(data) < size:
+            part = self.socket.recv(size - len(data))
+            if not part:
+                raise EOFError
+            data += part
+        return data
+    def call(self, operation, **args):
+        self.sequence += 1
+        body = json.dumps({"version": 1, "sequence": self.sequence, "operation": operation, "args": args}, separators=(",", ":")).encode()
+        self.socket.sendall(struct.pack(">I", len(body)) + body)
+        return json.loads(self.exactly(struct.unpack(">I", self.exactly(4))[0]))["result"]
+    def approve(self):
+        return self.call("verifyAndCommit", action="approve", requestId="approve", code=D["code"])
+    def miss(self):
+        """A wrong code. It is counted durably, but the binding stays the same."""
+        return self.call("verifyAndCommit", action="approve", requestId="miss", code="00000000")
+def waiting(pipe):
+    """What the listener would read now: its updates, or b'' at end of file, or None if nothing came."""
+    return pipe.read(65536) if select.select([pipe], [], [], 0)[0] else None
+def inside(pid):
+    return {int(fd): os.readlink("/proc/%d/fd/%s" % (pid, fd)) for fd in os.listdir("/proc/%d/fd" % pid)}
+UNAVAILABLE = {"kind": "rejected", "code": "unavailable"}
+stage_fd = os.open(D["plan"]["project"], os.O_RDONLY | os.O_DIRECTORY)
+host = {"stage": stage_fd, "reconcileHistory": lambda enrollment: enrollment is published["history"]["enrollment"]}
+phase = a["make_authority"](lambda c: host, worker=D["worker"])
+published = {}
+def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped", exposed=False):
+    """What the launcher reports, or "opened" once use() ran in the console phase. No
+    process may be left, whatever happened."""
+    before = held()
+    # A busy disk can hold a sync for longer than the launcher's 2 s a call. Only a case
+    # that expects a clean end waits longer. The others keep the real limits.
+    patient = cleanup == "stopped"
+    launcher = m["rehearse_launcher"].__globals__
+    launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8 if patient else 2
+    phase.__globals__["_STOP_SECONDS"] = 6 if patient else 1.5
+    def wrapped(c):
+        published["history"] = c.published("history")
+        c.own(lambda: "scratch", lambda _: True)  # As the real directories phase does.
+        if between:
+            between(c)
+        try:
+            return phase(c)
+        finally:
+            published["authority"] = c._supervisor.published.get("authority")
+            published["children"] = [child.handle.pid for child in c._supervisor.children if child.lasting]
+    def console(c):
+        made = c.published("authority")
+        if exposed:  # The stage still holds the console's end.
+            return ok(c)
+        fake = []
+        generation = c.own_stream(lambda: stage_console(made["stage"], lambda fds: fake.append(Console(fds[0])), refresh=True, launch_check=True),
+                           lambda g: g.close_reports() is None)
+        assert generation.enrollment is c.published("history")["enrollment"] and generation.authority is made["process"]
+        try:
+            if use:
+                use(c, made, fake[0])
+        except Exception:
+            traceback.print_exc()  # The launcher reports only a code.
+            raise
+        finally:
+            fake[0].socket.close()
+        return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+    def readiness(c):
+        c.accept_input(lambda: True)
+        return {"phase": c.phase, "ok": False, "code": "step-failed"}
+    result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories,
+        "history": adapter, "authority": wrapped, "console": console, "readiness": readiness}, {"authority": seconds})
+    # An unproven exit keeps what was held, until the launcher itself exits. "retained" keeps only files.
+    assert (held().items() <= before.items() or result["cleanup"] == "unproven") and children() == [], (result, held(), before, children())
+    for pid in published["children"]:
+        assert not os.path.exists("/proc/%d" % pid)
+    if result["phase"] == "console" and not died:
+        assert (result["code"], result["cleanup"]) == ("prerequisite-unavailable", cleanup), result
+        return "opened"
+    assert died or exposed or published["authority"] is None, "published despite a refusal"
+    return [result[name] for name in ("phase", "code", "cleanup")]
+`;
+
+// The launcher runs `python` and returns its `result`.
+function authority(t, fault) {
+  const f = fixture(t), { tools, store } = f.places;
+  const { authorityInstanceId, ...state } = f.pin;
+  const extra = { worker: path.join(tools, "worker.mjs"), lock: path.join(store, "history-v1/authority-v1/.authority-lock"),
+    binding: { ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null } };
+  extra.code = deriveHumanCode(extra.binding, "approve", key);
+  extra.approved = { ...extra.binding, phase: "fill", revision: 1,
+    approvedVersion: state.reviewVersion, approvedCaptureVersion: state.captureVersion };
+  // The real worker, after the same synthetic operator metadata and at most one fault.
+  f.worker = (fault = "") => fs.writeFileSync(extra.worker, `import fs from "node:fs";
+import { mock } from "node:test";
+import { mockOperatorMetadata } from ${url("test/fixtures/strict-operator-metadata.mjs")};
+mockOperatorMetadata(mock, ${JSON.stringify(store)});
+${fault}
+await import(${url("lib/strict-launcher-authority-worker.mjs")});
+`);
+  f.worker(fault);
+  // A copy of the worker whose update limit is too small for any binding.
+  f.smallUpdates = () => {
+    const name = "lib/strict-launcher-authority-worker.mjs", source = fs.readFileSync(path.join(ROOT, name), "utf8");
+    const copy = path.join(tools, "small.mjs"), limit = "MAX_UPDATE = 4096;";
+    assert.equal(source.split(limit).length, 2);
+    fs.writeFileSync(copy, source.replace(limit, "MAX_UPDATE = 64;").replace(/"\.\/(strict-[a-z-]+\.mjs)"/g, (_, file) => url("lib/" + file)));
+    const shim = fs.readFileSync(extra.worker, "utf8");
+    assert.ok(shim.includes(url(name)));
+    fs.writeFileSync(extra.worker, shim.replace(url(name), JSON.stringify(pathToFileURL(copy).href)));
+  };
+  f.launch = (python, changes = {}) => f.python(`${PRELUDE}\n${python}`, { ...extra, ...changes });
+  return Object.assign(f, { extra });
+}
+
+test("the authority slot is empty, and nothing else in the product names the adapter or its worker", () => {
+  const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
+  assert.match(read("lib/strict-launcher.py"), /"authority": None,/);
+  const own = ["lib/strict-launcher-authority.py", "lib/strict-launcher-authority-worker.mjs"];
+  for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
+    for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
+      const file = path.relative(ROOT, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join("/");
+      if (entry.isFile() && !own.includes(file)) assert.doesNotMatch(read(file), /strict-launcher-authority(?!-retirement\/v1)/, file);
+    }
+  }
+});
+
+test("the authority holds only its channel, its launcher's link, the updates and the stage", t => {
+  const f = authority(t);
+  const found = f.launch(String.raw`
+seen = {}
+def use(c, made, console):
+    process, stage, updates = made["process"], made["stage"], made["updates"]
+    fds = inside(process.pid)
+    pipe = os.readlink("/proc/self/fd/%d" % updates.fileno())
+    own = held()
+    with open("/proc/%d/cmdline" % process.pid, "rb") as file:
+        seen["arguments"] = file.read().split(b"\0")[1:-1] == [D["worker"].encode()]
+    with open("/proc/%d/environ" % process.pid, "rb") as file:
+        seen["environment"] = file.read().decode()
+    seen["session"] = os.getsid(process.pid) == process.pid
+    seen["keys"], seen["binding"] = sorted(made), made["binding"]
+    seen["std"] = [fds[1], fds[2]]
+    # Node's own event loop uses anonymous inodes and unnamed pipes. The update pipe and two sockets are ours.
+    seen["sockets"] = sum(link.startswith("socket:") for link in fds.values())
+    seen["writers"] = [fd for fd, link in fds.items() if link == pipe].__len__()
+    seen["files"] = [link for link in fds.values() if link.startswith("/") and link != "/dev/null"]
+    seen["launcher"] = list(own.values()).count(pipe)
+    seen["shared"] = sorted(set(fds.values()) & set(own.values()) - {"/dev/null", pipe, D["plan"]["project"]} - {l for l in own.values() if l.startswith("anon")})
+    seen["state"] = console.call("state")
+    seen["quiet"] = waiting(updates)
+result = [launch(use), seen]`);
+  const { phase, revision, reviewVersion, captureVersion } = f.extra.binding;
+  assert.deepEqual(found, ["opened", { arguments: true, environment: "", session: true,
+    keys: ["binding", "process", "retire", "schema", "stage", "updates"], binding: f.extra.binding, std: ["/dev/null", "/dev/null"],
+    sockets: 2, writers: 1, files: [f.places.project], launcher: 1, shared: [],
+    state: { phase, revision, reviewVersion, captureVersion, admissions: "live" }, quiet: null }]);
+});
+
+test("each commit is sent before its reply, and ending the session closes the updates", t => {
+  const f = authority(t);
+  f.launch(String.raw`
+def use(c, made, console):
+    updates = made["updates"]
+    assert console.call("verifyAndCommit", action="approve", requestId="wrong", code="00000000")["kind"] in ("mismatch", "rejected")
+    waiting(updates)  # A refused code may repeat the binding.
+    assert console.approve()["kind"] == "committed"
+    assert json.loads(waiting(updates)) == D["approved"], "already there when the reply arrives"
+    assert console.approve()["kind"] == "committed" and waiting(updates) is None, "an exact retry commits nothing"
+    assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
+    assert waiting(updates) == b"" and console.call("state")["admissions"] == "revoked"
+    found = made["retire"](10)  # An ended session is never settled: a reopen can't tell it from a failed read.
+    assert (found["settled"], found["binding"], found["code"]) == (False, None, "history-unsettled"), found
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+});
+
+test("a failed observation, a full pipe or a lost listener closes the updates and stops further commits", t => {
+  // The last command never reached the store, so it leaves nothing in doubt.
+  const after = String.raw`
+    assert console.call("recapture", requestId="later") == UNAVAILABLE
+    found = made["retire"](10)
+    assert found["settled"] is True and found["binding"] == D["approved"], found
+assert launch(use) == "opened"
+result = None`;
+  const f = authority(t);
+  const unquiet = temporary(t, "unquiet");
+  fs.symlinkSync("plan.js", path.join(unquiet, "link"));
+  f.launch(String.raw`
+host["stage"] = os.open(${JSON.stringify(unquiet)}, os.O_RDONLY | os.O_DIRECTORY)
+def use(c, made, console):
+    assert console.approve() == UNAVAILABLE
+    assert waiting(made["updates"]) == b""
+    assert console.call("recapture", requestId="later") == UNAVAILABLE
+    # Nothing was written, but the answer is the same as after a failed write.
+    assert made["retire"](10)["code"] == "history-unsettled"
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+  f.launch(String.raw`
+def use(c, made, console):
+    updates, pid = made["updates"], made["process"].pid
+    pipe = os.readlink("/proc/self/fd/%d" % updates.fileno())
+    fd = next(fd for fd, link in inside(pid).items() if link == pipe)
+    other = os.open("/proc/%d/fd/%d" % (pid, fd), os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        while True:
+            os.write(other, b" " * 4096)
+    except BlockingIOError:
+        os.close(other)
+    assert console.approve()["kind"] == "committed"
+    while waiting(updates):  # Only the filler, then end of file.
+        pass
+    assert updates.read(1) == b""${after}`);
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    made["updates"].close()
+    assert console.approve()["kind"] == "committed"${after}`);
+  const small = authority(t);
+  small.smallUpdates();
+  small.launch(String.raw`
+def use(c, made, console):
+    assert console.approve()["kind"] == "committed"
+    assert waiting(made["updates"]) == b"", "an update over the limit is never sent, even in part"${after}`);
+  // The control: a quiet workspace and a reader.
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    assert console.approve()["kind"] == "committed"
+    assert console.call("recapture", requestId="later") != UNAVAILABLE
+assert launch(use) == "opened"
+result = None`);
+});
+
+test("retirement proves the final binding once, without a signal, also after the console is gone", t => {
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    found = made["retire"](10)
+    assert found == {"schema": "strict-launcher-authority-retirement/v1", "settled": True, "binding": D["binding"], "code": None}, found
+    assert made["process"].returncode == 0 and waiting(made["updates"]) == b""
+    found["binding"].clear()
+    assert made["retire"](0)["binding"] == D["binding"], "the first answer is kept"
+assert launch(use) == "opened"
+def console_gone(c, made, console):
+    assert console.approve()["kind"] == "committed"
+    console.socket.close()
+    assert made["process"].wait(5) == 0, "it ends without its console"
+    assert made["retire"](10)["binding"] == D["approved"]
+assert launch(console_gone) == "opened"
+result = None`);
+  authority(t).launch(String.raw`
+def link_gone(c, made, console):
+    made["retire"].__self__.link.close()
+    assert made["process"].wait(5) == 1, "it ends, though it can't say how"
+    assert made["retire"](10)["code"] == "link-failed"
+assert launch(link_gone, cleanup="unproven") == "opened"
+result = None`);
+});
+
+test("retirement settles nothing it can't prove, and never stops the process itself", t => {
+  const cases = {
+    "exit-failed": ["", `made["process"].kill()`],
+    "late": ["", `made["process"].send_signal(signal.SIGSTOP)`],
+    // The launcher hears of this even with no listener left.
+    "updates-close-failed": [`const close = fs.closeSync;
+mock.method(fs, "closeSync", fd => { if (fd > 2 && fd < 100000 && fs.fstatSync(fd).isFIFO()) throw Error("close failed"); close(fd); });`, `made["updates"].close()`],
+    // The new record is in place, but the commit reports failure.
+    "history-unsettled": [`const rename = fs.renameSync, sync = fs.fsyncSync; let renamed = false;
+mock.method(fs, "renameSync", (...args) => { rename(...args); renamed = true; });
+mock.method(fs, "fsyncSync", fd => { if (renamed) { renamed = false; throw Error("sync failed"); } sync(fd); });`, `assert console.approve() == UNAVAILABLE`],
+  };
+  // In these the history is live at the known binding, and a later command succeeds.
+  const renameFails = `const rename = fs.renameSync; let failed = false;
+mock.method(fs, "renameSync", (from, to) => {
+  if (!failed && /"requestId":"(end|miss)"/.test(fs.readFileSync(from))) { failed = true; throw Error("rename failed"); }
+  rename(from, to);
+});`;
+  const live = `
+    assert console.call("state")["admissions"] == "live"`;
+  const uncertain = [
+    [cases["history-unsettled"][0], `assert console.miss() == UNAVAILABLE${live}`],
+    [renameFails, `assert console.miss() == UNAVAILABLE${live}`],
+    [renameFails, `assert console.call("endSession", requestId="end") == UNAVAILABLE${live}`],
+    [renameFails, `made["updates"].close()
+    assert console.approve()["kind"] == "committed"  # The lost listener makes the worker close its end now.
+    assert console.call("endSession", requestId="end") == UNAVAILABLE${live}`],
+  ].map(example => ["history-unsettled", example]);
+  // The report of that failed close fails too, once, with the link otherwise usable.
+  const closeFails = cases["updates-close-failed"];
+  const reportFails = [closeFails[0] + `
+const write = fs.writeSync; let failed = false;
+mock.method(fs, "writeSync", (fd, data, ...rest) => {
+  if (!failed && fd === 0 && String(data).includes("close-failed")) { failed = true; throw Error("report failed"); }
+  return write(fd, data, ...rest);
+});`, `${closeFails[1]}
+    assert console.approve()["kind"] == "committed"  # The lost listener makes the worker close its end now.
+    assert console.call("state")["admissions"] == "live"`];
+  for (const [code, [fault, act]] of [...Object.entries(cases), ...uncertain, ["exit-failed", reportFails]]) authority(t, fault).launch(String.raw`
+def use(c, made, console):
+    ${act}
+    found = made["retire"](1 if "${code}" == "late" else 10)
+    assert (found["settled"], found["binding"], found["code"]) == (False, None, "${code}"), found
+    assert (made["process"].poll() is None) is ("${code}" == "late"), "retire never signals"
+    if "${code}" == "late":
+        made["process"].send_signal(signal.SIGCONT)
+        made["process"].wait(5)
+        assert made["retire"](10)["code"] == "late", "the first answer is final"
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+  // A deadline in the middle of it leaves no proof, though the worker then settles.
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    class Deadline(BaseException):
+        pass
+    def cut(*_, **__):
+        raise Deadline
+    owner = made["retire"].__self__
+    owner._read = cut
+    try:
+        made["retire"](10)
+    except Deadline:
+        del owner._read
+    assert made["process"].wait(10) == 0 and made["retire"](10)["code"] == "late"
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+  // A second request, or bytes after the first one, ends the process.
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    made["retire"].__self__.link.sendall(b"{}\n")
+    assert made["process"].wait(5) == 1 and made["retire"](10)["code"] == "exit-failed"
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+});
+
+test("once input was open, a refusal keeps the files but none of the authority's descriptors", t => {
+  // launch() compares the descriptors: the updates, the worker's link and the stage.
+  assert.deepEqual(authority(t).launch("result = launch(exposed=True)"), ["readiness", "store-outcome-unknown", "retained"]);
+});
+
+test("teardown lets a commit in progress finish, and calls it unproven if it had to kill", t => {
+  const slow = ms => `const sync = fs.fsyncSync; let busy = false;
+mock.method(fs, "fsyncSync", fd => { sync(fd); if (!busy) return; busy = false; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms}); });
+const rename = fs.renameSync; mock.method(fs, "renameSync", (...args) => { busy = true; rename(...args); });`;
+  const run = (f, cleanup) => f.launch(`
+def use(c, made, console):
+    console.sequence = 1
+    body = json.dumps({"version": 1, "sequence": 1, "operation": "verifyAndCommit", "args": {"action": "approve", "code": D["code"], "requestId": "approve"}}, separators=(",", ":")).encode()
+    console.socket.sendall(struct.pack(">I", len(body)) + body)
+    until = time.monotonic() + 5
+    while not os.path.lexists(D["lock"]):
+        assert time.monotonic() < until
+assert launch(use, cleanup="${cleanup}") == "opened"
+with open(${JSON.stringify(f.record)}) as file:
+    result = [json.load(file)["authority"]["state"]["revision"], os.path.lexists(D["lock"])]`);
+  const finishes = authority(t, slow(500));
+  assert.deepEqual(run(finishes, "stopped"), [1, false]);
+  const stuck = authority(t, slow(5000));
+  assert.deepEqual(run(stuck, "unproven"), [1, true], "the lock stays for the operator");
+});
+
+test("every refusal leaves no process, and the same launch without its cause opens", t => {
+  const f = authority(t), { project } = f.places;
+  const node = path.join(project, "node");
+  const common = String.raw`
+def given(**changes):
+    return launch(phase=a["make_authority"](lambda c: {**host, **changes}, worker=D["worker"]))
+def raises(_):
+    raise OSError("private")
+good = dict(D["node"])
+def publishes(phase, key, **changes):
+    def between(c):
+        c.published(phase)[key] = {**c.published(phase)[key], **changes}
+    return launch(between=between)
+`;
+  const refused = (code, cleanup = "stopped") => ["authority", code, cleanup];
+  const unknown = refused("store-outcome-unknown", "unproven");
+  const invalid = refused("evidence-invalid"), unsettled = refused("store-outcome-unknown", "retained");
+  // Three launchers, because one has a minute for all its launches.
+  assert.deepEqual(f.launch(common + String.raw`
+result = {
+    "nothing configured": launch(phase=a["authority"]),
+    "an extra input": given(extra=1),
+    "no reconciliation": given(reconcileHistory=None),
+    "a stage path": given(stage=D["plan"]["project"]),
+    "a stage that is a file": given(stage=os.open(D["worker"], os.O_RDONLY)),
+    "a closed stage": given(stage=999),
+    "none of these": launch(),
+}`), { "nothing configured": refused("prerequisite-unavailable"), "an extra input": invalid, "no reconciliation": invalid,
+    "a stage path": invalid, "a stage that is a file": invalid, "a closed stage": invalid, "none of these": "opened" });
+  assert.deepEqual(f.launch(common + String.raw`
+found = {
+    "unsettled history": given(reconcileHistory=lambda e: False),
+    "a truthy answer": given(reconcileHistory=lambda e: 1),
+    "a failed check": given(reconcileHistory=raises),
+    "another node file": publishes("preflight", "node", sha256="0" * 64),
+}
+__import__("shutil").copy(good["path"], ${JSON.stringify(node)})
+found["node from the workspace"] = publishes("preflight", "node", path=${JSON.stringify(node)})
+os.unlink(${JSON.stringify(node)})
+D["node"] = good
+found["none of these"] = launch()
+result = found`), { "unsettled history": unsettled, "a truthy answer": unsettled, "a failed check": unsettled,
+    "another node file": invalid, "node from the workspace": invalid, "none of these": "opened" });
+  assert.deepEqual(f.launch(common + String.raw`
+found = {}
+found["another selection"] = publishes("history", "selection", revision=1)
+found["another instance"] = publishes("history", "selection", authorityInstanceId="0" * 64)
+found["a lock left since history"] = launch(between=lambda c: os.mkdir(D["lock"], 0o700))
+assert os.path.isdir(D["lock"])
+os.rmdir(D["lock"])
+Worker = a["_Worker"]
+real = Worker.open
+Worker.open = lambda self, request, seconds: real(self, {**request, "op": "other"}, seconds)
+found["another operation"] = launch()
+Worker.open = real
+result = [found, launch()]`), [{ "another selection": unknown, "another instance": unknown,
+    "a lock left since history": unknown, "another operation": unknown }, "opened"]);
+  const reply = binding => `fs.writeSync(0, ${JSON.stringify(JSON.stringify({ binding }) + "\n")}); await new Promise(() => setInterval(() => {}, 1000));`;
+  for (const [name, fault, seconds] of [["exits", "process.exit(0);"], ["never answers", "await new Promise(() => setInterval(() => {}, 1000));", 2],
+    ["another answer", reply({})], ["another state", reply({ ...f.extra.binding, revision: 1 })]]) {
+    f.worker(fault);
+    assert.deepEqual(f.launch(`result = launch(seconds=${seconds ?? 15})`), unknown, name);
+  }
+});
+
+test("a deadline stops the phase with everything proven gone, and a dead authority never gets a console", t => {
+  const f = authority(t);
+  assert.deepEqual(f.launch(String.raw`
+real = a["_EXEC"]["spawn_pinned_executable"]
+def slow(*args, **options):
+    child = real(*args, **options)
+    until = time.monotonic() + 1.5
+    while time.monotonic() < until:
+        time.sleep(0.05)
+    return child
+def waits(_):
+    time.sleep(5)
+def kills(c):
+    result = phase(c)
+    process = c.published("authority")["process"]
+    process.kill()
+    # Not wait(): the launcher has to find the exit itself.
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+    return result
+found = [launch(phase=a["make_authority"](lambda c: {**host, "reconcileHistory": waits}, worker=D["worker"]), seconds=1)]
+a["_EXEC"]["spawn_pinned_executable"] = slow
+found.append(launch(seconds=1))
+a["_EXEC"]["spawn_pinned_executable"] = real
+consoles = []
+found.append(launch(lambda *_: consoles.append(1), phase=kills, died=True))
+assert consoles == []
+result = [*found, launch(lambda *_: consoles.append(1)), consoles]`),
+  [["authority", "deadline-exceeded", "stopped"], ["authority", "deadline-exceeded", "stopped"],
+    ["console", "step-failed", "unproven"], "opened", [1]]);
+});
+
+test("the authority dies with the launcher while the console lives on, and takes no further command", t => {
+  for (const stopped of [false, true]) {
+    const f = authority(t), report = path.join(temporary(t, "report"), "report.json");
+    // The launcher is killed in its console phase. A forked console keeps its end open.
+    const launcher = `${PRELUDE}
+def use(c, made, console):
+    assert console.call("state")["admissions"] == "live"
+    pid, launcher = made["process"].pid, os.getpid()
+    if os.fork():
+        ${stopped ? "os.kill(pid, signal.SIGSTOP)" : "pass"}
+        os.kill(launcher, signal.SIGKILL)
+    os.setsid()
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    until = time.monotonic() + 10
+    def gone():
+        try:
+            with open("/proc/%d/stat" % pid) as file:
+                return file.read().rpartition(")")[2].split()[0] == "Z"
+        except (FileNotFoundError, ProcessLookupError):  # Reaped, the second during the read.
+            return True
+    while (os.getppid() == launcher or not gone()) and time.monotonic() < until:
+        time.sleep(0.01)
+    try:
+        reply = console.approve()
+    except (EOFError, OSError):
+        reply = "closed"
+    with open(${JSON.stringify(report + ".new")}, "w") as file:
+        json.dump({"gone": gone(), "reply": reply}, file)
+    os.rename(${JSON.stringify(report + ".new")}, ${JSON.stringify(report)})
+    os._exit(0)
+launch(use)
+result = None`;
+    const before = fs.readFileSync(f.record);
+    const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `${f.prelude}\n${launcher}`],
+      { cwd: ROOT, input: JSON.stringify({ ...f.data, ...f.extra }), encoding: "utf8", env: {}, timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(result.signal, "SIGKILL", result.stderr);
+    for (let i = 0; i < 600 && !fs.existsSync(report); i++) spawnSync("/bin/sleep", ["0.02"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(report)), { gone: true, reply: "closed" });
+    assert.deepEqual(fs.readFileSync(f.record), before);
+    assert.equal(f.launch("result = launch()"), "opened", "killed between commands, it leaves no lock");
+  }
+});

@@ -122,18 +122,22 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
   'strict-authority-file.mjs',
   'strict-human-channel.mjs',
   'strict-authority-child.mjs',
+  'strict-launcher-authority-worker.mjs',
   'strict-launcher-console-worker.mjs',
   'strict-protected-publication.mjs',
   'strict-output-store.mjs',
   'strict-host-finalization.mjs',
   'strict-round-history.mjs',
  ];
- const candidateImport = /['"][^'"]*(?:strict-human-(?:command|authority(?:-store)?|channel)|strict-authority-child|strict-protected-publication|strict-output-store|strict-host-finalization|strict-round-history)\.mjs['"]/;
+ const candidateImport = /['"][^'"]*(?:strict-human-(?:command|authority(?:-store)?|channel)|strict-authority-child|strict-launcher-authority-worker|strict-protected-publication|strict-output-store|strict-host-finalization|strict-round-history)\.mjs['"]/;
  for (const directory of ['lib', 'bin']) {
   const root = new URL(`../${directory}/`, import.meta.url);
   for (const file of readdirSync(root)) {
    if (directory === 'lib' && candidates.includes(file)) continue;
-   assert.doesNotMatch(readFileSync(new URL(file, root), 'utf8'), candidateImport, `${directory}/${file}`);
+   let source = readFileSync(new URL(file, root), 'utf8');
+   // The unattached phase starts its own worker. Nothing may name the phase itself.
+   if (file === 'strict-launcher-authority.py') source = source.replace('"strict-launcher-authority-worker.mjs"', '');
+   assert.doesNotMatch(source, candidateImport, `${directory}/${file}`);
   }
  }
 });
