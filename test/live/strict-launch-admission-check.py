@@ -1,5 +1,5 @@
 """Deterministic checks for the launcher admission boundary."""
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import json
 from io import StringIO
 from pathlib import Path
@@ -69,6 +69,52 @@ def check_short_status():
                 io.close.assert_called_once_with(11)
             else:
                 raise AssertionError('unexpected status success')
+
+    # The same bytes in an ordinary read must remain ordinary terminal text.
+    expect = admission['terminal_host']['expect_terminal']
+    io = SimpleNamespace(pidfd_open=Mock(return_value=11), close=Mock(), read=Mock(return_value=line))
+    with patch.dict(expect.__globals__, select=SimpleNamespace(select=lambda *_: ([10], [], [])), os=io):
+        expect(10, line, terminal=owner, phase='banner')
+        io.close.assert_called_once_with(11)
+
+
+def check_finalization_exit():
+    """Exercise the real argument and error handling without running a namespace."""
+    main, timeout = admission['main'], admission['FinalizationReportTimeout']
+    args = ['probe', '--node', '/node', '--node-sha256', 'a' * 64, '--bwrap-sha256', 'b' * 64,
+            '--protected-launcher', '--protected-finalization', '--runtime-receipt', 'fixture',
+            '--terminal-worker-sha256', 'c' * 64]
+    progress = dict(workerAgeMs=6500, workerExitStatus=None, reportReadMs=6250,
+                    reportBudgetMs=6000, reportBytesRead=13, reportEof=False)
+    for cleanup_failed in (False, True):
+        error = timeout('verify-finalization-receipt', progress)
+        if cleanup_failed:
+            error.cleanup_error = RuntimeError('cleanup unproven')
+        exercise = Mock(side_effect=error)
+        out, err = StringIO(), StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve() / 'retained'
+            scratch.mkdir()
+            (scratch / 'evidence').write_text('private')
+            pins = SimpleNamespace(run_path=lambda _: {'validate_pin': lambda path, *_: (path, None, None)})
+            with patch.object(sys, 'argv', args), redirect_stdout(out), redirect_stderr(err), \
+                    patch.dict(main.__globals__, runpy=pins, exercise=exercise,
+                               read_runtime_selection=Mock(), runtime_check=Mock(),
+                               tempfile=SimpleNamespace(mkdtemp=lambda **_: str(scratch))):
+                try:
+                    main()
+                except SystemExit as exit_status:
+                    assert not cleanup_failed and exit_status.code == 1
+                    assert json.loads(out.getvalue()) == dict(
+                        ok=False, strictState='unverified', case='graceful-finalization',
+                        code='finalization-report-timeout', phase=error.role, **progress)
+                except timeout as raised:
+                    assert cleanup_failed and raised is error and not out.getvalue()
+                else:
+                    raise AssertionError('timeout returned successfully')
+            assert exercise.call_count == 1
+            assert err.getvalue() == f'Fixture refused. Retained scratch at {scratch}\n'
+            assert (scratch / 'evidence').read_text() == 'private'
 
 
 def check_finalization_timeout():
@@ -760,6 +806,7 @@ def check():
     check_report_deadline()
     check_short_status()
     check_finalization_timeout()
+    check_finalization_exit()
     check_listener_deadline()
     expected = state.copy()
     gate = LaunchAdmission(generation, expected, lambda _: True)

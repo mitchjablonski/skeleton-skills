@@ -100,7 +100,7 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
 const PRELUDE = String.raw`
 import ctypes, json, os, runpy, signal, socket, subprocess, sys, time, traceback
 load = lambda name: runpy.run_path("lib/strict-" + name + ".py")
-m, G, seccomp, runtime = load("launcher"), load("protected-generation"), load("desktop-seccomp"), load("runtime-policy")
+m, seccomp, runtime = load("launcher"), load("desktop-seccomp"), load("runtime-policy")
 D = json.loads(sys.stdin.read())
 base, tools = D["base"], D["base"] + "/tools"
 REAL = ("preflight", "directories", "history", "readiness", "listener", "browser")
@@ -140,31 +140,25 @@ for ask, answer in ((ask, answer), (ask2, answer2)):
 time.sleep(60)
 """
 def authority(c, **binding):
-    """On the provisional split: its own process, the console's end of the pair, the binding and the update pipe."""
+    """A stand-in process on the real stage_authority, with the binding and the update pipe."""
     selection = D["pins"]["selection"]  # As enrolled, not as history published it: readiness compares the two.
-    ours, theirs = c.own(socket.socketpair, lambda pair: [end.close() for end in pair] == [None, None])
     read, write = os.pipe()
     updates = c.own(lambda: os.fdopen(read, "rb", buffering=0), lambda file: file.close() is None)
-    process = peer(c, AUTHORITY, (ours.fileno(), write))
+    stage = load("protected-generation")["stage_authority"](c.published("history")["enrollment"],
+        lambda fd: peer(c, AUTHORITY, (fd, write)), reconcile_history=lambda _: True)
+    c.own(lambda: stage, lambda stage: stage.close() is None)  # After the child: an owned start inside another can't be proven.
     os.close(write)
-    ours.close()
     state = {k: v for k, v in selection.items() if k != "authorityInstanceId"}
-    c.publish({"process": process, "consoleEnd": theirs, "updates": updates,
+    c.publish({"process": stage.authority, "stage": stage, "updates": updates,
                "binding": {**state, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None, **binding}})
     return ok(c)
 def console(c, **changes):
-    given, binding = c.published("authority"), c.published("authority")["binding"]
-    (r0, w0), (r1, w1), (r2, w2), (r3, w3), (r4, w4) = [os.pipe() for _ in range(5)]
-    reading, writing = [lambda fd, mode=mode: os.fdopen(fd, mode, buffering=0) for mode in ("rb", "wb")]
-    restart, launch = G["_Challenge"](writing(w1), reading(r2)), G["_Challenge"](writing(w3), reading(r4))
-    shown = {**{k: binding[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live", **changes}
-    theirs = (given["consoleEnd"].fileno(), w0, r1, w2, r3, w4)
-    process = peer(c, CONSOLE, theirs, json.dumps(shown))
-    given["consoleEnd"].close()
-    for fd in theirs[1:]:
-        os.close(fd)
-    generation = c.own(lambda: G["Generation"](c.published("history")["enrollment"], given["process"], process, reading(r0),
-        frozenset(), lambda _: True, launch=launch, restart=restart), lambda g: g.close_reports() is None)
+    """A stand-in process on the real stage_console."""
+    given = c.published("authority")
+    shown = {**{k: given["binding"][k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live", **changes}
+    generation = load("protected-generation")["stage_console"](given["stage"], lambda fds: peer(c, CONSOLE, fds, json.dumps(shown)),
+        refresh=True, launch_check=True)
+    c.own(lambda: generation, lambda g: g.close_reports() is None)
     c.publish(generation)
     return ok(c)
 def agent(c):
