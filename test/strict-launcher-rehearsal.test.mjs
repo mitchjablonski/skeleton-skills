@@ -315,7 +315,7 @@ refused("preflight", "evidence-invalid", "not-started", host={"receipt": {**rece
 refused("directories", "evidence-invalid", "not-started", host={"private": "/usr"})
 refused("history", "evidence-invalid", host={"pins": other})
 refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=2))
-refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion="0" * 64))  # Readiness can't see this field.
+refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion=None))  # Readiness can't see this field.
 refused("preflight", "prerequisite-unavailable", "not-started", host={"browser": tools + "/missing"})
 refused("preflight", "evidence-invalid", "not-started", host={"browser": tools + "/browser.py"})  # A script.
 refused("browser", "evidence-invalid", authority=updating)
