@@ -224,7 +224,7 @@ def make_adapter(select):
             except (OSError, subprocess.SubprocessError) as error:
                 raise context.NotAcquired() from error  # Popen reaped whatever it forked.
 
-        link = context.own(_Link, _Link.close)
+        link = context.own_stream(_Link, _Link.close)
         try:
             child = context.own_child(start, subprocess.Popen.kill, lambda child: child.poll() is not None)
         except context.NotAcquired:

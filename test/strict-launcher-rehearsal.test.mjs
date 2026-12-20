@@ -209,9 +209,12 @@ class Watched:
     def own_child(self, start, stop, exited, **options):
         phase = self.phase
         return self._context.own_child(start, lambda h: (events.append(("stop", phase)), stop(h))[1], exited, **options)
-    def own(self, acquire, release):
+    def own(self, acquire, release, **options):
         phase = self.phase
-        return self._context.own(acquire, lambda v: (events.append(("release", phase)), release(v))[1])
+        return self._context.own(acquire, lambda v: (events.append(("release", phase)), release(v))[1], **options)
+    def own_stream(self, acquire, release):
+        phase = self.phase
+        return self._context.own_stream(acquire, lambda v: (events.append(("release", phase)), release(v))[1])
 
 def descendants():
     """Every live process below this one, from /proc: no phase has to say what it started."""

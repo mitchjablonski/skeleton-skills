@@ -1096,7 +1096,17 @@ for _ in range(2):
     assert re.fullmatch(re.escape(runs) + "/s-[0-9a-f]{8}", paths[0]) and re.fullmatch(re.escape(runs) + "/p-[0-9a-f]{8}", paths[1]), paths
 assert not set(seen[0][0]) & set(seen[1][0])
 # One that keeps its files doesn't block the next, which names them and leaves them alone.
-kept, _ = launch("store-outcome-unknown", "retained")
+class PinnedStage(Stage):
+    def __init__(self, scratch, stage):
+        self.fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    def close(self):
+        os.close(self.fd)
+def held():
+    return {fd: os.readlink("/proc/self/fd/" + fd) for fd in os.listdir("/proc/self/fd")
+            if os.path.lexists("/proc/self/fd/" + fd)}
+before_fds = held()
+kept, _ = launch("store-outcome-unknown", "retained", stage_factory=PinnedStage)
+assert held() == before_fds, "the files must survive, their launch descriptors must close"
 for path in kept:
     with open(path + "/evidence", "w") as f:
         f.write(path)

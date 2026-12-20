@@ -137,6 +137,10 @@ The supervisor marks input as potentially open **before** invoking the callback.
 Even a lost or late answer can follow a committed decision. Until stop settles
 the writers and teardown proves shutdown, any refusal reports
 `store-outcome-unknown` at the failing phase and retains scratch for recovery.
+Once shutdown is proven, `own_stream` releases transient communication handles
+in reverse acquisition order even when the supervisor keeps the files.
+Use ordinary `own` for scratch, locks and evidence. An unproven exit blocks
+both kinds of release.
 This does not authorize the readiness, listener, browser or agent adapters to
 write private history. A new launch after a proven stop starts with input closed.
 

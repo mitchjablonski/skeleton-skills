@@ -140,13 +140,22 @@ class _Context:
         return supervisor.acquire(start, lambda handle: supervisor.children.append(
             _Child(self.phase, handle, stop, exited, lasting)))
 
-    def own(self, acquire, release):
+    def own(self, acquire, release, *, on_retain=None):
         """Scratch, mounts, descriptors. release(value) runs only after every exit
-        is proven, and returns exactly True once it is gone."""
+        is proven, and returns exactly True once it is gone. When retaining
+        evidence, on_retain may close its descriptors without removing files."""
+        return self._own(acquire, release, on_retain, retain=True)
+
+    def own_stream(self, acquire, release):
+        """Close transient communication handles after proven exits even when
+        private files must survive. Never use for scratch, locks or evidence."""
+        return self._own(acquire, release, None, retain=False)
+
+    def _own(self, acquire, release, on_retain, *, retain):
         supervisor = self._live()
         if self.phase == "preflight":
             raise RuntimeError("preflight only observes")
-        return supervisor.acquire(acquire, lambda value: supervisor.held.append((value, release)))
+        return supervisor.acquire(acquire, lambda value: supervisor.held.append((value, release, on_retain, retain)))
 
     def holds_review_url(self, forget):
         """Call this before the URL reaches any file. After teardown, forget() has one more
@@ -382,10 +391,16 @@ class _Supervisor:
             return "unproven"
         if not self.held and not any(child.lasting for child in self.children):
             return "not-started"
-        if not keep:
-            kept = [entry for entry in reversed(self.held) if self.attempt(entry[1], entry[0]) is not True]
-            self.held = kept[::-1]
-            return "retained" if kept else "stopped"
+        kept = []
+        for entry in reversed(self.held):
+            value, release, on_retain, retain = entry
+            if keep and retain:
+                if on_retain is not None:
+                    self.attempt(on_retain, value)
+                kept.append(entry)
+            elif self.attempt(release, value) is not True:
+                kept.append(entry)
+        self.held = kept[::-1]
         return "retained" if self.held else "stopped"
 
 

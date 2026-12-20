@@ -267,11 +267,23 @@ test("input can commit before the launcher hears back, until a proven stop", lin
 def open_gate(c):
     assert c.accept_input(lambda: True) is True
     return ok(c)
+def streams(c):
+    close = lambda name: log.append("close:" + name) or True
+    c.own_stream(lambda: "link", close)
+    keep(c, "evidence")
+    c.own_stream(lambda: "gate", close)
+    return ok(c)
 for phase in ("listener", "browser", "agent"):
     log.clear()
-    result = rehearse(steps(readiness=open_gate, **{phase: fail}))
+    result = rehearse(steps(console=streams, readiness=open_gate, **{phase: fail}))
     check(result, phase, "store-outcome-unknown", "retained")
-    assert "remove:scratch" not in log
+    assert not any(event.startswith("remove:") for event in log)
+    assert log.index("exit:authority") < log.index("close:gate") < log.index("close:link")
+
+def failed_release(c):
+    c.own_stream(lambda: "link", lambda _: 1)
+    return fail(c)
+check(rehearse(steps(console=failed_release)), "console", "step-failed", "retained")
 
 def profile_remains(c):
     c.holds_review_url(lambda: False)
@@ -297,7 +309,9 @@ def ending(c):
 def bad_close(c):
     c.own_admission(lambda: False)
     return ending(c)
-check(rehearse(steps(readiness=open_gate, agent=bad_close)), "stop", "store-outcome-unknown", "unproven")
+log.clear()
+check(rehearse(steps(console=streams, readiness=open_gate, agent=bad_close)), "stop", "store-outcome-unknown", "unproven")
+assert not any(event.startswith(("remove:", "close:")) for event in log)
 check(rehearse(steps(readiness=open_gate, agent=ending, stop=fail)), "stop", "store-outcome-unknown", "retained")
 check(rehearse(steps(readiness=open_gate, agent=ending, restart=fail), restarts=1),
       "restart", "step-failed", "stopped")
