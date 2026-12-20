@@ -51,8 +51,22 @@ and revision. The host keeps the enrollment pin and paths private.
 This snapshot describes startup only. Match it to a fresh report from the
 same console generation before starting a listener. A later commit needs a
 fresh binding on a separate, protected one-way channel. An old page cannot
-continue issuing decisions while an update is missing. The update channel
-and code issuance are still unwired.
+continue issuing decisions while an update is missing.
+
+The optional fifth argument is a trusted host writer with synchronous
+`publish(binding)` and `close()` methods. Every live commit publishes a frozen
+projection of that commit after lock release and before the console reply.
+An unchanged binding can repeat. An exact replay has no new commit.
+Only literal `true` means the writer accepted the update. It does not mean
+that a page has displayed it.
+
+Revocation, unavailability or failed delivery permanently stops updates and
+blocks further decisions on this attachment. State and end-session calls
+remain available. The console still gets the actual committed result.
+The writer owns bounded nonblocking delivery, descriptor closure and
+reporting a failed close to the supervisor for physical teardown. It must
+never reenter the server. The host must close any invalid writer it supplies.
+Production pipe wiring and code issuance remain separate.
 
 These host adapters do not establish peer identity or settle a lost write.
 The supervisor still owns prior-write reconciliation, runtime and descriptor
