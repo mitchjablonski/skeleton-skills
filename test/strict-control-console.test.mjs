@@ -23,6 +23,24 @@ let ids = 0;
 const make = (script) => { const m = mock(script); return { m, c: createControlConsole({ authority: m.authority, newRequestId: () => `req-${++ids}` }) }; };
 const keepThenRetry = async (c) => { await c.handle("approve K7M2-QX9D"); await c.handle("retry"); return c.handle("yes"); };
 
+test("a fresh capture refusal is conclusive only for approval or recapture", async () => {
+  const failure = echo({ kind: "refused", reason: "capture-failed" });
+  const { c } = make({ verify: [failure, committed()], recapture: [failure] });
+  const expected = await c.handle("approve K7M2-QX9D");
+  assert.match(expected[0], /couldn't be captured.*Nothing was recorded.*try again/);
+  assert.equal(c.kept(), null);
+  await c.handle("recapture");
+  assert.deepEqual(await c.handle("yes"), expected);
+  assert.equal(c.kept(), null);
+  assert.match((await c.handle("approve K7M2-QX9D"))[0], /Recorded/);
+  const retry = make({ verify: [unavailable, failure] }).c;
+  assert.deepEqual(await keepThenRetry(retry), [C.stillUnknown]);
+  assert.ok(retry.kept());
+  const reshape = make({ verify: [failure] }).c;
+  assert.deepEqual(await reshape.handle("reshape K7M2-QX9D"), [C.malformedReply]);
+  assert.ok(reshape.kept());
+});
+
 test("code normalisation and input policy", () => {
   assert.equal(normalizeCode("k7m2 qx9d"), "K7M2-QX9D");
   assert.equal(normalizeCode("IOLL-0000"), "1011-0000");
