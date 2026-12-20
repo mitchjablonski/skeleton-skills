@@ -103,8 +103,9 @@ Within the launcher's 5-second limit it:
 1. checks that the authority, its binding and the console's `Generation` belong to the selected enrollment;
 2. reads the console's initial report;
 3. sends a fresh challenge and reads the answer, which carries a new `state()` reply;
-4. requires both reports to match the binding, with live admissions, and both processes
-   still running.
+4. requires both reports to match the binding, with live admissions, and checks both
+   processes without reaping either one
+5. calls the interactive console's input gate once, then checks the peers and time again.
 
 Only then does it publish the challenged `Report`. A missing report, an unavailable
 authority or an exited process gives `step-failed`, a late one `deadline-exceeded`, and
@@ -120,6 +121,16 @@ anything malformed or different `evidence-invalid`.
 `launch` for its last check, so readiness uses the refresh one. The launcher has no other
 use for it, because a restart replaces the whole generation. The published report has sequence
 `-1`, so `LaunchAdmission` can't take it as that last check.
+
+**When input may open.** An interactive console must attach a zero-argument
+`generation.accept_input` before publishing the generation. Readiness calls it
+only after accepting the challenged reply through EOF. The console owns the
+separate signal pipe. With no terminal read outstanding, the callback must
+discard queued input at the terminal, send one byte (`0x01`), close the writer
+and return exactly `True`. No retry is allowed. The worker must wait for that
+exact frame through EOF before displaying a prompt or reading commands. An
+empty or malformed frame leaves input closed. Noninteractive generations
+omit the attribute. A present but noncallable attribute is invalid evidence.
 
 **Open:** a commit after this report isn't caught here. The tests use stand-in
 peers over the real channel, with no terminal, store or client.

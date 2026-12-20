@@ -207,7 +207,7 @@ def descendants():
     parents = {}
     for name in filter(str.isdigit, os.listdir("/proc")):
         try:
-            state, parent = open("/proc/%s/stat" % name).read().rpartition(")")[2].split()[:2]
+            state, parent = open("/proc/%s/stat" % name, errors="replace").read().rpartition(")")[2].split()[:2]
         except (FileNotFoundError, ProcessLookupError):
             continue
         if state != "Z":

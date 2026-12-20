@@ -4,8 +4,8 @@
 needs a select(context) that reads what the earlier phases publish. Those phases
 aren't attached yet (docs/strict-enrollment-binding.md, "Readiness phase adapter").
 
-It starts nothing and writes nothing but one random challenge, on the console's
-private pipe. A matching state says nothing about who is at the terminal.
+It starts nothing. Only after both reports match may an interactive generation
+open terminal input. This says nothing about who is at the terminal.
 """
 import json
 import os
@@ -25,11 +25,15 @@ _ENROLLED_KEYS = ("projectId", "sessionId", "reviewRoundId", *_SEEN_KEYS)
 _STATE_KEYS = {*_ENROLLED_KEYS, "protocolVersion", "approvedVersion", "approvedCaptureVersion"}
 # LaunchAdmission takes sequence 0, then counts up. This report must never admit an agent.
 _NOT_FOR_ADMISSION = -1
+_NONINTERACTIVE = object()
 
 
 def _require_peers(generation):
-    if generation.authority.poll() is not None or generation.console.poll() is not None:
-        raise RuntimeError("the authority or console exited")
+    # Only the owner may reap a worker and complete its group-exit proof.
+    for peer in (generation.authority, generation.console):
+        if (peer.returncode is not None
+                or os.waitid(os.P_PID, peer.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None):
+            raise RuntimeError("the authority or console exited")
 
 
 def _read(reader, generation, context):
@@ -82,7 +86,9 @@ def make_adapter(select):
     """select(context) returns exactly enrollment, selection, authority, state and
     generation: the host's enrollment object and the history pin it selected, the
     authority's process and the binding its attachment returned, and the console's
-    Generation, staged with both refresh and launch_check."""
+    Generation, staged with both refresh and launch_check. Interactive consoles
+    must attach their single-use accept_input() before publishing the generation.
+    Older noninteractive peers have no input gate and wait for no signal."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
@@ -102,11 +108,22 @@ def make_adapter(select):
         expected = _live_state({**{name: state[name] for name in _SEEN_KEYS}, "admissions": "live"})
         if expected is None:
             return refuse("evidence-invalid")
+        accept = getattr(generation, "accept_input", _NONINTERACTIVE)
+        if accept is not _NONINTERACTIVE and not callable(accept):
+            return refuse("evidence-invalid")
         try:
             report = _observe(generation, expected, context)
         except (ValueError, RecursionError):
             return refuse("evidence-invalid")
         _require_peers(generation)
+        if accept is not _NONINTERACTIVE:
+            if context.remaining() <= 0:
+                return refuse("deadline-exceeded")
+            if accept() is not True:
+                return refuse("step-failed")
+            _require_peers(generation)
+            if context.remaining() <= 0:
+                return refuse("deadline-exceeded")
         context.publish(report)
         return {"phase": context.phase, "ok": True}
     return adapter
