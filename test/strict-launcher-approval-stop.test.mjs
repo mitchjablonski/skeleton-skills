@@ -96,7 +96,7 @@ refused(given(), "prerequisite-unavailable", history=None)
 refused(None, "prerequisite-unavailable")
 fill = {**FIRST, "phase": "fill"}
 refused(given(opened=binding(phase="fill")), "evidence-invalid", history=fill)
-refused(given(), "evidence-invalid", history={**FIRST, "revision": True})
+refused(given(), "evidence-invalid", history={**FIRST, "revision": False})  # Equal to 0
 refused(given(opened=binding(revision=1)), "evidence-invalid")
 refused(given(opened=binding(phase="fill")), "evidence-invalid")
 result = None`);
@@ -121,6 +121,7 @@ def late(seconds):
     time.sleep(0.01)
     raise TimeoutError
 unknown({**fake(good), "retire": late}, "no answer")
+assert run({**fake(good), "retire": late}, input=False)[0] == ["stop", "store-outcome-unknown", "retained"], "also when no input opened"
 result = None`);
 });
 
