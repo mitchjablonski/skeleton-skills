@@ -299,23 +299,29 @@ class Stage:
 def preflight(c):
     c.publish({"schema": "strict-launcher-preflight/v1", "browser": checked(base + "/bin/browser"), "node": given["node"]})
     return ok(c)
-fresh, seen = base + "/fresh", []
+made, seen = [], []
 directories = runpy.run_path("lib/strict-launcher-directories.py")["make_directories"](store_parent=base + "/captures", project=base + "/root",
-    scratch_path=base + "/work", private_path=fresh, check_history=lambda *a: None, stage_factory=Stage)
+    scratch_parent=base, private_parent=base, check_history=lambda *a: None, stage_factory=Stage)
+def noted(c):
+    reply = directories(c)
+    made.append(c.published("directories")["privatePath"])
+    return reply
 def real(c):
+    fresh = made[-1]
     (name,) = os.listdir(fresh)
     seen.append(os.path.isfile(fresh + "/" + name + "/data/Default/Preferences"))
     return agent(c)
 def run(end, cleanup):
-    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener,
+    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": noted, "readiness": readiness, "listener": listener,
              "browser": b["make_adapter"](), "agent": end}
     check(m["rehearse_launcher"](steps, exit_seconds=3), "agent", "prerequisite-unavailable", cleanup)
 run(real, "stopped")
-assert seen == [True] and not os.path.exists(fresh) and not os.path.exists(base + "/work")
+assert seen == [True] and not os.path.exists(made[0]) and not [name for name in os.listdir(base) if name[:2] in ("s-", "p-")]
 def lost(c):
     c.published("browser").process.kill()
     return agent(c)
 run(lost, "unproven")
+fresh = made[1]
 assert os.listdir(fresh) and not [f for _, _, files in os.walk(fresh) for f in files], "kept without its URL file"
 `);
 });

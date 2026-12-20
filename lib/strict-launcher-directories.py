@@ -10,10 +10,13 @@ directory with descriptor-based no-follow teardown, and runs `WorkspaceStage`
 (F3) as the last gate before `history`. Publishes
 `strict-launcher-directories/v1`. Strict remains unverified.
 """
+import errno
 import json
 import os
 from pathlib import Path
+import re
 import runpy
+import secrets
 import stat
 
 _LIB = Path(__file__).resolve().parent
@@ -31,6 +34,10 @@ _PinnedExecError = _EXEC["PinnedExecError"]
 SCHEMA = "strict-launcher-directories/v1"
 _PREFLIGHT_SCHEMA = "strict-launcher-preflight/v1"
 _PRIVATE_PATH_MAX_BYTES = 50
+# The mkdir errors that prove nothing was made: the parent is missing or forbidden, the
+# disk or quota is full, or the filesystem is read-only.
+_NOTHING_MADE = (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOSPC, errno.EDQUOT, errno.EROFS)
+_LAUNCH_NAME = re.compile(r"[sp]-[0-9a-f]{8}")  # s: scratch, p: private.
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
 
 _UNAVAILABLE_DIR_CODES = frozenset((
@@ -196,6 +203,29 @@ def _check_durable_history_node(
     return "evidence-invalid"
 
 
+def _fresh_name(kind):
+    return f"{kind}-{secrets.token_hex(4)}"
+
+
+def _earlier_launches(parents):
+    """Every launch directory already under the parents, as sorted paths. Nothing here
+    opens, reuses or removes one: it may hold evidence, or belong to a running launch."""
+    found = set()
+    for parent in parents:
+        info = os.lstat(parent)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+            or not _safe_ancestors(parent)
+        ):
+            raise ValueError("unsafe parent")
+        with os.scandir(parent) as entries:
+            found.update(entry.path for entry in entries
+                         if _LAUNCH_NAME.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False))
+    return tuple(sorted(found))
+
+
 def _make_private_dir_hooks(context, target_path, label):
     """Return `(acquire, release)` hooks for a fresh `0o700` per-launch directory."""
 
@@ -207,8 +237,10 @@ def _make_private_dir_hooks(context, target_path, label):
             os.mkdir(target_path, 0o700)
         except FileExistsError:
             raise context.NotAcquired(f"{label}-exists")
-        except (FileNotFoundError, PermissionError):
-            raise context.NotAcquired("prerequisite-unavailable")
+        except OSError as error:
+            if error.errno in _NOTHING_MADE:
+                raise context.NotAcquired("prerequisite-unavailable")
+            raise  # After an I/O error, for one, the directory may be there.
         # After mkdir succeeded, raise NotAcquired ONLY if removal is proven.
         fd = None
         created = None
@@ -289,17 +321,20 @@ def make_directories(
     *,
     store_parent=None,
     project=None,
-    scratch_path=None,
-    private_path=None,
+    scratch_parent=None,
+    private_parent=None,
     stage_name="stage",
     first_enrollment=False,
     check_history=None,
     stage_factory=None,
+    fresh_name=_fresh_name,
 ):
-    """Build a directories phase adapter from host-owned paths."""
+    """Build a directories phase adapter from host-owned paths. Each launch, and each
+    restart, gets new directories under the two parents, which the host makes once:
+    owned by this user, mode 0700. They can be the same one. `fresh_name` is for tests."""
 
     def adapter(context):
-        if store_parent is None or project is None or scratch_path is None or private_path is None:
+        if store_parent is None or project is None or scratch_parent is None or private_parent is None:
             return _refuse("prerequisite-unavailable")
 
         try:
@@ -324,11 +359,13 @@ def make_directories(
             type(first_enrollment) is not bool
             or not _is_canonical_abs(store_parent)
             or not _is_canonical_abs(project)
-            or not _is_canonical_abs(scratch_path)
-            or not _is_canonical_abs(private_path)
+            or not _is_canonical_abs(scratch_parent)
+            or not _is_canonical_abs(private_parent)
             or not _safe_stage_name(stage_name)
         ):
             return _refuse("evidence-invalid")
+        scratch_path = os.path.join(scratch_parent, fresh_name("s"))
+        private_path = os.path.join(private_parent, fresh_name("p"))
         try:
             private_bytes = private_path.encode("utf-8")
         except UnicodeEncodeError:
@@ -363,6 +400,15 @@ def make_directories(
             return _refuse("prerequisite-unavailable")
         if private_path == "/mnt" or private_path.startswith("/mnt/"):
             return _refuse("prerequisite-unavailable")
+
+        try:
+            leftovers = _earlier_launches((scratch_parent, private_parent))
+        except FileNotFoundError:
+            return _refuse("prerequisite-unavailable")
+        except ValueError:
+            return _refuse("evidence-invalid")
+        except OSError:
+            return _refuse("step-failed")
 
         # Pin and record project identity for downstream phases.
         proj_fd = None
@@ -480,6 +526,7 @@ def make_directories(
                 "writableBinds": (scratch_path,),
             },
             "privatePath": private_path,
+            "leftovers": leftovers,
             "projectIdentity": project_identity,
             "history": {
                 "root": history_root,
