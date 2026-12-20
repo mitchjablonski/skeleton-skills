@@ -342,8 +342,13 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **The session** has no limit.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
-  for each admission closed, each child forced to stop and each thing released. There
-  is no overall limit, because nothing limits how many of those there are.
+  for each admission closed, each child forced to stop and each ordinary release.
+  Only the history phase can request a different release limit with
+  `context.own(acquire, release, release_seconds=10)` (whole seconds from 1 to 10).
+  This allows for the pinned helper's locked history check and synced enrollment
+  write after proven exits. A timeout retains the resource without retry.
+  Stream releases and `on_retain` still have 2 seconds. There is no overall
+  limit because there is no limit on the number of resources.
 
 These aren't hard limits. The launcher stops a call by raising in it, which can't
 interrupt an `acquire()`, a system call the kernel won't interrupt, C code that doesn't
