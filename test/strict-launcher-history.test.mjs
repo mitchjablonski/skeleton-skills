@@ -232,10 +232,22 @@ mock.method(fs, "renameSync", (from, to) => { rename(from, to); if (to.startsWit
   assert.deepEqual(thrice(`if (step === "open") process.stdout.write('"history-checked" ');`), sticky, "a malformed answer");
   assert.deepEqual(thrice(`if (step === "open") process.exitCode = 1;`), sticky, "a good answer from a failed process");
   assert.deepEqual(thrice(`if (step === "open") { setInterval(() => {}, 1000); await new Promise(() => {}); }`, `{"history": 6}`), untaken, "no answer in time");
+  // The mount's approval has to change, so "open" gives the lease back. Here that fails.
+  const approvalChanged = `state.source = state.observed = "/dev/other";`;
+  const closeFails = thrown => `${approvalChanged}
+const rename = fs.renameSync; let writes = 0;
+mock.method(fs, "renameSync", (from, to) => {
+  if (to.startsWith(${JSON.stringify(f.places.index)}) && ++writes === 2) throw ${thrown};
+  return rename(from, to);
+});`;
+  const unlock = () => fs.rmSync(path.join(f.places.index, lockName("project")), { recursive: true, force: true });
+  for (const thrown of [`Object.assign(Error(), { code: "EIO" })`, `Error("approval-change-required")`]) {
+    assert.deepEqual(thrice(closeFails(thrown), "None", unlock), sticky, thrown);
+  }
   // The same faults before anything is written, or with a definite reason, leave nothing in doubt.
   assert.deepEqual(thrice(listFails("EACCES")), [EVIDENCE, "opened", "opened", "closed"]);
   assert.deepEqual(thrice(`if (step === "inspect") process.exit(1);`), ["history step-failed", "opened", "opened", "closed"]);
-  assert.deepEqual(thrice(`state.source = state.observed = "/dev/other";`), [EVIDENCE, "opened", "opened", "closed"]);
+  assert.deepEqual(thrice(approvalChanged), [EVIDENCE, "opened", "opened", "closed"]);
   assert.deepEqual(thrice(""), ["opened", "opened", "opened", "closed"]);
 });
 
@@ -276,6 +288,43 @@ def authority(c):
 result = [run(), list(seen), record()["status"], run()]`), ["opened", [["open", true, ["history", "evidence-invalid"]]], "closed", "opened"]);
 });
 
+test("of two launchers at once, exactly one opens, and the record ends closed", t => {
+  const f = fixture(t), { tools } = f.places;
+  // Both helpers have passed "inspect" before either may go on with "open".
+  f.shim(`if (step === "open") {
+  fs.writeFileSync(${JSON.stringify(tools)} + "/ready-" + process.pid, "");
+  const until = Date.now() + 10_000;
+  while (fs.readdirSync(${JSON.stringify(tools)}).filter(name => name.startsWith("ready-")).length < 2 && Date.now() < until);
+}`);
+  const one = JSON.stringify(`${f.prelude}
+def authority(c):
+    got.append(1)
+    until = time.monotonic() + 20
+    while not os.path.exists(D["done"]) and time.monotonic() < until:
+        time.sleep(0.02)
+    return ok(c)
+print(json.dumps(run()))`);
+  for (let round = 0; round < 3; round++) {
+    const [answers, status] = f.python(String.raw`
+D["done"] = os.path.join(${JSON.stringify(tools)}, "done")
+children = [subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", ${one}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={}) for _ in range(2)]
+for child in children:
+    child.stdin.write(json.dumps(D)); child.stdin.close()
+until = time.monotonic() + 15
+while all(child.poll() is None for child in children) and time.monotonic() < until:
+    time.sleep(0.02)
+open(D["done"], "w").close()  # The winner holds the lease until the other has refused.
+result = [[json.loads(child.stdout.read()) for child in children], record()["status"]]
+for child in children:
+    child.wait()`);
+    const loser = answers.filter(answer => answer !== "opened");
+    assert.equal(loser.length, 1, JSON.stringify(answers));
+    assert.ok([EVIDENCE, UNAVAILABLE].includes(loser[0].join(" ")), loser[0].join(" "));
+    assert.equal(status, "closed");
+    for (const name of fs.readdirSync(tools)) if (name === "done" || name.startsWith("ready-")) fs.unlinkSync(path.join(tools, name));
+  }
+});
+
 test("the lease is closed only after a proven and certain end", t => {
   const f = fixture(t), { authorityInstanceId, ...state } = f.pin;
   const approve = deriveHumanCode({ ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null }, "approve", key);
@@ -292,6 +341,9 @@ result = [result, record()["status"], subprocess.run(["/usr/bin/pgrep", "-P", st
   };
   const refuse = code => `return {"phase": c.phase, "ok": False, "code": "${code}"}`;
   assert.deepEqual(ends(refuse("evidence-invalid")), [["authority", "evidence-invalid"], "closed", ""], "a failed startup");
+  assert.deepEqual(ends(`c.published("history")["selection"]["revision"] = 7
+    c.published("history")["lease"]["selection"]["revision"] = 7
+    ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "closed", ""], "a later phase that changes what it was given");
   assert.deepEqual(ends(refuse("store-outcome-unknown")), [["authority", "store-outcome-unknown"], "open", ""], "an uncertain write");
   assert.deepEqual(ends(`c.own_child(lambda: subprocess.Popen(["/bin/true"]), lambda p: None, lambda p: None if p.poll() is not None else False)
     ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "open", ""], "an unproven exit");
@@ -338,9 +390,17 @@ test("only a closed record gives a lease, and a busy or leftover lock refuses wi
   assert.equal(f.run(), EVIDENCE, "enrolling");
   f.reenroll();
   const lease = f.index.take({ selection: f.pin, projectIdentity: f.data.pins.projectIdentity, storeParent: f.places.store });
+  const marker = path.join(f.places.tools, "open-ran");
+  f.shim(`if (step === "open") fs.writeFileSync(${JSON.stringify(marker)}, "");`);
   assert.equal(f.run(), EVIDENCE, "open");
+  const locked = path.join(f.root, "authority-v1", ".authority-lock");
+  fs.mkdirSync(locked, { mode: 0o700 });
+  assert.equal(f.run(), EVIDENCE, "open, while its launcher is using the history");
+  fs.rmdirSync(locked);
+  assert.ok(!fs.existsSync(marker), "found by reading alone");
   assert.equal(f.index.close(lease, f.pin), true);
   assert.equal(f.run(), "opened");
+  assert.ok(fs.existsSync(marker));
 });
 
 test("the real directories adapter feeds history, and history feeds the real readiness adapter", t => {

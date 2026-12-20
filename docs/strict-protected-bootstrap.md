@@ -374,15 +374,20 @@ enrolls, and it starts nothing that outlives it.
 
 **What it does.** It runs the pinned Node three times, each time as a one-shot helper
 (`lib/strict-launcher-history-helper.mjs`):
-1. **Inspect** only reads. It checks the mount, a leftover authority lock, saved
-   stop requests, the enrollment pin, the selection and the project's enrollment
-   record. It can only refuse.
-2. **Open** takes the project's lease, which changes its record from `closed` to `open`. It
-   runs `reopenSelectedHistory` before and after that, and `checkRetainedStopReceipt` if an
-   earlier session ended. Only all of these together can accept. They take locks
-   and sync, so this step runs inside `mutation()`.
+1. **Inspect** only reads. It checks the project's enrollment record first, then the mount, a
+   leftover authority lock, saved stop requests, the enrollment pin and the selection.
+   It can only refuse.
+2. **Open** first takes the project's lease, which changes its record from `closed` to `open`.
+   Only then it runs `reopenSelectedHistory`, and `checkRetainedStopReceipt` if an earlier
+   session ended. So of two launchers started together, only the one with the lease touches the
+   history's locks. Only all of these together can accept. They take locks and sync, so this
+   step runs inside `mutation()`. If the mount's approval has to change, it closes the record again.
 3. **Close** runs at teardown. It reopens the history at the same selection and then changes
    the record back to `closed`.
+
+**Only this phase's own release closes the record.** No other phase or host callback may,
+including the agent phase's `host.retire`: a second close fails, and one made before every exit
+is proven would let another launcher in too early.
 
 **When the record stays open.** Every later launch then refuses with `evidence-invalid`, and
 **no operator command exists yet to settle it**:
@@ -390,8 +395,9 @@ enrolls, and it starts nothing that outlives it.
 - **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
 - **A history that moved on.** The close accepts only the selection this launch opened. So an
   approval-only step needs its own close with the new selection.
-- **A close that fails** or takes more than 1.8 seconds. It is never retried, and the launcher
-  reports `retained`.
+- **A close that fails** or takes more than 1.8 seconds. It is never retried. After a failed
+  startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
+  `unproven` cleanup.
 
 **Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
 

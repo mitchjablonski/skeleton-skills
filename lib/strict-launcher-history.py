@@ -40,7 +40,7 @@ _INSPECTED = {
     "not-enrolled": "prerequisite-unavailable",
     "not-closed": "evidence-invalid",
 }
-# Refusals by "open" that took no lease and leave nothing in doubt.
+# Refusals by "open" that hold no lease and leave nothing in doubt.
 _NOT_TAKEN = {
     "approval-change-required": "evidence-invalid",  # Someone changed the mount since it was approved.
     "lease-busy": "prerequisite-unavailable",  # Another launcher's lock, or one a crash left. Never retried.
@@ -218,10 +218,11 @@ def make_history(pins=None, *, helper=_HELPER):
                 "captureDirectory": history["captures"],
                 "expectedContext": {name: selection[name] for name in ("projectId", "sessionId")},
             },
-            "selection": selection,
+            # Copies: the release closes with its own, whatever a later phase does to these.
+            "selection": dict(selection),
             "projectIdentity": dict(identity),
             "captures": history["captures"],
-            "lease": opened["lease"],
+            "lease": json.loads(json.dumps(opened["lease"])),
             "enrollmentIndex": index,
         })
         return {"phase": "history", "ok": True}
