@@ -399,13 +399,13 @@ test("wall-clock step-back fails closed without misjudging a live scope or plan"
   }
 
   // Real skel finalize against future-dated live scope and live plan must fail closed.
-  for (const [label, opts] of [
-    ["future scope", { sessions: { [SID]: [plan({ steps: [{ skelId: "1", status: "in_progress", files: ["b.js"] }] })] }, scopes: [scope(p.root, { activeSkelIds: ["1"], updatedAt: iso(-6_500) })] }],
-    ["future plan", { sessions: { [SID]: [plan({ steps: [{ skelId: "1", status: "in_progress", files: ["b.js"] }], updatedAt: iso(-12_570) })] }, scopes: [] }],
+  for (const [label, makeOpts] of [
+    ["future scope", (q) => ({ sessions: { [SID]: [plan({ steps: [{ skelId: "1", status: "in_progress", files: ["b.js"] }] })] }, scopes: [scope(q.root, { activeSkelIds: ["1"], updatedAt: iso(-5 * 60_000) })] })],
+    ["future plan", () => ({ sessions: { [SID]: [plan({ steps: [{ skelId: "1", status: "in_progress", files: ["b.js"] }], updatedAt: iso(-5 * 60_000) })] }, scopes: [] })],
   ]) {
     const q = project(t);
     filled(q);
-    deepPairing(q, opts);
+    deepPairing(q, makeOpts(q));
     const r = q.skel("finalize");
     assert.notEqual(r.status, 0, label);
     assert.match(r.stderr, /future scope timestamp/, label);
