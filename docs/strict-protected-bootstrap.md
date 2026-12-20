@@ -224,6 +224,9 @@ is empty, so it stops at `preflight`.
 - **Same supervisor, own table.** Its phases are `preflight` to `browser`, then `stop`.
 - **No `agent` or `restart`.** The supervisor never runs a phase outside the command's
   fixed list, even if a table holds an adapter for it.
+- **A wrong list refuses** at `preflight` with `evidence-invalid`, before any adapter runs. It
+  must keep the launcher's order, without repeats, and may leave out only `listener`,
+  `browser`, `agent` and `restart`.
 - **No switch between the two.** Neither command takes an argument or reads the
   environment, so the file that is run decides.
 

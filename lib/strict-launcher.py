@@ -31,6 +31,12 @@ def _before_stop(phases):
 
 
 STARTUP = _before_stop(PHASES)
+_OPTIONAL = ("listener", "browser", "agent", "restart")  # All that a command's phase list may leave out.
+
+
+def _valid_phases(phases):
+    return (type(phases) is tuple and phases == tuple(p for p in PHASES if p in phases)
+            and all(p in phases or p in _OPTIONAL for p in PHASES))
 
 _PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))["preflight"]
 _DIRECTORIES = runpy.run_path(str(_LIB / "strict-launcher-directories.py"))["directories"]
@@ -200,8 +206,10 @@ class _Context:
 
 class _Supervisor:
     def __init__(self, adapters, deadlines, exit_seconds=_EXIT_SECONDS, phases=PHASES):
-        """A run never reaches a phase outside `phases`, whatever `adapters` holds."""
-        self.phases, self.startup = phases, _before_stop(phases)
+        """A run never reaches a phase outside `phases`, whatever `adapters` holds. With an
+        invalid list it refuses at preflight, before any adapter is called."""
+        valid = _valid_phases(phases)
+        self.phases, self.startup = (phases, _before_stop(phases)) if valid else ((), PHASES[:1])
         self.adapters, self.deadlines, self.exit_seconds = adapters, deadlines, exit_seconds
         self.pending = self.expired = self.armed = self.deferred = self.hold = self.writing = False
         self.context, self.phase, self.deadline, self.reopen = None, PHASES[0], 0.0, None

@@ -47,8 +47,46 @@ phases = a["PHASES"]
 assert tuple(a["_ADAPTERS"]) == phases and not any(a["_ADAPTERS"].values())
 assert phases == tuple(p for p in m["PHASES"] if p in phases), "the launcher's order"
 assert not {"agent", "restart"} & set(phases)
-assert {"history", "authority", "console", "readiness", "stop"} <= set(phases)
+assert ("listener" in phases) == ("browser" in phases), "the page needs both, so drop both or neither"
 `);
+});
+
+test("a wrong phase list refuses before any adapter runs", linux, () => {
+  python(String.raw`
+log = []
+def step(c):
+    log.append(c.phase)
+    return {"phase": c.phase, "ok": False, "code": "step-failed"}
+def code(phases):
+    log.clear()
+    result = m["rehearse_launcher"]({p: step for p in m["PHASES"]}, phases=phases)
+    assert (result["phase"], result["cleanup"]) == ("preflight", "not-started"), result
+    return result["code"], log[:]
+good, ran = a["PHASES"], ("step-failed", ["preflight"])
+without = lambda *names: tuple(p for p in good if p not in names)
+for phases in (good, m["PHASES"], without("listener", "browser")):
+    assert code(phases) == ran, phases
+required = ("preflight", "directories", "history", "authority", "console", "readiness", "stop")
+for phases in (*(without(name) for name in required), (), None, list(good), ("preflight", *good), (*good, "stop"),
+               (*good, "other"), good[1:] + good[:1], (good[0], good[2], good[1], *good[3:]), (*good[:-2], "stop", good[-2]), ([], *good)):
+    assert code(phases) == ("evidence-invalid", []), phases
+`);
+});
+
+test("started through a link, each command still loads its own files", linux, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "strict-approve-"));
+  try {
+    for (const name of ["strict-launcher.py", "strict-bootstrap-plan.py"]) fs.writeFileSync(path.join(dir, name), "open('hijacked', 'w')\n");
+    for (const file of [APPROVE, LAUNCHER]) {
+      const link = path.join(dir, "link.py");
+      fs.symlinkSync(file, link);
+      const result = run(["-I", "-S", "-B", link], { cwd: dir });
+      assert.equal(result.status, 1);
+      assert.doesNotMatch(result.stderr, /Traceback/);
+      assert.ok(!fs.existsSync(path.join(dir, "hijacked")), file);
+      fs.rmSync(link);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a full table still can't reach agent or restart from it", linux, () => {
