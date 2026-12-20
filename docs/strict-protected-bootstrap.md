@@ -234,6 +234,23 @@ opens, reuses or deletes them, so they pile up until a person removes them. No p
 shows the list to a person yet. It can include a launch that is still running, because
 nothing here tells the two apart.
 
+**Where Node may be (`sts-p3cw`).** No folder above Node may be writable by its group
+or by others, even with the sticky bit, as `/tmp` has. Node and every folder above it
+must also be root's, so **a normal nvm install under a home folder is refused**, as it
+was before this rule. It passes only with `allow_self_owned_node`, which is for tests:
+the agent may run as the same user and could replace it.
+
+The refusal is `evidence-invalid` and doesn't say why. What to do:
+1. Install Node as root, from the system's packages or by unpacking the official archive
+   under `/opt`. Give `tar` the `--no-same-owner` option there: as root it otherwise keeps
+   the owner IDs stored in the archive, which can be a normal user's. Changing the owner of the nvm copy isn't enough, because its folders
+   are still the user's.
+2. Run `namei -l <path to node>`. Every entry must be root's, none may be a link, and
+   none may have `w` for group or others.
+3. Give the host that path, and approve the SHA-256 of that file.
+
+nvm can stay for everyday work. Only the launcher needs the root-owned copy.
+
 **The browser binary (`sts-ilrg`).** The host names the program itself, such as
 `/opt/google/chrome/chrome`. `/usr/bin/google-chrome` is usually a link to a shell
 script that starts the real program. Both the link and the script are refused as
@@ -251,12 +268,10 @@ Two ways to trust that file:
 or add to its directory. An approved digest would add protection only against root,
 which can also change the launcher. The check is the one Node gets: canonical path, a
 regular file owned by root, and not writable by others, with real root-owned
-directories above it, outside the excluded roots. It must also be ELF. That is
-prerequisite (a) in `docs/strict-real-desktop-launcher.md`.
-
-One rule is stricter than Node's. No directory above the browser may be writable by its
-group or by others, even with the sticky bit, as `/tmp` has. Anyone could add a library
-beside a browser there.
+directories above it, outside the excluded roots. No directory above it may be writable
+by its group or by others, even with the sticky bit: anyone could add a library beside
+the browser there. It must also be ELF. That is prerequisite (a) in
+`docs/strict-real-desktop-launcher.md`.
 
 `allowSelfOwned` is for tests, which can't make root-owned files. It also accepts a
 file and directories owned by this user, and sticky directories further up. The host

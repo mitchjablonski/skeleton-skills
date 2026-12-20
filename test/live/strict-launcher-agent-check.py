@@ -252,7 +252,7 @@ def exercise(case, root):
                     generation=c.published('console'))
 
     steps = dict(preflight=ok, directories=directories, history=history, authority=authority, console=control,
-                 readiness=readiness(select), listener=peer, browser=peer, **make_phases(Host()))
+                 readiness=readiness(select, noninteractive=True), listener=peer, browser=peer, **make_phases(Host()))
     agent = steps['agent']
 
     def challenge_agent(c):

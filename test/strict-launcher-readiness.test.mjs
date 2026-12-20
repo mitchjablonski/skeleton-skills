@@ -68,7 +68,7 @@ selection["authorityInstanceId"] = "c" * 64
 shown = {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
 def ok(c):
     return {"phase": c.phase, "ok": True}
-def run(faults=None, seconds=5, staging=None, listener=None, whole=None, **changes):
+def run(faults=None, seconds=5, staging=None, listener=None, whole=None, noninteractive=True, **changes):
     """(refusal code, or None once the listener phase was reached; report or None; how long it took)."""
     made, seen, took = {}, [], []
     def console(c):
@@ -87,7 +87,8 @@ def run(faults=None, seconds=5, staging=None, listener=None, whole=None, **chang
     def readiness(c):
         began = time.monotonic()
         try:
-            return r["make_adapter"](lambda _: whole(made) if whole else {**made, **{k: v(made) if callable(v) else v for k, v in changes.items()}})(c)
+            select = lambda _: whole(made) if whole else {**made, **{k: v(made) if callable(v) else v for k, v in changes.items()}}
+            return r["make_adapter"](select, noninteractive=noninteractive)(c)
         finally:
             took.append(time.monotonic() - began)
             seen.append(c._supervisor.published.get("readiness"))
@@ -97,9 +98,11 @@ def run(faults=None, seconds=5, staging=None, listener=None, whole=None, **chang
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
     steps = {**{p: ok for p in m["PHASES"]}, "console": console, "readiness": readiness, "listener": stop_here}
     refusal = m["rehearse_launcher"](steps, {"readiness": seconds})
-    assert refusal["cleanup"] == "stopped", refusal
+    unknown = refusal["code"] == "store-outcome-unknown"
+    assert refusal["cleanup"] == ("retained" if unknown else "stopped"), refusal
     if refusal["phase"] == "listener":
-        assert refusal["code"] == "prerequisite-unavailable", refusal
+        expected = "store-outcome-unknown" if hasattr(made["generation"], "accept_input") else "prerequisite-unavailable"
+        assert refusal["code"] == expected, refusal
         return None, seen[0], took[0]
     assert refusal["phase"] == "readiness", refusal
     return refusal["code"], seen[0], took[0]
@@ -168,16 +171,29 @@ for fault in ({"first": {"revision": 2}}, {"answer": {"challenge": "wrong"}}, {"
     assert not calls
 def accepted(c, made):
     assert calls == [made["generation"]] and c.published("readiness").origin is calls[0]
-assert run(whole=interactive, listener=accepted)[0] is None
+assert run(whole=interactive, listener=accepted, noninteractive=False)[0] is None
 assert len(calls) == 1
+for flag in (False, 1):
+    assert run(noninteractive=flag)[:2] == ("evidence-invalid", None)
 
 def broken():
     raise BrokenPipeError()
-for gate, code in ((None, "evidence-invalid"), (lambda: 1, "step-failed"), (broken, "step-failed")):
+for gate, code in ((None, "evidence-invalid"), (lambda: 1, "store-outcome-unknown"), (broken, "store-outcome-unknown")):
     def choose(made):
         made["generation"].accept_input = gate
         return made
-    assert run(whole=choose)[:2] == (code, None)
+    assert run(whole=choose, noninteractive=False)[:2] == (code, None)
+
+for role in ("authority", "console"):
+    def loses_peer(made):
+        def send():
+            child = getattr(made["generation"], role)
+            child.kill()
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            return True
+        made["generation"].accept_input = send
+        return made
+    assert run(whole=loses_peer, noninteractive=False)[:2] == ("store-outcome-unknown", None)
 
 # A peer that dies inside the callback refuses, even though the callback says True.
 for role in ("authority", "console"):
@@ -205,7 +221,8 @@ for before in (True, False):
         context.remaining = lambda: 0 if before or calls else 1
         return report
     scope["_observe"] = expire
-    assert run(whole=interactive)[:2] == ("deadline-exceeded", None)
+    expected = "deadline-exceeded" if before else "store-outcome-unknown"
+    assert run(whole=interactive)[:2] == (expected, None)
     assert len(calls) == int(not before)
 scope["_observe"] = observe
 

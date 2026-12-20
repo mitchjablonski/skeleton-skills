@@ -79,6 +79,22 @@ def safe_ancestors(directory, *, require_root=False):
         current = parent
 
 
+def writable_parent(path, allow_self_owned):
+    """Whether others can write to a folder above `path`, sticky or not. With
+    allow_self_owned, for tests, only the file's own folder has to be safe. A folder
+    that can't be read isn't reported here: open_pinned_executable() says why."""
+    own = folder = os.path.dirname(path)
+    while True:
+        try:
+            if os.lstat(folder).st_mode & 0o022 and (folder == own or allow_self_owned is not True):
+                return True
+        except OSError:
+            return False
+        if folder == "/":
+            return False
+        folder = os.path.dirname(folder)
+
+
 def _stat_tuple(info):
     return (
         info.st_dev,
@@ -212,19 +228,14 @@ def open_pinned_browser(path, expected_sha256, *, excluded_roots=(), allow_self_
     allow_self_owned, for tests, only its own folder has to be. A missing folder counts
     as a missing browser."""
     if is_canonical_abs(path) and not path.startswith("/mnt/"):
-        own = folder = os.path.dirname(path)
         try:
             os.lstat(path)
-            while True:
-                if os.lstat(folder).st_mode & 0o022 and (folder == own or allow_self_owned is not True):
-                    raise PinnedExecError("evidence-invalid", "others can write to a folder above the browser")
-                if folder == "/":
-                    break
-                folder = os.path.dirname(folder)
         except FileNotFoundError:
             raise PinnedExecError("prerequisite-unavailable", "browser missing")
         except OSError:
             pass  # The check below says why.
+        if writable_parent(path, allow_self_owned):
+            raise PinnedExecError("evidence-invalid", "others can write to a folder above the browser")
     return open_pinned_executable(path, expected_sha256, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned)
 
 

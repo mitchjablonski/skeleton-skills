@@ -71,7 +71,7 @@ const A = `http://127.0.0.1:${attacker.address().port}`;
 const rows = [];
 const row = (id, name, ok, evidence) => { rows.push({ id, name, result: ok === null ? "NOT-APPLICABLE" : ok ? "PASS" : "FAIL", evidence }); };
 const statusText = (p) => p.eval("document.getElementById('status')?.textContent ?? document.body.innerText");
-const until = async (pred, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (pred()) return true; await new Promise((r) => setTimeout(r, 100)); } return pred(); };
+const until = async (pred, ms = 10000) => { const end = performance.now() + ms; while (performance.now() < end) { if (pred()) return true; await new Promise((r) => setTimeout(r, 100)); } return pred(); };
 const logSince = (n) => log.slice(n).map((e) => `${e.method} ${e.url} ${e.status}${e.code ? ` ${e.code}` : ""}`);
 
 // Prefer Chrome's sandbox; fall back to --no-sandbox only if it can't start, and record which.
