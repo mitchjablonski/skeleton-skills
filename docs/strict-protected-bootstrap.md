@@ -366,6 +366,8 @@ Blocks `restart`:
 
 Blocks the `authority` and `console` slots:
 - **9.** `stage_generation` starts the authority and the console in one call. Which phase owns it?
+  **Answered:** one call for each phase, `stage_authority` then `stage_console`, once
+  ([#75 comment](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7878017115)).
 
 Can wait:
 - **2.** `withProtectedHistory` answers `history-reconciliation-required` for both a definite
@@ -540,6 +542,9 @@ refuses without the injected phases.
 **It doesn't prove** that a launch works, and strict stays `unverified`:
 - The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
   sandbox starts, no real authority opens the store, and no stop is saved.
+- The authority and console stand-ins go through the real `stage_authority` and
+  `stage_console`, but nothing checks that history is settled: their callback always
+  says yes.
 - The browser is a script, not Chrome. Preflight's observations are made up, and so is
   the operator metadata that history checks: its mount policy and the mount table.
 - The authority's binding comes from the host's pins, not from a store it opened. It
@@ -547,10 +552,6 @@ refuses without the injected phases.
 - A restart reuses the same selection, so a session that moved on isn't covered.
 
 **What doesn't fit yet:**
-- `stage_generation` starts the authority and the console in one call, so neither
-  phase can use it. The stand-ins build the `Generation` by hand, from private parts.
-  A split into two calls is drafted and waits for Codex
-  ([#75 comment](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7877138852)).
 - Preflight publishes a path and digest for Node but nothing for the browser, so the
   browser phase takes a path that no phase has checked. The check is built and in
   review (`sts-ilrg`).

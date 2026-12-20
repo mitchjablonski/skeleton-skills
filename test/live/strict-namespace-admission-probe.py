@@ -504,13 +504,16 @@ class NamespaceLauncher(CaptureLauncher):
                 return None
         if workspace is not None and not workspace.capture_ready():
             return None
-        namespace = lifecycle['start_namespace'](self.run, label, stage=stage,
-                                                 stage_check=workspace.capture_ready if workspace is not None else None,
-                                                 stop_mode=self.stop_mode if stage is not None else None,
-                                                 desktop_policy=self.desktop_policy,
-                                                 interactive=self.interactive_client(stage))
+        namespace = self.launch_namespace(label, stage, workspace)
         self.supervisor.own(namespace, namespace['process'], finalization=enrollment)
         return namespace
+
+    def launch_namespace(self, label, stage, workspace):
+        return lifecycle['start_namespace'](self.run, label, stage=stage,
+                                            stage_check=workspace.capture_ready if workspace is not None else None,
+                                            stop_mode=self.stop_mode if stage is not None else None,
+                                            desktop_policy=self.desktop_policy,
+                                            interactive=self.interactive_client(stage))
 
     def interactive_client(self, stage):
         return None

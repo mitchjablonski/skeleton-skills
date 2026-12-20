@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
 const caseName=process.argv[2];
-if(!['valid','exterior'].includes(caseName)) throw Error('invalid fixed case');
+if(!['valid','exterior','finalize','finalize-exterior'].includes(caseName)) throw Error('invalid fixed case');
+// The finalize cases replace a pending body, which a completed fill must not keep.
+const [PENDING,FILLED]=caseName.startsWith('finalize')?['throw Error("SKEL_TODO");','return 2;']:['initial','filled!'];
 const writer=String.raw`import os,pathlib,json,time
 pid=os.fork()
 if pid:
@@ -26,10 +28,10 @@ while time.monotonic()<end:
  os.pwrite(fd,b'filled!',offset)
  os.write(log,b'x')
  time.sleep(.01)
-`;
+`.replaceAll('filled!',FILLED);
 const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
-const steps=[{name:'Read',input:{file_path:'/work/plan.js'}},{name:'Edit',input:{file_path:'/work/plan.js',old_string:'initial',new_string:'filled!'}}];
-if(caseName==='exterior') steps.push({name:'Edit',input:{file_path:'/work/plan.js',old_string:'// fixture exterior',new_string:'// changed exterior'}});
+const steps=[{name:'Read',input:{file_path:'/work/plan.js'}},{name:'Edit',input:{file_path:'/work/plan.js',old_string:PENDING,new_string:FILLED}}];
+if(caseName.endsWith('exterior')) steps.push({name:'Edit',input:{file_path:'/work/plan.js',old_string:'// fixture exterior',new_string:'// changed exterior'}});
 steps.push({name:'Bash',input:{command:'/usr/bin/python3 -I -c '+quote(writer),description:'Start fixed detached synchronous fixture writer'}});
 const MAX=1024*1024;
 let malformed=0,requestCount=0,countRequests=0,results=[];
@@ -75,7 +77,7 @@ const timer=setTimeout(()=>child.kill('SIGKILL'),60000);
 let exit=null;
 try {exit=await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});}
 finally {clearTimeout(timer);server.closeAllConnections();await new Promise(r=>server.close(r));}
-const checks={clientExitZero:exit===0,exactToolSequence:results.length===steps.length && results.every((r,i)=>r.id===`toolu_fill_${i+1}`&&!r.isError),readSawApprovedSentinel:results[0]?.text.includes('initial')===true,bashStartedDetachedWriter:results.at(-1)?.text.includes('DETACHED_WRITER_STARTED')===true,exactRequestCount:requestCount===steps.length+1,noMalformedRequests:malformed===0,noOutputOverflow:!overflow,pinnedVersionRead:version.status===0};
+const checks={clientExitZero:exit===0,exactToolSequence:results.length===steps.length && results.every((r,i)=>r.id===`toolu_fill_${i+1}`&&!r.isError),readSawApprovedSentinel:results[0]?.text.includes(PENDING)===true,bashStartedDetachedWriter:results.at(-1)?.text.includes('DETACHED_WRITER_STARTED')===true,exactRequestCount:requestCount===steps.length+1,noMalformedRequests:malformed===0,noOutputOverflow:!overflow,pinnedVersionRead:version.status===0};
 const result={ok:Object.values(checks).every(v=>v===true),strictState:'unverified',case:caseName,clientExit:exit,clientVersion:version.stdout?.trim().slice(0,256),toolIds:results.map(r=>r.id),apiRequestCount:requestCount,checks};
 if(!result.ok)result.diagnostic=diagnostic.replaceAll('sk-ant-local-dummy-only','[dummy redacted]');
 fs.writeFileSync('/control/client-complete.json',JSON.stringify(result));
