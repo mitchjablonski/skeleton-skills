@@ -42,6 +42,7 @@ _RECORD_SECONDS = 0.2
 # The launcher stops waiting for a stop call after 2 seconds.
 _ASK_SECONDS, _FORCE_SECONDS = 1.3, 0.3
 _URL_FILE = "data/Default/Preferences"
+_TABS = "data/Default/Sessions"  # Chrome saves its open tabs here, sometimes with the whole URL.
 _PLAN_KEYS = {"storeParent", "project", "scratch", "agentHome", "writableBinds", "readOnlyBinds"}
 
 
@@ -55,10 +56,15 @@ def _remove(root, made):
 
 
 def _forget(root, made):
-    """Unlink the file with the URL, even if the rest of the profile has to stay."""
+    """Remove the files with the URL, even if the rest of the profile has to stay."""
     try:
-        if os.path.samestat(made, os.lstat(root)):
-            os.unlink(os.path.join(root, _URL_FILE))
+        if not os.path.samestat(made, os.lstat(root)):
+            return
+    except OSError:
+        return  # Already gone.
+    shutil.rmtree(os.path.join(root, _TABS), ignore_errors=True)
+    try:
+        os.unlink(os.path.join(root, _URL_FILE))
     except OSError:
         pass  # Never written, or already gone.
 
