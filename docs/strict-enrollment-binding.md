@@ -129,8 +129,16 @@ separate signal pipe. With no terminal read outstanding, the callback must
 discard queued input at the terminal, send one byte (`0x01`), close the writer
 and return exactly `True`. No retry is allowed. The worker must wait for that
 exact frame through EOF before displaying a prompt or reading commands. An
-empty or malformed frame leaves input closed. Noninteractive generations
-omit the attribute. A present but noncallable attribute is invalid evidence.
+empty or malformed frame leaves input closed. Only a noninteractive rehearsal
+that explicitly passes `noninteractive=True` may omit the attribute. A present
+but noncallable attribute is invalid evidence.
+
+The supervisor marks input as potentially open **before** invoking the callback.
+Even a lost or late answer can follow a committed decision. Until stop settles
+the writers and teardown proves shutdown, any refusal reports
+`store-outcome-unknown` at the failing phase and retains scratch for recovery.
+This does not authorize the readiness, listener, browser or agent adapters to
+write private history. A new launch after a proven stop starts with input closed.
 
 **Open:** a commit after this report isn't caught here. The tests use stand-in
 peers over the real channel, with no terminal, store or client.

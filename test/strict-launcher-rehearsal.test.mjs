@@ -190,7 +190,7 @@ def real(**host):
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
             scratch_parent=D["home"], private_parent=host["private"]),
         "history": load("launcher-history")["make_history"](lambda c: host["pins"], helper=tools + "/helper.mjs"),
-        "readiness": load("launcher-readiness")["make_adapter"](for_readiness),
+        "readiness": load("launcher-readiness")["make_adapter"](for_readiness, noninteractive=True),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
         "browser": load("launcher-browser")["make_adapter"]()}
 

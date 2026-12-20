@@ -120,6 +120,16 @@ class _Context:
             raise RuntimeError("preflight only observes")
         supervisor.admissions.append(close)
 
+    def accept_input(self, send):
+        """A command can commit as soon as the console gets the signal."""
+        supervisor = self._live()
+        if self.phase != "readiness" or supervisor.input_exposed or not callable(send):
+            raise RuntimeError("input admission unavailable")
+        supervisor.check()
+        # Arm before calling out. Even an exception can mean delivery.
+        supervisor.input_exposed = True
+        return send()
+
     def own_child(self, start, stop, exited, *, lasting=True):
         """start() returns a handle. exited(handle) is True only for proven exit,
         descendants included, and False while it runs. stop(handle) must not rely
@@ -182,7 +192,7 @@ class _Supervisor:
 
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
-        self.unproven = False
+        self.unproven = self.input_exposed = False
 
     # --- Deadlines and signals ---
 
@@ -275,10 +285,14 @@ class _Supervisor:
 
     def refuse(self, code, cleanup=None):
         phase = self.phase
+        if self.input_exposed:
+            code = "store-outcome-unknown"
         # A failed stop or an unsettled write keeps the files whatever exited.
         keep = phase == "stop" or code == "store-outcome-unknown"
         refusal = {"version": 1, "strictState": "unverified", "phase": phase, "code": code,
                    "cleanup": _cleanup(lambda _phase: cleanup or self.teardown(keep), phase, code)}
+        if self.input_exposed and refusal["cleanup"] == "stopped":
+            refusal["cleanup"] = "unproven"  # No retained scratch to account for.
         if [forget for forget in self.url_holders if self.attempt(forget) is not True]:
             refusal["reviewUrl"] = "may-remain"
         return refusal
@@ -299,7 +313,10 @@ class _Supervisor:
             return self.refuse(code)
         # The adapter's word isn't enough: every owned exit is proven here too.
         cleanup = self.teardown(False)
-        return None if cleanup == "stopped" else self.refuse("step-failed", cleanup)
+        if cleanup != "stopped":
+            return self.refuse("step-failed", cleanup)
+        self.input_exposed = False  # Stop settled the writers and every exit was proven.
+        return None
 
     def run(self, restarts=0):
         signals = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
