@@ -18,6 +18,7 @@ import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
 import { createHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -70,13 +71,17 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   const capture = observe(), plan = { storeParent: at("store"), project: at("project"), scratch: at("scratch"), agentHome: "fresh-tmpfs", writableBinds: [at("scratch")] };
   const selection = { projectId: "project", sessionId: "session", reviewRoundId: "round", phase: "skeleton", revision: 0,
     reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion };
+  const initial = { ...selection, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null }, key = Buffer.alloc(32, 7);
   let record;
   assert.equal(withProtectedHistory(plan, { operation: "enroll", prompt: (text) => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1], use(layout) {
     const captureStore = createCaptureStore(layout.captures);
     captureStore.put(capture);
-    createHumanAuthorityStore(layout.authority, { state: { ...selection, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null },
+    const authority = createHumanAuthorityStore(layout.authority, { state: initial,
       policy: { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10 } },
-    { captureStore, observeUnderLock: observe, keyBytes: () => Buffer.alloc(32, 7) });
+    { captureStore, observeUnderLock: observe, keyBytes: () => key });
+    const code = deriveHumanCode(initial, "approve", key);
+    assert.equal(authority.verifyAndCommit({ action: "approve", requestId: "approve", code }).kind, "committed");
+    Object.assign(selection, { phase: "fill", revision: 1 });
     record = path.join(layout.authority, "human-authority.json");
     return true;
   } }), "history-checked");
@@ -143,7 +148,7 @@ def authority(c, **binding):
     os.close(write)
     state = {k: v for k, v in selection.items() if k != "authorityInstanceId"}
     c.publish({"process": stage.authority, "stage": stage, "updates": updates,
-               "binding": {**state, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None, **binding}})
+               "binding": {**state, "protocolVersion": 2, "approvedVersion": state["reviewVersion"], "approvedCaptureVersion": state["captureVersion"], **binding}})
     return ok(c)
 def console(c, **changes):
     """A stand-in process on the real stage_console."""
@@ -309,8 +314,8 @@ other = {**D["pins"], "selection": {**D["pins"]["selection"], "authorityInstance
 refused("preflight", "evidence-invalid", "not-started", host={"receipt": {**receipt, "fingerprint_sha256": "0" * 64}})
 refused("directories", "evidence-invalid", "not-started", host={"private": "/usr"})
 refused("history", "evidence-invalid", host={"pins": other})
-refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=1))
-refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion="0" * 64))  # Readiness can't see this field.
+refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=2))
+refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion=None))  # Readiness can't see this field.
 refused("preflight", "prerequisite-unavailable", "not-started", host={"browser": tools + "/missing"})
 refused("preflight", "evidence-invalid", "not-started", host={"browser": tools + "/browser.py"})  # A script.
 refused("browser", "evidence-invalid", authority=updating)

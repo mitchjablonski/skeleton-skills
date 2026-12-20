@@ -38,7 +38,8 @@ def _follows(final, first):
 
 def stop(context):
     try:
-        first, authority = context.published("history")["selection"], context.published("authority")
+        history, authority = context.published("history"), context.published("authority")
+        first, close_at = history["selection"], history["closeAt"]
     except KeyError:
         return {"phase": "stop", "ok": False, "code": "prerequisite-unavailable"}
     if (not _valid_selection(first) or first["phase"] != "skeleton"
@@ -57,4 +58,5 @@ def stop(context):
         if final is None or not _follows(final, first):
             raise RuntimeError("another history")
     context.publish({"schema": SCHEMA, "selection": final})
+    close_at(final)  # The release does it, and only once every exit is proven.
     return {"phase": "stop", "ok": True}

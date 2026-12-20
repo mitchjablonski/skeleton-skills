@@ -399,8 +399,32 @@ enrolls, and it starts nothing that outlives it.
    session ended. So of two launchers started together, only the one with the lease touches the
    history's locks. Only all of these together can accept. They take locks and sync, so this
    step runs inside `mutation()`. If the mount's approval has to change, it closes the record again.
-3. **Close** runs at teardown. It reopens the history at the same selection and then changes
+3. **Close** runs at teardown. It reopens the history at the final selection and then changes
    the record back to `closed`.
+
+**Two versions, fixed in code by each command's table:**
+
+| | `history`, for an ordinary launch | `approval_history`, for the approval-only command |
+| --- | --- | --- |
+| Opens a record closed at | `fill` | `skeleton` |
+| Closes it at | The selection it opened | The final selection that `stop` published, or the one it opened after an early failure |
+| If the record is at the other phase | Refuses, and says to approve the skeleton first | Refuses, and says to start an ordinary launch |
+
+The wrong command is found by **Inspect**, so it leaves the record `closed`. The refusal is
+`prerequisite-unavailable`, and one fixed line on standard error says which command to run.
+
+**The approval's final selection** reaches the release through `closeAt(selection)`, which only
+`approval_history` publishes. `stop` calls it once, after the authority has proved its final
+state.
+
+**An early failure closes the record unchanged,** in both versions and by the same rule. Early means
+that terminal input never opened, so no command can have reached the authority. The launcher
+enforces this: it runs no release after a later refusal, a failed `stop`, an uncertain write or an
+exit that isn't proven. In those cases the record stays `open`. Either way, the close first
+compares the selection with the locked history.
+
+The exception is a `holdsLease()` check that didn't answer `True`, for example because a signal
+such as Ctrl-C arrived during it. The record then stays `open`, even though input never opened.
 
 **Only this phase's own release closes the record.** No other phase or host callback may,
 including the agent phase's `host.retire`: a second close fails, and one made before every exit
@@ -410,11 +434,34 @@ is proven would let another launcher in too early.
 **no operator command exists yet to settle it**:
 - **Any unknown outcome** once the lease may have been taken, in any phase.
 - **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
-- **A history that moved on.** The close accepts only the selection this launch opened. So an
-  approval-only step needs its own close with the new selection.
+- **A history that moved on.** The close reopens the locked history at the final selection, and
+  refuses if it holds anything else.
+- **An approval run that failed after input opened,** or whose `stop` proved nothing, even if
+  nobody approved.
 - **A close that fails** or takes more than 1.8 seconds. It is never retried. After a failed
   startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
   `unproven` cleanup.
+
+**What settling an open record takes.** A person needs this, and none of it is in a launch's own
+folders:
+
+| Needed | Where it is |
+| --- | --- |
+| Which launch holds the lease, the selection it opened, the project, the store and any earlier stop | The project's record in the enrollment index |
+| A leftover lock on the record | The enrollment index |
+| What the history says now: phase, revision, versions and journal, and any leftover lock | `history-v1/authority-v1` in the store |
+| The captures it names | `history-v1/captures-v1` in the store |
+| The mount approval, any leftover `.approval-lock`, and the policy it is checked against | `history-v1/mount-policy-v1` in the store, and the operator's own policy file |
+| Stop requests and receipts, after an ordinary launch | `stop-requests-v1` and `stop-v1` in the store |
+| An earlier stop's request and receipt | The same two folders in the earlier session's store, which the record names |
+| That every process of the launch has exited | Nowhere. Check it on the host |
+
+`directories` refuses a store that overlaps the scratch or private folder, and this phase refuses
+an index that does.
+
+**After a failed close, the scratch and private folders are gone.** The launcher goes on releasing
+them. Its report can still say `retained`, or that it kept its temporary files: that then means
+only that the record is `open`.
 
 **Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
 
@@ -426,7 +473,7 @@ is proven would let another launcher in too early.
 
 **Published:** `enrollment` (the object every later phase must pass on), `selection`,
 `projectIdentity`, `captures` (the checked capture store path), `lease`, `enrollmentIndex` and
-`holdsLease()`.
+`holdsLease()`. `approval_history` adds `closeAt(selection)`.
 
 **`holdsLease()`** runs the helper again, only to read the record. It returns `True` only if the
 record holds this launch's lease. After any other answer, an error, or none within 5 seconds:
@@ -444,7 +491,7 @@ short by them, so a very slow disk can take longer. The phase's own limit still 
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, or a busy one. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
+| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, the wrong command for its phase, or a busy record. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
 | `evidence-invalid` | An enrollment record that isn't `closed`, can't be read or holds other pins. Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
 | `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
 
@@ -581,13 +628,14 @@ too.** Each command's table fixes in code which of the two it uses. These are th
 capture. An approval captures again and is refused as stale if anything changed.
 
 **The lease** is checked before the worker starts, in the same way. No agent is admitted here, so
-there is no second check.
+there is no second check. Once every exit is proven, the record closes at the state that `stop`
+published: the `fill` after an approval, or the skeleton, recaptured or not. Then the next
+ordinary launch can open the `fill`.
 
 **What is still missing:**
-- **The record stays `open` after an approval or a recapture.** `history` closes it only at the
-  selection it opened, so the launcher reports `store-outcome-unknown` with `unproven` cleanup.
 - **A failed capture is reported as `unavailable`,** though nothing was written. For example, the
-  project may hold a link or an unreadable file. This run can't approve after that, and the
+  project may hold a link or an unreadable file, or change while it is being captured. Only a
+  change made before the capture is refused as stale. This run can't approve after that, and the
   record stays `open`.
 - **`endSession` is still accepted.** It revokes the session for good, and the record stays `open`.
 - **Nothing gives the person a code yet.**
@@ -658,7 +706,7 @@ which must prove the agent's exit first.
    The authority's answer has no instance ID, so this phase copies it from the opening
    selection. The proof that it's the same instance is the worker's own recheck of the store.
 3. It publishes `schema` (`strict-launcher-approval-stop/v1`) and `selection`, the final state with
-   the same eight fields as `history`'s.
+   the same eight fields as `history`'s. It also gives that state to `history`'s `closeAt()`.
 
 **Accepted final states:** the one the run opened, or a higher revision of the same project,
 session, round and authority instance. That is a recapture if it is still a skeleton, and an
@@ -690,8 +738,8 @@ same. Ctrl-C is ignored once the run has ended.
 Once terminal input has opened, the launcher reports every refusal as `store-outcome-unknown`.
 After a refusal from this phase the files are kept, and an operator has to look at the
 history. The launcher can also refuse after this phase succeeded, if an exit isn't proven or
-a release fails. In the second case the other releases have already run, so the scratch
-directory may be gone.
+a release fails. In the second case the scratch directory is gone. If the failed release was the
+lease's, see "What settling an open record takes" under "History phase".
 
 ## Console phase
 
