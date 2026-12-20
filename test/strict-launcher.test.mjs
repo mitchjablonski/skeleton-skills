@@ -109,7 +109,7 @@ assert "rehearse_launcher" not in m["main"].__code__.co_names
   assert.equal(source.match(/_ADAPTERS\b/g).length, 2, "the table is defined once and read once");
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).bin, { skel: "bin/skel.mjs" });
   for (const dir of ["bin", "hooks", "skills", "agents", ".claude-plugin"]) for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").includes("strict-launcher.py"), entry.name);
+    if (entry.isFile()) assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").match(/strict-launcher(-approve)?\.py/), entry.name);
   }
 });
 
