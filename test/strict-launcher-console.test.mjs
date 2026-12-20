@@ -311,8 +311,8 @@ def make_adapters(base, *, preflight_fn=None, dirs_fn=None, select_fn=None, cons
                 if not f.closed:
                     f.close()
             return True
-        updates, _updates_w = c.own(open_updates, close_updates)
-        stage = c.own(
+        updates, _updates_w = c.own_stream(open_updates, close_updates)
+        stage = c.own_stream(
             lambda: stage_authority(enr, lambda fd: spawn_authority(fd, commit_log=commit_log, accepted_code=accepted_code),
                                     reconcile_history=lambda e: e is enr),
             lambda s: (s.close(), True)[1],
@@ -652,6 +652,7 @@ finally:
 t("terminal master hangup exits console and triggers lost_child before next phase", (node, base) => {
   runPy(String.raw`
 base, sp, pj, sc, pr = make_dirs()
+before = held_fds()
 ptys, auths = [], []
 def listener_hangup(c):
     gen = c.published("console")
@@ -664,7 +665,8 @@ def listener_hangup(c):
 
 ad = make_adapters(base, ptys=ptys, keep_auth=auths, listener_fn=listener_hangup)
 res = rehearse(ad)
-assert res["phase"] == "browser" and res["code"] == "step-failed" and res["cleanup"] == "stopped", res
+assert (res["phase"], res["code"], res["cleanup"]) == ("browser", "store-outcome-unknown", "retained"), res
+assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
 });
 
@@ -795,7 +797,7 @@ finally:
 # Helper: stand-in authority owned via own_pinned_child so external .poll() flips cleanup to "unproven"
 def make_pinned_authority_adapter(enr, *, rc_seen):
     def pinned_auth(c):
-        stage = c.own(
+        stage = c.own_stream(
             lambda: stage_authority(
                 enr,
                 lambda fd: exec_mod["own_pinned_child"](
@@ -1171,7 +1173,7 @@ def listener_kill_auth(c):
 
 ad = make_adapters(base, ptys=ptys, listener_fn=listener_kill_auth)
 res = rehearse(ad)
-assert (res["phase"], res["code"], res["cleanup"]) == ("browser", "step-failed", "stopped"), res
+assert (res["phase"], res["code"], res["cleanup"]) == ("browser", "store-outcome-unknown", "retained"), res
 assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
 });
