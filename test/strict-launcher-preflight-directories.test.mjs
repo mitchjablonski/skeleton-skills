@@ -438,8 +438,8 @@ leader = subprocess.Popen(
 )
 grandchild_pid = int(leader.stdout.read().strip())
 try:
-    leader.wait(timeout=5)
-    assert leader.poll() == 0
+    os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+    assert leader.returncode is None
     assert captured_exited(leader) is False, "exited() ignored surviving process-group member"
     captured_stop(leader)
     assert captured_exited(leader) is True
@@ -486,7 +486,7 @@ for key, pid in pids.items():
 });
 
 plainTest("directories default slot, // paths, overlaps, umask NotAcquired guard, helper errors, restart, and F3 swaps refuse cleanly", linux, () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-dirs-adapter-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sd-"));
   fs.chmodSync(tmp, 0o700);
   try {
     const storeParent = path.join(tmp, "store");
@@ -742,7 +742,7 @@ assert os.path.exists(ext_file)
 });
 
 plainTest("directories durable history on /dev/shm tmpfs refuses before creating scratch", linux, () => {
-  const tmp = fs.mkdtempSync(path.join("/dev/shm", "strict-dirs-shm-"));
+  const tmp = fs.mkdtempSync(path.join("/dev/shm", "sd-shm-"));
   fs.chmodSync(tmp, 0o700);
   try {
     const storeParent = path.join(tmp, "store");
@@ -765,12 +765,15 @@ assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateD
 
 storeTest("directories verifies real ext4 durable history, projectIdentity, F3 WorkspaceStage, and tears down scratch cleanly", linux, (t) => {
   const tmp = fs.mkdtempSync(path.join(storeRoot(), "strict-dirs-ext4-"));
+  const privBase = fs.mkdtempSync(path.join(os.tmpdir(), "sd-p-"));
   fs.chmodSync(tmp, 0o700);
+  fs.chmodSync(privBase, 0o700);
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(privBase, { recursive: true, force: true }));
   const storeParent = path.join(tmp, "store");
   const project = path.join(tmp, "project");
   const scratch = path.join(tmp, "scratch");
-  const privateDir = path.join(tmp, "private");
+  const privateDir = path.join(privBase, "p");
   const historyRoot = path.join(storeParent, "history-v1");
   fs.mkdirSync(storeParent, { mode: 0o700 });
   fs.mkdirSync(project, { mode: 0o700 });
@@ -834,4 +837,118 @@ assert d["stagePath"] == os.path.join(DATA["scratch"], "stage")
 assert seen["stageReady"] is False
 assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"]) and os.path.isdir(DATA["historyRoot"])
 `, { storeParent, project, scratch, privateDir, historyRoot });
+});
+
+plainTest("directories enforces 50-byte privatePath limit, removes non-empty privatePath safely, detects swap, and rejects bad created mode", linux, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "sd-l-"));
+  fs.chmodSync(base, 0o700);
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const storeParent = path.join(base, "st");
+  const project = path.join(base, "pr");
+  const scratch = path.join(base, "sc");
+  const extDir = path.join(base, "ext");
+  const extFile = path.join(extDir, "keep.txt");
+  for (const d of [storeParent, project, extDir]) fs.mkdirSync(d, { mode: 0o700 });
+  fs.writeFileSync(extFile, "untouched");
+
+  const prefix = base + "/";
+  const p50 = prefix + "a".repeat(50 - Buffer.byteLength(prefix));
+  const p51 = prefix + "a".repeat(51 - Buffer.byteLength(prefix));
+  assert.equal(Buffer.byteLength(p50), 50);
+  assert.equal(Buffer.byteLength(p51), 51);
+
+  runPy(String.raw`
+pf_ok = make_ok_preflight()
+
+# 1. Exact 51 UTF-8 bytes refuses evidence-invalid/not-started before check_history or mkdir.
+hist_calls = []
+def record_hist(*a):
+    hist_calls.append(True)
+    return None
+d51 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["p51"], check_history=record_hist)
+assert run_with({"preflight": pf_ok, "directories": d51}) == refusal("directories", "evidence-invalid", "not-started")
+assert hist_calls == [] and not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["p51"])
+
+# 2. Exact 50 UTF-8 bytes succeeds, creates 0o700 privatePath, and removes nested non-empty contents safely without following symlinks.
+def populate_and_fail(c):
+    priv = c.published("directories")["privatePath"]
+    assert os.lstat(priv).st_mode & 0o7777 == 0o700
+    sub = os.path.join(priv, "Default", "nested")
+    os.makedirs(sub, mode=0o700)
+    with open(os.path.join(sub, "prefs.json"), "w") as fh:
+        fh.write("{\"review\":\"secret\"}")
+    os.symlink(DATA["extDir"], os.path.join(priv, "ext-link"))
+    return {"phase": "history", "ok": False, "code": "step-failed"}
+d50 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=DATA["p50"], check_history=lambda *a: None)
+assert run_with({"preflight": pf_ok, "directories": d50, "history": populate_and_fail}) == refusal("history", "step-failed", "stopped")
+assert not os.path.exists(DATA["p50"]) and not os.path.exists(DATA["scratch"])
+assert os.path.isfile(DATA["extFile"]) and open(DATA["extFile"]).read() == "untouched"
+
+# 3. Swapping privatePath before publish refuses evidence-invalid/retained and leaves replacement untouched.
+p_swap = os.path.join(DATA["base"], "ps")
+p_moved = p_swap + "-old"
+p_rep_marker = os.path.join(p_swap, "keep")
+hist_seen = []
+class SwapPrivateStage:
+    def __init__(self, scr, stg):
+        self.scratch = scr
+    def prepare(self):
+        os.rename(p_swap, p_moved)
+        os.mkdir(p_swap, 0o700)
+        with open(p_rep_marker, "w") as fh:
+            fh.write("replacement")
+        return True
+    def close(self):
+        pass
+def hist_never(c):
+    hist_seen.append(True)
+    return {"phase": "history", "ok": True}
+d_pswap = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=p_swap, check_history=lambda *a: None, stage_factory=SwapPrivateStage)
+assert run_with({"preflight": pf_ok, "directories": d_pswap, "history": hist_never}) == refusal("directories", "evidence-invalid", "retained")
+assert os.path.exists(p_rep_marker) and not hist_seen and not os.path.exists(DATA["scratch"])
+if os.path.isdir(p_moved):
+    os.rmdir(p_moved)
+
+# 4. Created-mode check refuses a directory created with group/other bits (0o755) and removes it.
+p_mode = os.path.join(DATA["base"], "pm")
+orig_mkdir = os.mkdir
+def bad_mode_mkdir(path, mode=0o777, *args, **kwargs):
+    if path == p_mode:
+        orig_mkdir(path, 0o755, *args, **kwargs)
+        os.chmod(path, 0o755)
+        return
+    return orig_mkdir(path, mode, *args, **kwargs)
+os.mkdir = bad_mode_mkdir
+try:
+    d_mode = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=p_mode, check_history=lambda *a: None)
+    assert run_with({"preflight": pf_ok, "directories": d_mode}) == refusal("directories", "evidence-invalid", "stopped")
+finally:
+    os.mkdir = orig_mkdir
+assert not os.path.exists(p_mode) and not os.path.exists(DATA["scratch"])
+
+# 5. Multi-byte UTF-8 privatePath checks (50 bytes < 50 chars passes; 51 bytes < 50 chars refuses).
+prefix_mb = DATA["base"] + "/"
+rem50 = 50 - len(prefix_mb.encode("utf-8"))
+assert rem50 >= 4
+if rem50 % 2 == 0:
+    mb50 = prefix_mb + ("é" * (rem50 // 2))
+    mb51 = prefix_mb + ("é" * ((rem50 - 2) // 2)) + "éa"
+else:
+    mb50 = prefix_mb + ("é" * ((rem50 - 1) // 2)) + "a"
+    mb51 = prefix_mb + ("é" * ((rem50 + 1) // 2))
+assert len(mb50.encode("utf-8")) == 50 and len(mb50) < 50
+assert len(mb51.encode("utf-8")) == 51 and len(mb51) < 50
+d_mb51 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=mb51, check_history=record_hist)
+assert run_with({"preflight": pf_ok, "directories": d_mb51}) == refusal("directories", "evidence-invalid", "not-started")
+assert hist_calls == [] and not os.path.exists(DATA["scratch"]) and not os.path.exists(mb51)
+d_mb50 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=mb50, check_history=lambda *a: None)
+assert run_with({"preflight": pf_ok, "directories": d_mb50, "history": populate_and_fail}) == refusal("history", "step-failed", "stopped")
+assert not os.path.exists(mb50) and not os.path.exists(DATA["scratch"])
+
+# 6. Invalid UTF-8 (lone surrogate) privatePath refuses evidence-invalid/not-started without raising UnicodeEncodeError.
+bad_utf8 = "/tmp/bad-\udcff"
+d_bad_utf8 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=bad_utf8, check_history=record_hist)
+assert run_with({"preflight": pf_ok, "directories": d_bad_utf8}) == refusal("directories", "evidence-invalid", "not-started")
+assert hist_calls == [] and not os.path.exists(DATA["scratch"])
+`, { base, storeParent, project, scratch, extDir, extFile, p50, p51 });
 });
