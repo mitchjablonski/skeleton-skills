@@ -1,9 +1,9 @@
 """#75 authority phase: own the human authority, with no console yet. Not attached.
 
 `lib/strict-launcher.py` still has None in its authority slot, and make_authority()
-refuses without a host(context). Two things block it: nothing proves that the workspace
-is quiet before an observation, and nothing holds the history lease and the earlier
-stop proof through admission. See docs/strict-protected-bootstrap.md, "Authority phase".
+refuses without a host(context). One thing blocks it: nothing holds the history lease and
+the earlier stop proof through admission. It opens approved fills only, and never observes
+the workspace. See docs/strict-protected-bootstrap.md, "Authority phase".
 
 It publishes the AuthorityStage that the console phase passes to stage_console(), and
 the retire() that the stop phase uses. Linux only.
@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import runpy
 import socket
-import stat
 import time
 
 _LIB = Path(__file__).resolve().parent
@@ -142,17 +141,9 @@ def _close_both(files):
     return True
 
 
-def _is_directory(fd):
-    try:
-        return type(fd) is int and fd > 2 and stat.S_ISDIR(os.fstat(fd).st_mode)
-    except OSError:
-        return False
-
-
 def make_authority(host=None, *, worker=_WORKER):
-    """host(context) returns exactly `stage`, the host's open descriptor for the workspace
-    directory that approvals observe, and `reconcileHistory`, the callback stage_authority
-    takes. The host keeps and closes its descriptor. `worker` is for tests."""
+    """host(context) returns exactly `reconcileHistory`, the callback stage_authority takes.
+    `worker` is for tests."""
     def adapter(context):
         def refuse(code):
             return {"phase": "authority", "ok": False, "code": code}
@@ -164,9 +155,13 @@ def make_authority(host=None, *, worker=_WORKER):
             return refuse("prerequisite-unavailable")
         if host is None:
             return refuse("prerequisite-unavailable")
-        given, plan, selection = host(context), directories["storePlan"], history["selection"]
-        if (type(given) is not dict or set(given) != {"stage", "reconcileHistory"}
-                or not _is_directory(given["stage"]) or not callable(given["reconcileHistory"])):
+        plan, selection = directories["storePlan"], history["selection"]
+        # An agent starts after this phase. A skeleton is approved in a separate step with
+        # no agent, so this rule is the phase's and not the worker's.
+        if selection["phase"] != "fill":
+            return refuse("evidence-invalid")
+        given = host(context)
+        if type(given) is not dict or set(given) != {"reconcileHistory"} or not callable(given["reconcileHistory"]):
             return refuse("evidence-invalid")
 
         # Made first, so no commit can fall between the binding and the first update.
@@ -179,7 +174,7 @@ def make_authority(host=None, *, worker=_WORKER):
                 return _EXEC["spawn_pinned_executable"](
                     node["path"], node["sha256"], [worker], allow_self_owned=node.get("allowSelfOwned", False),
                     excluded_roots=(plan["storeParent"], plan["project"], plan["scratch"], directories["privatePath"]),
-                    stdin=owned.theirs, pass_fds=(control, writer.fileno(), given["stage"]),
+                    stdin=owned.theirs, pass_fds=(control, writer.fileno()),
                     preexec_fn=_EXEC["make_pdeathsig_preexec"](), not_acquired=context.NotAcquired)
             controls.append(control)
             owned.process = context.own_child(start, owned.stop, owned.exited)
@@ -204,7 +199,7 @@ def make_authority(host=None, *, worker=_WORKER):
         try:
             # Opening takes the store's locks and syncs. Any other end leaves that unknown.
             with context.mutation():
-                binding = owned.open({"op": "open", "plan": plan, "selection": selection, "stage": given["stage"],
+                binding = owned.open({"op": "open", "plan": plan, "selection": selection,
                                       "control": controls[0], "updates": pipe}, context.remaining())
                 if not _is_binding(binding) or any(binding[name] != selection[name] for name in _SELECTED):
                     raise RuntimeError("the authority opened another state")
