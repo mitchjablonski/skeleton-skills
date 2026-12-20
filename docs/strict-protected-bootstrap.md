@@ -470,7 +470,7 @@ worker. It returns exactly:
 | `late` | No full proof in time. The worker may still be running |
 | `link-failed` | The link broke, or the reply wasn't valid |
 | `updates-close-failed` | Closing the update pipe failed. The worker remembers it and reports it here, so it is known even when the listener is dead. If that report fails too, the code is `exit-failed` |
-| `history-unsettled` | The history isn't live at the last known binding |
+| `history-unsettled` | The history isn't live at the last known binding, or the store answered a command `unavailable` |
 | `exit-failed` | The worker exited with another status, or was killed |
 
 - **The first answer is final.** A later call returns it again, including `late`.
@@ -479,6 +479,10 @@ worker. It returns exactly:
   check and the same final answer. `retire` returns `settled` only once the exit status, 0, is
   cached in `process.returncode`.
 - **An ended session is never settled.** A failed reopen can't tell it from a failed read.
+- **Nothing settles after the store answered a command `unavailable`.** Its write may have
+  failed halfway, and the binding needn't show it: a counted wrong code doesn't change it. No
+  later success clears this. A failed observation counts too, though it wrote nothing. A command
+  refused because the updates were already closed never reached the store, so it doesn't count.
 - **A reshape during the fill doesn't count as settled for `stop` either.** `retire` reports the
   new binding, and `stop` refuses it because it isn't the one it admitted.
 - **Future work:** one "changed or ended state" contract for both. An ended outcome needs the

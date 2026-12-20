@@ -39,6 +39,9 @@ class Console:
         return json.loads(self.exactly(struct.unpack(">I", self.exactly(4))[0]))["result"]
     def approve(self):
         return self.call("verifyAndCommit", action="approve", requestId="approve", code=D["code"])
+    def miss(self):
+        """A wrong code. It is counted durably, but the binding stays the same."""
+        return self.call("verifyAndCommit", action="approve", requestId="miss", code="00000000")
 def waiting(pipe):
     """What the listener would read now: its updates, or b'' at end of file, or None if nothing came."""
     return pipe.read(65536) if select.select([pipe], [], [], 0)[0] else None
@@ -192,10 +195,11 @@ result = None`);
 });
 
 test("a failed observation, a full pipe or a lost listener closes the updates and stops further commits", t => {
-  const after = (binding) => String.raw`
+  // The last command never reached the store, so it leaves nothing in doubt.
+  const after = String.raw`
     assert console.call("recapture", requestId="later") == UNAVAILABLE
     found = made["retire"](10)
-    assert found["settled"] is True and found["binding"] == D["${binding}"], found
+    assert found["settled"] is True and found["binding"] == D["approved"], found
 assert launch(use) == "opened"
 result = None`;
   const f = authority(t);
@@ -205,7 +209,12 @@ result = None`;
 host["stage"] = os.open(${JSON.stringify(unquiet)}, os.O_RDONLY | os.O_DIRECTORY)
 def use(c, made, console):
     assert console.approve() == UNAVAILABLE
-    assert waiting(made["updates"]) == b""${after("binding")}`);
+    assert waiting(made["updates"]) == b""
+    assert console.call("recapture", requestId="later") == UNAVAILABLE
+    # Nothing was written, but the answer is the same as after a failed write.
+    assert made["retire"](10)["code"] == "history-unsettled"
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
   f.launch(String.raw`
 def use(c, made, console):
     updates, pid = made["updates"], made["process"].pid
@@ -220,17 +229,17 @@ def use(c, made, console):
     assert console.approve()["kind"] == "committed"
     while waiting(updates):  # Only the filler, then end of file.
         pass
-    assert updates.read(1) == b""${after("approved")}`);
+    assert updates.read(1) == b""${after}`);
   authority(t).launch(String.raw`
 def use(c, made, console):
     made["updates"].close()
-    assert console.approve()["kind"] == "committed"${after("approved")}`);
+    assert console.approve()["kind"] == "committed"${after}`);
   const small = authority(t);
   small.smallUpdates();
   small.launch(String.raw`
 def use(c, made, console):
     assert console.approve()["kind"] == "committed"
-    assert waiting(made["updates"]) == b"", "an update over the limit is never sent, even in part"${after("approved")}`);
+    assert waiting(made["updates"]) == b"", "an update over the limit is never sent, even in part"${after}`);
   // The control: a quiet workspace and a reader.
   authority(t).launch(String.raw`
 def use(c, made, console):
@@ -277,6 +286,22 @@ mock.method(fs, "closeSync", fd => { if (fd > 2 && fd < 100000 && fs.fstatSync(f
 mock.method(fs, "renameSync", (...args) => { rename(...args); renamed = true; });
 mock.method(fs, "fsyncSync", fd => { if (renamed) { renamed = false; throw Error("sync failed"); } sync(fd); });`, `assert console.approve() == UNAVAILABLE`],
   };
+  // In these the history is live at the known binding, and a later command succeeds.
+  const renameFails = `const rename = fs.renameSync; let failed = false;
+mock.method(fs, "renameSync", (from, to) => {
+  if (!failed && /"requestId":"(end|miss)"/.test(fs.readFileSync(from))) { failed = true; throw Error("rename failed"); }
+  rename(from, to);
+});`;
+  const live = `
+    assert console.call("state")["admissions"] == "live"`;
+  const uncertain = [
+    [cases["history-unsettled"][0], `assert console.miss() == UNAVAILABLE${live}`],
+    [renameFails, `assert console.miss() == UNAVAILABLE${live}`],
+    [renameFails, `assert console.call("endSession", requestId="end") == UNAVAILABLE${live}`],
+    [renameFails, `made["updates"].close()
+    assert console.approve()["kind"] == "committed"  # The lost listener makes the worker close its end now.
+    assert console.call("endSession", requestId="end") == UNAVAILABLE${live}`],
+  ].map(example => ["history-unsettled", example]);
   // The report of that failed close fails too, once, with the link otherwise usable.
   const closeFails = cases["updates-close-failed"];
   const reportFails = [closeFails[0] + `
@@ -287,7 +312,7 @@ mock.method(fs, "writeSync", (fd, data, ...rest) => {
 });`, `${closeFails[1]}
     assert console.approve()["kind"] == "committed"  # The lost listener makes the worker close its end now.
     assert console.call("state")["admissions"] == "live"`];
-  for (const [code, [fault, act]] of [...Object.entries(cases), ["exit-failed", reportFails]]) authority(t, fault).launch(String.raw`
+  for (const [code, [fault, act]] of [...Object.entries(cases), ...uncertain, ["exit-failed", reportFails]]) authority(t, fault).launch(String.raw`
 def use(c, made, console):
     ${act}
     found = made["retire"](1 if "${code}" == "late" else 10)

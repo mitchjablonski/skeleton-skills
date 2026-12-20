@@ -38,6 +38,9 @@ check and lock release succeed. No missing history is created.
 At authority startup, `serveSelectedAuthority(endpoint, plan, selection,
 observeUnderLock)` repeats that check. It derives both directories from
 the verified layout and attaches the four-method server only on success.
+The handle it returns has `uncertain()`. With a writer, it is true once the
+authority answered any command `unavailable`, and it stays true. Without a
+writer nothing is tracked, so it is always true.
 The server checks the instance again at open and on every locked read.
 Keep other writers excluded throughout startup. The observer must be
 synchronous and must independently establish that the observed workspace
