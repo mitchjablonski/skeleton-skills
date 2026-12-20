@@ -292,6 +292,16 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
   // the offline integration suite, on its own fresh history and real stores.
   const checkRetries = role === 'check-finalization-retries';
   const retries = {};
+  // Optional nonblocking diagnostic pipe. One atomic 5-byte frame per stage,
+  // independent of the final report and its deadline. Never send store data.
+  function entering(stage) {
+    if (extraFd === undefined || checkRetries) return;
+    const frame = Buffer.alloc(5);
+    frame[0] = stage;
+    frame.writeUInt32BE(Math.floor(process.uptime() * 1000), 1);
+    try { fs.writeSync(Number(extraFd), frame); } catch { /* Best effort only. */ }
+  }
+  entering(1); // Receipt and completion evidence.
   const {paths, record, state, stopDirectory, stopContext} = finalizationResources();
   assert.equal(record.current.admissions, 'revoked');
   const {generationSequence, finalCaptureVersion, stopEvidenceVersion} = JSON.parse(fd);
@@ -322,6 +332,7 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
     next: {projectId: context.projectId, publicationId: 'fixture-output', sequence: 1,
       outputVersion: createStrictOutputManifest(final, coveragePolicyVersion).outputVersion}};
   // These host-owned siblings are created after the contained fill has stopped.
+  entering(2); // Output installation and publication enrollment.
   const hostDirectory = path.dirname(paths.root);
   const outputDirectory = path.join(hostDirectory, 'managed-outputs');
   const publicationDirectory = path.join(hostDirectory, 'managed-publication');
@@ -338,6 +349,7 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
     assert.deepEqual(retries.beforeSelection, {kind: 'selection', current: null});
   }
 
+  entering(3); // Authority record.
   assert.equal(host.record(intent), true);
   if (checkRetries) {
     const authority = openHumanFinalOutputAuthority(paths.authority, context, {captureDirectory: paths.captures});
@@ -346,10 +358,13 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
     assert.equal(retries.reopenedCapture, finalCaptureVersion);
     assert.equal(retries.recordedAgain, true);
   }
+  entering(4); // Pending intent.
   assert.deepEqual(publication.begin(intent), {kind: 'pending', next: intent.next});
   const reopenPublication = () => openStrictProtectedPublicationStore(publicationDirectory, publicationOptions);
   const selection = {kind: 'selection', current: intent.next};
+  entering(5); // Reopen and recover.
   assert.deepEqual(reopenPublication().recover(), selection);
+  entering(6); // Independent reopen and resolve.
   const reopened = reopenPublication();
   assert.deepEqual(reopened.resolve(), selection);
   if (checkRetries) {
@@ -357,9 +372,11 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
     assert.deepEqual(repeated, {kind: 'completed', next: intent.next});
     retries.repeatedBegin = repeated.kind;
   }
+  entering(7); // Read back the selected bytes.
   const selected = openStrictOutputStore(outputDirectory).get(intent.next.outputVersion);
   assert.equal(selected.outputVersion, intent.next.outputVersion);
   assert.equal(fs.readFileSync(path.join(outputDirectory, selected.outputVersion, 'plan.js'), 'utf8'), plan.text);
+  entering(8); // Final report.
   writeReport(reportFd, {finalCaptureVersion, stopEvidenceVersion, ...(checkRetries ? {retries} : {})});
 } else if (['decision-listener', 'listener-missing-selected-view',
             'protected-window-listener', 'protected-window-missing-view', 'protected-window-seat-startup-loss',
