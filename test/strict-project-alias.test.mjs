@@ -43,7 +43,7 @@ function resolveTestNode() {
 }
 
 const PRELUDE = String.raw`
-import inspect, json, os, runpy, sys
+import json, os, runpy, sys
 launcher = runpy.run_path("lib/strict-launcher.py")
 preflight_mod = runpy.run_path("lib/strict-launcher-preflight.py")
 dirs_mod = runpy.run_path("lib/strict-launcher-directories.py")
@@ -52,7 +52,6 @@ runtime_mod = runpy.run_path("lib/strict-runtime-policy.py")
 PHASES, rehearse = launcher["PHASES"], launcher["rehearse_launcher"]
 make_preflight = preflight_mod["make_preflight"]
 make_directories = dirs_mod["make_directories"]
-HAS_PRIVATE = "private_path" in inspect.signature(make_directories).parameters
 EXPECTED_BPF = seccomp_mod["seccomp_program"]()
 receipt_from_obs = runtime_mod["receipt_from_observations"]
 DATA = json.loads(sys.stdin.read())
@@ -85,10 +84,9 @@ def valid_isolation():
     return {k: {"ok": True} for k in ("interop", "mnt", "session_bus", "browser_opener")}
 
 def make_dirs(store_parent, project, scratch_path, private_path=None):
-    kw = {"store_parent": store_parent, "project": project, "scratch_path": scratch_path, "check_history": lambda *a: None}
-    if HAS_PRIVATE:
-        kw["private_path"] = private_path or DATA["privateDir"]
-    return make_directories(**kw)
+    paths = {"s": scratch_path, "p": private_path or DATA["privateDir"]}
+    return make_directories(store_parent=store_parent, project=project, scratch_parent=os.path.dirname(paths["s"]),
+        private_parent=os.path.dirname(paths["p"]), fresh_name=lambda kind: os.path.basename(paths[kind]), check_history=lambda *a: None)
 
 def pf_ok():
     r = valid_receipt()
