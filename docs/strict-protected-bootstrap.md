@@ -523,6 +523,10 @@ launcher kills it and every process it recorded:
   top sites and saved tabs, some of it only after several seconds, and the list changes
   with its version. Nothing in the profile is needed as evidence, so nothing is kept.
   Links are removed and never followed. The empty directory stays unless exit is proven.
+- The launcher opens the profile when it makes it. The launcher and the scope write and
+  clean up through that open directory, so swapping the path, or a link above it, can't
+  send them elsewhere. Chrome can only be given the path. It isn't started if that leads
+  to another directory, but a swap just after that check isn't seen.
 - A process that survived could write to the profile again. So the directory is made
   read-only before the last look inside it, and writing there by path then fails. A
   process of the same user could undo that, but Chrome isn't known to.

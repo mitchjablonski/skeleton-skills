@@ -162,13 +162,13 @@ def _clear():
     return False
 
 
-def _write_profile(root, url):
+def _write_profile(folder, url):
     """Give Chrome its startup page in a private file. A command line can be read
     by every user on the machine."""
     for name in ("data", "data/Default"):
-        os.mkdir(os.path.join(root, name), 0o700)
+        os.mkdir(name, 0o700, dir_fd=folder)
     preferences = {"session": {"restore_on_startup": 4, "startup_urls": [url]}}
-    with os.fdopen(os.open(os.path.join(root, _URL_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+    with os.fdopen(os.open(_URL_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder), "w") as file:
         json.dump(preferences, file)
 
 
@@ -190,16 +190,18 @@ def _watch(child):
             return
 
 
-def _scope(browser, root):
-    """Exit status 0 only if no process the browser started is left."""
-    folder = _open_root(root)
+def _scope(browser, folder, root):
+    """Exit status 0 only if no process the browser started is left. `folder` is the profile
+    that the launcher opened when it made it. `root`, its path, may lead elsewhere by now."""
+    folder = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=int(folder))  # Its own position for listing.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         return 0  # Nothing started.
     try:
         url = sys.stdin.buffer.readline(_MAX_URL)
-        if url.endswith(b"\n"):
-            _write_profile(root, url[:-1].decode("ascii"))
+        # Chrome can only be given a path, so it isn't started on another directory.
+        if url.endswith(b"\n") and os.path.samestat(os.fstat(folder), os.lstat(root)):
+            _write_profile(folder, url[:-1].decode("ascii"))
             _watch(_start_browser(browser, root, libc))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
@@ -265,8 +267,8 @@ class _Scope:
         self.profile, self.members = profile, []
         self.link, self.theirs = socket.socketpair()
         try:
-            self.process = subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, profile.root],
-                                            stdin=self.theirs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            self.process = subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, str(profile.folder), profile.root],
+                                            stdin=self.theirs, pass_fds=(profile.folder,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             cwd="/", env={}, start_new_session=True)
         except BaseException:
             self.link.close()

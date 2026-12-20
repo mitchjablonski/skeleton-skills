@@ -514,7 +514,9 @@ for seconds, status in (("5", 0), ("-1", 1)):
     own = private + "/own"
     os.mkdir(own, 0o700)
     link, theirs = socket.socketpair()
-    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", own], stdin=theirs)
+    folder = b["_open_root"](own)
+    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", str(folder), own], stdin=theirs, pass_fds=(folder,))
+    os.close(folder)
     link.sendall(b"http://127.0.0.1:1/#n=x\n")
     ended = scope.wait(timeout=20)
     main, helper = pids()
@@ -559,6 +561,72 @@ for level in ("", "/data", "/data/Default", "/data/Default/Sessions", "/data/Def
         moved = base + "/moved"
         shutil.rmtree(moved) if os.path.isdir(moved) else os.unlink(moved)
 passes()
+`);
+});
+
+test("the scope only ever touches the directory the launcher opened", linux, (t) => {
+  python(setup(t), String.raw`
+fill = lambda folder: (os.makedirs(folder + "/data/Default"), open(folder + "/data/Default/History", "w").close(), open(folder + "/keep", "w").close())
+everything = lambda folder: sorted(os.path.join(f, n) for f, d, names in os.walk(folder) for n in d + names)
+def scope(swap):
+    """Run as the launcher does, with the profile already open, but swap its path first."""
+    for name in ("parent", "elsewhere", "opened", "link"):
+        if os.path.islink(base + "/" + name):
+            os.unlink(base + "/" + name)
+        else:
+            shutil.rmtree(base + "/" + name, ignore_errors=True)
+    if os.path.exists(base + "/bin/pids"):
+        os.unlink(base + "/bin/pids")
+    os.makedirs(base + "/parent/own", mode=0o700)
+    os.symlink(base + "/parent", base + "/link")
+    os.mkdir(base + "/elsewhere")
+    fill(base + "/elsewhere/own")
+    os.chmod(base + "/elsewhere/own", 0o751)
+    root = base + "/link/own"
+    folder = b["_open_root"](root)
+    open(base + "/parent/own/old", "w").close()  # Shows that the opened one was emptied.
+    link, theirs = socket.socketpair()
+    process = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", "import runpy, sys; b = runpy.run_path('lib/strict-launcher-browser.py'); sys.exit(b['_scope'](*sys.argv[1:]))",
+                                base + "/bin/browser", str(folder), root], stdin=theirs, pass_fds=(folder,))
+    theirs.close()
+    swap()  # It waits for the URL, so this comes before any file is touched.
+    before = everything(base + "/elsewhere")
+    link.sendall(b"http://127.0.0.1:1/#n=x\n")
+    if swap is nothing:
+        wait(lambda: os.path.exists(base + "/bin/pids"))
+        link.shutdown(socket.SHUT_RDWR)  # Otherwise it ends by itself.
+    assert process.wait(timeout=20) == 0
+    link.close()
+    left = os.listdir("/proc/self/fd/%d" % folder)
+    os.close(folder)
+    assert left == [], left
+    return before
+def nothing():
+    pass
+def folder_swapped():
+    os.rename(base + "/parent/own", base + "/opened")
+    os.rename(base + "/elsewhere/own", base + "/parent/own")
+    os.symlink(base + "/parent/own", base + "/elsewhere/own")
+def parent_swapped():
+    os.unlink(base + "/link")
+    os.symlink(base + "/elsewhere", base + "/link")
+mode("silent")
+scope(nothing)
+assert os.listdir(base + "/parent") == [], "the control: it starts the browser, then removes the profile"
+for swap, other in ((folder_swapped, "/parent/own"), (parent_swapped, "/elsewhere/own")):
+    before = scope(swap)
+    assert everything(base + "/elsewhere") == before
+    assert everything(base + other) == [base + other + name for name in ("/data", "/data/Default", "/data/Default/History", "/keep")], swap.__name__
+    assert os.stat(base + other).st_mode & 0o777 == 0o751, "not even its mode changes"
+    assert not os.path.exists(base + "/bin/pids"), "no browser on another directory"
+# The launcher never opens a link as the profile.
+try:
+    b["_open_root"](base + "/link")
+except OSError:
+    pass
+else:
+    raise AssertionError("followed")
+os.close(b["_open_root"](os.path.realpath(base + "/link")))
 `);
 });
 
