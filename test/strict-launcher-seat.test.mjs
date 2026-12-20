@@ -25,7 +25,7 @@ def serve(path=X0):
     servers[-1].listen()
     servers[-1].setblocking(False)
 def write(*rows):
-    with open(table, "w") as f:
+    with open(table, "w", encoding="utf-8", newline="\n") as f:
         f.write("".join(row + "\n" for row in rows))
 def build():
     shutil.rmtree(base)
@@ -132,6 +132,24 @@ wrong(lambda: os.unlink(spaces + "/net"))
 assert accepted() == 0`);
 });
 
+test("the mount table is split only where the kernel splits it", linux, (t) => {
+  python(t, String.raw`
+# The kernel leaves these as they are in a path.
+for odd in ("\r", "\x0b", "\x0c", "\x1c", "\x85", "\xa0", "\u2028", "\r\r"):
+    build()
+    write(*ROWS, "200 80 0:99 / /media/a%sb rw - ext4 /dev/sde rw" % odd, "201 80 0:99 / /media/a%s rw - ext4 /dev/sde rw" % odd,
+          "202 80 0:99 /a%s%s /media/c rw - ext4 /dev/sde rw" % (odd, wslg))  # In the fourth field, before the mount point.
+    assert seat().check() is None, ascii(odd)
+# One mount whose path imitates both of WSLg's rows.
+for end in ("\r", "\x1c", "\x85", "\u2028"):
+    for gap in ("\x0b", "\xa0", "\x1f"):
+        build()
+        path = end.join(("/media/x", MAIN.replace(" ", gap), VIEW.replace(" ", gap), "y"))
+        write(OTHER, "200 80 0:99 / %s rw - ext4 /dev/sde rw" % path)
+        assert seat().check() == "prerequisite-unavailable", (ascii(end), ascii(gap))
+assert accepted() == 0`);
+});
+
 test("a seat that looks right but changed refuses, and never recovers", linux, (t) => {
   python(t, String.raw`
 def changed(change, undo=lambda: None):
@@ -149,13 +167,27 @@ changed(lambda: write(OTHER, MAIN, VIEW.replace("128 ", "138 ")), lambda: write(
 changed(lambda: (os.rename(X0, X0 + "-old"), serve()))  # Another server.
 changed(lambda: os.chmod(X0, 0o700))
 changed(lambda: serve(folder + "/X1"))
-changed(lambda: os.mkdir(wslg + "/new"))
+def replace_top():  # Another directory, with the same X directory moved into it.
+    os.rename(wslg, base + "/old")
+    os.mkdir(wslg)
+    os.rename(base + "/old/.X11-unix", folder)
+changed(replace_top)
+# That also touches the X directory, so here only the inode of the top one differs.
+build()
+one, names = seat(), s["Seat"].check.__globals__
+assert one.check() is None
+entry = names["_entry"]
+names["_entry"] = lambda path, kind: (lambda dev, ino, when: (dev, ino + (path == wslg), when))(*entry(path, kind))
+assert one.check() == "evidence-invalid"
+names["_entry"] = entry
 for name in ("mnt", "net", "pid", "user"):
     changed(lambda: (open(spaces + "/new", "w").close(), os.replace(spaces + "/new", spaces + "/" + name)))
-# Unrelated mounts come and go.
+# Unrelated mounts come and go, and so do WSLg's other files.
 build()
 one = seat()
 assert one.check() is None
+time.sleep(0.05)
+os.mkdir(wslg + "/new")
 write(*ROWS, "200 80 0:99 / /somewhere rw - tmpfs none rw", "201 81 0:98 / %s/run rw - tmpfs none rw" % wslg)
 assert one.check() is None
 assert accepted() == 0`);
