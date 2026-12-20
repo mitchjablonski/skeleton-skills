@@ -56,6 +56,26 @@ same console generation before starting a listener. A later commit needs a
 fresh binding on a separate, protected one-way channel. An old page cannot
 continue issuing decisions while an update is missing.
 
+### Approval entry for a selected skeleton (unattached)
+
+The outside authority can call
+`readPinnedApproval(directory, expectedContext, { captureStore }, instanceId, expectedBinding)`
+with the exact startup binding. It verifies the instance, all ten binding
+fields, live admissions, both attempt limits, room in both journals and the
+stored capture under the authority lock. Only after sync and lock release can
+it return the frozen page entry containing `code`, `revision`, `reviewVersion`
+and `captureVersion`. A refusal returns null. Reading does not observe the
+project, consume an attempt or change the record.
+
+This is a storage operation only. The authority must withhold the entry while
+any outcome is unknown, including after an earlier lost reply. A successful
+read cannot clear that condition. Keep the entry off the command channel,
+reports, logs and navigation URLs. Only the protected decision page may
+display it, beside the matching capture after the human declares no unsent
+notes. The launcher does not deliver the entry yet.
+
+### Listener updates
+
 The optional fifth argument is a trusted host writer with synchronous
 `publish(binding)` and `close()` methods. Every live commit publishes a frozen
 projection of that commit after lock release and before the console reply.
