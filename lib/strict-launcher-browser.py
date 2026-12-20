@@ -29,6 +29,7 @@ import tempfile
 import time
 
 _EXEC = runpy.run_path(str(Path(__file__).resolve().with_name("strict-pinned-exec.py")))
+_SEAT = runpy.run_path(str(Path(__file__).resolve().with_name("strict-launcher-seat.py")))
 _is_canonical_abs = _EXEC["is_canonical_abs"]
 _PYTHON = "/usr/bin/python3"  # Runs the launcher too.
 _PR_SET_CHILD_SUBREAPER = 36
@@ -374,7 +375,7 @@ def _own_scope(context, browser, profile, *, lasting=True):
 
 def make_adapter():
     """Headless: nobody can see the page."""
-    return _adapter(None, None)
+    return _adapter(None, None, None)
 
 
 def make_window_adapter(phrase):
@@ -383,13 +384,13 @@ def make_window_adapter(phrase):
     Only code chooses this mode: there is no argument, variable or published value for it."""
     if type(phrase) is not str or not _PHRASE.fullmatch(phrase):
         raise ValueError("invalid window phrase")
-    return _adapter(_WINDOW_DISPLAY, phrase)
+    return _adapter(_WINDOW_DISPLAY, phrase, _SEAT["Seat"]())
 
 
-def _adapter(display, phrase):
+def _adapter(display, phrase, seat):
     """Nothing is selected: the browser is the one `preflight` published, and the profile
     goes in the privatePath that `directories` published. Only tests call this directly,
-    to name another display."""
+    to name another display. `seat` says whether that display is still the same one."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
@@ -423,6 +424,8 @@ def _adapter(display, phrase):
         # A window leaves more copies of the page and its URL in the profile, so keep them off the disk.
         if display and not _on_tmpfs(profile.folder):
             return refuse("evidence-invalid")
+        if seat and (code := seat.check()):
+            return refuse(code)
         scope = _own_scope(context, browser, profile)
         scope.open(listener.mint(context.remaining(), phrase), display)
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
@@ -430,6 +433,8 @@ def _adapter(display, phrase):
             if scope.exited() is not False:
                 return refuse("step-failed")
             time.sleep(_POLL_SECONDS)
+        if seat and (code := seat.check()):  # It may have opened on another display.
+            return refuse(code)
         context.publish(Window(scope.process))
         return {"phase": context.phase, "ok": True}
     return adapter

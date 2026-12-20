@@ -730,14 +730,37 @@ been run with a stand-in browser that never opens a display.
 - **The phrase** goes to the listener, which shows it to the URL's tab only. It isn't in
   any command line or environment. The caller makes it, prints it in the person's terminal
   first, and it stays the same after a restart. A malformed one is a `ValueError`.
+- **The display** is checked first, see "Seat check" below.
 - **tmpfs only:** a window leaves more copies of the page on disk, so the new profile
   must be on tmpfs. Otherwise the phase refuses before it mints a URL. Memory
   can still be swapped to disk.
 - **Closing the window** ends the session through the normal stop, if Chrome exits with
   its last window.
-- **Not checked yet:** that `:0` is the person's own WSLg display, that exactly one
-  window opened, and that it is gone afterwards. WSLg's display has no password, so any
-  program of the same user can read the page or imitate the window.
+- **Not checked yet:** that exactly one window opened, and that it is gone afterwards.
+  WSLg's display has no password, so any program of the same user can read the page or
+  imitate the window.
+
+**Seat check** (`lib/strict-launcher-seat.py`, window mode only). Just before Chrome starts,
+and again once the page has loaded, the phase checks that `:0` is WSLg's display and still
+the same one. After a launcher restart it must also match the first check. It stats
+files and reads the mount table. It never opens or connects to the socket.
+- `/mnt/wslg` and `/tmp/.X11-unix` must each be mounted once, from one tmpfs. The second must
+  be the read-only view of `/mnt/wslg/.X11-unix`, with nothing mounted over it or the socket.
+- `X0` must be a socket, and the same file through both paths, on the device that the mount
+  table names.
+- Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
+  not have changed. Any file added to or removed from either directory counts as a change.
+
+A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else is
+`evidence-invalid`, and it stays that way until a new launch.
+
+**What the seat check can't promise:**
+- who listens on the socket, or that anyone does;
+- which server Chrome reached. X clients may first try an abstract address of the same
+  name, which has no file to stat. Any program in this network namespace could listen there;
+- that nothing changed and changed back between the two checks, or changed after the second;
+- that the window is visible, on the right screen, or the only one that looks like it;
+- who else uses the display, captures the screen, or watches from Windows.
 
 **Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
 hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the
