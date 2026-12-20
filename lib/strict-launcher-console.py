@@ -202,12 +202,16 @@ def _validate_terminal_tty(tty_file, *, acquire_ctty, excluded_roots):
         return None
 
 
-def _validate_console_fds(console_fds, terminal_fd):
+def _validate_console_fds(console_fds, terminal_fd, gate_read_fd):
     if type(console_fds) is not tuple or len(console_fds) != 6:
         return False
     if any(type(fd) is not int or fd <= 2 for fd in console_fds):
         return False
+    if type(gate_read_fd) is not int or gate_read_fd <= 2:
+        return False
     if len(set(console_fds)) != 6 or terminal_fd in console_fds:
+        return False
+    if gate_read_fd == terminal_fd or gate_read_fd in console_fds:
         return False
     expected = (
         (stat.S_ISSOCK, os.O_RDWR),   # authority/console socketpair
@@ -226,6 +230,14 @@ def _validate_console_fds(console_fds, terminal_fd):
                 return False
         except (OSError, ValueError):
             return False
+    try:
+        st = os.fstat(gate_read_fd)
+        if not stat.S_ISFIFO(st.st_mode):
+            return False
+        if (fcntl.fcntl(gate_read_fd, fcntl.F_GETFL) & os.O_ACCMODE) != os.O_RDONLY:
+            return False
+    except (OSError, ValueError):
+        return False
     return True
 
 
@@ -394,6 +406,55 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
         if terminal_fd is None:
             return _refuse("evidence-invalid")
 
+        def acquire_gate():
+            read_fd = None
+            write_fd = None
+            flush_fd = None
+            read_file = None
+            write_file = None
+            flush_file = None
+            try:
+                read_fd, write_fd = os.pipe()
+                read_file = os.fdopen(read_fd, "rb", buffering=0)
+                read_fd = None
+                write_file = os.fdopen(write_fd, "wb", buffering=0)
+                write_fd = None
+                flush_fd = os.dup(terminal_fd)
+                flush_file = os.fdopen(flush_fd, "r+b", buffering=0)
+                flush_fd = None
+                return {"read": read_file, "write": write_file, "flush": flush_file, "used": False}
+            except OSError as err:
+                for stream in (flush_file, write_file, read_file):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                for fd in (flush_fd, write_fd, read_fd):
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                raise context.NotAcquired("gate-unavailable") from err
+
+        def release_gate(gate_state):
+            gate_state["used"] = True
+            ok_closed = True
+            for key in ("read", "write", "flush"):
+                stream = gate_state[key]
+                try:
+                    if not stream.closed:
+                        stream.close()
+                except OSError:
+                    ok_closed = False
+            return ok_closed
+
+        try:
+            gate = context.own(acquire_gate, release_gate)
+        except context.NotAcquired:
+            return _refuse("prerequisite-unavailable")
+
         spawned = False
         spawned_proc = None
         pdeathsig = _make_pdeathsig_preexec()
@@ -405,21 +466,20 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
 
         def launch_console(console_fds):
             nonlocal spawned, spawned_proc
-            if not _validate_console_fds(console_fds, terminal_fd):
+            gate_read_fd = gate["read"].fileno()
+            if not _validate_console_fds(console_fds, terminal_fd, gate_read_fd):
                 raise _EvidenceInvalid("invalid console descriptors")
-            # Flush any bytes queued in the kernel PTY buffer before spawning.
-            termios.tcflush(terminal_fd, termios.TCIFLUSH)
             proc = _own_pinned_child(
                 context,
                 node_path,
                 node_sha256,
-                [worker, *map(str, (*console_fds, terminal_fd))],
+                [worker, *map(str, (*console_fds, terminal_fd, gate_read_fd))],
                 excluded_roots=excluded_roots,
                 allow_self_owned=allow_self_owned,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                pass_fds=(*console_fds, terminal_fd),
+                pass_fds=(*console_fds, terminal_fd, gate_read_fd),
                 cwd="/",
                 preexec_fn=preexec,
                 lasting=True,
@@ -434,13 +494,21 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
             return _refuse("evidence-invalid")
         except _PinnedExecError as err:
             return _refuse(err.code if err.code in _REFUSAL_CODES else "evidence-invalid")
-        except context.NotAcquired:
+        except context.NotAcquired as err:
+            code = str(err)
+            if code in _REFUSAL_CODES:
+                return _refuse(code)
             return _refuse("prerequisite-unavailable" if _node_missing(node_path) else "step-failed")
         except TimeoutError:
             return _refuse("deadline-exceeded")
         except RuntimeError:
             return _refuse("step-failed" if spawned else "evidence-invalid")
         finally:
+            if not gate["read"].closed:
+                try:
+                    gate["read"].close()
+                except OSError:
+                    pass
             if close_after_spawn and spawned:
                 try:
                     tty_file.close()
@@ -459,6 +527,35 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
         if _child_exited_non_destructive(spawned_proc):
             return _refuse("step-failed")
 
+        # Single-use readiness-side admission gate (#75 comment 7878656616).
+        # Attached before publish() so readiness can flush queued PTY bytes and
+        # emit exact 0x01 + EOF only after validating both reports.
+        def accept_input():
+            if gate["used"] or gate["write"].closed or gate["flush"].closed:
+                return False
+            gate["used"] = True
+            try:
+                if _child_exited_non_destructive(stage.authority) or _child_exited_non_destructive(spawned_proc):
+                    return False
+                termios.tcflush(gate["flush"].fileno(), termios.TCIFLUSH)
+                written = gate["write"].write(b"\x01")
+                if written != 1:
+                    return False
+                gate["write"].close()
+                gate["flush"].close()
+                return True
+            except (OSError, ValueError, termios.error):
+                return False
+            finally:
+                for key in ("write", "flush"):
+                    stream = gate[key]
+                    if not stream.closed:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+
+        generation.accept_input = accept_input
         context.publish(generation)
         return {"phase": "console", "ok": True}
 

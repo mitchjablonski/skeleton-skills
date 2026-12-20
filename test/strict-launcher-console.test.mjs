@@ -1,9 +1,7 @@
 // #75 (sts-r6in): provisional console phase adapter tests. Runs over real
-// sockets, pipes, PTYs, and pinned Node processes via the launcher test seam.
-// Uses stage_authority/stage_console from lib/strict-protected-generation.py
-// when present (#75 comment 7877138852 / 53b67cc); otherwise uses an exact
-// test shim reusing the real Generation, _Challenge, and _pipe helpers.
-// Strict remains unverified.
+// sockets, pipes, PTYs, and pinned Node processes via the launcher test seam,
+// using the merged stage_authority/stage_console from
+// lib/strict-protected-generation.py (#602). Strict remains unverified.
 import { storeTest, storeRoot } from "./ext4-store-root.mjs";
 import { test as plainTest } from "node:test";
 import assert from "node:assert/strict";
@@ -177,9 +175,10 @@ def make_dirs():
     project = os.path.join(base, "pj")
     scratch = os.path.join(base, "sc")
     private = os.path.join(base, "pr")
-    for p in (store_parent, project):
+    for p in (store_parent, project, scratch, private):
         os.makedirs(p, mode=0o700)
         os.chmod(p, 0o700)
+    assert len(private.encode("utf-8")) <= 39, f"private_parent too long: {private}"
     return base, store_parent, project, scratch, private
 
 def make_ok_preflight(node_bin=None, node_sha=None, allow_self=True):
@@ -198,11 +197,42 @@ def make_ok_directories(store_parent, project, scratch, private):
     return dirs_mod["make_directories"](
         store_parent=store_parent,
         project=project,
-        scratch_path=scratch,
-        private_path=private,
+        scratch_parent=scratch,
+        private_parent=private,
         first_enrollment=True,
         check_history=lambda *a: None,
     )
+
+def fionread(fd):
+    import array
+    buf = array.array("i", [0])
+    fcntl.ioctl(fd, termios.FIONREAD, buf, True)
+    return buf[0]
+
+def wait_for_bytes(fd, expected, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while fionread(fd) < expected and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return fionread(fd)
+
+READINESS_HAS_ACCEPT_INPUT = "_NONINTERACTIVE" in readiness_mod
+
+def run_readiness_with_gate(real_readiness, c, *, on_before_accept=None):
+    gen = c.published("console")
+    if READINESS_HAS_ACCEPT_INPUT:
+        if on_before_accept is not None:
+            orig = gen.accept_input
+            def wrapped_accept():
+                return on_before_accept(orig)
+            gen.accept_input = wrapped_accept
+        return real_readiness(c)
+    res = real_readiness(c)
+    if res.get("ok") is True:
+        if on_before_accept is not None:
+            assert on_before_accept(gen.accept_input) is True
+        else:
+            assert gen.accept_input() is True
+    return res
 
 def spawn_authority(fd, *, commit_log="", accepted_code="", state=None):
     return subprocess.Popen(
@@ -322,13 +352,14 @@ def make_adapters(base, *, preflight_fn=None, dirs_fn=None, select_fn=None, cons
     adapters["history"] = history
     adapters["authority"] = authority
     adapters["console"] = console_fn or make_console(select_fn or default_select, **kwargs)
-    adapters["readiness"] = readiness_fn or make_readiness(lambda c: {
+    base_readiness = make_readiness(lambda c: {
         "enrollment": c.published("history")["enrollment"],
         "selection": c.published("history")["selection"],
         "authority": c.published("authority")["process"],
         "state": c.published("authority")["binding"],
         "generation": c.published("console"),
     })
+    adapters["readiness"] = readiness_fn or (lambda c: run_readiness_with_gate(base_readiness, c))
     adapters["listener"] = listener_fn or ok
     adapters["agent"] = agent_fn or (lambda c: (c.own_child(lambda: object(), lambda h: None, lambda h: True), ok(c))[1])
     return adapters
@@ -401,16 +432,29 @@ t("end-to-end console -> readiness -> PTY gating/commands -> launch_report -> cl
 before = held_fds()
 base, sp, pj, sc, pr = make_dirs()
 commit_log = os.path.join(base, "commits.jsonl")
-ptys, seen = [], {}
+ptys, seen, gate_checked, dup_holders = [], {}, [], []
+
+def open_read(p):
+    with open(p, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+def close_dup_holders():
+    while dup_holders:
+        fd = dup_holders.pop()
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 def listener_check(c):
     gen = c.published("console")
     term = ptys[0]
     seen["owns_fg"] = term.owns_foreground(gen.console)
+    seen["lasting"] = any(rec.handle is gen.console and rec.lasting is True for rec in c._supervisor.children)
     # Inspect console child fds, env, cwd, and slave mode.
     child_pid = gen.console.pid
     seen["cwd"] = os.readlink(f"/proc/{child_pid}/cwd")
-    with open(child_pid_env := f"/proc/{child_pid}/environ", "rb") as fh:
+    with open(f"/proc/{child_pid}/environ", "rb") as fh:
         env_raw = fh.read()
     seen["env"] = env_raw
     # Slave fd was closed in parent after spawn.
@@ -427,9 +471,9 @@ def listener_check(c):
     seen["pts_mode"] = stat.S_IMODE(slave_st.st_mode) if slave_st else None
     seen["pts_open"] = slave_st is not None
 
-    # After readiness completed, banner is already emitted.
+    # After readiness + accept_input completed, banner is already emitted.
     banner = read_until(term.master.fileno(), b"SKELETON STRICT CONTROL\r\n")
-    # Pre-readiness bytes must have been discarded: no approve occurred.
+    # Pre-gate bytes must have been flushed by accept_input: no approve occurred.
     assert not os.path.exists(commit_log) or open_read(commit_log) == ""
     assert b"Recorded:" not in banner
 
@@ -448,20 +492,18 @@ def listener_check(c):
     rec = read_until(term.master.fileno(), b"Recorded: approve")
     assert b"revision 1" in rec, rec
 
-    # Downstream launch_report() (agent phase's pipe) still works and sees revision 1.
+    # Downstream launch_report() (agent phase's pipe) still works and sees revision 1 / live admissions.
     lrep = gen.launch_report()
     seen["launch_rev"] = lrep.state["revision"]
     seen["launch_phase"] = lrep.state["phase"]
+    seen["launch_admissions"] = lrep.state["admissions"]
     return {"phase": c.phase, "ok": True}
-
-def open_read(p):
-    with open(p, "r", encoding="utf-8") as fh:
-        return fh.read()
 
 def pre_readiness_select(c):
     term = PrivateTerminal.open()
     ptys.append(term)
-    # Pre-spawn bytes exercise kernel termios.tcflush(TCIFLUSH) before spawn.
+    dup_holders.append(os.dup(term.slave.fileno()))
+    # Pre-spawn bytes (18 bytes) must stay queued unread until accept_input() flushes them.
     write_all(term.master.fileno(), b"approve K7M2-QX9D\r")
     return {"stage": c.published("authority")["stage"], "terminal": term.descriptor()}
 
@@ -473,28 +515,43 @@ real_readiness = make_readiness(lambda c: {
     "generation": c.published("console"),
 })
 def gated_readiness(c):
-    # Post-spawn, pre-readiness bytes exercise the worker's !admittingCommands gate.
+    # Post-spawn, pre-gate bytes (18 more bytes = 36 total) prove ZERO worker reads
+    # start before accept_input(), and accept_input() flushes all 36 via tcflush.
     term = ptys[0]
+    dup_slave = dup_holders[0]
     write_all(term.master.fileno(), b"approve K7M2-QX9D\r")
-    time.sleep(0.15)
-    return real_readiness(c)
+    def verify_gate(orig_accept):
+        assert wait_for_bytes(dup_slave, 36, timeout=2.0) == 36
+        assert select.select([term.master.fileno()], [], [], 0)[0] == [], "banner emitted before accept_input"
+        ok_accept = orig_accept()
+        assert ok_accept is True
+        assert fionread(dup_slave) == 0, "accept_input did not tcflush queued PTY bytes"
+        assert orig_accept() is False, "accept_input must be single-use"
+        gate_checked.append(True)
+        return ok_accept
+    return run_readiness_with_gate(real_readiness, c, on_before_accept=verify_gate)
 
-ad = make_adapters(
-    base,
-    select_fn=pre_readiness_select,
-    readiness_fn=gated_readiness,
-    listener_fn=listener_check,
-    accepted_code="K7M2-QX9D",
-    commit_log=commit_log,
-)
-res = rehearse(ad)
+try:
+    ad = make_adapters(
+        base,
+        select_fn=pre_readiness_select,
+        readiness_fn=gated_readiness,
+        listener_fn=listener_check,
+        accepted_code="K7M2-QX9D",
+        commit_log=commit_log,
+    )
+    res = rehearse(ad)
+finally:
+    close_dup_holders()
 assert res is None, res
+assert gate_checked == [True], gate_checked
 assert seen["owns_fg"] is True, seen
+assert seen["lasting"] is True, seen
 assert seen["cwd"] == "/", seen
 assert seen["env"] == b"", seen
 assert seen["slave_closed"] is True, seen
 assert seen["pts_open"] is True and seen["pts_mode"] == 0o600, seen
-assert seen["launch_rev"] == 1 and seen["launch_phase"] == "fill", seen
+assert seen["launch_rev"] == 1 and seen["launch_phase"] == "fill" and seen["launch_admissions"] == "live", seen
 with open(commit_log, "r", encoding="utf-8") as fh:
     lines = [json.loads(l) for l in fh.read().splitlines()]
 assert len(lines) == 1 and lines[0]["code"] == "K7M2-QX9D", lines
@@ -541,14 +598,20 @@ with open(child_script, "w", encoding="utf-8") as fh:
         "def ok(c): return {'phase': c.phase, 'ok': True}\n"
         "ad = {p: ok for p in launcher['PHASES']}\n"
         "ad['preflight'] = preflight_mod['make_preflight'](expected_receipt=rc, observe_runtime=lambda p,c: rc, observe_seccomp=lambda c: sc_obs, observe_isolation=lambda c: iso, node_path=DATA['nodeBin'], allow_self_owned_node=True)\n"
-        "ad['directories'] = dirs_mod['make_directories'](store_parent=DATA['sp'], project=DATA['pj'], scratch_path=DATA['sc'], private_path=DATA['pr'], first_enrollment=True, check_history=lambda *a: None)\n"
+        "ad['directories'] = dirs_mod['make_directories'](store_parent=DATA['sp'], project=DATA['pj'], scratch_parent=DATA['sc'], private_parent=DATA['pr'], first_enrollment=True, check_history=lambda *a: None)\n"
         "ad['history'] = lambda c: (c.publish({'enrollment':enr,'selection':SEL}), ok(c))[1]\n"
         "def auth(c):\n"
         "    s = stage_authority(enr, lambda fd: subprocess.Popen([DATA['nodeBin'],'--input-type=module','-e',DATA['authorityJs'],str(fd),json.dumps({**STATE,'admissions':'live'}),'',''], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(fd,), cwd=os.getcwd(), env={}, start_new_session=True), reconcile_history=lambda e: e is enr)\n"
         "    c.publish({'schema':'strict-launcher-authority/v1','process':s.authority,'stage':s,'binding':STATE,'updates':None}); return ok(c)\n"
         "ad['authority'] = auth\n"
         "ad['console'] = console_mod['make_console'](lambda c: {'stage':c.published('authority')['stage'],'terminal':{'tty':slave_io,'acquireCtty':True,'closeAfterSpawn':True,'release':None}}, stage_console=stage_console)\n"
-        "ad['readiness'] = readiness_mod['make_adapter'](lambda c: {'enrollment':enr,'selection':SEL,'authority':c.published('authority')['process'],'state':STATE,'generation':c.published('console')})\n"
+        "_base_r = readiness_mod['make_adapter'](lambda c: {'enrollment':enr,'selection':SEL,'authority':c.published('authority')['process'],'state':STATE,'generation':c.published('console')})\n"
+        "def _run_r(c):\n"
+        "    res = _base_r(c)\n"
+        "    if res.get('ok') is True and '_NONINTERACTIVE' not in readiness_mod:\n"
+        "        assert c.published('console').accept_input() is True\n"
+        "    return res\n"
+        "ad['readiness'] = _run_r\n"
         "def wait_here(c):\n"
         "    g = c.published('console')\n"
         "    with open(info_path, 'w') as fh: fh.write(json.dumps({'console': g.console.pid, 'authority': g.authority.pid}))\n"
@@ -945,7 +1008,7 @@ r = rehearse(make_adapters(base, preflight_fn=bad_sha_pf, dirs_fn=synth_dirs(sp,
 assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
 assert taken == [], "bad Node sha256 must not consume stage"
 
-# Node inside excluded root (project)
+# Node inside excluded root (project): pre-check refuses before select/stage.
 base, sp, pj, sc, pr = make_dirs()
 proj_node = os.path.join(pj, "node")
 with open(DATA["nodeBin"], "rb") as _src, open(proj_node, "wb") as _dst:
@@ -956,6 +1019,25 @@ def proj_pf(c):
     return ok(c)
 r = rehearse(make_adapters(base, preflight_fn=proj_pf, dirs_fn=synth_dirs(sp, pj, sc, pr)))
 assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+
+# Spawn-time excluded_roots check: bypass _open_pinned_executable pre-check so
+# only _own_pinned_child enforces excluded_roots when spawning the worker.
+base, sp, pj, sc, pr = make_dirs()
+proj_node_2 = os.path.join(pj, "node")
+with open(DATA["nodeBin"], "rb") as _src, open(proj_node_2, "wb") as _dst:
+    _dst.write(_src.read())
+os.chmod(proj_node_2, 0o755)
+def proj_pf_2(c):
+    c.publish({"node": {"path": proj_node_2, "sha256": DATA["nodeSha"], "allowSelfOwned": True}})
+    return ok(c)
+_c_globals_ex = console_mod["make_console"].__globals__
+_orig_open_pin = _c_globals_ex["_open_pinned_executable"]
+_c_globals_ex["_open_pinned_executable"] = lambda *a, **kw: open(proj_node_2, "rb")
+try:
+    r = rehearse(make_adapters(base, preflight_fn=proj_pf_2, dirs_fn=synth_dirs(sp, pj, sc, pr)))
+finally:
+    _c_globals_ex["_open_pinned_executable"] = _orig_open_pin
+assert (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), r
 
 # Missing worker and symlink worker
 base, sp, pj, sc, pr = make_dirs()
@@ -1025,6 +1107,252 @@ assert r["phase"] == "console" and r["code"] == "deadline-exceeded", r
 base, sp, pj, sc, pr = make_dirs()
 r = rehearse(make_adapters(base, readiness_fn=lambda c: {"phase": "readiness", "ok": False, "code": "prerequisite-unavailable"}))
 assert (r["phase"], r["code"], r["cleanup"]) == ("readiness", "prerequisite-unavailable", "stopped"), r
+
+assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
+`, node, base);
+});
+
+t("idle console exits promptly on authority death with zero keystrokes", (node, base) => {
+  runPy(String.raw`
+before = held_fds()
+base, sp, pj, sc, pr = make_dirs()
+ptys = []
+def listener_kill_auth(c):
+    gen = c.published("console")
+    term = ptys[0]
+    read_until(term.master.fileno(), b"SKELETON STRICT CONTROL\r\n")
+    # Send NO keystrokes: epoll-backed tty.ReadStream must exit promptly when authority dies.
+    os.kill(gen.authority.pid, signal.SIGKILL)
+    assert wait_for_waitable_child(gen.authority.pid, timeout=2.0)
+    assert wait_for_waitable_child(gen.console.pid, timeout=2.0), "idle console hung after authority death"
+    return {"phase": c.phase, "ok": True}
+
+ad = make_adapters(base, ptys=ptys, listener_fn=listener_kill_auth)
+res = rehearse(ad)
+assert (res["phase"], res["code"], res["cleanup"]) == ("browser", "step-failed", "stopped"), res
+assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
+`, node, base);
+});
+
+t("refused readiness, dead-peer accept_input, malformed gate frames, and premature gate leave input closed", (node, base) => {
+  runPy(String.raw`
+before = held_fds()
+
+# Case A: launcher refuses at readiness without calling accept_input().
+base, sp, pj, sc, pr = make_dirs()
+commit_log = os.path.join(base, "refused-commits.jsonl")
+ptys = []
+def refusing_readiness(c):
+    write_all(ptys[0].master.fileno(), b"approve K7M2-QX9D\r")
+    return {"phase": "readiness", "ok": False, "code": "prerequisite-unavailable"}
+res = rehearse(make_adapters(base, ptys=ptys, readiness_fn=refusing_readiness, accepted_code="K7M2-QX9D", commit_log=commit_log))
+assert (res["phase"], res["code"], res["cleanup"]) == ("readiness", "prerequisite-unavailable", "stopped"), res
+assert not os.path.exists(commit_log)
+
+# Case B: accept_input() returns False when console or authority dies before the gate fires.
+for target in ("console", "authority"):
+    base, sp, pj, sc, pr = make_dirs()
+    seen_accept = []
+    def dead_before_accept(c, tgt=target, sa=seen_accept):
+        gen = c.published("console")
+        proc = gen.console if tgt == "console" else gen.authority
+        os.kill(proc.pid, signal.SIGKILL)
+        assert wait_for_waitable_child(proc.pid, timeout=2.0)
+        sa.append(gen.accept_input())
+        return {"phase": "readiness", "ok": False, "code": "step-failed"}
+    res = rehearse(make_adapters(base, readiness_fn=dead_before_accept))
+    assert (res["phase"], res["code"], res["cleanup"]) == ("readiness", "step-failed", "stopped"), res
+    assert seen_accept == [False], (target, seen_accept)
+
+# Case C: direct worker gate-frame tests (positive control + 4 refusal frames).
+def run_direct_gate(mode):
+    base, sp, pj, sc, pr = make_dirs()
+    clog = os.path.join(base, f"direct-{mode}.jsonl")
+    term = PrivateTerminal.open()
+    dup_slave = os.dup(term.slave.fileno())
+    gate_r, gate_w = os.pipe()
+    auth_sock, con_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    init_r, init_w = os.pipe()
+    rs_r, rs_w = os.pipe()
+    rr_r, rr_w = os.pipe()
+    ls_r, ls_w = os.pipe()
+    lr_r, lr_w = os.pipe()
+    auth_proc = None
+    worker_proc = None
+    try:
+        auth_proc = spawn_authority(auth_sock.fileno(), commit_log=clog, accepted_code="K7M2-QX9D")
+        auth_sock.close()
+        worker_proc = subprocess.Popen(
+            [DATA["nodeBin"], os.path.abspath("lib/strict-launcher-console-worker.mjs"),
+             *map(str, (con_sock.fileno(), init_w, rs_r, rr_w, ls_r, lr_w, term.slave.fileno(), gate_r))],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(con_sock.fileno(), init_w, rs_r, rr_w, ls_r, lr_w, term.slave.fileno(), gate_r),
+            cwd="/", env={}, start_new_session=True,
+        )
+        con_sock.close()
+        for fd in (init_w, rs_r, rr_w, ls_r, lr_w, gate_r):
+            os.close(fd)
+        term.slave.close()
+        # Drain initial report through EOF.
+        init_buf = bytearray()
+        while True:
+            chunk = os.read(init_r, 1024)
+            if not chunk:
+                break
+            init_buf.extend(chunk)
+        assert json.loads(init_buf.decode("utf-8"))["admissions"] == "live"
+        # Queue 18 bytes in PTY before gate.
+        write_all(term.master.fileno(), b"approve K7M2-QX9D\r")
+        assert wait_for_bytes(dup_slave, 18, timeout=2.0) == 18
+        if mode == "premature":
+            os.write(gate_w, b"\x01")
+            os.close(gate_w)
+            gate_w = None
+            rc = worker_proc.wait(timeout=3.0)
+            assert rc == 4, (mode, rc)
+            assert select.select([term.master.fileno()], [], [], 0)[0] == [], "premature gate emitted banner"
+            assert fionread(dup_slave) == 18, "premature gate read terminal bytes"
+            assert not os.path.exists(clog)
+            return
+        # Exchange readiness challenge and drain reply through EOF.
+        os.write(rs_w, os.urandom(32))
+        os.close(rs_w)
+        rs_w = None
+        rr_buf = bytearray()
+        while True:
+            chunk = os.read(rr_r, 1024)
+            if not chunk:
+                break
+            rr_buf.extend(chunk)
+        assert json.loads(rr_buf.decode("utf-8"))["state"]["admissions"] == "live"
+        if mode == "valid":
+            termios.tcflush(dup_slave, termios.TCIFLUSH)
+            os.write(gate_w, b"\x01")
+            os.close(gate_w)
+            gate_w = None
+            read_until(term.master.fileno(), b"SKELETON STRICT CONTROL\r\n")
+            write_all(term.master.fileno(), b"status\r")
+            read_until(term.master.fileno(), b"Phase skeleton")
+            assert not os.path.exists(clog)
+            return
+        payload = {"empty": b"", "wrong_byte": b"\x02", "extra_bytes": b"\x01\x01"}[mode]
+        if payload:
+            os.write(gate_w, payload)
+        os.close(gate_w)
+        gate_w = None
+        rc = worker_proc.wait(timeout=3.0)
+        assert rc == 4, (mode, rc)
+        assert select.select([term.master.fileno()], [], [], 0)[0] == [], f"{mode} emitted banner"
+        assert fionread(dup_slave) == 18, f"{mode} read terminal bytes"
+        assert not os.path.exists(clog)
+    finally:
+        for fd in (gate_w, init_r, rs_w, rr_r, ls_w, lr_r, dup_slave):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if worker_proc is not None and worker_proc.poll() is None:
+            worker_proc.kill()
+            worker_proc.wait(timeout=3.0)
+        if auth_proc is not None and auth_proc.poll() is None:
+            auth_proc.kill()
+            auth_proc.wait(timeout=3.0)
+        for s in (auth_sock, con_sock):
+            try:
+                s.close()
+            except OSError:
+                pass
+        term.close()
+
+for m in ("valid", "empty", "wrong_byte", "extra_bytes", "premature"):
+    run_direct_gate(m)
+
+assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
+`, node, base);
+});
+
+t("launch_report reflects revoked admissions after end -> yes", (node, base) => {
+  runPy(String.raw`
+before = held_fds()
+base, sp, pj, sc, pr = make_dirs()
+ptys, seen = [], {}
+def listener_revoke(c):
+    gen = c.published("console")
+    term = ptys[0]
+    read_until(term.master.fileno(), b"SKELETON STRICT CONTROL\r\n")
+    write_all(term.master.fileno(), b"end\r")
+    read_until(term.master.fileno(), b"Type yes to continue")
+    write_all(term.master.fileno(), b"yes\r")
+    read_until(term.master.fileno(), b"New decisions are now closed")
+    lrep = gen.launch_report()
+    seen["admissions"] = lrep.state["admissions"]
+    return {"phase": c.phase, "ok": True}
+
+res = rehearse(make_adapters(base, ptys=ptys, listener_fn=listener_revoke))
+assert res is None, res
+assert seen["admissions"] == "revoked", seen
+assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
+`, node, base);
+});
+
+t("foreign PTY uid and invalid Generation objects refuse evidence-invalid", (node, base) => {
+  runPy(String.raw`
+before = held_fds()
+
+# Foreign PTY st_uid check on _validate_terminal_tty (positive control + foreign uid).
+_c_globals = console_mod["make_console"].__globals__
+_validate_tty = _c_globals["_validate_terminal_tty"]
+_c_os = _c_globals["os"]
+_orig_fstat = _c_os.fstat
+_t = PrivateTerminal.open()
+try:
+    _fd = _t.slave.fileno()
+    assert _validate_tty(_t.slave, acquire_ctty=True, excluded_roots=()) == _fd
+    class _FakeStat:
+        def __init__(self, real):
+            self.st_mode = real.st_mode
+            self.st_uid = _c_os.geteuid() + 1
+    def _fake_fstat(fd):
+        real = _orig_fstat(fd)
+        return _FakeStat(real) if fd == _fd else real
+    _c_os.fstat = _fake_fstat
+    try:
+        assert _validate_tty(_t.slave, acquire_ctty=True, excluded_roots=()) is None
+    finally:
+        _c_os.fstat = _orig_fstat
+finally:
+    _t.close()
+
+# _validate_generation single-cause refusals via wrapped stage_fn.
+def bad_gen(name, mutate):
+    base, sp, pj, sc, pr = make_dirs()
+    def wrap_stage(stage, launch_console, *, refresh=False, launch_check=False):
+        gen = stage_console(stage, launch_console, refresh=refresh, launch_check=launch_check)
+        return mutate(gen)
+    res = rehearse(make_adapters(base, stage_fn=wrap_stage))
+    assert (res["phase"], res["code"], res["cleanup"]) == ("console", "evidence-invalid", "stopped"), (name, res)
+
+def _drop_close_reports(g):
+    class _NoClose:
+        enrollment = g.enrollment
+        authority = g.authority
+        console = g.console
+        reader = g.reader
+        restart = g.restart
+        launch = g.launch
+    g.close_reports()
+    return _NoClose()
+
+bad_gen("missing_close_reports", _drop_close_reports)
+bad_gen("wrong_enrollment", lambda g: (setattr(g, "enrollment", object()), g)[1])
+bad_gen("wrong_authority", lambda g: (setattr(g, "authority", object()), g)[1])
+bad_gen("wrong_console", lambda g: (setattr(g, "console", object()), g)[1])
+bad_gen("closed_reader", lambda g: (g.reader.close(), g)[1])
+bad_gen("closed_restart_request", lambda g: (g.restart.request.close(), g)[1])
+bad_gen("closed_restart_reader", lambda g: (g.restart.reader.close(), g)[1])
+bad_gen("closed_launch_request", lambda g: (g.launch.request.close(), g)[1])
+bad_gen("closed_launch_reader", lambda g: (g.launch.reader.close(), g)[1])
 
 assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
