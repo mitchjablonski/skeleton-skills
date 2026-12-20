@@ -50,10 +50,10 @@ class Seat:
 
     def _look(self):
         wslg, local = self._mounts()
-        top = _entry(self._wslg, stat.S_ISDIR)
+        top = _entry(self._wslg, stat.S_ISDIR)[:2]  # No time: WSLg's audio sockets and logs change it.
         folder, socket = (self._both(name, kind) for name, kind in (("", stat.S_ISDIR), ("/X0", stat.S_ISSOCK)))
         # The table and the files must agree, or something else is mounted on top.
-        if any(f"{os.major(device)}:{os.minor(device)}" != wslg[1] for device, _, _ in (top, folder, socket)):
+        if any(f"{os.major(device)}:{os.minor(device)}" != wslg[1] for device, *_ in (top, folder, socket)):
             raise _Wrong("evidence-invalid")
         self._no_abstract()
         # stat follows these links, and the inode is the namespace's number.
@@ -82,8 +82,10 @@ class Seat:
 
     def _mounts(self):
         """(id, device) of WSLg's tmpfs, and of the read-only view of its X directory."""
-        with open(self._table, encoding="utf-8", errors="surrogateescape") as file:
-            rows = [line.split() for line in file]
+        # As the kernel writes it: it escapes only space, tab, newline and backslash in a
+        # path, so any other whitespace there must not end a field or a row.
+        with open(self._table, encoding="utf-8", errors="surrogateescape", newline="\n") as file:
+            rows = [line.rstrip("\n").split(" ") for line in file]
         found = {}
         for row in rows:
             number, _, device, root, where, options = row[:6]

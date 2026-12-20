@@ -744,8 +744,8 @@ been run with a stand-in browser that never opens a display.
   imitate the window.
 
 **Seat check** (`lib/strict-launcher-seat.py`, window mode only). Just before Chrome starts,
-and again once the page has loaded, the phase checks that `:0` is WSLg's display and still
-the same one. After a launcher restart it must also match the first check. It only
+and again once the page has loaded, the phase checks that `:0` has WSLg's layout and hasn't
+changed. After a launcher restart it must also match the first check. It only
 stats files and reads the mount table and `/proc/net/unix`. It never opens or connects to
 the socket.
 - `/mnt/wslg` and `/tmp/.X11-unix` must each be mounted once, from one tmpfs. The second must
@@ -756,12 +756,14 @@ the socket.
   or not. X clients may try it before the file. WSLg's own server is in another network
   namespace, so one listed here isn't WSLg's.
 - Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
-  not have changed. Any file added to or removed from either directory counts as a change.
+  not have changed. Any file added to or removed from the X directory counts as a change. For
+  `/mnt/wslg` itself only a replacement does, because WSLg's audio sockets and logs are there too.
 
 A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else is
 `evidence-invalid`, and it stays that way until a new launch.
 
 **What the seat check can't promise:**
+- that it is WSLg's own socket. The same user could replace `X0` before the first check;
 - who listens on the socket, or that anyone does;
 - which server Chrome reached. The list shows only this network namespace, and only at the
   moment it's read. An abstract listener that starts later, or comes and goes between the two
