@@ -278,6 +278,77 @@ will never come from `PATH`, the workspace or an operator-supplied executable.
 **Not shown yet:** any real phase, namespace or client. The tests use injected
 adapters and plain child processes.
 
+## History phase
+
+`lib/strict-launcher-history.py` is a **provisional** adapter, for Codex to take
+over or review. **Its slot is still empty.** It only reopens history. It never
+enrolls, and it starts nothing that outlives it.
+
+**What it does.** It runs the pinned Node twice, each time as a one-shot helper
+(`lib/strict-launcher-history-helper.mjs`):
+1. **Inspect** only reads. It checks the mount, a leftover authority lock, saved
+   stop requests, the enrollment pin and the selection. It can only refuse.
+2. **Open** runs `checkRetainedStopReceipt` (if an earlier session has a saved
+   stop) and `reopenSelectedHistory`. Only these can accept. They take locks and
+   sync, so this step runs inside `mutation()`.
+
+**Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
+
+| Input | Value |
+| --- | --- |
+| `selection` | The eight fields `reopenSelectedHistory` takes, including `authorityInstanceId`, the enrollment pin |
+| `projectIdentity` | The enrolled project's `path`, `dev` and `ino`. No stored record holds them |
+| `savedStop` | `None`, which is the host saying there is none, or an earlier session's `storeParent` and stop `pins` |
+
+**Published:** `enrollment` (the object every later phase must pass on), `selection`,
+`projectIdentity` and `captures`, the checked capture store path.
+
+| Refusal | Cause |
+| --- | --- |
+| `prerequisite-unavailable` | No pins, no usable operator mount policy, or a first enrollment |
+| `evidence-invalid` | Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
+| `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
+
+**An unknown outcome is not remembered.** The adapter keeps it only in memory, and
+any refusal ends the launcher process, so in practice that protects nothing. The next
+start forgets it, and may accept a good read after a failed sync. Only a leftover lock
+or a saved stop request persists, because it is on disk and nothing here clears it.
+This is safe only while the slot is empty.
+
+**Project changes it can't see:**
+- a directory deleted and recreated that gets the same inode number at the same path;
+- a disk image or snapshot restored with the same path, device and inode;
+- any change to the files inside. Only captures cover content;
+- a swap after `directories` looked.
+
+It can also refuse an unchanged project, because device numbers may change across a reboot.
+
+**Questions for Codex.** The numbers are fixed, because #75 refers to them.
+
+Blocks attaching this slot:
+- **1.** Where do the enrollment pin and the project identity live, who writes them at
+  enrollment, and who updates the selection after each commit?
+- **3.** A new launcher process has no memory of an unknown outcome. Where is it recorded?
+- **4.** How does the host learn of an earlier saved stop without being told? This phase
+  can only see requests beside its own history.
+- **6.** Who does the first enrollment, and in which phase?
+- **7.** Who keeps other writers out between this check and the authority opening the store?
+
+Blocks `restart`:
+- **5.** A receipt matches only a revoked session, and only a live one can be reopened. So any
+  saved request beside a live history refuses. Is that right?
+
+Blocks the `authority` and `console` slots:
+- **9.** `stage_generation` starts the authority and the console in one call. Which phase owns it?
+
+Can wait:
+- **2.** `withProtectedHistory` answers `history-reconciliation-required` for both a definite
+  refusal and a storage error, and `history-refused` can hide a failed sync. This phase
+  calls both unknown. The mount and filesystem checks also hide read errors, which
+  show up here as a missing policy or `evidence-invalid`. Can the library tell them apart?
+- **8.** `bind_stop_reconciliation` runs Node by path, not through `run_pinned_helper`. Should it change?
+- **10.** Should the project identity leave out the device number, as the mount approval does?
+
 ## Listener phase
 
 `lib/strict-launcher-listener.py` is a draft adapter. **Its slot is still
