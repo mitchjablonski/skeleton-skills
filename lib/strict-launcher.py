@@ -323,7 +323,9 @@ class _Supervisor:
         # The adapter's word isn't enough: every owned exit is proven here too.
         cleanup = self.teardown(False)
         if cleanup != "stopped":
-            return self.refuse("step-failed", cleanup)
+            # Normal teardown attempted every release. A handle may remain
+            # even though the scratch it referred to has already been removed.
+            return self.refuse("step-failed", "unproven")
         self.input_exposed = False  # Stop settled the writers and every exit was proven.
         return None
 

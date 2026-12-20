@@ -313,6 +313,14 @@ log.clear()
 check(rehearse(steps(console=streams, readiness=open_gate, agent=bad_close)), "stop", "store-outcome-unknown", "unproven")
 assert not any(event.startswith(("remove:", "close:")) for event in log)
 check(rehearse(steps(readiness=open_gate, agent=ending, stop=fail)), "stop", "store-outcome-unknown", "retained")
+def partial_release(c):
+    c.own_stream(lambda: "link", lambda _: False)
+    return ending(c)
+for gate, code in ((ok, "step-failed"), (open_gate, "store-outcome-unknown")):
+    log.clear()
+    result = rehearse(steps(readiness=gate, agent=partial_release), restarts=1)
+    check(result, "stop", code, "unproven")
+    assert "remove:scratch" in log and "restart" not in log
 check(rehearse(steps(readiness=open_gate, agent=ending, restart=fail), restarts=1),
       "restart", "step-failed", "stopped")
 `);
