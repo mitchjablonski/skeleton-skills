@@ -723,6 +723,17 @@ def check_protected_launch_observation():
             with patch.object(stage, 'prepare', prepare):
                 try:
                     assert launcher.admit_capture(selected, supplied, root / 'stage', stop) is None
+                    named = {
+                        'wrong-initial': 'initial report: not the current one',
+                        'unexpected-stop': 'stop receipt with nothing running',
+                        'peer-before': 'a peer exited', 'peer-loss': 'a peer exited',
+                        'wrong-state': 'launch state after ', 'stale': 'launch report: from another generation',
+                        'timeout': 'launch report: ReportTimeout', 'prepare-refused': 'stage location'}[fault]
+                    assert launcher.launch_refusal.startswith(named), (fault, launcher.launch_refusal)
+                    assert fault in ('wrong-state', 'timeout') or launcher.launch_refusal == named
+                    if fault == 'wrong-state':
+                        shown = launcher.launch_refusal.removeprefix(named).partition(' ms: ')
+                        assert shown[0].isdigit() and json.loads(shown[2]) == dict(state, revision=2)
                 except RuntimeError as exc:
                     assert fault == 'prepare-error' and str(exc) == 'prepare failed'
                 else:
@@ -805,7 +816,68 @@ def check_protected_launch_observation():
         forbidden.assert_not_called()
 
 
+def check_refusal_names():
+    """Every later refusal is still a refusal, and says which check it was."""
+    workspace = admission['capture']['WorkspaceStage']
+    cases = {
+        None: None, 'peer-fault': 'an earlier peer fault', 'finalization': 'finalization has closed', 'no-report': 'no report',
+        'enrollment': 'another enrollment is staged', 'listener': 'listener-exited',
+        'history': 'history: not settled', 'unknown-stop': 'history: the outcome of a stop is unknown',
+        'active': 'the previous fill is not proven stopped',
+        'no-gate': 'no admission gate', 'stop': 'stop receipt with nothing running', 'closed': 'admission gate: closed, or the report is out of sequence',
+        'worker': 'materialize worker', 'materialized': 'stage folder after materializing',
+        'bound': 'staged bytes do not match the capture', 'ready': 'stage folder changed before the launch',
+        'capture_ready': 'staged bytes changed before the launch', 'peer': 'a peer exited',
+        'late-listener': 'listener-exited'}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for fault, name in cases.items():
+            launcher = NamespaceLauncher('node', root, None, protected=fault not in ('no-gate', 'stop'))
+            selected = SimpleNamespace(expected=state, identity='selected', directory=root / 'history')
+            owner = launcher.current = SimpleNamespace(
+                enrollment=object() if fault == 'enrollment' else selected, reconcile_history=launcher.reconcile_history)
+            launcher.initial = initial = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+            owner.launch_report = lambda: SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+            worked = []
+
+            def listener_ready(_):
+                launcher.listener_refusal = 'listener-exited' if (
+                    fault == 'listener' or fault == 'late-listener' and worked) else None
+                return launcher.listener_refusal is None
+
+            def worker(_):
+                worked.append(True)
+                return SimpleNamespace(wait=lambda _: 23 if fault == 'worker' else 0)
+
+            launcher.listener_ready, launcher.spawn = listener_ready, worker
+            launcher.peers_live = lambda _: fault != 'peer' or not worked
+            launcher.admission = LaunchAdmission(owner, state, launcher.peers_live)
+            launcher.finalization_closed, launcher.peer_fault = fault == 'finalization', fault == 'peer-fault'
+            launcher.launch_refusal = 'left from an earlier admission'
+            if fault == 'history':
+                launcher.unsettled_history.add(selected.identity)
+            if fault == 'closed':
+                launcher.admission.invalidate()
+            if fault == 'no-gate':
+                launcher.admission = None
+            if fault == 'active':
+                launcher.active = SimpleNamespace(generation=object())
+            if fault == 'unknown-stop':
+                launcher.supervisor.stop_outcome_unknown = lambda: True
+            launched = Mock(return_value={'process': SimpleNamespace(), 'digests': 'started'})
+            with patch.multiple(workspace, prepare=lambda _: True, materialized=lambda _: fault != 'materialized',
+                                bind_capture=lambda *_: fault != 'bound', ready=lambda _: fault != 'ready',
+                                capture_ready=lambda _: fault != 'capture_ready'), \
+                    patch.object(launcher, 'launch_namespace', launched), patch.object(launcher.supervisor, 'own'), \
+                    patch.dict(admission['lifecycle'], alive_at_fault=lambda _: None):
+                admitted = launcher.admit_capture(selected, None if fault == 'no-report' else initial, root / 'stage',
+                                                  object() if fault == 'stop' else None)
+            assert (admitted, launcher.launch_refusal) == (None if fault else 'started', name), (fault, launcher.launch_refusal)
+            assert launched.call_count == (fault is None), fault
+
+
 def check():
+    check_refusal_names()
     check_history_reconciliation()
     check_challenge_pipes()
     check_protected_launch_observation()
