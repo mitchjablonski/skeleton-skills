@@ -242,7 +242,8 @@ the agent may run as the same user and could replace it.
 
 The refusal is `evidence-invalid` and doesn't say why. What to do:
 1. Install Node as root, from the system's packages or by unpacking the official archive
-   under `/opt`. Changing the owner of the nvm copy isn't enough, because its folders
+   under `/opt`. Give `tar` the `--no-same-owner` option there: as root it otherwise keeps
+   the owner IDs stored in the archive, which can be a normal user's. Changing the owner of the nvm copy isn't enough, because its folders
    are still the user's.
 2. Run `namei -l <path to node>`. Every entry must be root's, none may be a link, and
    none may have `w` for group or others.
