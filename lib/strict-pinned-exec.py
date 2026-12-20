@@ -415,14 +415,22 @@ def _make_group_controls():
     latched in `proven` so a later `exited()` returns `True` and a later
     `stop()` does nothing instead of signaling a reused PGID.
 
+    `exited()` returns `False` only while the leader runs. Once it is dead, and
+    until every other member is gone too, it returns `None`, so `lost_child()`
+    sees the loss before the next phase. `stop()` can still clear the rest and
+    prove the exit.
+
     If other code calls `poll()` or `wait()` on the handle first, `exited()`
-    returns `None` (so `lost_child()` treats the child as lost and stops before
+    also returns `None` (so `lost_child()` treats the child as lost and stops before
     the next phase), `stop()` skips signaling (never touching a potentially
     reused PGID), and launcher teardown reports `unproven`.
 
-    Limit: `setpgid()` descendants remain visible via session ID so `exited()`
-    stays `False` rather than claiming exit, but `os.killpg()` only signals
-    members still in the leader's process group. Descendants that call
+    Limits: `setpgid()` descendants remain visible via session ID so `exited()`
+    doesn't claim exit, but `os.killpg()` only signals members still in the
+    leader's process group. One that also keeps forking can be missed: its next
+    child may start behind the scan. Where `/proc` is mounted with `hidepid`,
+    other users' entries can't be read and count as members, so no exit is ever
+    proven and every helper refuses. Descendants that call
     `setsid()` escape both group and session tracking, so callers must only
     run fixed helpers/workers that never start a new session.
     """
@@ -503,19 +511,21 @@ def _make_group_controls():
             return None
         if wi is None:
             return False
+        # The leader is dead, so from here the answer is never False: a lasting child
+        # that died is lost, whether or not a descendant lives. stop() can still prove it.
         if _other_pgid_members_exist(proc.pid, proc.pid):
-            return False
+            return None
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, OSError):
             pass
         if _other_pgid_members_exist(proc.pid, proc.pid):
-            return False
+            return None
         try:
             proc.wait(timeout=0.5)
         except (subprocess.TimeoutExpired, OSError):
-            return False
-        return _confirm_pgid_gone(proc, time.monotonic() + 0.25)
+            return None
+        return _confirm_pgid_gone(proc, time.monotonic() + 0.25) or None
 
     return (stop, exited)
 
@@ -614,7 +624,7 @@ def own_pinned_child(
     first, `exited()` returns `None` (so `lost_child()` detects the dead child
     and stops before the next phase), `stop()` skips signaling, and teardown
     reports `unproven`. `setpgid()` descendants stay visible via session ID
-    (`exited()` stays `False`), while `os.killpg()` only signals the leader's
+    (`exited()` never returns `True`), while `os.killpg()` only signals the leader's
     process group. Does not track `setsid()` descendants.
     """
     if type(lasting) is not bool:

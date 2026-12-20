@@ -517,7 +517,7 @@ def check_own_session(c):
     return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
 assert run_with({"agent": check_own_session}) == refusal("agent", "prerequisite-unavailable", "stopped")
 
-# 2. Descendant outliving leader keeps exited() False and leader unreaped until stop() kills group and latches.
+# 2. Descendant outliving leader: exited() returns None, with the leader unreaped until stop() kills group and latches.
 desc_state = {}
 def check_descendant_unreaped(c):
     cc = CaptureCtx(c)
@@ -543,7 +543,7 @@ def check_descendant_unreaped(c):
         sleep_pid = int(data.decode("utf8").strip())
         desc_state["sleep_pid"] = sleep_pid
         stop, exited = cc.calls[0][1], cc.calls[0][2]
-        assert exited(proc) is False, "exited() must be False while descendant sleep lives"
+        assert exited(proc) is None, "a dead leader is lost, even while its descendant lives"
         assert proc.returncode is None, "leader must stay unreaped while descendant lives"
         os.kill(sleep_pid, 0)
         stop(proc)
@@ -704,7 +704,7 @@ for i in range(6):
         proc = own_pinned_child(cc, DATA["nodeBin"], DATA["nodeSha"], ["-e", fork_script], allow_self_owned=True, lasting=True)
         os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
         stop, exited = cc.calls[0][1], cc.calls[0][2]
-        assert exited(proc) is False, f"iter {i}: exited() returned True while forking group active"
+        assert exited(proc) is None, f"iter {i}: exited() claimed an exit, or a live leader, while forking group active"
         stop(proc)
         assert exited(proc) is True, f"iter {i}: exited() failed to prove exit after stop()"
         try:
@@ -787,12 +787,12 @@ def fake_alive_killpg(pgid, sig):
     return orig_killpg(pgid, sig)
 os.killpg = fake_alive_killpg
 try:
-    assert e_fake(p_fake) is False, "exited() must not latch when post-reap killpg(0) succeeds"
+    assert e_fake(p_fake) is None, "exited() must not latch when post-reap killpg(0) succeeds"
 finally:
     os.killpg = orig_killpg
 assert e_fake(p_fake) is None and p_fake.returncode == 0
 
-# setpgid() descendant stays visible via session ID so exited() returns False rather than lying.
+# setpgid() descendant stays visible via session ID so exited() returns None rather than lying.
 setpgid_script = (
     "import os, subprocess, sys, time\n"
     "p = subprocess.Popen(['/usr/bin/python3', '-c', 'import os, time; os.setpgid(0, 0); time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
@@ -819,7 +819,7 @@ while time.monotonic() < spg_deadline:
 assert child_pgrp != p_spg.pid and child_sid == p_spg.pid, (p_spg.pid, child_pgrp, child_sid)
 _s_spg, e_spg = exec_mod["_make_group_controls"]()
 try:
-    assert e_spg(p_spg) is False, "setpgid() descendant must keep exited() False via session ID"
+    assert e_spg(p_spg) is None, "setpgid() descendant must keep exited() from proving an exit, via session ID"
 finally:
     try: os.kill(spg_child, signal.SIGKILL)
     except ProcessLookupError: pass
@@ -846,7 +846,7 @@ def rec_killpg(pgid, sig):
 g_exec["_other_pgid_members_exist"] = two_scan
 os.killpg = rec_killpg
 try:
-    assert e_rescan(p_rescan) is False, "rescan finding a new member must keep exited() False"
+    assert e_rescan(p_rescan) is None, "rescan finding a new member must not prove an exit"
     assert p_rescan.returncode is None, "leader must remain unreaped when rescan finds a member"
     assert (p_rescan.pid, signal.SIGKILL) in sig_calls and scan_calls[0] == 2, (sig_calls, scan_calls)
 finally:
@@ -857,4 +857,80 @@ assert e_rescan(p_rescan) is True and p_rescan.returncode == 0
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("a leader that dies while its descendant lives is lost, and each doubt about an exit counts against it", linux, () => {
+  runPy(String.raw`
+# Through the launcher: the next phase doesn't start, and stop() still clears the descendant.
+def leaves_one(c):
+    read, write = os.pipe()
+    child = own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "console.log(require('node:child_process').spawn('/bin/sleep', ['30'], { stdio: 'ignore' }).pid); setInterval(() => {}, 1000)"],
+        allow_self_owned=True, stdout=write)
+    os.close(write)
+    seen.update(leader=child, descendant=int(os.read(read, 64)))
+    os.close(read)
+    return ok(c)
+def agent(c):
+    seen["ran"] = True
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+def browser(killed):
+    def phase(c):
+        if killed:
+            os.kill(seen["leader"].pid, signal.SIGKILL)
+            os.waitid(os.P_PID, seen["leader"].pid, os.WEXITED | os.WNOWAIT)
+            os.kill(seen["descendant"], 0)
+        return ok(c)
+    return phase
+for killed, code in ((True, "step-failed"), (False, "prerequisite-unavailable")):
+    seen = {}
+    assert run_with({"listener": leaves_one, "browser": browser(killed), "agent": agent}) == refusal("agent", code, "stopped")
+    assert ("ran" in seen) is not killed and not os.path.exists("/proc/%d" % seen["descendant"]), seen
+
+names = exec_mod["_make_group_controls"].__globals__
+def dead_leader():
+    child = subprocess.Popen(["/bin/true"], start_new_session=True)
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    return child
+# A stat file that can't be read counts as a member, as under hidepid.
+me, members = "/proc/%d/stat" % os.getpid(), exec_mod["_other_pgid_members_exist"]
+def hidden(path, *args):
+    if path == me:
+        raise PermissionError(path)
+    return open(path, *args)
+child = dead_leader()
+stop, exited = exec_mod["_make_group_controls"]()
+assert members(child.pid, child.pid) is False
+names["open"] = hidden
+try:
+    assert members(child.pid, child.pid) is True and exited(child) is None and child.returncode is None
+finally:
+    del names["open"]
+assert exited(child) is True
+# The kernel won't say: not proven, and not running either.
+child = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+stop, exited = exec_mod["_make_group_controls"]()
+waitid = os.waitid
+def fails(*args):
+    raise ChildProcessError()
+os.waitid = fails
+try:
+    assert exited(child) is None
+finally:
+    os.waitid = waitid
+assert exited(child) is False
+stop(child)
+assert exited(child) is True
+# stop() looks again after its kill, and doesn't reap the leader if that look finds someone.
+child, scans = dead_leader(), []
+stop, exited = exec_mod["_make_group_controls"]()
+def second_finds_one(pgid, leader):
+    scans.append(child.returncode)
+    return len(scans) == 2
+names["_other_pgid_members_exist"] = second_finds_one
+try:
+    stop(child)
+finally:
+    names["_other_pgid_members_exist"] = members
+assert scans == [None] * 4 and child.returncode == 0 and exited(child) is True, scans
+`);
 });
