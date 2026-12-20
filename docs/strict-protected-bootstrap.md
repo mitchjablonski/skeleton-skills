@@ -416,6 +416,50 @@ This is safe only while the slot is empty.
 
 It can also refuse an unchanged project, because device numbers may change across a reboot.
 
+#### Project enrollment index (unattached)
+
+`lib/strict-launcher-enrollment.mjs` supplies `openLauncherEnrollment(directory, projectId)`
+for the outside host. The host must pin one private, pre-provisioned 0700 ext4
+directory across launches, outside scratch, projects and histories. The index
+keys records and writer locks by project ID. The host must assign exactly one
+stable ID per project across stores. Different IDs have independent locks.
+The index is neither a rollback anchor nor proof of the contents of a history.
+
+1. `read()` returns `{status, record, locked}`. The lock observation is separate
+   from the record. It is true for any entry at the lock path, even before the
+   first write, false if absent, and null if the check itself failed. It cannot
+   establish that a lock is stale or that a record is durable. Only an absent
+   record with no lock permits first
+   enrollment with explicit `predecessor: null`. A successor needs the exact
+   ended predecessor after independent stop verification. The host calls
+   `beginEnrollment({sessionId, storeParent, projectIdentity, predecessor})`
+   before creating history, then `finishEnrollment(attempt, selection)` with the
+   returned attempt and first verified selection. An interrupted enrollment
+   stays unavailable to launch.
+2. `take({selection, projectIdentity, storeParent})` changes closed to open and
+   returns a fresh JSON lease. Its `savedStop` is null on first enrollment,
+   otherwise the predecessor's store and stop pins, even for approval-only
+   launches. Only a writer
+   lock collision reports `busy`. A persistent open lease needs reconciliation.
+   Neither `read()` nor `check(lease)` writes or acquires a lock. A true check
+   is a point-in-time comparison, and the host must still reconcile history.
+3. Serialize admission with retirement. After proven exit and locked comparison,
+   `close(lease, finalSelection)` pins the same session and authority instance.
+   Only `end(lease, stopPins)` records a terminal transition, after independent
+   proof of the synced stop and exit. The stop instance identifies the receipt
+   store, distinct from the authority instance. The pins must match the leased
+   round. After a reshape, close with the new selection before a later launch
+   can end that round.
+
+Only `close` and `end` wait for contention, for up to 250 ms of retries on
+known pre-write lock collisions. This lets a competing launch finish its
+refusal. No retry removes a lock or repeats a write.
+
+A lost reply or `store-outcome-unknown` requires outside-host reconciliation.
+Never expire locks or infer success from a subsequent read. A release can fail
+after its lock disappears. The host still needs to carry this uncertainty
+across processes before attaching the adapter.
+
 **Questions for Codex.** The numbers are fixed, because #75 refers to them.
 
 Blocks attaching this slot:
