@@ -430,7 +430,7 @@ worker. It returns exactly:
 | --- | --- |
 | `late` | No full proof in time. The worker may still be running |
 | `link-failed` | The link broke, or the reply wasn't valid |
-| `updates-close-failed` | Closing the update pipe failed. The worker reports this over the link, so it is known even when the listener is dead |
+| `updates-close-failed` | Closing the update pipe failed. The worker remembers it and reports it here, so it is known even when the listener is dead. If that report fails too, the code is `exit-failed` |
 | `history-unsettled` | The history isn't live at the last known binding |
 | `exit-failed` | The worker exited with another status, or was killed |
 

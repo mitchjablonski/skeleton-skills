@@ -105,8 +105,8 @@ class _Worker:
         return replies[0]["binding"], None
 
     # What the launcher calls. The process starts no others, so its own exit is the
-    # whole proof. readiness and StopHandoff poll() it, so it can't be own_pinned_child,
-    # which can't prove an exit that a poll() has already reaped. Here only exited()
+    # whole proof. StopHandoff still poll()s it, so it can't be own_pinned_child, which
+    # can't prove an exit that a poll() has already reaped. Here only exited()
     # decides that the process is gone, for retirement and teardown alike.
 
     def stop(self, process):

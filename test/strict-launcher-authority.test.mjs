@@ -260,7 +260,17 @@ mock.method(fs, "closeSync", fd => { if (fd > 2 && fd < 100000 && fs.fstatSync(f
 mock.method(fs, "renameSync", (...args) => { rename(...args); renamed = true; });
 mock.method(fs, "fsyncSync", fd => { if (renamed) { renamed = false; throw Error("sync failed"); } sync(fd); });`, `assert console.approve() == UNAVAILABLE`],
   };
-  for (const [code, [fault, act]] of Object.entries(cases)) authority(t, fault).launch(String.raw`
+  // The report of that failed close fails too, once, with the link otherwise usable.
+  const closeFails = cases["updates-close-failed"];
+  const reportFails = [closeFails[0] + `
+const write = fs.writeSync; let failed = false;
+mock.method(fs, "writeSync", (fd, data, ...rest) => {
+  if (!failed && fd === 0 && String(data).includes("close-failed")) { failed = true; throw Error("report failed"); }
+  return write(fd, data, ...rest);
+});`, `${closeFails[1]}
+    assert console.approve()["kind"] == "committed"  # The lost listener makes the worker close its end now.
+    assert console.call("state")["admissions"] == "live"`];
+  for (const [code, [fault, act]] of [...Object.entries(cases), ["exit-failed", reportFails]]) authority(t, fault).launch(String.raw`
 def use(c, made, console):
     ${act}
     found = made["retire"](1 if "${code}" == "late" else 10)
