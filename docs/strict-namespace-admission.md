@@ -184,13 +184,19 @@ still connect the [F5 custody adapter](strict-filesystem-boundary.md#retaining-t
 protect those pins and reconcile unknown writes across a crash.
 
 The host reopens the acknowledged stop receipt and installs the captured
-output as an immutable version. It checks that publication refuses before
-final-output authority exists. After the finalizer records authority, the
+output as an immutable version. After the finalizer records authority, the
 worker begins publication, reopens the journal and recovers the exact pending
-intent. A second reopen resolves the same completed selection and accepts an
-exact retry. The worker compares the selected fixture file with the retained
+intent. A second reopen resolves the same completed selection. The worker
+compares the selected fixture file with the retained
 capture. A borrowed fill or duplicate finalization refuses. The receipt grants
 no restart.
+
+The six-second report deadline covers one publication. The offline
+[`check-finalization-retries` test](../test/strict-host-finalization.test.mjs)
+uses the same worker on separate, fresh stores. It also checks refusal before
+final-output authority exists, reads the final capture through a fresh authority
+handle and repeats both the authority record and completed publication request.
+The live worker never retries a timed-out operation.
 
 The runs report `protectedFinalizationChecked: true` and
 `strictState: unverified`. Human-observed WSLg runtime qualification remains
