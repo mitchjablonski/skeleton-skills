@@ -27,7 +27,8 @@ import sys
 import tempfile
 import time
 
-_is_canonical_abs = runpy.run_path(str(Path(__file__).resolve().with_name("strict-pinned-exec.py")))["is_canonical_abs"]
+_EXEC = runpy.run_path(str(Path(__file__).resolve().with_name("strict-pinned-exec.py")))
+_is_canonical_abs = _EXEC["is_canonical_abs"]
 _PYTHON = "/usr/bin/python3"  # Runs the launcher too.
 _PR_SET_PDEATHSIG, _PR_SET_CHILD_SUBREAPER = 1, 36
 _WALL = 0x40000000  # Wait for every kind of child, or "no children left" could be wrong.
@@ -41,25 +42,46 @@ _RECORD_SECONDS = 0.2
 # The launcher stops waiting for a stop call after 2 seconds.
 _ASK_SECONDS, _FORCE_SECONDS = 1.3, 0.3
 _URL_FILE = "data/Default/Preferences"
+_EMPTY_SECONDS = 0.3
 _PLAN_KEYS = {"storeParent", "project", "scratch", "agentHome", "writableBinds", "readOnlyBinds"}
 
 
 # --- Both sides ---
 
-def _remove(root, made):
+def _open_root(root):
+    """The profile itself. Cleanup works from this, so no path to it can be swapped for a link."""
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def _forget(folder):
+    """Empty the profile, and say whether nothing is left in it. Chrome copies the URL into
+    its history, its saved tabs and other files that change with its version, so none are
+    kept. A process that survived could write them again by path, so the directory is left
+    read-only, and only a look after that counts. Links are removed and never followed."""
+    until = time.monotonic() + _EMPTY_SECONDS
+    while True:
+        os.fchmod(folder, 0o700)
+        for name in os.listdir(folder):
+            try:
+                if stat.S_ISDIR(os.lstat(name, dir_fd=folder).st_mode):
+                    shutil.rmtree(name, ignore_errors=True, dir_fd=folder)
+                else:
+                    os.unlink(name, dir_fd=folder)
+            except OSError:
+                pass  # Still there, or it has just gone. The look below says which.
+        os.fchmod(folder, 0o500)
+        if not os.listdir(folder):
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.01)
+
+
+def _remove(root, folder):
     """Whether the profile is gone. Never removes a directory this launch didn't make."""
-    if os.path.lexists(root) and os.path.samestat(made, os.lstat(root)):
-        shutil.rmtree(root)
+    if _forget(folder) and os.path.lexists(root) and os.path.samestat(os.fstat(folder), os.lstat(root)):
+        os.rmdir(root)
     return not os.path.lexists(root)
-
-
-def _forget(root, made):
-    """Unlink the file with the URL, even if the rest of the profile has to stay."""
-    try:
-        if os.path.samestat(made, os.lstat(root)):
-            os.unlink(os.path.join(root, _URL_FILE))
-    except OSError:
-        pass  # Never written, or already gone.
 
 
 def _ended(pidfd):
@@ -140,13 +162,13 @@ def _clear():
     return False
 
 
-def _write_profile(root, url):
+def _write_profile(folder, url):
     """Give Chrome its startup page in a private file. A command line can be read
     by every user on the machine."""
     for name in ("data", "data/Default"):
-        os.mkdir(os.path.join(root, name), 0o700)
+        os.mkdir(name, 0o700, dir_fd=folder)
     preferences = {"session": {"restore_on_startup": 4, "startup_urls": [url]}}
-    with os.fdopen(os.open(os.path.join(root, _URL_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+    with os.fdopen(os.open(_URL_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder), "w") as file:
         json.dump(preferences, file)
 
 
@@ -168,26 +190,28 @@ def _watch(child):
             return
 
 
-def _scope(browser, root):
-    """Exit status 0 only if no process the browser started is left."""
-    made = os.lstat(root)
+def _scope(browser, folder, root):
+    """Exit status 0 only if no process the browser started is left. `folder` is the profile
+    that the launcher opened when it made it. `root`, its path, may lead elsewhere by now."""
+    folder = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=int(folder))  # Its own position for listing.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         return 0  # Nothing started.
     try:
         url = sys.stdin.buffer.readline(_MAX_URL)
-        if url.endswith(b"\n"):
-            _write_profile(root, url[:-1].decode("ascii"))
+        # Chrome can only be given a path, so it isn't started on another directory.
+        if url.endswith(b"\n") and os.path.samestat(os.fstat(folder), os.lstat(root)):
+            _write_profile(folder, url[:-1].decode("ascii"))
             _watch(_start_browser(browser, root, libc))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
     finally:
         cleared = _clear()
-        _forget(root, made)
+        _forget(folder)
     if not cleared:
-        return 1  # Something may still use the profile, so it stays.
+        return 1  # Something may still use the profile, so its directory stays.
     try:
-        _remove(root, made)
+        _remove(root, folder)
     except OSError:
         pass  # The launcher tries again, and reports what is left.
     return 0
@@ -208,21 +232,13 @@ class _Profile:
 
     def __init__(self, root):
         self.root = root
-        self.made = os.lstat(self.root)
+        self.folder = _open_root(root)  # Open until the launcher exits. Each launch makes one.
 
     def remove(self):
-        return _remove(self.root, self.made)
+        return _remove(self.root, self.folder)
 
-
-def _missing(path):
-    """Only a file that isn't there. One that can't be looked up fails at the start."""
-    try:
-        os.stat(path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        pass
-    return False
+    def forget(self):
+        return _forget(self.folder)
 
 
 def _overlaps(a, b):
@@ -251,8 +267,8 @@ class _Scope:
         self.profile, self.members = profile, []
         self.link, self.theirs = socket.socketpair()
         try:
-            self.process = subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, profile.root],
-                                            stdin=self.theirs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            self.process = subprocess.Popen([_PYTHON, "-I", "-S", "-B", str(Path(__file__).resolve()), browser, str(profile.folder), profile.root],
+                                            stdin=self.theirs, pass_fds=(profile.folder,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             cwd="/", env={}, start_new_session=True)
         except BaseException:
             self.link.close()
@@ -287,7 +303,7 @@ class _Scope:
         return False if status is None else True if status == 0 else None
 
     def stop(self):
-        """Ask, then force. Whatever happens, the file with the URL goes."""
+        """Ask, then force. Whatever happens, try to empty the profile."""
         try:
             self.process.send_signal(signal.SIGCONT)  # Does nothing once it has been reaped.
             try:
@@ -298,7 +314,7 @@ class _Scope:
             if self.process.poll() != 0:
                 self._force()
         finally:
-            _forget(self.profile.root, self.profile.made)
+            self.profile.forget()
 
     def _force(self):
         self.receive()
@@ -315,24 +331,37 @@ class _Scope:
             time.sleep(0.01)
 
 
-def make_adapter(select_browser):
-    """select_browser(context) returns the verified absolute path of the Chrome binary,
-    or None. The profile goes in the privatePath that `directories` publishes."""
+def _same_browser(browser, places):
+    """None if the binary is still the one preflight checked, else a refusal code. It
+    starts by path afterwards, so a change after this isn't seen (_start_browser)."""
+    try:
+        _EXEC["open_pinned_browser"](browser["path"], browser["sha256"], excluded_roots=[*map(os.path.realpath, places)],
+                                        allow_self_owned=browser["allowSelfOwned"]).close()
+    except (KeyError, TypeError):
+        return "evidence-invalid"
+    except _EXEC["PinnedExecError"] as error:
+        return error.code
+    return None
+
+
+def make_adapter():
+    """Nothing is selected: the browser is the one `preflight` published, and the profile
+    goes in the privatePath that `directories` published."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
-        browser, directories = select_browser(context), context.published("directories")
-        if browser is None:
-            return refuse("prerequisite-unavailable")
+        preflight, directories = context.published("preflight"), context.published("directories")
         try:
-            private, plan = directories["privatePath"], directories["storePlan"]
+            browser, private, plan = preflight["browser"], directories["privatePath"], directories["storePlan"]
         except (KeyError, TypeError):
             return refuse("evidence-invalid")
-        if not _is_canonical_abs(browser) or not _is_canonical_abs(private) or not _private(private, plan):
+        if not _is_canonical_abs(private) or not _private(private, plan):
             return refuse("evidence-invalid")
-        if _missing(browser):
-            return refuse("prerequisite-unavailable")
+        # Not readOnlyBinds: the agent may well see /usr or /opt, and can't write there.
+        code = _same_browser(browser, (private, plan["scratch"], plan["project"], plan["storeParent"], *plan["writableBinds"]))
+        if code is not None:
+            return refuse(code)
         listener = context.published("listener")
 
         def acquire(call):
@@ -345,7 +374,8 @@ def make_adapter(select_browser):
             return _Profile(acquire(lambda: tempfile.mkdtemp(prefix="b-", dir=private)))  # Mode 0700.
 
         profile = context.own(make_profile, _Profile.remove)
-        scope = context.own_child(lambda: acquire(lambda: _Scope(browser, profile)), _Scope.stop, _Scope.exited)
+        context.holds_review_url(profile.forget)
+        scope = context.own_child(lambda: acquire(lambda: _Scope(browser["path"], profile)), _Scope.stop, _Scope.exited)
         scope.open(listener.mint(context.remaining()))
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
         while not listener.viewed(context.remaining()):

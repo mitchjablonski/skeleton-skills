@@ -1,5 +1,6 @@
 """Deterministic checks for the supervisor stop and restart boundary."""
 from pathlib import Path
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import os
@@ -1142,13 +1143,64 @@ def check_failure_latching_and_consume_types():
     assert not gate.consume_restart(namespace, receipt, 1)
 
 
+def check_unreaped_peers():
+    admission_type = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' /
+                                       'strict-launch-admission.py'))['LaunchAdmission']
+    state = dict(phase='fill', revision=1, reviewVersion='a' * 64, captureVersion='b' * 64, admissions='live')
+    for point in ('bind', 'stop', 'retire', 'stage'):
+        gate, namespace, events, _ = setup()
+        with ExitStack() as stack:
+            def peer():
+                # Exits on EOF. Leave all reaping to the owning stack.
+                return stack.enter_context(subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE,
+                                                            stdout=subprocess.DEVNULL, env={}))
+
+            old = SimpleNamespace(enrollment=object(), authority=peer(), console=peer(),
+                                  reconcile_history=lambda _: True, close_reports=lambda: None)
+            listener = SimpleNamespace(generation=old, process=peer())
+            fresh = SimpleNamespace(enrollment=object(), authority=peer(), console=peer())
+            target = fresh.console if point == 'stage' else listener.process
+
+            def exited():
+                target.stdin.close()
+                assert os.waitid(os.P_PID, target.pid, os.WEXITED | os.WNOWAIT).si_pid == target.pid
+
+            def bind():
+                gate.bind_reopen(namespace, old, admission_type(old, state, lambda _: True), listener)
+
+            def retire(_):
+                for process in (old.authority, old.console, listener.process):
+                    if process is not target:
+                        process.stdin.close()
+                        process.wait(timeout=2)
+                clock.now += 1  # Retirement is strictly after the stop proof.
+                return True
+
+            if point == 'bind':
+                exited()
+                expect_unproven(bind, 'restart-peer-unavailable')
+            else:
+                bind()
+                if point != 'retire':
+                    exited()
+                def stop(*_):
+                    if point == 'retire':
+                        exited()
+                    return 'graceful'
+                reason = {'stop': 'restart-peer-unavailable', 'retire': 'restart-retirement-unproven',
+                          'stage': 'restart-generation-unavailable'}[point]
+                expect_unproven(lambda: gate.reopen(namespace, old, request_stop=stop, retire=retire,
+                                                     stage=lambda **_: fresh), reason)
+            assert target.returncode is None, point
+            assert os.waitid(os.P_PID, target.pid, os.WEXITED | os.WNOWAIT).si_pid == target.pid
+            assert target.wait(timeout=2) == 0
+
+
 def check_reopen():
     admission_type = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'lib' /
                                        'strict-launch-admission.py'))['LaunchAdmission']
     def peer():
-        process = SimpleNamespace(status=None)
-        process.poll = lambda: process.status
-        return process
+        return SimpleNamespace(returncode=None)
 
     state = dict(phase='fill', revision=1, reviewVersion='a' * 64, captureVersion='b' * 64, admissions='live')
 
@@ -1173,7 +1225,7 @@ def check_reopen():
             gate.own(namespace, peer())
             reason = 'restart-binding-reused'
         elif fault == 'dead-peer':
-            old.console.status = 0
+            old.console.returncode = 0
             reason = 'restart-peer-unavailable'
         elif fault == 'aliased':
             listener.process = old.authority
@@ -1224,7 +1276,7 @@ def check_reopen():
         if fault == 'wrong-gate':
             admission.invalidate()
         if fault == 'peer-lost':
-            old.authority.status = 9
+            old.authority.returncode = 9
         if fault == 'proof':
             proof.result = False
 
@@ -1252,7 +1304,7 @@ def check_reopen():
                 return False
             for name, process in [('console', old.console), ('authority', old.authority), ('listener', listener.process)]:
                 if fault != 'live-' + name:
-                    process.status = 0
+                    process.returncode = 0
             clock.now += int(fault != 'clock')
             return 1 if fault == 'retire-failed' else True
 
@@ -1277,7 +1329,7 @@ def check_reopen():
             fresh = SimpleNamespace(authority=peer(), console=old.console if fault == 'old-console' else peer(),
                                     enrollment=old.enrollment if fault == 'old-enrollment' else object())
             if fault == 'dead-authority':
-                fresh.authority.status = 1
+                fresh.authority.returncode = 1
             if fault == 'aliased-successor':
                 fresh.console = fresh.authority
             return fresh
@@ -1348,7 +1400,9 @@ def check_reopen():
 
 
 def check():
-    check_reopen()
+    check_unreaped_peers()
+    with patch.dict(handoff_globals, _peer_live=lambda peer: peer.returncode is None):
+        check_reopen()
     gate, namespace, events, _ = setup()
     wrong_namespace = SimpleNamespace(label='owned')
     assert wrong_namespace == namespace and wrong_namespace is not namespace
