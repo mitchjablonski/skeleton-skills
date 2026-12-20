@@ -221,6 +221,6 @@ test("input imports nothing and is loaded only by the disabled control session",
   const src = readFileSync(new URL("../lib/strict-control-input.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(src.replace(/^\s*\/\/.*$/gm, ""), /^import /m);
   for (const dir of ["lib", "bin"]) for (const f of readdirSync(new URL(`../${dir}/`, import.meta.url)))
-    if (dir !== "lib" || !["strict-control-input.mjs", "strict-control-session.mjs"].includes(f))
+    if (dir !== "lib" || !["strict-control-input.mjs", "strict-control-session.mjs", "strict-launcher-console-worker.mjs"].includes(f))
       assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-control-(input|session)/, f);
 });

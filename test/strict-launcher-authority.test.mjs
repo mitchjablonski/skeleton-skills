@@ -51,7 +51,7 @@ UNAVAILABLE = {"kind": "rejected", "code": "unavailable"}
 host = {"reconcileHistory": lambda enrollment: enrollment is published["history"]["enrollment"]}
 phase = a["make_authority"](lambda c: host, worker=D["worker"])
 published = {}
-def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped"):
+def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped", exposed=False):
     """What the launcher reports, or "opened" once use() ran in the console phase. No
     process may be left, whatever happened."""
     before = held()
@@ -73,8 +73,10 @@ def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup=
             published["children"] = [child.handle.pid for child in c._supervisor.children if child.lasting]
     def console(c):
         made = c.published("authority")
+        if exposed:  # The stage still holds the console's end.
+            return ok(c)
         fake = []
-        generation = c.own(lambda: stage_console(made["stage"], lambda fds: fake.append(Console(fds[0])), refresh=True, launch_check=True),
+        generation = c.own_stream(lambda: stage_console(made["stage"], lambda fds: fake.append(Console(fds[0])), refresh=True, launch_check=True),
                            lambda g: g.close_reports() is None)
         assert generation.enrollment is c.published("history")["enrollment"] and generation.authority is made["process"]
         try:
@@ -86,16 +88,19 @@ def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup=
         finally:
             fake[0].socket.close()
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+    def readiness(c):
+        c.accept_input(lambda: True)
+        return {"phase": c.phase, "ok": False, "code": "step-failed"}
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories,
-        "history": adapter, "authority": wrapped, "console": console}, {"authority": seconds})
-    # An outcome nobody knows keeps what was held, until the launcher itself exits.
-    assert (held().items() <= before.items() or result["cleanup"] != "stopped") and children() == [], (result, held(), before, children())
+        "history": adapter, "authority": wrapped, "console": console, "readiness": readiness}, {"authority": seconds})
+    # An unproven exit keeps what was held, until the launcher itself exits. "retained" keeps only files.
+    assert (held().items() <= before.items() or result["cleanup"] == "unproven") and children() == [], (result, held(), before, children())
     for pid in published["children"]:
         assert not os.path.exists("/proc/%d" % pid)
     if result["phase"] == "console" and not died:
         assert (result["code"], result["cleanup"]) == ("prerequisite-unavailable", cleanup), result
         return "opened"
-    assert died or published["authority"] is None, "published despite a refusal"
+    assert died or exposed or published["authority"] is None, "published despite a refusal"
     return [result[name] for name in ("phase", "code", "cleanup")]
 `;
 
@@ -351,6 +356,11 @@ def use(c, made, console):
     assert made["process"].wait(5) == 1 and made["retire"](10)["code"] == "exit-failed"
 assert launch(use, cleanup="unproven") == "opened"
 result = None`);
+});
+
+test("once input was open, a refusal keeps the files but none of the authority's descriptors", t => {
+  // launch() compares the descriptors: the updates, the worker's link and the stage.
+  assert.deepEqual(authority(t).launch("result = launch(exposed=True)"), ["readiness", "store-outcome-unknown", "retained"]);
 });
 
 test("teardown lets a commit in progress finish, and calls it unproven if it had to kill", t => {

@@ -178,8 +178,15 @@ test("C9 cancellation waits for the scoped child and detached descendant", linux
   const run = superviseC9Process(process.execPath, ["-e", script, witness],
     { cwd: scratch, env: {}, timeoutMs: 10_000 });
   try {
-    const deadline = Date.now() + 5_000;
-    while (!fs.existsSync(witness) && Date.now() < deadline) await delay(25);
+    const origDateNow = Date.now;
+    const deadline = performance.now() + 5_000;
+    try {
+      // Simulate a forward wall-clock jump; monotonic deadline must still wait.
+      Date.now = () => origDateNow() + 60_000;
+      while (!fs.existsSync(witness) && performance.now() < deadline) await delay(25);
+    } finally {
+      Date.now = origDateNow;
+    }
     const pids = JSON.parse(fs.readFileSync(witness, "utf8"));
     assert.equal(pids.length, 2);
     run.stop();

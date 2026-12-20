@@ -82,13 +82,13 @@ def _observe(generation, expected, context):
         return _GENERATION["Report"](generation, reply["state"], _NOT_FOR_ADMISSION, requested_at)
 
 
-def make_adapter(select):
+def make_adapter(select, *, noninteractive=False):
     """select(context) returns exactly enrollment, selection, authority, state and
     generation: the host's enrollment object and the history pin it selected, the
     authority's process and the binding its attachment returned, and the console's
     Generation, staged with both refresh and launch_check. Interactive consoles
     must attach their single-use accept_input() before publishing the generation.
-    Older noninteractive peers have no input gate and wait for no signal."""
+    Only explicit noninteractive rehearsals may omit the gate."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
@@ -109,7 +109,7 @@ def make_adapter(select):
         if expected is None:
             return refuse("evidence-invalid")
         accept = getattr(generation, "accept_input", _NONINTERACTIVE)
-        if accept is not _NONINTERACTIVE and not callable(accept):
+        if not callable(accept) and not (noninteractive is True and accept is _NONINTERACTIVE):
             return refuse("evidence-invalid")
         try:
             report = _observe(generation, expected, context)
@@ -119,7 +119,7 @@ def make_adapter(select):
         if accept is not _NONINTERACTIVE:
             if context.remaining() <= 0:
                 return refuse("deadline-exceeded")
-            if accept() is not True:
+            if context.accept_input(accept) is not True:
                 return refuse("step-failed")
             _require_peers(generation)
             if context.remaining() <= 0:

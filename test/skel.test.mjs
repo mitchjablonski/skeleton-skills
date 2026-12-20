@@ -1537,21 +1537,21 @@ if (process.argv.includes("__candidates")) {
     // Repeatedly load the page until its age check starts the candidate search.
     // The marker comes from the actual `__candidates` child, so a later periodic
     // refresh or a version change alone cannot satisfy this assertion.
-    const launchDeadline = Date.now() + 20_000;
+    const launchDeadline = performance.now() + 20_000;
     let launched = false;
-    while (Date.now() < launchDeadline && !launched) {
+    while (performance.now() < launchDeadline && !launched) {
       await srv.read();
       launched = searchCounts().started > beforeSearch.started;
       if (!launched) await new Promise((r) => setTimeout(r, 250));
     }
     assert.ok(launched, "a page load should start the full candidate search before the 30s periodic refresh");
-    const completionDeadline = Date.now() + 60_000;
-    while (Date.now() < completionDeadline && searchCounts().finished <= beforeSearch.finished) {
+    const completionDeadline = performance.now() + 60_000;
+    while (performance.now() < completionDeadline && searchCounts().finished <= beforeSearch.finished) {
       await new Promise((r) => setTimeout(r, 200));
     }
     assert.equal(searchCounts().finished, beforeSearch.finished + 1, "the page-triggered candidate search should finish");
     let version = before;
-    for (const deadline = Date.now() + 60_000; version === before && Date.now() < deadline; ) {
+    for (const deadline = performance.now() + 60_000; version === before && performance.now() < deadline; ) {
       await new Promise((r) => setTimeout(r, 200));
       version = (await srv.version()).version;
     }
@@ -2787,7 +2787,7 @@ test("#32: a live skel serve poll stops serving a known file swapped for a link 
     // A file link needs a privilege on Windows; a junction over the folder doesn't.
     swap(canSymlink ? "file" : "dir");
     let version = before;
-    for (const deadline = Date.now() + 4_000; version === before && Date.now() < deadline; ) {
+    for (const deadline = performance.now() + 4_000; version === before && performance.now() < deadline; ) {
       await new Promise((r) => setTimeout(r, 100));
       version = (await srv.version()).version;
     }

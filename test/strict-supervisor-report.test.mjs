@@ -13,7 +13,7 @@ import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import {
   ABANDONED_LOCK_NOTE, AUTHORITY_ADMISSIONS, AUTHORITY_PHASES, BOOTSTRAP_CLEANUP, BOOTSTRAP_CODES, BOOTSTRAP_PHASES,
-  RECOVERY_LOCK_STATES, STATE_INSPECT_REFUSALS, STORE_MUTATION_PHASES,
+  RECOVERY_LOCK_STATES, STATE_INSPECT_REFUSALS, STORE_MUTATION_PHASES, STORE_OUTCOME_PHASES,
   buildSupervisorReport, parseBootstrapRefusal, parseStateInspect,
 } from "../lib/strict-supervisor-report.mjs";
 import { inspectStateDirectory } from "./live/strict-state-inspect.mjs";
@@ -51,6 +51,7 @@ test("C8 checkpoint mode delegates copy, preserves NO_CLAIM, and stays strictly 
 test("C8 bootstrap refusal mode covers closed enums, #517 invariants, and cleanup boundary doubt", () => {
   const EXPECTED_STORE_MUTATION_PHASES = ["history", "authority", "stop", "restart"];
   assert.deepEqual([...STORE_MUTATION_PHASES], EXPECTED_STORE_MUTATION_PHASES);
+  assert.deepEqual([...STORE_OUTCOME_PHASES], ["history", "authority", "readiness", "listener", "browser", "agent", "stop", "restart"]);
   for (const phase of BOOTSTRAP_PHASES) {
     for (const code of BOOTSTRAP_CODES) {
       for (const cleanup of BOOTSTRAP_CLEANUP) {
@@ -58,7 +59,8 @@ test("C8 bootstrap refusal mode covers closed enums, #517 invariants, and cleanu
         const allowed =
           (phase !== "preflight" || cleanup === "not-started" || cleanup === "unproven") &&
           (cleanup !== "not-started" || phase === "preflight" || phase === "directories") &&
-          (code !== "store-outcome-unknown" || EXPECTED_STORE_MUTATION_PHASES.includes(phase)) &&
+          (code !== "store-outcome-unknown" || STORE_OUTCOME_PHASES.includes(phase)) &&
+          (code !== "store-outcome-unknown" || !["readiness", "listener", "browser", "agent"].includes(phase) || cleanup !== "stopped") &&
           (phase !== "stop" || cleanup === "unproven" || (code === "store-outcome-unknown" && cleanup === "retained"));
         assert.equal(Boolean(parseBootstrapRefusal(input)), allowed, `${phase}/${code}/${cleanup}`);
         const out = buildSupervisorReport({ bootstrap: input });

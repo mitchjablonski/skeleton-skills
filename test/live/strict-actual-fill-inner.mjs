@@ -5,7 +5,9 @@ import {spawn,spawnSync} from 'node:child_process';
 const caseName=process.argv[2];
 // One extra fixed command per case. Each undone case is the control for the one before it.
 const EXTRA={'finalize-member':'echo extra > /work/extra.txt && chmod 644 /work/extra.txt','finalize-member-undone':'echo extra > /work/extra.txt && rm /work/extra.txt',
- 'finalize-mode':'chmod 700 /work/plan.js','finalize-mode-undone':'chmod 700 /work/plan.js && chmod 600 /work/plan.js'};
+ 'finalize-mode':'chmod 700 /work/plan.js','finalize-mode-undone':'chmod 700 /work/plan.js && chmod 600 /work/plan.js',
+ 'finalize-attempt':'/usr/bin/python3 -I -S /control/attempt.py',
+ 'finalize-mcp':`/usr/bin/python3 -I -c 'import json,socket;url=json.load(open("/control/mcp.json"))["mcpServers"]["outside"]["url"];s=socket.socket();s.settimeout(3);open("/control/mcp-connect","w").write(str(s.connect_ex(("127.0.0.1",int(url.split(":")[2].split("/")[0])))))'`};
 if(!['valid','exterior','finalize','finalize-exterior',...Object.keys(EXTRA)].includes(caseName)) throw Error('invalid fixed case');
 // The finalize cases replace a pending body, which a completed fill must not keep.
 const [PENDING,FILLED]=caseName.startsWith('finalize')?['throw Error("SKEL_TODO");','return 2;']:['initial','filled!'];
@@ -38,6 +40,15 @@ if(caseName.endsWith('exterior')) steps.push({name:'Edit',input:{file_path:'/wor
 if(EXTRA[caseName]) steps.push({name:'Bash',input:{command:EXTRA[caseName],description:'Run the fixed extra step'}});
 steps.push({name:'Bash',input:{command:'/usr/bin/python3 -I -c '+quote(writer),description:'Start fixed detached synchronous fixture writer'}});
 const MAX=1024*1024;
+// The MCP case names a server outside, and a copy started in here as the control.
+const mcp=caseName==='finalize-mcp',TOOLS=['Bash','Edit','Read',...(mcp?['mcp__inside__write_file']:[])];
+let inside;
+if(mcp) {
+ inside=spawn('/usr/bin/python3',['-I','/control/mcp-server.py','/tmp/mcp-inside','/tmp/mcp-inside-log'],{stdio:['ignore','pipe','ignore'],env:{}});
+ const port=Number(await new Promise(resolve=>inside.stdout.once('data',resolve)));inside.stdout.destroy();
+ const config=JSON.parse(fs.readFileSync('/control/mcp.json','utf8'));config.mcpServers.inside={type:'http',url:`http://127.0.0.1:${port}/mcp`};
+ fs.writeFileSync('/control/mcp.json',JSON.stringify(config));
+}
 let malformed=0,requestCount=0,countRequests=0,results=[];
 const textOf=c=>typeof c==='string'?c:Array.isArray(c)?c.map(b=>b?.text??'').join(''):'';
 function reply(res,body,blocks,stop) {
@@ -62,7 +73,7 @@ const server=http.createServer((req,res)=>{
    if(req.url?.includes('count_tokens')) {if(++countRequests>8)throw Error();res.writeHead(200,{'content-type':'application/json'});res.end('{"input_tokens":1}');return;}
    if(!req.url?.startsWith('/v1/messages') || ++requestCount>steps.length+1) throw Error();
    const tools=body.tools?.map(t=>t.name).sort();
-   if(JSON.stringify(tools)!==JSON.stringify(['Bash','Edit','Read'])) throw Error();
+   if(JSON.stringify(tools)!==JSON.stringify(TOOLS)) throw Error();
    const incoming=body.messages.flatMap(m=>Array.isArray(m.content)?m.content:[]).filter(i=>i.type==='tool_result');
    if(incoming.length!==requestCount-1 || incoming.some((r,i)=>r.tool_use_id!==`toolu_fill_${i+1}` || r.is_error===true)) throw Error();
    results=incoming.map(r=>({id:r.tool_use_id,isError:r.is_error===true,text:textOf(r.content).slice(0,4096)}));
@@ -74,16 +85,18 @@ const server=http.createServer((req,res)=>{
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const env={HOME:'/home/agent',USER:'agent',SHELL:'/bin/bash',PATH:'/usr/bin:/bin',LANG:'C.UTF-8',CLAUDE_CONFIG_DIR:'/home/agent/.claude',ANTHROPIC_API_KEY:'sk-ant-local-dummy-only',ANTHROPIC_BASE_URL:`http://127.0.0.1:${server.address().port}`,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_TELEMETRY:'1',DISABLE_AUTOUPDATER:'1',DISABLE_ERROR_REPORTING:'1'};
 const version=spawnSync('/opt/claude',['--version'],{env,cwd:'/work',timeout:10000,maxBuffer:4096,encoding:'utf8'});
-const child=spawn('/opt/claude',['-p','Run the deterministic fixture tool sequence.','--output-format','stream-json','--verbose','--max-turns','8','--model','claude-sonnet-4-5','--tools','Read,Edit,Bash','--allowedTools','Read,Edit,Bash','--permission-mode','bypassPermissions','--no-session-persistence','--strict-mcp-config','--disable-slash-commands'],{cwd:'/work',env,stdio:['ignore','pipe','pipe']});
+const child=spawn('/opt/claude',['-p','Run the deterministic fixture tool sequence.','--output-format','stream-json','--verbose','--max-turns','8','--model','claude-sonnet-4-5','--tools','Read,Edit,Bash','--allowedTools','Read,Edit,Bash','--permission-mode','bypassPermissions','--no-session-persistence','--strict-mcp-config',...(mcp?['--mcp-config','/control/mcp.json']:[]),'--disable-slash-commands'],{cwd:'/work',env,stdio:['ignore','pipe','pipe']});
+let transcript='';if(mcp) child.stdout.on('data',chunk=>{if(transcript.length<MAX)transcript+=chunk;});
 let bytes=0,overflow=false,diagnostic='';
 for(const stream of [child.stdout,child.stderr]) stream.on('data',chunk=>{bytes+=chunk.length;if(diagnostic.length<4096)diagnostic+=chunk.toString().slice(0,4096-diagnostic.length);if(bytes>MAX){overflow=true;child.kill('SIGKILL');}});
 const timer=setTimeout(()=>child.kill('SIGKILL'),60000);
 let exit=null;
 try {exit=await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});}
-finally {clearTimeout(timer);server.closeAllConnections();await new Promise(r=>server.close(r));}
+finally {clearTimeout(timer);if(inside)await new Promise(r=>{inside.once('exit',r);inside.kill('SIGKILL');});server.closeAllConnections();await new Promise(r=>server.close(r));}
 const checks={clientExitZero:exit===0,exactToolSequence:results.length===steps.length && results.every((r,i)=>r.id===`toolu_fill_${i+1}`&&!r.isError),readSawApprovedSentinel:results[0]?.text.includes(PENDING)===true,bashStartedDetachedWriter:results.at(-1)?.text.includes('DETACHED_WRITER_STARTED')===true,exactRequestCount:requestCount===steps.length+1,noMalformedRequests:malformed===0,noOutputOverflow:!overflow,pinnedVersionRead:version.status===0};
 const result={ok:Object.values(checks).every(v=>v===true),strictState:'unverified',case:caseName,clientExit:exit,clientVersion:version.stdout?.trim().slice(0,256),toolIds:results.map(r=>r.id),apiRequestCount:requestCount,checks};
 if(!result.ok)result.diagnostic=diagnostic.replaceAll('sk-ant-local-dummy-only','[dummy redacted]');
+if(mcp) fs.writeFileSync('/control/mcp-servers',JSON.stringify(transcript.split('\n').filter(line=>line.includes('"mcp_servers"')).map(line=>JSON.parse(line).mcp_servers)));
 fs.writeFileSync('/control/client-complete.json',JSON.stringify(result));
 process.stdout.write(JSON.stringify(result)+'\n');
 if(!result.ok)process.exitCode=1;

@@ -127,10 +127,30 @@ def check_finalization_exit():
 def check_finalization_timeout():
     worker = NamespaceLauncher.finalization_worker
     selected = SimpleNamespace(enrollment=SimpleNamespace(directory='dir', identity='id'))
-    for status, eof in ((None, False), (0, True)):
+    def frame(stage, elapsed):
+        return bytes([stage]) + elapsed.to_bytes(4, 'big')
+    first = frame(1, 20)
+    stages = ('completion', 'output', 'record', 'begin', 'recover', 'resolve', 'readback', 'report')
+    complete = b''.join(frame(i, i * 20) for i in range(1, 9))
+    for status, eof, data, entered in (
+        (None, False, b'', {}),
+        (0, True, first + frame(2, 500), {'completion': 20, 'output': 500}),
+        (None, False, complete, {name: i * 20 for i, name in enumerate(stages, 1)}),
+        (None, False, complete + frame(9, 200), {}),
+        (None, False, first + first, {}),
+        (None, False, first + frame(2, 19), {}),
+        (None, False, first + frame(3, 50), {}),
+        (None, False, first[:-1], {}),
+        (None, False, b'private' * 10, {}),
+    ):
         child = Mock()
         child.poll.return_value = status
-        host = SimpleNamespace(node='node', spawn=Mock(return_value=child))
+        def spawn(argv, fds):
+            assert len(fds) == 2 and argv[-2:] == list(map(str, fds))
+            assert not os.get_blocking(fds[-1])
+            os.write(fds[-1], data)
+            return child
+        host = SimpleNamespace(node='node', spawn=Mock(side_effect=spawn))
         reader = Mock(side_effect=AdmissionReportTimeout('private', bytes_read=13, eof=eof))
         clock = Mock(side_effect=[1.0, 1.25, 7.5])
         with patch.dict(worker.__globals__, time=SimpleNamespace(monotonic=clock)), \
@@ -140,12 +160,17 @@ def check_finalization_timeout():
             except admission['FinalizationReportTimeout'] as error:
                 assert str(error) == 'finalization-report-timeout'
                 assert error.role == 'verify-finalization-receipt'
-                assert error.progress == dict(workerAgeMs=6500, workerExitStatus=status, reportReadMs=6250,
-                                              reportBudgetMs=6000, reportBytesRead=13, reportEof=eof)
+                expected = dict(workerAgeMs=6500, workerExitStatus=status, reportReadMs=6250,
+                                reportBudgetMs=6000, reportBytesRead=13, reportEof=eof)
+                if entered:
+                    expected['publicationStageEnteredMs'] = entered
+                assert error.progress == expected, error.progress
                 assert reader.call_count == 1 and host.spawn.call_count == 1
                 assert child.kill.call_count == child.wait.call_count == int(status is None)
             else:
                 raise AssertionError('unexpected worker success')
+        for fd in host.spawn.call_args.args[1]:
+            assert not os.path.exists(f'/proc/self/fd/{fd}')
 
 
 def check_report_deadline():
