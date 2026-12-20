@@ -40,6 +40,10 @@ them. A single startup report cannot establish continuing liveness.
    prove member exits and an empty namespace. Only the registered
    `exited(namespace)` owner may reap the wrapper. It must record group exit
    and cache the return code before the handoff waits on the same handle.
+   False means it still runs. None means its end isn't settled, for example
+   while the rest of the group is ending. Both are asked again until the stop
+   deadline, and then the stop is unproven. So if other code reaped the
+   wrapper, the refusal takes the whole stop budget.
    An unknown result stops the transition. Physical stop gets two thirds
    of the remaining phase budget, leaving at least a third for retirement if
    the stop meets its deadline. An unproved stop also leaves writer settlement
