@@ -709,6 +709,9 @@ other browser or profile to fall back to, and the URL is never printed.
   `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
   of the same user can read that file until cleanup. A command line would be readable
   by every user on the machine. The token works once.
+- **What goes over that socket** is one line: `headless` or the display, then the URL. Nothing
+  in the URL can change the mode. The launcher also refuses a listener URL that isn't
+  exactly the loopback origin, `/#n=` and a 43-character token.
 - **What runs:** the phase opens Chrome once, checks that open file, and passes the
   descriptor to the scope, which starts Chrome from it. The scope itself is the system's
   Python, root-owned and started through `own_pinned_child`. No digest was approved for

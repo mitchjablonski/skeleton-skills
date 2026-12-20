@@ -33,6 +33,8 @@ def another(*_):
     with open(here + "/late.new", "w") as f:
         f.write(str(spawn().pid))
     os.rename(here + "/late.new", here + "/late")
+with open(here + "/started", "w") as f:
+    json.dump([sys.argv[1:], os.environ.get("DISPLAY")], f)
 signal.signal(signal.SIGUSR1, another)
 signal.signal(signal.SIGUSR2, lambda *_: sys.exit(0))  # As when its window is closed.
 helper = spawn()
@@ -102,13 +104,27 @@ m = runpy.run_path("lib/strict-launcher.py")
 b = runpy.run_path("lib/strict-launcher-browser.py")
 Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
 assert not {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"} & set(os.environ), "these tests have no display"
-asked, opening = [], b["_Scope"].open
-def guarded(self, url, display):  # No test may name the person's display, even to a stand-in.
-    asked.append(display)
-    assert display in (None, TEST_DISPLAY), "not a test display"
-    return opening(self, url, display)
-b["_Scope"].open = guarded
 TEST_DISPLAY = ":test-only"  # No X client could parse it.
+asked = []
+class Checked:
+    """The launcher's end of the link. It holds back what would name the person's display,
+    even to a stand-in, and judges the bytes themselves."""
+    def __init__(self, link):
+        self.link = link
+    def __getattr__(self, name):
+        return getattr(self.link, name)
+    def sendall(self, data):
+        asked.append(data.split(b" ")[0].decode())
+        assert re.fullmatch(rb"(headless|%s) http://127\.0\.0\.1:[0-9]+/#n=[\w-]{43}\n" % TEST_DISPLAY.encode(), data), "not a test request"
+        self.link.sendall(data)
+def guard(module):
+    class Guarded(module["_Scope"]):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.link = Checked(self.link)
+    module["_Scope"] = module["make_adapter"].__globals__["_Scope"] = Guarded
+    return module
+guard(b)
 given = json.loads(${JSON.stringify(JSON.stringify(given))})
 base, state, generation = given["base"], given["state"], object()
 private = base + "/private"
@@ -334,7 +350,7 @@ assert len(argv) == 9 and argv[-1] == "--user-data-dir=ROOT/data", argv
 assert env == ["DBUS_SESSION_BUS_ADDRESS=disabled:", "HOME=ROOT", "PATH=/usr/bin:/bin", "TMPDIR=ROOT"], env
 assert window_env == sorted(env + ["DISPLAY=" + TEST_DISPLAY, "XAUTHORITY=/dev/null"]), window_env
 assert words is None and window_words == phrase
-assert asked == [None, TEST_DISPLAY]
+assert asked == ["headless", TEST_DISPLAY]
 `);
 });
 
@@ -343,12 +359,24 @@ test("only code asks for a window, its display is fixed, and these tests refuse 
 import inspect
 private = given["memory"]
 make = b["make_window_adapter"]
-real, b["_SEAT"]["Seat"] = b["_SEAT"]["Seat"], lambda *args, **how: seats.append((args, how)) or made_up
+fake_seat = lambda *args, **how: seats.append((args, how)) or made_up
+b["_SEAT"]["Seat"] = fake_seat
 seats, made_up = [], type("MadeUp", (), {"check": lambda self: None})()  # The real one would look at this machine.
 assert str(inspect.signature(b["make_adapter"])) == "()" and str(inspect.signature(make)) == "(phrase)"
 check(launch(browser_phase=make(phrase)), "browser", "step-failed")
 assert asked == [":0"] and seats == [((), {})], "both are fixed: no caller names them"
+# Nor does the environment choose one, whether it is read on loading or later.
+os.environ.update(DISPLAY=TEST_DISPLAY, WAYLAND_DISPLAY="test-only", XAUTHORITY=base + "/other")
+late = guard(runpy.run_path("lib/strict-launcher-browser.py"))
+late["_SEAT"]["Seat"] = fake_seat
+asked.clear(); seats.clear()
+check(launch(browser_phase=late["make_window_adapter"](phrase)), "browser", "step-failed")
+assert asked == [":0"] and seats == [((), {})], asked
 assert not os.path.exists(base + "/bin/pids") and os.listdir(private) == [], "the guard stopped it before any browser"
+check(launch(browser_phase=late["make_adapter"]()), "agent", "prerequisite-unavailable")
+assert asked == [":0", "headless"], asked
+for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"):
+    del os.environ[name]
 check(launch(browser_phase=window), "agent", "prerequisite-unavailable")  # The control: the same, on the test display.
 for bad in (None, "", "amber river", phrase + "\n", phrase.upper(), phrase.encode(), phrase + " --flag", "ab river stone"):
     try:
@@ -356,6 +384,53 @@ for bad in (None, "", "amber river", phrase + "\n", phrase.upper(), phrase.encod
     except ValueError:
         continue
     raise AssertionError(bad)
+`);
+});
+
+test("nothing in the listener's URL can choose the mode or the display", linux, (t) => {
+  python(inMemory(t), windowed + String.raw`
+private = given["memory"]
+def answered(phase, change):
+    """The browser phase, with a listener that answers mint with another URL."""
+    def call(c):
+        link = c.published("listener")._link
+        ask = link.ask
+        link.ask = lambda request, seconds: {k: change(v) if k == "url" else v for k, v in ask(request, seconds).items()}
+        return phase(c)
+    return call
+for phase, word in ((b["make_adapter"](), "headless"), (window, TEST_DISPLAY)):
+    for change in (lambda u: u + " " + TEST_DISPLAY, lambda u: u + " headless", lambda u: u + "\n", lambda u: u + "x", lambda u: u[:-1],
+                   lambda u: u[:-1] + "=", lambda u: u.replace("/#n=", "/x#n="), lambda u: TEST_DISPLAY + " " + u, lambda u: u.replace("127.0.0.1", "127x0.0.1"), lambda u: None):
+        asked.clear()
+        check(launch(browser_phase=answered(phase, change)), "browser", "step-failed")
+        assert asked == [] and os.listdir(private) == [] and not os.path.exists(base + "/bin/pids"), "nothing was sent"
+    check(launch(browser_phase=answered(phase, lambda u: u)), "agent", "prerequisite-unavailable")  # The control.
+    assert asked == [word]
+    os.unlink(base + "/bin/pids")
+# The scope itself, given a URL that mint() would have refused, and then malformed requests.
+mode("exits")
+def scope(request):
+    for name in ("started", "pids"):
+        if os.path.exists(base + "/bin/" + name):
+            os.unlink(base + "/bin/" + name)
+    own = private + "/own"
+    os.mkdir(own, 0o700)
+    link, theirs = socket.socketpair()
+    program, folder = os.open(base + "/bin/browser", os.O_RDONLY), b["_open_root"](own)
+    process = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "lib/strict-launcher-browser.py", str(program), str(folder), own], stdin=theirs, pass_fds=(program, folder))
+    theirs.close(); os.close(program); os.close(folder)
+    link.sendall(request)
+    assert process.wait(timeout=20) == 0 and os.listdir(private) == []
+    link.close()
+    if not os.path.exists(base + "/bin/started"):
+        return None
+    argv, display = json.load(open(base + "/bin/started"))
+    return argv[0], display
+url = b"http://127.0.0.1:1/#n=x"
+assert scope(b"headless " + url + b" :test-only\n") == ("--headless=new", None)
+assert scope(b":test-only " + url + b" headless\n") == ("--ozone-platform=x11", TEST_DISPLAY)
+for request in (url, url + b" :test-only", b"headless", b"headless ", b" " + url, b"window " + url):
+    assert scope(request + b"\n") is None, request
 `);
 });
 
@@ -769,7 +844,7 @@ for seconds, status in (("5", 0), ("-1", 1)):
     scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, str(program), str(folder), own], stdin=theirs, pass_fds=(program, folder))
     os.close(program)
     os.close(folder)
-    link.sendall(b"http://127.0.0.1:1/#n=x\n")
+    link.sendall(b"headless http://127.0.0.1:1/#n=x\n")
     status_now = scope.wait(timeout=20)
     main, helper = pids()
     assert status_now == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, status_now)
@@ -843,7 +918,7 @@ def scope(swap):
     theirs.close()
     swap()  # It waits for the URL, so this comes before any file is touched.
     before = everything(base + "/elsewhere")
-    link.sendall(b"http://127.0.0.1:1/#n=x\n")
+    link.sendall(b"headless http://127.0.0.1:1/#n=x\n")
     if swap is nothing:
         wait(lambda: os.path.exists(base + "/bin/pids"))
         link.shutdown(socket.SHUT_RDWR)  # Otherwise it ends by itself.
