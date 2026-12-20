@@ -151,6 +151,65 @@ def listener(c, made):
 assert run(listener=listener)[0] is None and checked
 `));
 
+test("only accepted readiness signals the console, once, without using launch", linux, () => python(String.raw`
+import os
+calls = []
+def interactive(made):
+    g = made["generation"]
+    def accept():
+        calls.append(g)
+        assert g.reader.closed and g.restart.reader.closed and g.restart.request.closed
+        assert not g.launch.request.closed and not g.launch.reader.closed
+        return True
+    g.accept_input = accept
+    return made
+for fault in ({"first": {"revision": 2}}, {"answer": {"challenge": "wrong"}}, {"changesAt": 2, "change": {"revision": 2}}):
+    assert run(fault, whole=interactive)[:2] == ("evidence-invalid", None)
+    assert not calls
+def accepted(c, made):
+    assert calls == [made["generation"]] and c.published("readiness").origin is calls[0]
+assert run(whole=interactive, listener=accepted)[0] is None
+assert len(calls) == 1
+
+def broken():
+    raise BrokenPipeError()
+for gate, code in ((None, "evidence-invalid"), (lambda: 1, "step-failed"), (broken, "step-failed")):
+    def choose(made):
+        made["generation"].accept_input = gate
+        return made
+    assert run(whole=choose)[:2] == (code, None)
+
+# Simulate the budget expiring before the handoff or inside it without sleeping.
+scope = r["make_adapter"].__globals__
+observe = scope["_observe"]
+for before in (True, False):
+    calls.clear()
+    def expire(generation, expected, context):
+        report = observe(generation, expected, context)
+        context.remaining = lambda: 0 if before or calls else 1
+        return report
+    scope["_observe"] = expire
+    assert run(whole=interactive)[:2] == ("deadline-exceeded", None)
+    assert len(calls) == int(not before)
+scope["_observe"] = observe
+
+# No call to poll()/wait() by readiness, even with an exited worker.
+for role in ("authority", "console"):
+    with subprocess.Popen(["/bin/true"]) as exited, subprocess.Popen(["/bin/sleep", "5"]) as living:
+        try:
+            os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT)
+            pair = type("Peers", (), {"authority": living, "console": living, role: exited})
+            try:
+                r["_require_peers"](pair)
+                assert False
+            except RuntimeError:
+                pass
+            assert exited.returncode is None
+            assert os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT).si_pid == exited.pid
+        finally:
+            living.kill()
+`));
+
 test("a missing, late, malformed or stale report refuses", linux, () => python(String.raw`
 refused("step-failed", {"firstRaw": ""})
 refused("step-failed", {"answerRaw": ""})
