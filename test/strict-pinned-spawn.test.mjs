@@ -903,6 +903,18 @@ for fails, expected in ((True, refusal("listener", "step-failed", "unproven")), 
     seen = []
     assert run_with({"listener": wraps(fails), "browser": ok, "agent": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}}) == expected
     assert seen[0].returncode == -signal.SIGKILL, seen[0].returncode
+# A wrapped helper may finish, like any other, unless it is a lasting one.
+def finishes(lasting):
+    def listener(c):
+        wrap = lambda process, stop, exited: SimpleNamespace(process=process, stop=lambda: stop(process), exited=lambda: exited(process))
+        handle = own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", ""], allow_self_owned=True, lasting=lasting, wrap=wrap)
+        c.own(lambda: 1, lambda _: True)  # With nothing left to stop, the launcher would say "not-started".
+        os.waitid(os.P_PID, handle.process.pid, os.WEXITED | os.WNOWAIT)
+        return ok(c)
+    return listener
+for lasting, phase, code in ((False, "agent", "prerequisite-unavailable"), (True, "browser", "step-failed")):
+    result = run_with({"listener": finishes(lasting), "browser": ok, "agent": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}})
+    assert result == refusal(phase, code, "stopped"), result
 
 names = exec_mod["_make_group_controls"].__globals__
 def dead_leader():
@@ -937,6 +949,15 @@ finally:
     os.waitid = waitid
 assert exited(child) is False
 stop(child)
+assert exited(child) is True
+# A reap that fails proves nothing either.
+child = dead_leader()
+stop, exited = exec_mod["_make_group_controls"]()
+def late(timeout):
+    raise subprocess.TimeoutExpired("child", timeout)
+child.wait = late
+assert exited(child) is None
+del child.wait
 assert exited(child) is True
 # stop() looks again after its kill, and doesn't reap the leader if that look finds someone.
 child, scans = dead_leader(), []

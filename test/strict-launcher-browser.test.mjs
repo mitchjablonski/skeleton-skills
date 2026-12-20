@@ -24,7 +24,10 @@ here = os.path.dirname(os.path.abspath(__file__))
 mode = open(here + "/mode").read()
 data = [a.partition("=")[2] for a in sys.argv if a.startswith("--user-data-dir=")][0]
 def spawn():  # Its SIGTERM stays ignored across the exec.
-    return subprocess.Popen(["/bin/sleep", "60"], start_new_session=True, preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+    child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True, preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+    with open(here + "/helpers", "a") as f:
+        f.write("%d\n" % child.pid)
+    return child
 def another(*_):
     with open(here + "/late.new", "w") as f:
         f.write(str(spawn().pid))
@@ -59,9 +62,23 @@ while time.monotonic() < until:
     time.sleep(1)
 `;
 
+/** A scope killed early leaves helpers it never reported. End this test's own: the path
+ * in its environment shows that the pid is still the same process. */
+function endHelpers(base) {
+  let pids = [];
+  try { pids = fs.readFileSync(path.join(base, "bin/helpers"), "utf8").split("\n").filter(Boolean); } catch { /* None started. */ }
+  for (const pid of pids) {
+    try { if (fs.readFileSync(`/proc/${pid}/environ`, "utf8").includes(`${base}/`)) process.kill(Number(pid), "SIGKILL"); } catch { /* Already gone. */ }
+  }
+  return pids.length;
+}
+
 function setup(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "strict-launcher-browser-"));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => {
+    endHelpers(base);
+    fs.rmSync(base, { recursive: true, force: true });
+  });
   for (const name of ["root", "private", "bin", "scratch", "bound"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
   fs.writeFileSync(path.join(base, "bin/browser.py"), FAKE, { mode: 0o755 });
   fs.writeFileSync(path.join(base, "bin/browser"), elfFor(path.join(base, "bin/browser.py")), { mode: 0o755 });
@@ -192,6 +209,14 @@ test("the browser slot is empty and nothing else in the product names the adapte
 test("the phase completes once the page is connected, hides its URL, and cleanup leaves nothing", linux, (t) => {
   python(setup(t), String.raw`
 os.environ["LEAK"] = "1"
+def opened(pid):
+    links = []
+    for fd in os.listdir("/proc/%s/fd" % pid):
+        try:
+            links.append(os.readlink("/proc/%s/fd/%s" % (pid, fd)))
+        except FileNotFoundError:
+            pass  # The one that listed them.
+    return base + "/bin/browser" in links
 seen, handles = [], []
 class Scope(b["_Scope"]):
     def __init__(self, *args):
@@ -217,6 +242,8 @@ def agent(c):
     assert modes == [0o700, 0o700, 0o700, 0o600], modes
     held = [os.readlink("/proc/%d/fd/%d" % (main, fd)) for fd in (0, 1, 2)]
     assert held == ["/dev/null"] * 3
+    assert opened("self"), "the control: the launcher still has the binary open"
+    assert not opened(window.process.pid) and not opened(main), "the scope and the browser don't keep it"
     (handle,) = handles
     wait(lambda: handle.exited() is False and len(handle.members) >= 2)  # Each check takes in what was reported.
     assert not any(map(os.get_inheritable, handle.members))
@@ -225,6 +252,7 @@ def agent(c):
 check(launch(agent), "agent", "prerequisite-unavailable")
 scope, main, helper = seen
 assert scope.returncode == 0 and not alive(main) and not alive(helper) and os.listdir(private) == []
+assert not opened("self"), "teardown closes the binary"
 `);
 });
 
@@ -283,6 +311,12 @@ for binds in ([private], [base], [base + "/link"], None, ["bound"]):
     refused("evidence-invalid", storePlan={**plan, "readOnlyBinds": binds})
 refused("evidence-invalid", storePlan={**plan, "otherBinds": []})
 check(launch(storePlan={**plan, "agentHome": "fresh-tmpfs", "readOnlyBinds": ["/usr", base + "/bound"]}), "agent", "prerequisite-unavailable")
+# The scope's Python must be root's. A copy works just as well, but this user could change it.
+if os.geteuid() != 0:
+    names = b["make_adapter"].__globals__
+    shutil.copy2(os.path.realpath(names["_PYTHON"]), base + "/bin/python3")
+    names["_PYTHON"], usual = base + "/bin/python3", names["_PYTHON"]
+    refused("step-failed", lambda: names.update(_PYTHON=usual))
 # The longest path that Chrome's socket allows, and one byte more.
 limit = b["_MAX_PRIVATE"]
 for length in (limit, limit + 1):
@@ -527,9 +561,10 @@ for seconds, status in (("5", 0), ("-1", 1)):
     own = private + "/own"
     os.mkdir(own, 0o700)
     link, theirs = socket.socketpair()
-    program = os.open(base + "/bin/browser", os.O_RDONLY)
-    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, str(program), own], stdin=theirs, pass_fds=(program,))
+    program, folder = os.open(base + "/bin/browser", os.O_RDONLY), b["_open_root"](own)
+    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, str(program), str(folder), own], stdin=theirs, pass_fds=(program, folder))
     os.close(program)
+    os.close(folder)
     link.sendall(b"http://127.0.0.1:1/#n=x\n")
     status_now = scope.wait(timeout=20)
     main, helper = pids()
@@ -574,6 +609,71 @@ for level in ("", "/data", "/data/Default", "/data/Default/Sessions", "/data/Def
         moved = base + "/moved"
         shutil.rmtree(moved) if os.path.isdir(moved) else os.unlink(moved)
 passes()
+`);
+});
+
+test("the scope only ever touches the directory the launcher opened", linux, (t) => {
+  python(setup(t), String.raw`
+fill = lambda folder: (os.makedirs(folder + "/data/Default"), open(folder + "/data/Default/History", "w").close(), open(folder + "/keep", "w").close())
+everything = lambda folder: sorted(os.path.join(f, n) for f, d, names in os.walk(folder) for n in d + names)
+def scope(swap):
+    """Run as the launcher does, with the profile already open, but swap its path first."""
+    for name in ("parent", "elsewhere", "opened", "link"):
+        if os.path.islink(base + "/" + name):
+            os.unlink(base + "/" + name)
+        else:
+            shutil.rmtree(base + "/" + name, ignore_errors=True)
+    if os.path.exists(base + "/bin/pids"):
+        os.unlink(base + "/bin/pids")
+    os.makedirs(base + "/parent/own", mode=0o700)
+    os.symlink(base + "/parent", base + "/link")
+    os.mkdir(base + "/elsewhere")
+    fill(base + "/elsewhere/own")
+    root = base + "/link/own"
+    program, folder = os.open(base + "/bin/browser", os.O_RDONLY), b["_open_root"](root)
+    open(base + "/parent/own/old", "w").close()  # Shows that the opened one was emptied.
+    link, theirs = socket.socketpair()
+    process = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", "import runpy, sys; b = runpy.run_path('lib/strict-launcher-browser.py'); sys.exit(b['_scope'](*sys.argv[1:]))",
+                                str(program), str(folder), root], stdin=theirs, pass_fds=(program, folder))
+    theirs.close()
+    swap()  # It waits for the URL, so this comes before any file is touched.
+    before = everything(base + "/elsewhere")
+    link.sendall(b"http://127.0.0.1:1/#n=x\n")
+    if swap is nothing:
+        wait(lambda: os.path.exists(base + "/bin/pids"))
+        link.shutdown(socket.SHUT_RDWR)  # Otherwise it ends by itself.
+    assert process.wait(timeout=20) == 0
+    link.close()
+    left = os.listdir("/proc/self/fd/%d" % folder)
+    os.close(program)
+    os.close(folder)
+    assert left == [], left
+    return before
+def nothing():
+    pass
+def folder_swapped():
+    os.rename(base + "/parent/own", base + "/opened")
+    os.rename(base + "/elsewhere/own", base + "/parent/own")
+    os.symlink(base + "/parent/own", base + "/elsewhere/own")
+def parent_swapped():
+    os.unlink(base + "/link")
+    os.symlink(base + "/elsewhere", base + "/link")
+mode("silent")
+scope(nothing)
+assert os.listdir(base + "/parent") == [], "the control: it starts the browser, then removes the profile"
+for swap, other in ((folder_swapped, "/parent/own"), (parent_swapped, "/elsewhere/own")):
+    before = scope(swap)
+    assert everything(base + "/elsewhere") == before
+    assert everything(base + other) == [base + other + name for name in ("/data", "/data/Default", "/data/Default/History", "/keep")], swap.__name__
+    assert not os.path.exists(base + "/bin/pids"), "no browser on another directory"
+# The launcher never opens a link as the profile.
+try:
+    b["_open_root"](base + "/link")
+except OSError:
+    pass
+else:
+    raise AssertionError("followed")
+os.close(b["_open_root"](os.path.realpath(base + "/link")))
 `);
 });
 

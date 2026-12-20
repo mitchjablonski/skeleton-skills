@@ -158,13 +158,13 @@ def _clear():
     return False
 
 
-def _write_profile(root, url):
+def _write_profile(folder, url):
     """Give Chrome its startup page in a private file. A command line can be read
     by every user on the machine."""
     for name in ("data", "data/Default"):
-        os.mkdir(os.path.join(root, name), 0o700)
+        os.mkdir(name, 0o700, dir_fd=folder)
     preferences = {"session": {"restore_on_startup": 4, "startup_urls": [url]}}
-    with os.fdopen(os.open(os.path.join(root, _URL_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+    with os.fdopen(os.open(_URL_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder), "w") as file:
         json.dump(preferences, file)
 
 
@@ -186,16 +186,18 @@ def _watch(child):
             return
 
 
-def _scope(browser, root):
-    """Exit status 0 only if no process the browser started is left."""
-    folder = _open_root(root)
+def _scope(browser, folder, root):
+    """Exit status 0 only if no process the browser started is left. `folder` is the profile
+    that the launcher opened when it made it. `root`, its path, may lead elsewhere by now."""
+    folder = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=int(folder))  # Its own position for listing.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         return 0  # Nothing started.
     try:
         url = sys.stdin.buffer.readline(_MAX_URL)
-        if url.endswith(b"\n"):
-            _write_profile(root, url[:-1].decode("ascii"))
+        # Chrome can only be given a path, so it isn't started on another directory.
+        if url.endswith(b"\n") and os.path.samestat(os.fstat(folder), os.lstat(root)):
+            _write_profile(folder, url[:-1].decode("ascii"))
             _watch(_start_browser(int(browser), root))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
@@ -352,8 +354,8 @@ def _own_scope(context, browser, profile, *, lasting=True):
     python = os.path.realpath(_PYTHON)
     scope = context.own(lambda: _Scope(profile), _Scope.close)
     return _EXEC["own_pinned_child"](
-        context, python, _EXEC["digest_now"](python), ["-I", "-S", "-B", str(Path(__file__).resolve()), str(browser.fd), profile.root],
-        stdin=scope.theirs, pass_fds=(browser.fd,), lasting=lasting, wrap=scope.started)
+        context, python, _EXEC["digest_now"](python), ["-I", "-S", "-B", str(Path(__file__).resolve()), str(browser.fd), str(profile.folder), profile.root],
+        stdin=scope.theirs, pass_fds=(browser.fd, profile.folder), lasting=lasting, wrap=scope.started)
 
 
 def make_adapter():
