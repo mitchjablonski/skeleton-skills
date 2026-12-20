@@ -141,6 +141,7 @@ class Probe:
         load = lambda name: runpy.run_path(str(ROOT / "lib" / name))
         self.launcher, self.browser = load("strict-launcher.py"), load("strict-launcher-browser.py")
         self.checked = load("strict-launcher-preflight.py")["_check_browser"]
+        pinning = load("strict-pinned-exec.py")
         listener, report = load("strict-launcher-listener.py"), load("strict-protected-generation.py")["Report"]
         listener["_start"].__globals__["_WORKER"] = base + "/worker.mjs"
         generation = object()
@@ -148,7 +149,7 @@ class Probe:
         updates = os.fdopen(read, "rb", buffering=0)
         seen = {k: self.state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}
         self.listen = listener["make_adapter"](lambda c: {
-            "node": node, "captures": base + "/captures", "state": self.state, "generation": generation, "updates": updates})
+            "node": {"path": node, "sha256": pinning["digest_now"](node), "allowSelfOwned": True}, "captures": base + "/captures", "state": self.state, "generation": generation, "updates": updates})
         self.report = report(generation, {**seen, "admissions": "live"}, -1, 1)
         self.plan = {"scratch": base + "/scratch", "project": base + "/project", "storeParent": base + "/captures",
                      "writableBinds": (base + "/scratch",)}
@@ -252,9 +253,10 @@ class Probe:
 
     def visit(self, context, url, done):
         """One browser through the same scope, until done(new requests) or 15 seconds."""
-        start, kind = len(self.requests()), self.browser["_Scope"]
+        start = len(self.requests())
         profile = self.browser["_Profile"](tempfile.mkdtemp(prefix="b-", dir=self.private))
-        scope = context.own_child(lambda: kind(self.chrome, profile), kind.stop, kind.exited, lasting=False)
+        browser = self.browser["_own_browser"](context, self.checked(self.chrome, (), False), ())
+        scope = self.browser["_own_scope"](context, browser, profile, lasting=False)
         scope.open(url)
         until = time.monotonic() + 15
         while not done(self.requests(start)) and time.monotonic() < until:

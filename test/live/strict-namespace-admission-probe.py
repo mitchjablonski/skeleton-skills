@@ -82,6 +82,27 @@ class FinalizationReportTimeout(RuntimeError):
         self.progress = progress
 
 
+_PUBLICATION_STAGES = ('completion', 'output', 'record', 'begin', 'recover', 'resolve', 'readback', 'report')
+
+
+def _publication_progress(fd):
+    """One nonblocking snapshot at timeout. Reject partial, repeated or reordered frames."""
+    try:
+        frames = os.read(fd, 5 * len(_PUBLICATION_STAGES) + 1)
+    except OSError:
+        return {}
+    if not frames or len(frames) % 5:
+        return {}
+    entered, previous = {}, 0
+    for i in range(len(frames) // 5):
+        stage = frames[5 * i]
+        elapsed = int.from_bytes(frames[5 * i + 1:5 * i + 5], 'big')
+        if stage != i + 1 or elapsed < previous:
+            return {}
+        entered[_PUBLICATION_STAGES[i]] = previous = elapsed
+    return {'publicationStageEnteredMs': entered}
+
+
 class WindowReadinessRefused(RuntimeRefused):
     def __init__(self, code, phase, *, unavailable):
         super().__init__(code)
@@ -273,7 +294,7 @@ class NamespaceLauncher(CaptureLauncher):
         self.desktop_policy = desktop_policy
         self.terminal = None
         self.listener = None
-        self.listener_refusal = None
+        self.listener_refusal = self.launch_refusal = None
         self.listener_timeout = None
         self.listener_scopes = []
         self.peer_fault = False
@@ -469,7 +490,8 @@ class NamespaceLauncher(CaptureLauncher):
                 return None
             try:
                 report = generation.launch_report()
-            except (OSError, RuntimeError, ValueError, RecursionError):
+            except (OSError, RuntimeError, ValueError, RecursionError) as exc:
+                self.launch_refusal = f'launch report: {type(exc).__name__}: {exc}'
                 self.admission.invalidate()
                 return None
             # A failed first launch cannot leave the admission gate usable
@@ -607,10 +629,18 @@ class NamespaceLauncher(CaptureLauncher):
         selected = generation.enrollment
         started = time.monotonic()
         read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, 'rb', buffering=0) as report:
+        with os.fdopen(read_fd, 'rb', buffering=0) as report, ExitStack() as handles:
             with os.fdopen(write_fd, 'wb', buffering=0):
+                progress = None
+                extra = ()
+                if role == 'verify-finalization-receipt':
+                    progress, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+                    handles.callback(os.close, progress)
+                    handles.callback(os.close, writer)
+                    extra = (writer,)
                 child = self.spawn([self.node, capture['WORKER'], role, selected.directory,
-                                    selected.identity, str(value), str(write_fd)], (*owned_fds, write_fd))
+                                    selected.identity, str(value), str(write_fd), *map(str, extra)],
+                                   (*owned_fds, write_fd, *extra))
             original = None
             try:
                 reading = time.monotonic()
@@ -625,6 +655,7 @@ class NamespaceLauncher(CaptureLauncher):
                         'reportBudgetMs': capture['TIMEOUT'] * 1000,
                         'reportBytesRead': exc.bytes_read,
                         'reportEof': exc.eof,
+                        **(_publication_progress(progress) if progress is not None else {}),
                     }) from exc
                 except (ValueError, RuntimeError, OSError) as exc:
                     raise RuntimeError(f'{role} did not return a report') from exc

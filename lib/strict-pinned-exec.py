@@ -79,6 +79,22 @@ def safe_ancestors(directory, *, require_root=False):
         current = parent
 
 
+def writable_parent(path, allow_self_owned):
+    """Whether others can write to a folder above `path`, sticky or not. With
+    allow_self_owned, for tests, only the file's own folder has to be safe. A folder
+    that can't be read isn't reported here: open_pinned_executable() says why."""
+    own = folder = os.path.dirname(path)
+    while True:
+        try:
+            if os.lstat(folder).st_mode & 0o022 and (folder == own or allow_self_owned is not True):
+                return True
+        except OSError:
+            return False
+        if folder == "/":
+            return False
+        folder = os.path.dirname(folder)
+
+
 def _stat_tuple(info):
     return (
         info.st_dev,
@@ -89,6 +105,24 @@ def _stat_tuple(info):
         info.st_mtime_ns,
         info.st_ctime_ns,
     )
+
+
+def digest_now(path):
+    """The file's SHA-256 as it is now. Judges nothing: a file that can't be read gets
+    a digest that matches nothing, and the open that follows says why."""
+    digest = hashlib.sha256()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return "0" * 64
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "0" * 64
+        while chunk := os.read(fd, _HASH_CHUNK):
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
 
 
 class PinnedExecutable:
@@ -194,19 +228,14 @@ def open_pinned_browser(path, expected_sha256, *, excluded_roots=(), allow_self_
     allow_self_owned, for tests, only its own folder has to be. A missing folder counts
     as a missing browser."""
     if is_canonical_abs(path) and not path.startswith("/mnt/"):
-        own = folder = os.path.dirname(path)
         try:
             os.lstat(path)
-            while True:
-                if os.lstat(folder).st_mode & 0o022 and (folder == own or allow_self_owned is not True):
-                    raise PinnedExecError("evidence-invalid", "others can write to a folder above the browser")
-                if folder == "/":
-                    break
-                folder = os.path.dirname(folder)
         except FileNotFoundError:
             raise PinnedExecError("prerequisite-unavailable", "browser missing")
         except OSError:
             pass  # The check below says why.
+        if writable_parent(path, allow_self_owned):
+            raise PinnedExecError("evidence-invalid", "others can write to a folder above the browser")
     return open_pinned_executable(path, expected_sha256, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned)
 
 
@@ -244,8 +273,8 @@ def _validate_spawn_args(args, pass_fds, cwd, start_new_session, preexec_fn):
         raise PinnedExecError("evidence-invalid", "invalid preexec_fn")
 
 
-def _spawn_open_pinned(
-    pinned,
+def spawn_open_pinned(
+    exe_fd,
     args,
     *,
     stdin,
@@ -256,9 +285,10 @@ def _spawn_open_pinned(
     start_new_session,
     preexec_fn,
     cloexec_exe,
+    env=None,
 ):
-    all_pass_fds = tuple(dict.fromkeys((pinned.fd, *pass_fds)))
-    exe_fd = pinned.fd
+    """Start the program open on `exe_fd`, which the caller has checked and closes."""
+    all_pass_fds = tuple(dict.fromkeys((exe_fd, *pass_fds)))
     child_preexec = None
     if cloexec_exe or preexec_fn is not None:
         def child_preexec():
@@ -267,14 +297,14 @@ def _spawn_open_pinned(
             if preexec_fn is not None:
                 preexec_fn()
     return subprocess.Popen(
-        [f"/proc/self/fd/{pinned.fd}", *args],
+        [f"/proc/self/fd/{exe_fd}", *args],
         stdin=stdin,
         stdout=stdout,
         stderr=stderr,
         pass_fds=all_pass_fds,
         close_fds=True,
         cwd=cwd,
-        env={},
+        env=env or {},
         start_new_session=start_new_session,
         preexec_fn=child_preexec,
     )
@@ -415,14 +445,22 @@ def _make_group_controls():
     latched in `proven` so a later `exited()` returns `True` and a later
     `stop()` does nothing instead of signaling a reused PGID.
 
+    `exited()` returns `False` only while the leader runs. Once it is dead, and
+    until every other member is gone too, it returns `None`, so `lost_child()`
+    sees the loss before the next phase. `stop()` can still clear the rest and
+    prove the exit.
+
     If other code calls `poll()` or `wait()` on the handle first, `exited()`
-    returns `None` (so `lost_child()` treats the child as lost and stops before
+    also returns `None` (so `lost_child()` treats the child as lost and stops before
     the next phase), `stop()` skips signaling (never touching a potentially
     reused PGID), and launcher teardown reports `unproven`.
 
-    Limit: `setpgid()` descendants remain visible via session ID so `exited()`
-    stays `False` rather than claiming exit, but `os.killpg()` only signals
-    members still in the leader's process group. Descendants that call
+    Limits: `setpgid()` descendants remain visible via session ID so `exited()`
+    doesn't claim exit, but `os.killpg()` only signals members still in the
+    leader's process group. One that also keeps forking can be missed: its next
+    child may start behind the scan. Where `/proc` is mounted with `hidepid`,
+    other users' entries can't be read and count as members, so no exit is ever
+    proven and every helper refuses. Descendants that call
     `setsid()` escape both group and session tracking, so callers must only
     run fixed helpers/workers that never start a new session.
     """
@@ -503,19 +541,21 @@ def _make_group_controls():
             return None
         if wi is None:
             return False
+        # The leader is dead, so from here the answer is never False: a lasting child
+        # that died is lost, whether or not a descendant lives. stop() can still prove it.
         if _other_pgid_members_exist(proc.pid, proc.pid):
-            return False
+            return None
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, OSError):
             pass
         if _other_pgid_members_exist(proc.pid, proc.pid):
-            return False
+            return None
         try:
             proc.wait(timeout=0.5)
         except (subprocess.TimeoutExpired, OSError):
-            return False
-        return _confirm_pgid_gone(proc, time.monotonic() + 0.25)
+            return None
+        return _confirm_pgid_gone(proc, time.monotonic() + 0.25) or None
 
     return (stop, exited)
 
@@ -566,8 +606,8 @@ def spawn_pinned_executable(
         raise
 
     try:
-        return _spawn_open_pinned(
-            pinned,
+        return spawn_open_pinned(
+            pinned.fd,
             args,
             stdin=stdin,
             stdout=stdout,
@@ -601,6 +641,7 @@ def own_pinned_child(
     cwd="/",
     preexec_fn=None,
     lasting=True,
+    wrap=None,
 ):
     """Spawn a long-lived pinned ELF executable owned via `context.own_child`.
 
@@ -614,8 +655,15 @@ def own_pinned_child(
     first, `exited()` returns `None` (so `lost_child()` detects the dead child
     and stops before the next phase), `stop()` skips signaling, and teardown
     reports `unproven`. `setpgid()` descendants stay visible via session ID
-    (`exited()` stays `False`), while `os.killpg()` only signals the leader's
+    (`exited()` never returns `True`), while `os.killpg()` only signals the leader's
     process group. Does not track `setsid()` descendants.
+
+    `wrap(process, stop, exited)`, if given, returns the handle to own instead,
+    with its own `stop()` and `exited()`. It's for a child with a cleaner way to
+    end, or that knows of processes the group doesn't. It runs before the child
+    is owned, and it gets the two callbacks above because only they may reap the
+    process. If it raises, the process is stopped here and cleanup is `unproven`,
+    even for `NotAcquired`: that would say nothing was created.
     """
     if type(lasting) is not bool:
         raise PinnedExecError("evidence-invalid", "invalid lasting")
@@ -638,6 +686,20 @@ def own_pinned_child(
             not_acquired=context.NotAcquired,
         )
 
+    def wrapped():
+        process = start()
+        try:
+            try:
+                return wrap(process, stop, exited)
+            except BaseException:
+                stop(process)
+                raise
+        except context.NotAcquired as error:
+            raise RuntimeError("wrap failed after the process started") from error
+
+    if wrap is not None:
+        return context.own_child(wrapped, lambda handle: handle.stop(),
+                                 lambda handle: handle.exited(), lasting=lasting)
     return context.own_child(start, stop, exited, lasting=lasting)
 
 
@@ -675,8 +737,8 @@ def run_pinned_helper(
 
         def start():
             try:
-                return _spawn_open_pinned(
-                    pinned,
+                return spawn_open_pinned(
+                    pinned.fd,
                     args,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,

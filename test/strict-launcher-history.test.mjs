@@ -284,7 +284,7 @@ def attempt(changes={}, copied=False):
     real = make_directories(store_parent=D["plan"]["storeParent"], project=D["plan"]["project"],
                             scratch_parent=${JSON.stringify(scratch)}, private_parent=${JSON.stringify(home)})
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": real_preflight, "directories": real,
-        "history": adapter, "console": console, "readiness": r["make_adapter"](select), "listener": listener})
+        "history": adapter, "console": console, "readiness": r["make_adapter"](select, noninteractive=True), "listener": listener})
     return [result[k] for k in ("phase", "code", "cleanup")]
 result = [attempt(), attempt({"revision": 1}), attempt(copied=True), attempt()]
 `);

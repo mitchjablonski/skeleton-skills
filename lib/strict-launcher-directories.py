@@ -466,13 +466,18 @@ def make_directories(
                 return _refuse(hist_err)
 
         # Acquire fresh private per-launch scratch and host-only private profile directories.
+        def retain_directory(handle):
+            os.close(handle[1])  # Leave the evidence in place.
+
         try:
-            scratch_handle = context.own(*_make_private_dir_hooks(context, scratch_path, "scratch"))
+            scratch_handle = context.own(*_make_private_dir_hooks(context, scratch_path, "scratch"),
+                                         on_retain=retain_directory)
         except context.NotAcquired as err:
             return _refuse("prerequisite-unavailable" if str(err) == "prerequisite-unavailable" else "evidence-invalid")
 
         try:
-            private_handle = context.own(*_make_private_dir_hooks(context, private_path, "private"))
+            private_handle = context.own(*_make_private_dir_hooks(context, private_path, "private"),
+                                         on_retain=retain_directory)
         except context.NotAcquired as err:
             return _refuse("prerequisite-unavailable" if str(err) == "prerequisite-unavailable" else "evidence-invalid")
 
@@ -495,7 +500,7 @@ def make_directories(
             return True
 
         try:
-            workspace_stage = context.own(acquire_stage, release_stage)
+            workspace_stage = context.own(acquire_stage, release_stage, on_retain=release_stage)
         except context.NotAcquired:
             return _refuse("prerequisite-unavailable")
 

@@ -562,9 +562,27 @@ function stageManagedFinalization(t) {
 }
 
 function checkManagedSelection(t, role) {
-  const { directory, completed, receipt, args, checkedWorker } = stageManagedFinalization(t);
-  const result = JSON.parse(checkedWorker(role, args));
-  assert.deepEqual(result, { finalCaptureVersion: receipt.finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion });
+  const { directory, completed, receipt, args, runWorker } = stageManagedFinalization(t);
+  const worker = runWorker(role, [...args, "3"], ["pipe"]);
+  assert.equal(worker.status, 0, spawnFailureDetail(role, worker));
+  const result = JSON.parse(worker.stdout);
+  const stages = worker.output[3];
+  assert.equal(stages.length, role === "check-finalization-retries" ? 0 : 40);
+  let previous = 0;
+  for (let offset = 0; offset < stages.length; offset += 5) {
+    assert.equal(stages[offset], offset / 5 + 1);
+    const entered = stages.readUInt32BE(offset + 1);
+    assert.ok(entered >= previous);
+    previous = entered;
+  }
+  const expected = { finalCaptureVersion: receipt.finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion };
+  if (role === "check-finalization-retries") {
+    expected.retries = {
+      beforeRecord: { kind: "unavailable" }, beforeSelection: { kind: "selection", current: null },
+      reopenedCapture: receipt.finalCaptureVersion, recordedAgain: true, repeatedBegin: "completed",
+    };
+  }
+  assert.deepEqual(result, expected);
   const pointer = JSON.parse(fs.readFileSync(path.join(directory, "managed-publication", "current.json"), "utf8"));
   assert.equal(fs.readFileSync(path.join(directory, "managed-outputs", pointer.outputVersion, "plan.js"), "utf8"), completed);
 }

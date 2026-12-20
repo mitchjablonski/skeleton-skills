@@ -170,8 +170,8 @@ def make_authority(host=None, *, worker=_WORKER):
             return refuse("evidence-invalid")
 
         # Made first, so no commit can fall between the binding and the first update.
-        updates, writer = context.own(_open_pipe, _close_both)
-        owned = context.own(_Worker, _Worker.close)
+        updates, writer = context.own_stream(_open_pipe, _close_both)
+        owned = context.own_stream(_Worker, _Worker.close)
         controls = []
 
         def launch(control):
@@ -189,7 +189,7 @@ def make_authority(host=None, *, worker=_WORKER):
         # this step would leave the launcher unable to prove what had been acquired.
         try:
             staged = _stage_authority(history["enrollment"], launch, reconcile_history=given["reconcileHistory"])
-            context.own(lambda: staged, lambda staged: staged.close() is None)
+            context.own_stream(lambda: staged, lambda staged: staged.close() is None)
         except context.NotAcquired as error:
             code = str(error)  # A pin refusal's own code, or that the start itself failed.
             return refuse("step-failed" if code == "spawn-failed" else code)

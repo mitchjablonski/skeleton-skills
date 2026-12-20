@@ -279,6 +279,49 @@ if os.geteuid() != 0:
         if os.path.exists(tmp_node):
             os.unlink(tmp_node)
 
+# No folder above Node may be writable by others, sticky or not. Each refusal has the
+# same file with only that put right.
+def node_code(path, self_owned=True):
+    with open(path, "rb") as f:
+        r = valid_receipt(hashlib.sha256(f.read()).hexdigest())
+    pf = make_ok_preflight(expected_receipt=r, observe_runtime=lambda p, c: r, node_path=path, allow_self_owned_node=self_owned)
+    result = run_with({"preflight": pf, "directories": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}})
+    return "passes" if result["phase"] == "directories" else result["code"]
+import atexit, shutil
+home = tempfile.mkdtemp(prefix="strict-node-home-")
+atexit.register(shutil.rmtree, home, ignore_errors=True)
+os.chmod(home, 0o750)  # As a home folder often is.
+nvm = home + "/.nvm/versions/node/v22.0.0/bin"  # nvm's own layout and modes.
+os.makedirs(nvm)
+for folder, _, _ in os.walk(home + "/.nvm"):
+    os.chmod(folder, 0o755)
+with open(nvm + "/node", "wb") as f:
+    f.write(b"\x7fELF and the rest")  # Never run.
+os.chmod(nvm + "/node", 0o755)
+assert node_code(nvm + "/node") == "passes"
+for mode in (0o1777, 0o1775, 0o1757):
+    os.chmod(nvm, mode)
+    assert node_code(nvm + "/node") == "evidence-invalid", oct(mode)
+    os.chmod(nvm, 0o755)
+    assert node_code(nvm + "/node") == "passes"
+# A real host leaves allow_self_owned_node off. Then a root-owned Node passes, unless a
+# folder anywhere above it is open, and nvm's never does, because it is the user's own.
+if os.geteuid() != 0:
+    assert node_code(nvm + "/node", self_owned=False) == "evidence-invalid"
+    system, real_lstat = os.path.realpath("/usr/bin/python3"), os.lstat  # Any root-owned program will do.
+    assert node_code(system, self_owned=False) == "passes"
+    for folder in (os.path.dirname(system), "/usr", "/"):
+        def open_to_others(path, *args, **options):
+            info = real_lstat(path, *args, **options)
+            return os.stat_result((info.st_mode | 0o1777, *info[1:])) if path == folder else info
+        os.lstat = open_to_others
+        try:
+            assert node_code(system, self_owned=False) == "evidence-invalid", folder
+            assert node_code(nvm + "/node") == "passes", "a test's own copy may sit under /tmp"
+        finally:
+            os.lstat = real_lstat
+    assert node_code(system, self_owned=False) == "passes"
+
 # The browser binary: each refusal, then the same launch with only its cause put right.
 assert run_with({"preflight": make_ok_preflight(browser_path=None)}) == refusal("preflight", "prerequisite-unavailable", "not-started")
 for bad_bool in ("no", 1, None):
@@ -544,7 +587,7 @@ grandchild_pid = int(leader.stdout.read().strip())
 try:
     os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
     assert leader.returncode is None
-    assert captured_exited(leader) is False, "exited() ignored surviving process-group member"
+    assert captured_exited(leader) is None, "exited() ignored surviving process-group member"
     captured_stop(leader)
     assert captured_exited(leader) is True
     try:
@@ -1096,7 +1139,17 @@ for _ in range(2):
     assert re.fullmatch(re.escape(runs) + "/s-[0-9a-f]{8}", paths[0]) and re.fullmatch(re.escape(runs) + "/p-[0-9a-f]{8}", paths[1]), paths
 assert not set(seen[0][0]) & set(seen[1][0])
 # One that keeps its files doesn't block the next, which names them and leaves them alone.
-kept, _ = launch("store-outcome-unknown", "retained")
+class PinnedStage(Stage):
+    def __init__(self, scratch, stage):
+        self.fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    def close(self):
+        os.close(self.fd)
+def held():
+    return {fd: os.readlink("/proc/self/fd/" + fd) for fd in os.listdir("/proc/self/fd")
+            if os.path.lexists("/proc/self/fd/" + fd)}
+before_fds = held()
+kept, _ = launch("store-outcome-unknown", "retained", stage_factory=PinnedStage)
+assert held() == before_fds, "the files must survive, their launch descriptors must close"
 for path in kept:
     with open(path + "/evidence", "w") as f:
         f.write(path)

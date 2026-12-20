@@ -33,7 +33,7 @@ test('bootstrap failures identify the original step and final cleanup separately
   assert.match(render(refusal({ phase: 'directories', cleanup: 'not-started' })), /had not acquired/);
   assert.match(render(refusal({ cleanup: 'stopped' })), /verified shutdown and removed/);
   assert.match(render(refusal({ cleanup: 'retained' })), /verified shutdown and kept/);
-  for (const phase of ['history', 'authority', 'stop', 'restart']) {
+  for (const phase of ['history', 'authority', 'readiness', 'listener', 'browser', 'agent', 'stop', 'restart']) {
     const text = render(refusal({ phase, code: 'store-outcome-unknown', cleanup: 'retained' }));
     assert.match(text, /write may have completed/);
     assert.match(text, /kept its temporary files/);
@@ -85,7 +85,7 @@ print(json.dumps([fallback(phase) for phase in (*plan["PHASES"], None)]))
       assert.ok(message.startsWith(`Launcher status unavailable${where}. Strict status remains unverified.`));
       assert.match(message, /may still be running[\s\S]*untrusted[\s\S]*host controls outside the session .*verify shutdown/);
       assert.doesNotMatch(message, /launcher's stop|verified shutdown and|[{}\x1b]|\/private/);
-      const uncertain = ['history', 'authority', 'stop', 'restart', 'unknown'].includes(phases[i]);
+      const uncertain = ['history', 'authority', 'readiness', 'listener', 'browser', 'agent', 'stop', 'restart', 'unknown'].includes(phases[i]);
       assert.equal(message.includes('A write may have completed.'), uncertain);
       if (uncertain) assert.match(message, /Only after shutdown is verified, reconcile[\s\S]*Do not edit records or remove locks/);
     }
@@ -100,7 +100,7 @@ test('unreadable or contradictory bootstrap reports never reassure or echo input
     refusal({ strictState: 'verified' }), refusal({ path: '/private' }), refusal({ phase: 'constructor' }),
     refusal({ code: '__proto__' }), refusal({ cleanup: 'toString' }),
     refusal({ phase: 'preflight', cleanup: 'stopped' }), refusal({ cleanup: 'not-started' }),
-    refusal({ code: 'store-outcome-unknown' }), refusal({ phase: 'stop', cleanup: 'retained' }),
+    refusal({ code: 'store-outcome-unknown', cleanup: 'stopped' }), refusal({ phase: 'stop', cleanup: 'retained' }),
     refusal({ phase: 'stop', cleanup: 'stopped', code: 'store-outcome-unknown' }),
     Object.defineProperty(refusal(), 'phase', { enumerable: false }),
     Object.defineProperty(refusal(), 'hidden', { value: 1 }), refusal({ [Symbol()]: 1 })];
@@ -600,6 +600,12 @@ print(json.dumps(rows))
         }
       }
     }
+    // Adapter replies remain limited to direct mutation phases; supervisor reports
+    // additionally admit unknown interactive outcomes with retained/unproven cleanup.
+    for (const phase of ['readiness', 'listener', 'browser', 'agent']) {
+      for (const cleanup of ['retained', 'unproven']) emittedTuples.add(phase + '/store-outcome-unknown/' + cleanup);
+      assert.equal(parseBootstrapRefusal(refusal({phase, code: 'store-outcome-unknown', cleanup: 'stopped'})), null);
+    }
     assert.deepEqual([...emittedTuples].sort(), [...jsAccepted].sort());
   });
 
@@ -728,6 +734,6 @@ print(json.dumps(cases))
       assert.match(text, /host controls outside the session .*verify shutdown/);
       assert.doesNotMatch(text, /launcher's stop/);
       assert.ok(c.fallback.includes('A write may have completed.'));
-      assert.ok(!c.agentFallback.includes('A write may have completed.'));
+      assert.ok(c.agentFallback.includes('A write may have completed.'));
     }
   });
