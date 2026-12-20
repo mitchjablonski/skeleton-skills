@@ -35,6 +35,14 @@ os.rename(here + "/pids.new", here + "/pids")
 if mode == "exits":
     sys.exit(0)
 url = json.load(open(data + "/Default/Preferences"))["session"]["startup_urls"][0]
+os.mkdir(data + "/Default/Sessions")
+with open(data + "/Default/Sessions/Session_1", "w") as f:
+    f.write(url)  # As Chrome does now and then.
+for name in ("History", "Top Sites", "Sessions/inner"):  # And these, later.
+    with open(data + "/Default/" + name, "w") as f:
+        f.write(url)
+with open(data + "/Some New File", "w") as f:  # A later version may add its own.
+    f.write(url)
 origin, nonce = url.split("/#n=")
 def call(method, path, body=None, **headers):
     c = http.client.HTTPConnection(origin[7:], timeout=5)
@@ -65,7 +73,7 @@ function setup(t) {
 }
 
 const prelude = (given) => String.raw`
-import json, os, runpy, shutil, signal, socket, subprocess, sys, threading, time, traceback
+import hashlib, json, os, runpy, shutil, signal, socket, subprocess, sys, threading, time, traceback
 m = runpy.run_path("lib/strict-launcher.py")
 b = runpy.run_path("lib/strict-launcher-browser.py")
 Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
@@ -122,17 +130,28 @@ def shown(adapter):  # The launcher hides details, and a failing test needs them
             traceback.print_exc()
             raise
     return call
+def checked(path):
+    """What preflight publishes. Its ELF rule is its own: the fake browser is a script."""
+    try:
+        with open(path, "rb") as f:
+            sha256 = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        sha256 = "0" * 64
+    return {"path": path, "sha256": sha256, "allowSelfOwned": True}
 def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
     record = {"privatePath": private, "storePlan": plan, **changes}
-    browser = record.pop("browser", base + "/bin/browser")
+    program = record.pop("browser", base + "/bin/browser")
+    def preflight(c):
+        c.publish({"browser": program if type(program) in (dict, list) else checked(program)} if program else {})
+        return ok(c)
     record = {name: value for name, value in record.items() if value is not ...}
     def directories(c):
         c.publish(record)
         return ok(c)
-    steps = {**{p: ok for p in m["PHASES"]}, "directories": directories, "readiness": readiness, "listener": listener, "browser": b["make_adapter"](lambda c: browser), "agent": shown(agent)}
+    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener, "browser": b["make_adapter"](), "agent": shown(agent)}
     return m["rehearse_launcher"](steps, {"browser": seconds}, exit_seconds=exit_seconds)
-def check(refusal, phase, code, cleanup="stopped"):
-    assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
+def check(refusal, phase, code, cleanup="stopped", **more):
+    assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup, **more}, refusal
 def passes():
     """The control: the same launch gets past the browser phase and leaves nothing."""
     check(launch(), "agent", "prerequisite-unavailable")
@@ -206,17 +225,36 @@ def refused(code, undo=lambda: None, **changes):
     assert (refusal["phase"], refusal["code"], refusal["cleanup"]) == ("browser", code, "stopped"), (changes, refusal)
     undo()
     passes()
-refused("prerequisite-unavailable", browser=None)
+refused("evidence-invalid", browser=None)
+good = checked(base + "/bin/browser")
+for key in good:
+    refused("evidence-invalid", browser={k: v for k, v in good.items() if k != key})
+refused("evidence-invalid", browser=[good])
+refused("evidence-invalid", browser={**good, "allowSelfOwned": False})  # It isn't root's.
+# An update between preflight and this phase.
+with open(good["path"], "a") as f:
+    f.write("# updated\n")
+refused("evidence-invalid", browser=good)  # The control checks the file afresh.
+# In a directory the agent or this launch can write. Read-only for the agent is fine.
+for place in ("scratch", "root", "captures", "bound", "private"):
+    shutil.copy2(good["path"], base + "/" + place + "/browser")
+    refused("evidence-invalid", lambda: os.unlink(base + "/" + place + "/browser"), browser=base + "/" + place + "/browser")
+os.symlink(base + "/bin", base + "/bin-link")
+refused("evidence-invalid", storePlan={**plan, "writableBinds": [base + "/bin-link"]})
+check(launch(storePlan={**plan, "readOnlyBinds": [base + "/bin"]}), "agent", "prerequisite-unavailable")
 refused("evidence-invalid", privatePath=...)
 refused("evidence-invalid", storePlan=...)
 for changes in (dict(browser="browser"), dict(browser=3), dict(privatePath="private"), dict(privatePath=None),
                 dict(browser="/" + base + "/bin/browser"), dict(browser="/usr/.." + base + "/bin/browser"), dict(privatePath="/" + private), dict(privatePath=private + "/"), dict(privatePath=base + "/missing")):
     refused("evidence-invalid", **changes)
+refused("prerequisite-unavailable", browser=base + "/bin/missing")
 refused("prerequisite-unavailable", browser="/nonexistent/browser")
-os.mkdir(base + "/hidden", 0)  # It can't be searched, so nothing shows that the file is missing.
-refused("step-failed", lambda: os.chmod(base + "/hidden", 0o700), browser=base + "/hidden/browser")
+os.chmod(base + "/bin", 0o1777)  # Others could add a library beside it.
+refused("evidence-invalid", lambda: os.chmod(base + "/bin", 0o700))
+os.mkdir(base + "/hidden", 0)  # It can't be searched.
+refused("prerequisite-unavailable", lambda: os.chmod(base + "/hidden", 0o700), browser=base + "/hidden/browser")
 refused("prerequisite-unavailable", browser=base + "/hidden/browser")
-refused("step-failed", browser=base + "/bin/mode")  # There, but it can't be started.
+refused("evidence-invalid", browser=base + "/bin/mode")  # Not executable.
 os.chmod(private, 0o750)
 refused("evidence-invalid", lambda: os.chmod(private, 0o700))
 os.chmod(private, 0o500)  # Private, but nothing can be made in it, so nothing was.
@@ -254,7 +292,7 @@ class Stage:
     def prepare(self): return True
     def close(self): pass
 def preflight(c):
-    c.publish({"schema": "strict-launcher-preflight/v1", "node": {"path": given["node"], "sha256": digest, "allowSelfOwned": True}})
+    c.publish({"schema": "strict-launcher-preflight/v1", "browser": checked(base + "/bin/browser"), "node": {"path": given["node"], "sha256": digest, "allowSelfOwned": True}})
     return ok(c)
 made, seen = [], []
 directories = runpy.run_path("lib/strict-launcher-directories.py")["make_directories"](store_parent=base + "/captures", project=base + "/root",
@@ -270,7 +308,7 @@ def real(c):
     return agent(c)
 def run(end, cleanup):
     steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": noted, "readiness": readiness, "listener": listener,
-             "browser": b["make_adapter"](lambda c: base + "/bin/browser"), "agent": end}
+             "browser": b["make_adapter"](), "agent": end}
     check(m["rehearse_launcher"](steps, exit_seconds=3), "agent", "prerequisite-unavailable", cleanup)
 run(real, "stopped")
 assert seen == [True] and not os.path.exists(made[0]) and not [name for name in os.listdir(base) if name[:2] in ("s-", "p-")]
@@ -336,7 +374,8 @@ def forced(act, late):
     for pid in left:
         os.kill(pid, signal.SIGKILL)  # Started by this test.
     assert left == []
-    assert os.listdir(profile() + "/data") == ["Default"] and not os.path.lexists(profile() + url_file)
+    assert os.listdir(profile()) == [], "only the directory stays, to show that the launch kept it"
+    assert os.stat(profile()).st_mode & 0o777 == 0o500, "nothing that survived can write there again"
     shutil.rmtree(profile())
     passes()
 def stuck(scope):
@@ -452,7 +491,16 @@ def agent(c):
     return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
 check(launch(agent), "agent", "prerequisite-unavailable", "retained")
 assert os.path.exists(profile() + "/data/Default/Preferences")
+assert os.listdir(base + "/moved") == [], "the launch's own directory is emptied wherever it went"
 shutil.rmtree(profile())
+passes()
+def swapped(c):  # An empty one could be removed by mistake.
+    path = profile()
+    os.rename(path, base + "/moved-too")
+    os.mkdir(path)
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+check(launch(swapped), "agent", "prerequisite-unavailable", "retained")
+os.rmdir(profile())
 passes()
 mode("exits")
 code = """
@@ -466,13 +514,205 @@ for seconds, status in (("5", 0), ("-1", 1)):
     own = private + "/own"
     os.mkdir(own, 0o700)
     link, theirs = socket.socketpair()
-    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", own], stdin=theirs)
+    folder = b["_open_root"](own)
+    scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", code, seconds, base + "/bin/browser", str(folder), own], stdin=theirs, pass_fds=(folder,))
+    os.close(folder)
     link.sendall(b"http://127.0.0.1:1/#n=x\n")
     ended = scope.wait(timeout=20)
     main, helper = pids()
     assert ended == status and alive(helper) is os.path.lexists(own) is bool(status), (seconds, ended)
     assert not os.path.lexists(own + "/data/Default/Preferences"), "the URL goes either way"
 os.kill(helper, signal.SIGKILL)  # Started by this test.
+`);
+});
+
+test("cleanup never follows a link, at any level", linux, (t) => {
+  python(setup(t), String.raw`
+def outside():
+    """Laid out so that it matches whichever level links to it."""
+    shutil.rmtree(base + "/outside", ignore_errors=True)
+    for name in ("data/Default/Sessions", "Default/Sessions", "Sessions"):
+        os.makedirs(base + "/outside/" + name)
+    for folder, _, _ in os.walk(base + "/outside"):
+        for name in ("Preferences", "History"):
+            open(folder + "/" + name, "w").close()
+everything = lambda: sorted(os.path.join(f, n) for f, d, names in os.walk(base + "/outside") for n in d + names)
+for level in ("", "/data", "/data/Default", "/data/Default/Sessions", "/data/Default/Preferences"):
+    for lost in (False, True):  # Cleared by the scope, or by the launcher.
+        outside()
+        before = everything()
+        def agent(c):
+            global path
+            path = profile()
+            if lost:
+                c.published("browser").process.kill()
+                wait(lambda: not alive(pids()[0]))
+            os.rename(path + level, base + "/moved")
+            os.symlink(base + "/outside", path + level)
+            return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+        check(launch(agent, exit_seconds=3), "agent", "prerequisite-unavailable", "unproven" if lost else "stopped" if level else "retained")
+        assert everything() == before and len(before) == 20, (level, lost)
+        if not level:
+            assert os.path.islink(path) and os.listdir(base + "/moved") == []
+            os.unlink(path)
+        elif lost:
+            assert os.listdir(path) == [], level
+            os.rmdir(path)
+        moved = base + "/moved"
+        shutil.rmtree(moved) if os.path.isdir(moved) else os.unlink(moved)
+passes()
+`);
+});
+
+test("the scope only ever touches the directory the launcher opened", linux, (t) => {
+  python(setup(t), String.raw`
+fill = lambda folder: (os.makedirs(folder + "/data/Default"), open(folder + "/data/Default/History", "w").close(), open(folder + "/keep", "w").close())
+everything = lambda folder: sorted(os.path.join(f, n) for f, d, names in os.walk(folder) for n in d + names)
+def scope(swap):
+    """Run as the launcher does, with the profile already open, but swap its path first."""
+    for name in ("parent", "elsewhere", "opened", "link"):
+        if os.path.islink(base + "/" + name):
+            os.unlink(base + "/" + name)
+        else:
+            shutil.rmtree(base + "/" + name, ignore_errors=True)
+    if os.path.exists(base + "/bin/pids"):
+        os.unlink(base + "/bin/pids")
+    os.makedirs(base + "/parent/own", mode=0o700)
+    os.symlink(base + "/parent", base + "/link")
+    os.mkdir(base + "/elsewhere")
+    fill(base + "/elsewhere/own")
+    os.chmod(base + "/elsewhere/own", 0o751)
+    root = base + "/link/own"
+    folder = b["_open_root"](root)
+    open(base + "/parent/own/old", "w").close()  # Shows that the opened one was emptied.
+    link, theirs = socket.socketpair()
+    process = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", "import runpy, sys; b = runpy.run_path('lib/strict-launcher-browser.py'); sys.exit(b['_scope'](*sys.argv[1:]))",
+                                base + "/bin/browser", str(folder), root], stdin=theirs, pass_fds=(folder,))
+    theirs.close()
+    swap()  # It waits for the URL, so this comes before any file is touched.
+    before = everything(base + "/elsewhere")
+    link.sendall(b"http://127.0.0.1:1/#n=x\n")
+    if swap is nothing:
+        wait(lambda: os.path.exists(base + "/bin/pids"))
+        link.shutdown(socket.SHUT_RDWR)  # Otherwise it ends by itself.
+    assert process.wait(timeout=20) == 0
+    link.close()
+    left = os.listdir("/proc/self/fd/%d" % folder)
+    os.close(folder)
+    assert left == [], left
+    return before
+def nothing():
+    pass
+def folder_swapped():
+    os.rename(base + "/parent/own", base + "/opened")
+    os.rename(base + "/elsewhere/own", base + "/parent/own")
+    os.symlink(base + "/parent/own", base + "/elsewhere/own")
+def parent_swapped():
+    os.unlink(base + "/link")
+    os.symlink(base + "/elsewhere", base + "/link")
+mode("silent")
+scope(nothing)
+assert os.listdir(base + "/parent") == [], "the control: it starts the browser, then removes the profile"
+for swap, other in ((folder_swapped, "/parent/own"), (parent_swapped, "/elsewhere/own")):
+    before = scope(swap)
+    assert everything(base + "/elsewhere") == before
+    assert everything(base + other) == [base + other + name for name in ("/data", "/data/Default", "/data/Default/History", "/keep")], swap.__name__
+    assert os.stat(base + other).st_mode & 0o777 == 0o751, "not even its mode changes"
+    assert not os.path.exists(base + "/bin/pids"), "no browser on another directory"
+# The launcher never opens a link as the profile.
+try:
+    b["_open_root"](base + "/link")
+except OSError:
+    pass
+else:
+    raise AssertionError("followed")
+os.close(b["_open_root"](os.path.realpath(base + "/link")))
+`);
+});
+
+test("the operator learns that the URL may remain, and only when it may", linux, (t) => {
+  python(setup(t), String.raw`
+def blocked(lost):
+    def agent(c):
+        global stuck
+        stuck = profile() + "/data/Default/stuck"
+        os.mkdir(stuck)
+        open(stuck + "/file", "w").close()
+        os.chmod(stuck, 0o500)  # Its file can't be removed.
+        if lost:
+            c.published("browser").process.kill()
+        return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+    return agent
+for lost, cleanup in ((False, "retained"), (True, "unproven")):
+    refusal = launch(blocked(lost), exit_seconds=3)
+    check(refusal, "agent", "prerequisite-unavailable", cleanup, reviewUrl="may-remain")
+    left = [f for _, _, files in os.walk(private) for f in files]
+    assert left == ["file"], "one that stays doesn't save the others"
+    plain = {k: v for k, v in refusal.items() if k != "reviewUrl"}
+    for nodes in ([given["node"]], []):
+        text, usual = m["_render"](refusal, nodes), m["_render"](plain, nodes)
+        assert text == usual + "\n" + m["_URL_REMAINS"] and "review address" not in usual, text
+    os.chmod(profile(), 0o700)
+    os.chmod(stuck, 0o700)
+    shutil.rmtree(profile())
+    passes()
+# One more try after teardown is enough, as when the stop ran out of time.
+forget, calls = b["_Profile"].forget, []
+def late(self):
+    calls.append(1)
+    if len(calls) == 1:
+        raise OSError("cut short")
+    return forget(self)
+b["_Profile"].forget = late
+def agent(c):
+    c.published("browser").process.kill()
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+check(launch(agent, exit_seconds=3), "agent", "prerequisite-unavailable", "unproven")
+assert len(calls) == 2 and os.listdir(profile()) == []
+shutil.rmtree(profile())
+for answer in (None, 1):  # Only exactly True says that nothing is left.
+    b["_Profile"].forget = lambda self: forget(self) and answer
+    check(launch(), "agent", "prerequisite-unavailable", reviewUrl="may-remain")
+def fails(self):
+    raise OSError("every time")
+b["_Profile"].forget = fails
+check(launch(), "agent", "prerequisite-unavailable", reviewUrl="may-remain")
+b["_Profile"].forget = forget
+passes()
+`);
+});
+
+test("a process that outlives cleanup can't write the profile again", linux, (t) => {
+  python(setup(t), String.raw`
+own = private + "/own"
+os.mkdir(own, 0o700)
+os.makedirs(own + "/data/Default")
+code = """
+import os, sys, time
+os.chdir(sys.argv[1] + "/data/Default")
+print(flush=True)
+while True:
+    for path in ("History", sys.argv[1] + "/data/Default/History", sys.argv[1] + "/History"):
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            open(path, "w").close()
+        except OSError:
+            pass
+"""
+writer = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-c", code, own], stdout=subprocess.PIPE)
+try:
+    writer.stdout.readline()
+    wait(lambda: os.path.exists(own + "/History"))
+    folder = b["_open_root"](own)
+    b["_forget"].__globals__["_EMPTY_SECONDS"] = 5
+    assert b["_forget"](folder) is True
+    time.sleep(0.3)
+    assert writer.poll() is None and os.listdir(own) == []
+    os.chmod(own, 0o700)  # The control: it was still trying.
+    wait(lambda: os.listdir(own))
+finally:
+    writer.kill()
+    writer.wait()
 `);
 });
 

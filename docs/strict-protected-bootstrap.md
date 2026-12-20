@@ -219,7 +219,7 @@ and all other slots are empty, so it stops at `preflight` with
 `skel` starts it. Run it as `/usr/bin/python3 -I -S lib/strict-launcher.py`.
 
 **Published phase records (`sts-eezz`).**
-- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
+- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
 - `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "leftovers", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
 
 **Directory names (`sts-w55t`).** The host gives two fixed parents, `scratch_parent` and
@@ -238,8 +238,53 @@ nothing here tells the two apart.
 or by others, even with the sticky bit, as `/tmp` has. Node and every folder above it
 must also be root's, so **a normal nvm install under a home folder is refused**, as it
 was before this rule. It passes only with `allow_self_owned_node`, which is for tests:
-the agent may run as the same user and could replace it. A host needs a root-owned
-Node, such as one under `/usr/local` or `/opt`.
+the agent may run as the same user and could replace it.
+
+The refusal is `evidence-invalid` and doesn't say why. What to do:
+1. Install Node as root, from the system's packages or by unpacking the official archive
+   under `/opt`. Changing the owner of the nvm copy isn't enough, because its folders
+   are still the user's.
+2. Run `namei -l <path to node>`. Every entry must be root's, none may be a link, and
+   none may have `w` for group or others.
+3. Give the host that path, and approve the SHA-256 of that file.
+
+nvm can stay for everyday work. Only the launcher needs the root-owned copy.
+
+**The browser binary (`sts-ilrg`).** The host names the program itself, such as
+`/opt/google/chrome/chrome`. `/usr/bin/google-chrome` is usually a link to a shell
+script that starts the real program. Both the link and the script are refused as
+`evidence-invalid`, and the refusal doesn't say why. The fix is to name the ELF file the
+script runs. A missing file or folder is `prerequisite-unavailable`.
+
+Two ways to trust that file:
+
+| | Misses | Cost |
+| --- | --- | --- |
+| Approve one SHA-256 | Everything else Chrome loads from its directory: libraries, resources, the crash handler and the sandbox helper | Every update refuses until someone approves the new digest. Updates are frequent, so that becomes a habit |
+| Accept a root-owned file | Anything root installs: another program at that path, an old or vulnerable version, a bad update | None on an update |
+
+**Preflight uses ownership.** The agent runs without root, so it can't replace the file
+or add to its directory. An approved digest would add protection only against root,
+which can also change the launcher. The check is the one Node gets: canonical path, a
+regular file owned by root, and not writable by others, with real root-owned
+directories above it, outside the excluded roots. No directory above it may be writable
+by its group or by others, even with the sticky bit: anyone could add a library beside
+the browser there. It must also be ELF. That is prerequisite (a) in
+`docs/strict-real-desktop-launcher.md`.
+
+`allowSelfOwned` is for tests, which can't make root-owned files. It also accepts a
+file and directories owned by this user, and sticky directories further up. The host
+must leave it off, because the agent may run as the same user.
+
+Preflight also publishes the digest it saw. It isn't compared with an approved one. It
+ties the launch to one file, so an update partway through refuses, and the next launch
+accepts it.
+
+**Not checked:**
+- that the file is a browser, its version, or the owner of each file beside it;
+- the filesystem it is on. Ownership means something only if the agent can't mount,
+  remount or write to that filesystem by another route, such as a disk image it owns or
+  a Windows drive. Only paths under `/mnt` are refused.
 
 **Long-lived pinned spawn (`sts-wump`, `sts-cg84`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, validate every descriptor in `pass_fds` with `os.fstat(fd)` before opening the executable (so a closed descriptor cannot collide with the executable fd), set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `own_pinned_child` always starts a new session (`start_new_session=True`). `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables and transfers stdio without reaping the leader early. Process-group `stop`/`exited` callbacks keep the leader unreaped via `os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)` until no other member belongs to the process group or session, send `SIGKILL` to the group and rescan before reaping (blocking forking descendants from slipping past the scan), and latch the handle so a later `stop` never signals a reused PGID. When other code calls `poll()` or `wait()` on the handle first, `exited()` returns `None` (so `lost_child()` detects the dead child and stops before the next phase), `stop()` skips signaling, and teardown reports `unproven`. Descendants that call `setpgid()` stay visible via session ID (`exited()` stays `False`, though `os.killpg` only signals the leader's process group); descendants that call `setsid()` escape group and session tracking.
 
@@ -267,6 +312,7 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Admission | `context.own_admission(close)`, registered before it opens. `close` invalidates local admission synchronously and returns exactly `True`. It must not wait on a durable `endSession`. After any other answer, error or timeout the launcher skips `stop` and `restart`, forces teardown and keeps scratch as `unproven`. |
 | Stop | The `stop` adapter starts the physical stop itself, and never waits for revocation to do it. |
 | Scratch, mounts, descriptors | `context.own(acquire, release)`. `release` returns exactly `True` once the resource is gone; anything else is `retained`. |
+| Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
@@ -487,13 +533,29 @@ launcher kills it and every process it recorded:
 - A forced stop is always `unproven`. If the scope dies, nothing records new processes
   after it. A helper started at any time from just before that until teardown isn't
   stopped, and keeps running.
-- `Preferences` is unlinked in every case. The rest of the profile stays unless exit
-  is proven. A helper that survived could still write to it.
+- The profile is emptied in every case. Chrome copies the whole URL into its history,
+  top sites and saved tabs, some of it only after several seconds, and the list changes
+  with its version. Nothing in the profile is needed as evidence, so nothing is kept.
+  Links are removed and never followed. The empty directory stays unless exit is proven.
+- The launcher opens the profile when it makes it. The launcher and the scope write and
+  clean up through that open directory, so swapping the path, or a link above it, can't
+  send them elsewhere. Chrome can only be given the path. It isn't started if that leads
+  to another directory, but a swap just after that check isn't seen.
+- A process that survived could write to the profile again. So the directory is made
+  read-only before the last look inside it, and writing there by path then fails. A
+  process of the same user could undo that, but Chrome isn't known to.
+- If anything can't be removed, the operator is told that the review address may remain,
+  whatever it is: a search for the token would miss a compressed copy. The report gets
+  `"reviewUrl": "may-remain"`. The directory is then read-only, so `chmod 700` it before
+  deleting it. The address works once, and only while its listener runs.
+- If the launcher itself is killed, the scope empties the profile, but nobody is left to
+  report a failure.
 
-**Inputs:** the listener phase's published value, a verified absolute path of the
-Chrome binary (required, never from `PATH`), and `privatePath` and `storePlan` from
-`directories`. A missing binary is `prerequisite-unavailable`. The phase refuses
-unless the private directory:
+**Inputs:** the listener phase's published value, the `browser` record from `preflight`,
+and `privatePath` and `storePlan` from `directories`. The phase checks the binary again
+against that record, and that it is outside every directory the agent or this launch
+can write. An update since preflight refuses. A missing binary is
+`prerequisite-unavailable`. The phase also refuses unless the private directory:
 - is owned by this user with mode 0700, and has no symlink in its path;
 - is apart from the plan's scratch, project and store directories and every
   `writableBinds` entry;
@@ -519,18 +581,24 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
   worked when opened directly. A second browser given the spent URL was refused;
 - no readable command line or environment held the token, sampled about every 50 ms;
 - no process or profile was left after a normal stop or a killed launcher;
-- with the scope killed first, cleanup was `unproven`, no Chrome process ran on, and
-  no file left in the profile held the token as plain bytes;
+- with the scope killed first, after 30 seconds, cleanup was `unproven`, no Chrome
+  process ran on, and the profile was empty. The earlier cleanup, which removed only
+  `Preferences` and `Sessions`, left the token in a copy of the same profile;
 - every temporary file that Chrome was seen to open or map was in the profile, not
   elsewhere in `/tmp` or in `/dev/shm`.
 
 **What it can't show:**
-- The environments and open sockets of some helper processes couldn't be read, so
-  the token, outside-connection and temporary-file checks don't fully cover those.
+- The environments, memory maps and open files and sockets of some helper processes
+  couldn't be read, so the token, outside-connection and temporary-file checks don't
+  fully cover those. The output lists their types.
+- It samples about every 50 ms, so a process, socket or file that comes and goes in
+  between can be missed.
+- The profile search finds the token only as plain bytes, not compressed or encoded.
 - It doesn't test a person pressing reload. The page has dropped the token by then.
 
 **Before the slot is filled:**
-- Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
+- Chrome must start from the pinned descriptor. It is checked just before, but then
+  starts by path, so a change in between isn't seen. `_start_browser()` is
   the one place to change.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
@@ -552,16 +620,12 @@ refuses without the injected phases.
 - The authority and console stand-ins go through the real `stage_authority` and
   `stage_console`, but nothing checks that history is settled: their callback always
   says yes.
-- The browser is a script, not Chrome. Preflight's observations are made up, and so is
-  the operator metadata that history checks: its mount policy and the mount table.
+- The browser is a small ELF program that runs a script, not Chrome. Preflight's
+  observations are made up, and so is the operator metadata that history checks: its
+  mount policy and the mount table.
 - The authority's binding comes from the host's pins, not from a store it opened. It
   never sends an update, so nothing crosses the update pipe.
 - A restart reuses the same selection, so a session that moved on isn't covered.
-
-**What doesn't fit yet:**
-- Preflight publishes a path and digest for Node but nothing for the browser, so the
-  browser phase takes a path that no phase has checked. The check is built and in
-  review (`sts-ilrg`).
 
 ## Connection lifetime
 
@@ -600,7 +664,7 @@ waiting for the authority to answer, recover or revoke admissions.
 | Control process or its terminal exits (under A, closing the control terminal hangs up the launcher too, so the row below applies) | The launcher **stops the agent immediately** and asks the authority to revoke admissions (best effort; their state stays unknown until confirmed). Any kept request in the console is **lost**, because the console holds it only in memory. Durable pending records and lookup-by-id across a control restart are separate, unadopted design choices. A new decision is never a substitute for recovering the old one |
 | Listener exits | The session ends: the launcher closes admission and stops the agent. Recorded decisions are unaffected, because they travel through the console. Reopening only the listener would need a new console command or launcher control, which **doesn't exist yet** |
 | Agent exits | Normal end of a run. Admissions stay open until the human ends the session |
-| Launcher exits or crashes | Required: nothing it started keeps running. A parent-death signal reaches **direct children only**, and no watchdog survives the launcher itself, so the agent namespace must die through `--die-with-parent` on its own PID 1. The authority, console and listener each need their own parent-death handling. Under candidate A the console runs in the human's terminal, which isn't a child at all. A later launcher run finds durable history and refuses to resume automatically; it needs an explicit human restart. This cascade is a **test to implement**, not current evidence; [the N10 fixture](strict-lifecycle-fault.md) covers only a stand-in launcher and its Bubblewrap namespace |
+| Launcher exits or crashes | Required: nothing it started keeps running. A parent-death signal reaches **direct children only**, and no watchdog survives the launcher itself, so the agent namespace must die through `--die-with-parent` on its own PID 1. The authority, console and listener each need their own parent-death handling. Under candidate A the console runs in the human's terminal, which isn't a child at all. A later launcher run finds durable history and refuses to resume automatically; it needs an explicit human restart. For the real launcher this cascade is still a **test to implement**. [The launcher-kill fixture](strict-chained-run.md#killing-the-launcher) covers the fixture's own peers, whose console dies with the launcher, and [the N10 fixture](strict-lifecycle-fault.md) covers a stand-in launcher and its Bubblewrap namespace |
 | Cleanup can't be proven (a helper can't be reaped, a namespace member is still alive) | Retain the scratch, report "cleanup unproven", and never report success. Durable history is never touched |
 
 ## End and restart

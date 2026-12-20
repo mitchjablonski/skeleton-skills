@@ -20,7 +20,7 @@ import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const url = (name) => pathToFileURL(path.join(ROOT, name)).href;
-const skip = process.platform !== "linux" ? "the launcher is Linux only" : !process.geteuid?.() && "needs a non-root operator";
+const skip = process.platform !== "linux" ? "the launcher is Linux only" : process.arch !== "x64" ? "the browser stand-in is x86-64 code" : !process.geteuid?.() && "needs a non-root operator";
 const test = (name, fn) => storeTest(name, { skip }, fn);
 
 // Opens its startup page as Chrome would, and leaves a detached helper behind.
@@ -40,6 +40,18 @@ if not os.path.exists(here + "/silent"):
 time.sleep(60)
 `;
 
+// Preflight accepts only an ELF browser, so this small one runs the script above:
+// execve(script, argv, envp), or exit(127).
+function elfFor(script) {
+  const code = Buffer.from("488d3d21000000" + "488d742408" + "488b0c24" + "488d54ce08" + "b83b000000" + "0f05" + "bf7f000000" + "b83c000000" + "0f05", "hex");
+  const head = Buffer.alloc(120), size = BigInt(120 + code.length + Buffer.byteLength(script) + 1), at = 0x400000n;
+  Buffer.from("7f454c4602010100", "hex").copy(head);
+  [[16, 2], [18, 62], [52, 64], [54, 56], [56, 1]].forEach(([offset, value]) => head.writeUInt16LE(value, offset)); // Executable, x86-64, one segment.
+  [[20, 1], [64, 1], [68, 5]].forEach(([offset, value]) => head.writeUInt32LE(value, offset)); // Loaded to read and run.
+  [[24, at + 120n], [32, 64n], [80, at], [88, at], [96, size], [104, size], [112, 4096n]].forEach(([offset, value]) => head.writeBigUInt64LE(value, offset));
+  return Buffer.concat([head, code, Buffer.from(script + "\0")]);
+}
+
 function setup(t) {
   const base = fs.mkdtempSync(path.join(storeRoot(), "skr-"));
   const home = fs.mkdtempSync("/tmp/skp-"); // The private path has a limit, so it can't sit under a store root of any length.
@@ -51,7 +63,8 @@ function setup(t) {
   const node = at("tools/node");
   fs.copyFileSync(fs.realpathSync(process.execPath), node);
   fs.chmodSync(node, 0o755);
-  fs.writeFileSync(at("tools/browser"), BROWSER, { mode: 0o755 });
+  fs.writeFileSync(at("tools/browser.py"), BROWSER, { mode: 0o755 });
+  fs.writeFileSync(at("tools/browser"), elfFor(at("tools/browser.py")), { mode: 0o755 });
   // The real history helper, after the same synthetic operator metadata.
   fs.writeFileSync(at("tools/helper.mjs"), `import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
@@ -172,13 +185,20 @@ def real(**host):
     return {
         "preflight": load("launcher-preflight")["make_preflight"](expected_receipt=host["receipt"], observe_runtime=lambda p, c: receipt,
             observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, node_path=D["node"],
-            excluded_roots=(base + "/store", base + "/project"), allow_self_owned_node=True),
+            excluded_roots=(base + "/store", base + "/project"), allow_self_owned_node=True,
+            browser_path=host["browser"], allow_self_owned_browser=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
             scratch_parent=D["home"], private_parent=host["private"]),
         "history": load("launcher-history")["make_history"](lambda c: host["pins"], helper=tools + "/helper.mjs"),
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
-        "browser": load("launcher-browser")["make_adapter"](lambda c: host["browser"])}
+        "browser": load("launcher-browser")["make_adapter"]()}
+
+def updating(c):
+    """The authority stand-in, with an update to the browser once preflight has seen it."""
+    with open(tools + "/browser", "ab") as f:
+        f.write(b"!")
+    return authority(c)
 
 class Watched:
     """The launcher's own context, noting when each owned thing is stopped and released."""
@@ -198,7 +218,7 @@ def descendants():
     parents = {}
     for name in filter(str.isdigit, os.listdir("/proc")):
         try:
-            state, parent = open("/proc/%s/stat" % name).read().rpartition(")")[2].split()[:2]
+            state, parent = open("/proc/%s/stat" % name, errors="replace").read().rpartition(")")[2].split()[:2]
         except (FileNotFoundError, ProcessLookupError):
             continue
         if state != "Z":
@@ -276,7 +296,9 @@ refused("directories", "evidence-invalid", "not-started", host={"private": "/usr
 refused("history", "evidence-invalid", host={"pins": other})
 refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=1))
 refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion="0" * 64))  # Readiness can't see this field.
-refused("browser", "prerequisite-unavailable", host={"browser": tools + "/missing"})
+refused("preflight", "prerequisite-unavailable", "not-started", host={"browser": tools + "/missing"})
+refused("preflight", "evidence-invalid", "not-started", host={"browser": tools + "/browser.py"})  # A script.
+refused("browser", "evidence-invalid", authority=updating)
 assert launch() is None, launch.trouble
 `);
 });
@@ -349,7 +371,7 @@ def stopped_listener(c):
         time.sleep(0.01)
     stuck.append(process)
     return reply
-refused("browser", "prerequisite-unavailable", listener=stopped_listener, host={"browser": tools + "/missing"})
+refused("browser", "evidence-invalid", listener=stopped_listener, authority=updating)
 refused("browser", "deadline-exceeded", listener=stopped_listener, deadlines={"browser": 2})  # It never answers.
 assert [process.returncode for process in stuck] == [-signal.SIGKILL] * 2
 # The control: the launcher is told the exit is proven, so it never stops this one.
@@ -358,7 +380,7 @@ def believed(c):
     c._supervisor.children[-1].proven = True
     return reply
 try:
-    launch(listener=believed, host={"browser": tools + "/missing"})
+    launch(listener=believed, authority=updating)
 except AssertionError as error:
     left, result = error.args[0]
     assert left == [stuck[-1].pid] and result["cleanup"] == "stopped", (left, result)
