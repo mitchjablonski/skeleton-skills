@@ -418,6 +418,9 @@ enforces this: it runs no release after a later refusal, a failed `stop`, an unc
 exit that isn't proven. In those cases the record stays `open`. Either way, the close first
 compares the selection with the locked history.
 
+The exception is a `holdsLease()` check that didn't answer `True`, for example because a signal
+such as Ctrl-C arrived during it. The record then stays `open`, even though input never opened.
+
 **Only this phase's own release closes the record.** No other phase or host callback may,
 including the agent phase's `host.retire`: a second close fails, and one made before every exit
 is proven would let another launcher in too early.
@@ -443,8 +446,9 @@ folders:
 | A leftover lock on the record | The enrollment index |
 | What the history says now: phase, revision, versions and journal, and any leftover lock | `history-v1/authority-v1` in the store |
 | The captures it names | `history-v1/captures-v1` in the store |
-| The mount approval, and the policy it is checked against | `history-v1/mount-policy-v1` in the store, and the operator's own policy file |
+| The mount approval, any leftover `.approval-lock`, and the policy it is checked against | `history-v1/mount-policy-v1` in the store, and the operator's own policy file |
 | Stop requests and receipts, after an ordinary launch | `stop-requests-v1` and `stop-v1` in the store |
+| An earlier stop's request and receipt | The same two folders in the earlier session's store, which the record names |
 | That every process of the launch has exited | Nowhere. Check it on the host |
 
 `directories` refuses a store that overlaps the scratch or private folder, and this phase refuses

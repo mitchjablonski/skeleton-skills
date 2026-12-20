@@ -969,6 +969,38 @@ def use(c, made, console):
 assert approval(use) == COMMITTED, "the control"`);
 });
 
+test("a stop that never calls closeAt closes an unapproved record unchanged, and leaves an approved one open", t => {
+  approval(t, String.raw`
+def silent(c):
+    assert c.published("authority")["retire"](10)["settled"] is True
+    return ok(c)
+found = approval(stop=silent)
+assert found == [None, None, "closed", None] and record()["selection"] == FIRST, ("nobody approved", found)
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+found = approval(use, stop=silent)
+assert found == [["stop", "store-outcome-unknown", "unproven"], None, "open", 0], ("approved", found)`);
+});
+
+test("closeAt refuses an invalid selection and a second call", t => {
+  approval(t, String.raw`
+refused = []
+def stopping(c):
+    assert c.published("authority")["retire"](10)["settled"] is True
+    for given in ({**APPROVED, "phase": "other"}, None, APPROVED, APPROVED, FIRST):
+        try:
+            c.published("history")["closeAt"](given)
+            refused.append(False)
+        except RuntimeError as error:
+            refused.append(str(error) == "final selection refused")
+    return ok(c)
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+found = approval(use, stop=stopping)
+assert refused == [True, True, False, True, True], refused
+assert found == [None, None, "closed", 0] and record()["selection"] == APPROVED, found`);
+});
+
 test("after a failed close the launch's own folders are gone, but what settles the record is not", t => {
   const f = approval(t), { scratch, index, store } = f.places, home = fs.mkdtempSync("/tmp/ska-"); // A private path can be 50 bytes.
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
