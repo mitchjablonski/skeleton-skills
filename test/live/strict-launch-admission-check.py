@@ -824,7 +824,12 @@ def check_refusal_names():
         'enrollment': 'another enrollment is staged', 'listener': 'listener-exited',
         'history': 'history: not settled', 'unknown-stop': 'history: the outcome of a stop is unknown',
         'active': 'the previous fill is not proven stopped',
-        'no-gate': 'no admission gate', 'stop': 'stop receipt with nothing running', 'closed': 'admission gate: closed, or the report is out of sequence',
+        'no-gate': 'no admission gate', 'stop': 'stop receipt with nothing running', 'closed': 'admission gate: already closed',
+        'sequence': 'launch report: out of sequence', 'closed-during': 'admission gate: closed during the admission',
+        # Two checks fail: the message names the one that refused, which is the earlier one.
+        'stale-initial+peer': 'initial report: not the current one', 'stop+peer': 'stop receipt with nothing running',
+        'closed+state': 'admission gate: already closed', 'sequence+state': 'launch report: out of sequence',
+        'origin+state': 'launch report: from another generation',
         'worker': 'materialize worker', 'materialized': 'stage folder after materializing',
         'bound': 'staged bytes do not match the capture', 'ready': 'stage folder changed before the launch',
         'capture_ready': 'staged bytes changed before the launch', 'peer': 'a peer exited',
@@ -837,7 +842,12 @@ def check_refusal_names():
             owner = launcher.current = SimpleNamespace(
                 enrollment=object() if fault == 'enrollment' else selected, reconcile_history=launcher.reconcile_history)
             launcher.initial = initial = SimpleNamespace(origin=owner, sequence=0, state=state.copy())
-            owner.launch_report = lambda: SimpleNamespace(origin=owner, sequence=0, state=state.copy())
+            faults = (fault or '').split('+')
+            owner.launch_report = lambda: SimpleNamespace(
+                origin=object() if 'origin' in faults else owner, sequence=int('sequence' in faults),
+                state=dict(state, revision=2) if 'state' in faults else state.copy())
+            if 'stale-initial' in faults:
+                initial = SimpleNamespace(**vars(initial))
             worked = []
 
             def listener_ready(_):
@@ -847,16 +857,18 @@ def check_refusal_names():
 
             def worker(_):
                 worked.append(True)
+                if fault == 'closed-during':
+                    launcher.admission.invalidate()
                 return SimpleNamespace(wait=lambda _: 23 if fault == 'worker' else 0)
 
             launcher.listener_ready, launcher.spawn = listener_ready, worker
-            launcher.peers_live = lambda _: fault != 'peer' or not worked
+            launcher.peers_live = lambda _: 'peer' not in faults or fault == 'peer' and not worked
             launcher.admission = LaunchAdmission(owner, state, launcher.peers_live)
             launcher.finalization_closed, launcher.peer_fault = fault == 'finalization', fault == 'peer-fault'
             launcher.launch_refusal = 'left from an earlier admission'
             if fault == 'history':
                 launcher.unsettled_history.add(selected.identity)
-            if fault == 'closed':
+            if 'closed' in faults:
                 launcher.admission.invalidate()
             if fault == 'no-gate':
                 launcher.admission = None
@@ -871,7 +883,7 @@ def check_refusal_names():
                     patch.object(launcher, 'launch_namespace', launched), patch.object(launcher.supervisor, 'own'), \
                     patch.dict(admission['lifecycle'], alive_at_fault=lambda _: None):
                 admitted = launcher.admit_capture(selected, None if fault == 'no-report' else initial, root / 'stage',
-                                                  object() if fault == 'stop' else None)
+                                                  object() if 'stop' in faults else None)
             assert (admitted, launcher.launch_refusal) == (None if fault else 'started', name), (fault, launcher.launch_refusal)
             assert launched.call_count == (fault is None), fault
 

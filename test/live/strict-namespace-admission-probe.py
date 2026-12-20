@@ -474,9 +474,10 @@ class NamespaceLauncher(CaptureLauncher):
             if (report is not initial or report.origin is not generation or stop is not None
                     or not self.peers_live(generation)):
                 self.admission.invalidate()
-                return self.refuse('a peer exited' if not self.peers_live(generation)
+                return self.refuse('initial report: not the current one'
+                                   if report is not initial or report.origin is not generation
                                    else 'stop receipt with nothing running' if stop is not None
-                                   else 'initial report: not the current one')
+                                   else 'a peer exited')
             asked = time.monotonic()
             try:
                 report = generation.launch_report()
@@ -489,30 +490,36 @@ class NamespaceLauncher(CaptureLauncher):
             # via a direct call or a later report on the restart pipe.
             result = None
             try:
-                result = super().admit_capture(selected, report, stage, stop)
-                if result is None:
-                    self.name_gate_refusal(selected, report, f' after {answered * 1000:.0f} ms')
+                result = self.admit_named(selected, report, stage, stop, f' after {answered * 1000:.0f} ms')
                 return result
             finally:
                 if result is None:
                     self.admission.invalidate()
-        result = super().admit_capture(selected, report, stage, stop)
-        if result is None:
-            self.name_gate_refusal(selected, report)
-        return result
+        return self.admit_named(selected, report, stage, stop)
 
-    def name_gate_refusal(self, selected, report, answered=''):
-        """The gate and the peer checks only say no. Work out which check it was, for the message alone."""
-        if self.launch_refusal is not None:
-            return
-        if getattr(report, 'origin', None) is not self.current:
+    def admit_named(self, selected, report, stage, stop, answered=''):
+        """The gate and the peer checks only say no. Work out which check it was, in the
+        gate's own order, for the message alone."""
+        gate = self.admission  # The call uses up its sequence and can close it, so look first.
+        open_gate = gate is not None and gate.bound_to(self.current)
+        sequence = gate._next_sequence if open_gate else None
+        result = super().admit_capture(selected, report, stage, stop)
+        if result is not None or self.launch_refusal is not None:
+            return result
+        if not open_gate:
+            self.refuse('admission gate: already closed')
+        elif selected is not self.current.enrollment:
+            self.refuse('another enrollment is staged')
+        elif getattr(report, 'origin', None) is not self.current:
             self.refuse('launch report: from another generation')
+        elif report.sequence != sequence:
+            self.refuse('launch report: out of sequence')
         elif capture['live_state'](report.state) != capture['live_state'](selected.expected):
             self.refuse(f'launch state{answered}: {json.dumps(report.state)}')
         elif not self.peers_live(self.current):
             self.refuse('a peer exited')
         else:
-            self.refuse(self.listener_refusal or 'admission gate: closed, or the report is out of sequence')
+            self.refuse(self.listener_refusal or 'admission gate: closed during the admission')
 
     @staticmethod
     def prove_stopped(namespace, deadline):
