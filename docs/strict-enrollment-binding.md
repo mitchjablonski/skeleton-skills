@@ -153,6 +153,9 @@ until admission, that is the host's job.
 check of its owned children does, so the authority must be one of them. Nothing here ties
 the authority to the launcher's life. Use a stage from one thread only.
 
+Take a stage only from what the launcher's own `authority` phase published. The object isn't
+proof that history was checked. Admission checks that again.
+
 ## Peer loss, recovery and planned restart
 
 Latch any authority or console fault for this run. Invalidate every

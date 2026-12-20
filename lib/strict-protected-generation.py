@@ -200,12 +200,13 @@ def stage_console(stage, launch_console, *, refresh=False, launch_check=False):
     Uses the stage up even on failure: a second console must never join an
     authority that the first one may have reached.
     """
-    take = getattr(stage, '_take', None)  # Not its type: each phase adapter loads its own copy of this file.
-    if take is None:
-        raise RuntimeError('authority stage unavailable')
+    try:  # Not its type: each phase adapter loads its own copy of this file.
+        take, enrollment, authority = stage._take, stage.enrollment, stage.authority
+        reconcile_history, descriptors = stage.reconcile_history, set(stage.descriptors)
+    except AttributeError:
+        raise RuntimeError('authority stage unavailable') from None
     with ExitStack() as peers, ExitStack() as reports:
         right = peers.enter_context(take())
-        descriptors = set(stage.descriptors)
         reader, write = _pipe(peers, reports, parent_reads=True)
         console_fds = (right.fileno(), write)
 
@@ -221,8 +222,8 @@ def stage_console(stage, launch_console, *, refresh=False, launch_check=False):
 
         descriptors.update(os.readlink(f'/proc/self/fd/{fd}') for fd in console_fds)
         console = launch_console(console_fds)
-        generation = Generation(stage.enrollment, stage.authority, console, reader, frozenset(descriptors),
-                                reconcile_history=stage.reconcile_history, launch=launch, restart=restart)
+        generation = Generation(enrollment, authority, console, reader, frozenset(descriptors),
+                                reconcile_history=reconcile_history, launch=launch, restart=restart)
         peers.close()
         reports.pop_all()  # Generation owns the readiness pipes after setup succeeds.
         return generation

@@ -191,3 +191,55 @@ assert ended()
 assert refuses(RuntimeError, stage_console, types.SimpleNamespace(**vars(stage)), console) == "authority stage unavailable"
 `);
 });
+
+test("a stage missing any field is refused before a console starts, and isn't used up", linux, () => {
+  python(String.raw`
+def never(_):
+    raise AssertionError("a console started")
+for name in ("enrollment", "authority", "reconcile_history", "descriptors"):
+    stage = stage_authority(enrollment, authority, reconcile_history=settled)
+    value = vars(stage).pop(name)
+    assert refuses(RuntimeError, stage_console, stage, never) == "authority stage unavailable", name
+    setattr(stage, name, value)
+    stage_console(stage, console).close_reports()
+    assert held() == before, name
+`);
+});
+
+test("in the real launcher, each adapter's own copy of the library shares one stage, once", linux, () => {
+  python(String.raw`
+launcher = runpy.run_path("lib/strict-launcher.py")
+def load():
+    return runpy.run_path("lib/strict-protected-generation.py")
+def own(c, stdin):
+    return c.own_child(lambda: subprocess.Popen(["/bin/cat"], stdin=stdin, stdout=subprocess.DEVNULL),
+                       subprocess.Popen.kill, lambda child: child.poll() is not None)
+def authority_phase(c):
+    stage = load()["stage_authority"](enrollment, lambda fd: own(c, fd), reconcile_history=settled)
+    c.own(lambda: stage, lambda stage: stage.close() is None)
+    c.publish(stage)
+    return ok(c)
+def console_phase(c):
+    stage = c.published("authority")
+    made = load()["stage_console"](stage, lambda fds: own(c, fds[0]))
+    c.own(lambda: made, lambda made: made.close_reports() is None)
+    assert made.authority is stage.authority and made.enrollment is enrollment
+    c.publish(made)
+    return ok(c)
+def readiness_phase(c):
+    started = []
+    assert refuses(RuntimeError, load()["stage_console"], c.published("authority"), started.append) == "console already staged or stage closed"
+    made = c.published("console")
+    assert not started and made.authority.poll() is None and made.console.poll() is None
+    seen.append("refused")
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+def ok(c):
+    return {"phase": c.phase, "ok": True}
+seen = []
+steps = {**{phase: ok for phase in launcher["PHASES"]}, "authority": authority_phase, "console": console_phase, "readiness": readiness_phase}
+result = launcher["rehearse_launcher"](steps, {})
+assert seen == ["refused"], result
+assert [result[key] for key in ("phase", "code", "cleanup")] == ["readiness", "prerequisite-unavailable", "stopped"], result
+assert held() == before
+`);
+});
