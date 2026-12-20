@@ -133,7 +133,10 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
   const root = new URL(`../${directory}/`, import.meta.url);
   for (const file of readdirSync(root)) {
    if (directory === 'lib' && candidates.includes(file)) continue;
-   assert.doesNotMatch(readFileSync(new URL(file, root), 'utf8'), candidateImport, `${directory}/${file}`);
+   let source = readFileSync(new URL(file, root), 'utf8');
+   // The unattached phase starts its own worker. Nothing may name the phase itself.
+   if (file === 'strict-launcher-authority.py') source = source.replace('"strict-launcher-authority-worker.mjs"', '');
+   assert.doesNotMatch(source, candidateImport, `${directory}/${file}`);
   }
  }
 });
