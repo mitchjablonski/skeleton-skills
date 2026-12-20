@@ -136,21 +136,22 @@ def make_phases(host=None):
         run = context.published("agent")
         if not run.closed or run.handoff is not None:
             return _result(context, "evidence-invalid")
-        # Physical stop first. No reply from an authority can prove exit.
-        handoff = run.handoff = _HANDOFF["StopHandoff"](host.terminate, host.prove, context.remaining())
-        handoff.own(run.namespace, run.namespace.wrapper)
-
         def request(namespace, started, deadline):
             path = host.request_stop(namespace, started, deadline)
             if path not in ("graceful", "forced"):
                 raise RuntimeError("unproven stop disposition")
             return path
 
-        receipt = handoff.stop_planned(run.namespace, request)
-        # A lost control peer ends this session even if the namespace and
-        # store can be retired cleanly. Check before intentional retirement.
-        run.can_restart = all(_alive(peer) for peer in run.peers)
+        # The writers may still be committing. If physical stop fails, forced
+        # teardown cannot tell us what landed. Reserve a third of the budget
+        # for retirement without extending the launcher's absolute deadline.
         with context.mutation():
+            handoff = run.handoff = _HANDOFF["StopHandoff"](
+                host.terminate, host.prove, context.remaining() * 2 / 3)
+            handoff.own(run.namespace, run.namespace.wrapper)
+            receipt = handoff.stop_planned(run.namespace, request)
+            # Check before intentional retirement. Peer loss forbids restart.
+            run.can_restart = all(_alive(peer) for peer in run.peers)
             if (not run.drain(context) or host.retire(context, run.generation) is not True
                     or context.remaining() <= 0):
                 raise RuntimeError("unsettled history")

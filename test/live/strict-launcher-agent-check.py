@@ -85,6 +85,8 @@ def exercise(case, root):
 
     def history(c):
         selected = dict(selection)
+        if case == 'skeleton':
+            selected['phase'] = 'skeleton'
         if case == 'changed-pin' and runs:
             selected['authorityInstanceId'] = 'c' * 64
         enrollment = dict(authorityInstanceId=selected['authorityInstanceId'], captureDirectory='store',
@@ -173,6 +175,8 @@ def exercise(case, root):
             return manifest
 
         def current(self, c, g):
+            if case == 'truthy-current':
+                return 1
             if case == 'late-change':
                 (c.published('directories')['workspaceStage'].path / 'source').write_bytes(b'other')
             return case != 'window-lost' and c.published('console') is g
@@ -196,7 +200,7 @@ def exercise(case, root):
 
         def request_stop(self, ns, started, deadline):
             events.append('request')
-            assert started < deadline
+            assert 0 < deadline - started <= 20.001  # Leave 10 of 30 s for writer retirement.
             if case == 'active-loss':
                 assert ns.wrapper.poll() is None
                 ns.wrapper.kill()
@@ -213,6 +217,8 @@ def exercise(case, root):
             events.append('retire')
             if case == 'lost-ack':
                 raise OSError('retirement response lost')
+            if case == 'truthy-lease':
+                return 1
             return case != 'unknown'
 
     def select(c):
@@ -222,6 +228,21 @@ def exercise(case, root):
 
     steps = dict(preflight=ok, directories=directories, history=history, authority=authority, console=control,
                  readiness=readiness(select), listener=peer, browser=peer, **make_phases(Host()))
+    agent = steps['agent']
+
+    def challenge_agent(c):
+        if case == 'wrong-token' and runs:
+            c.reopen_proof = object
+        if case in ('wrong-origin', 'wrong-sequence'):
+            ready = c.published('readiness')
+            altered = SimpleNamespace(origin=object() if case == 'wrong-origin' else ready.origin,
+                                      sequence=0 if case == 'wrong-sequence' else ready.sequence,
+                                      requested_at=ready.requested_at, state=ready.state)
+            published = c.published
+            c.published = lambda key: altered if key == 'readiness' else published(key)
+        return agent(c)
+
+    steps['agent'] = challenge_agent
     if case == 'late-proof':
         stop = steps['stop']
 
@@ -251,18 +272,18 @@ def exercise(case, root):
         assert result is None and events == cycle * 2 and runs[0] is not runs[1], (result, events)
     elif case == 'active-loss':
         assert result['phase'] == 'restart' and result['code'] == 'evidence-invalid' and events == cycle, (result, events)
-    elif case in ('changed-pin', 'changed-project', 'reused-enrollment'):
+    elif case in ('changed-pin', 'changed-project', 'reused-enrollment', 'wrong-token'):
         assert result['phase'] == 'agent' and events == cycle + ['check'], (result, events)
-    elif case in ('unproven', 'bad-stop', 'unknown', 'lost-ack', *bad_proofs):
-        uncertain = case not in ('unproven', 'bad-stop')
-        assert result['phase'] == 'stop' and result['cleanup'] == ('retained' if uncertain else 'unproven'), (result, events)
+    elif case in ('unproven', 'bad-stop', 'unknown', 'lost-ack', 'truthy-lease', *bad_proofs):
+        assert result['phase'] == 'stop' and result['cleanup'] == 'retained', (result, events)
         assert events == cycle[:{'bad-stop': 5, 'unproven': 6}.get(case, 7 if case in bad_proofs else 8)], events
-        assert result['code'] == ('store-outcome-unknown' if uncertain else 'step-failed')
+        assert result['code'] == 'store-outcome-unknown'
         assert workspaces[0].capture_ready(), 'the launcher must keep the stage on stop failure'
         workspaces[0].close()
     else:
         assert result['phase'] == 'agent' and result['cleanup'] == 'stopped' and not runs, (case, result, events)
-        assert events == cycle[:{'wrong-approval': 1, 'no-retire': 1, 'drift': 1, 'unsettled': 2}.get(case, 3)], events
+        before_copy = ('wrong-approval', 'no-retire', 'drift', 'skeleton', 'wrong-origin', 'wrong-sequence')
+        assert events == cycle[:1 if case in before_copy else 2 if case == 'unsettled' else 3], events
 
 
 bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'changed-binding', 'boolean-revision',
@@ -273,7 +294,8 @@ if __name__ == '__main__':
     assert all(launcher['_ADAPTERS'][phase] is None for phase in make_phases())
     for scenario in ('good', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
                      'window-lost', 'peer-loss', 'active-loss', 'unproven', 'bad-stop', 'unknown', 'lost-ack',
-                     'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', *bad_proofs):
+                     'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', 'truthy-current',
+                     'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', *bad_proofs):
         with tempfile.TemporaryDirectory() as tmp:
             exercise(scenario, Path(tmp))
     print('launcher agent checks passed')

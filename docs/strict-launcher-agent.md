@@ -38,7 +38,10 @@ them. A single startup report cannot establish continuing liveness.
 2. `StopHandoff` calls `request_stop(namespace, started, deadline)` for a
    graceful or forced stop. `prove(namespace, deadline)` must independently
    prove member exits and an empty namespace. The handoff also waits for
-   the owned wrapper within the same deadline.
+   the owned wrapper within the same deadline. Physical stop gets two thirds
+   of the remaining phase budget, leaving at least a third for retirement if
+   the stop meets its deadline. An unproved stop also leaves writer settlement
+   unknown, because the launcher must force teardown without draining.
 3. The adapter calls the original authority's `retire(seconds)` with the
    remaining stop budget. The worker must finish any outstanding command,
    close its update pipe, check and sync the live history under lock, send
@@ -71,7 +74,7 @@ authorize recovery after host death.
 pipes, admission gate, workspace measurement and stop handoff with disposable
 child processes. The authority stand-in exits on pipe EOF. The test supplies
 the approved file, peer behavior, namespace evidence and retirement reply.
-The real copier, runtime and
-window observer, namespace owner, durable lease and authority drain must be
+The real copier, runtime and window observer, namespace owner, durable lease
+and authority drain must be
 integrated and qualified before enabling these slots. No operator session,
 external service or supported runtime is established by this test.
