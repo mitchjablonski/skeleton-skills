@@ -1,5 +1,5 @@
 """Deterministic checks for the launcher admission boundary."""
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import json
 from io import StringIO
 from pathlib import Path
@@ -41,6 +41,111 @@ def start(owner):
     assert owner is generation
     events.append('start')
     return 'started'
+
+
+def check_short_status():
+    read_status = admission['terminal_host']['read_console_status']
+    owner = SimpleNamespace(started_at=time.monotonic(),
+                            process=SimpleNamespace(pid=42, poll=lambda: None))
+    line = b"The service's state is unknown right now (no answer, or a malformed one).\r\n"
+    for chunks, code in (
+        ([line], 'terminal-state-unavailable'),
+        ([line[:4], line[4:]], 'terminal-state-unavailable'),
+        ([b'x' * len(line)], 'terminal-response-timeout'),
+        ([line[:-1]], 'terminal-response-timeout'),
+    ):
+        waits = Mock(side_effect=[([10], [], [])] * len(chunks) + [([], [], [])])
+        io = SimpleNamespace(pidfd_open=Mock(return_value=11), close=Mock(),
+                             write=Mock(), read=Mock(side_effect=chunks))
+        with patch.dict(read_status.__globals__, select=SimpleNamespace(select=waits), os=io):
+            try:
+                read_status(10, state, terminal=owner, phase='initial-status')
+            except TerminalReadFailure as error:
+                assert str(error) == code and error.phase == 'initial-status'
+                assert error.read_progress['terminalBytesRead'] == sum(map(len, chunks))
+                assert io.read.call_count == len(chunks)
+                assert waits.call_count == len(chunks) + int(code == 'terminal-response-timeout')
+                io.write.assert_called_once_with(10, b'status\r')
+                io.close.assert_called_once_with(11)
+            else:
+                raise AssertionError('unexpected status success')
+
+    # The same bytes in an ordinary read must remain ordinary terminal text.
+    expect = admission['terminal_host']['expect_terminal']
+    for received in (line, b'X' + line[1:]):
+        io = SimpleNamespace(pidfd_open=Mock(return_value=11), close=Mock(), read=Mock(return_value=received))
+        with patch.dict(expect.__globals__, select=SimpleNamespace(select=lambda *_: ([10], [], [])), os=io):
+            try:
+                expect(10, line, terminal=owner, phase='banner')
+            except TerminalReadFailure as error:
+                assert received != line and str(error) == 'terminal-response-invalid' and error.phase == 'banner'
+            else:
+                assert received == line, 'accepted different bytes of the same length'
+            io.read.assert_called_once_with(10, len(line))
+            io.close.assert_called_once_with(11)
+
+
+def check_finalization_exit():
+    """Exercise the real argument and error handling without running a namespace."""
+    main, timeout = admission['main'], admission['FinalizationReportTimeout']
+    args = ['probe', '--node', '/node', '--node-sha256', 'a' * 64, '--bwrap-sha256', 'b' * 64,
+            '--protected-launcher', '--protected-finalization', '--runtime-receipt', 'fixture',
+            '--terminal-worker-sha256', 'c' * 64]
+    progress = dict(workerAgeMs=6500, workerExitStatus=None, reportReadMs=6250,
+                    reportBudgetMs=6000, reportBytesRead=13, reportEof=False)
+    for cleanup_failed in (False, True):
+        error = timeout('verify-finalization-receipt', progress)
+        if cleanup_failed:
+            error.cleanup_error = RuntimeError('cleanup unproven')
+        exercise = Mock(side_effect=error)
+        out, err = StringIO(), StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve() / 'retained'
+            scratch.mkdir()
+            (scratch / 'evidence').write_text('private')
+            pins = SimpleNamespace(run_path=lambda _: {'validate_pin': lambda path, *_: (path, None, None)})
+            with patch.object(sys, 'argv', args), redirect_stdout(out), redirect_stderr(err), \
+                    patch.dict(main.__globals__, runpy=pins, exercise=exercise,
+                               read_runtime_selection=Mock(), runtime_check=Mock(),
+                               tempfile=SimpleNamespace(mkdtemp=lambda **_: str(scratch))):
+                try:
+                    main()
+                except SystemExit as exit_status:
+                    assert not cleanup_failed and exit_status.code == 1
+                    assert json.loads(out.getvalue()) == dict(
+                        ok=False, strictState='unverified', case='graceful-finalization',
+                        code='finalization-report-timeout', phase=error.role, **progress)
+                except timeout as raised:
+                    assert cleanup_failed and raised is error and not out.getvalue()
+                else:
+                    raise AssertionError('timeout returned successfully')
+            assert exercise.call_count == 1
+            assert err.getvalue() == f'Fixture refused. Retained scratch at {scratch}\n'
+            assert (scratch / 'evidence').read_text() == 'private'
+
+
+def check_finalization_timeout():
+    worker = NamespaceLauncher.finalization_worker
+    selected = SimpleNamespace(enrollment=SimpleNamespace(directory='dir', identity='id'))
+    for status, eof in ((None, False), (0, True)):
+        child = Mock()
+        child.poll.return_value = status
+        host = SimpleNamespace(node='node', spawn=Mock(return_value=child))
+        reader = Mock(side_effect=AdmissionReportTimeout('private', bytes_read=13, eof=eof))
+        clock = Mock(side_effect=[1.0, 1.25, 7.5])
+        with patch.dict(worker.__globals__, time=SimpleNamespace(monotonic=clock)), \
+                patch.dict(admission['capture'], read_json=reader):
+            try:
+                worker(host, selected, 'verify-finalization-receipt', 'private')
+            except admission['FinalizationReportTimeout'] as error:
+                assert str(error) == 'finalization-report-timeout'
+                assert error.role == 'verify-finalization-receipt'
+                assert error.progress == dict(workerAgeMs=6500, workerExitStatus=status, reportReadMs=6250,
+                                              reportBudgetMs=6000, reportBytesRead=13, reportEof=eof)
+                assert reader.call_count == 1 and host.spawn.call_count == 1
+                assert child.kill.call_count == child.wait.call_count == int(status is None)
+            else:
+                raise AssertionError('unexpected worker success')
 
 
 def check_report_deadline():
@@ -706,6 +811,9 @@ def check():
     check_protected_launch_observation()
     check_workspace_stage()
     check_report_deadline()
+    check_short_status()
+    check_finalization_timeout()
+    check_finalization_exit()
     check_listener_deadline()
     expected = state.copy()
     gate = LaunchAdmission(generation, expected, lambda _: True)

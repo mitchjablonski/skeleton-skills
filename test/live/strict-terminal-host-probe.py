@@ -135,7 +135,10 @@ def terminal_failure(terminal, phase, code, message, *, read_started=None, recei
     raise TerminalReadFailure(code, phase, age_ms, status, progress)
 
 
-def expect_terminal(fd, expected, *, terminal=None, phase=None):
+_UNKNOWN_STATE = b"The service's state is unknown right now (no answer, or a malformed one).\r\n"
+
+
+def expect_terminal(fd, expected, *, terminal=None, phase=None, reading_status=False):
     data = bytearray()
     with ExitStack() as owned:
         watched = [fd]
@@ -168,6 +171,11 @@ def expect_terminal(fd, expected, *, terminal=None, phase=None):
             if not chunk:
                 terminal_failure(terminal, phase, 'terminal-response-eof', 'terminal closed early')
             data.extend(chunk)
+            # A complete refusal is shorter than a healthy status. Never wait
+            # for padding, infer this from length alone or expose PTY text.
+            if reading_status and data == _UNKNOWN_STATE:
+                terminal_failure(terminal, phase, 'terminal-state-unavailable', 'terminal state unavailable',
+                                 read_started=read_started, received=len(data))
         if data != expected:
             terminal_failure(terminal, phase, 'terminal-response-invalid', 'unexpected terminal bytes')
 
@@ -200,7 +208,7 @@ def read_console_status(master, state, *, terminal=None, phase=None):
         if terminal is None:
             raise
         terminal_failure(terminal, phase, 'terminal-write-failed', 'terminal closed early')
-    expect_terminal(master, status_line(state), terminal=terminal, phase=phase)
+    expect_terminal(master, status_line(state), terminal=terminal, phase=phase, reading_status=True)
 
 
 def exercise(launcher):
