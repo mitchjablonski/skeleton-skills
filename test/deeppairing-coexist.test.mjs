@@ -34,8 +34,9 @@ function project(t) {
   return { base, root, skel, ok, write, read };
 }
 
-// Backdated a few seconds by default, so clock skew can't make "now" look future-dated.
-const iso = (msAgo = 5000) => new Date(Date.now() - msAgo).toISOString();
+// Backdated 5 minutes by default (well inside DP_SCOPE_MAX_AGE_MS = 8h) so
+// WSL wall-clock step-backs (e.g. ~12.57s) can't make "now" look future-dated.
+const iso = (msAgo = 5 * 60_000) => new Date(Date.now() - msAgo).toISOString();
 const OLD = DP_SCOPE_MAX_AGE_MS + 60_000;
 const plan = ({ id = "plan_1", status = "approved", steps = [{ skelId: "d1", status: "in_progress", files: ["b.js"] }], updatedAt = iso() } = {}) =>
   ({ id, type: "plan", status, title: "dp plan", updatedAt, content: { steps } });
@@ -382,4 +383,32 @@ test("finalize protects an ID in a live scope even when its plan lists a separat
   deepPairing(p, { scopes: [scope(p.root, { activeSkelIds: ["1"], updatedAt: iso(OLD) })], sessions: { [SID]: [plan({ steps: [{ skelId: "1", status: "in_progress", files: ["b.js"] }] })] } });
   p.ok("finalize");
   assert.doesNotMatch(p.read("a.js"), /SKEL/);
+});
+
+test("wall-clock step-back fails closed without misjudging a live scope or plan", (t) => {
+  const p = project(t);
+  const t0 = Date.now();
+  const at = new Date(t0).toISOString();
+  deepPairing(p, {
+    sessions: { [SID]: [plan({ updatedAt: at })] },
+    scopes: [scope(p.root, { updatedAt: at })],
+  });
+  for (const stepBackMs of [6_500, 12_570]) {
+    const dp = readDeepPairing(p.root, { now: t0 - stepBackMs });
+    assert.deepEqual([dp.status, dp.ambiguous, dp.fresh, dp.owned], ["present", true, false, []], `step-back ${stepBackMs}ms`);
+  }
+
+  // Real skel finalize against future-dated live scope and live plan must fail closed.
+  for (const [label, opts] of [
+    ["future scope", { sessions: { [SID]: [plan({ steps: [{ skelId: "1", status: "in_progress", files: ["b.js"] }] })] }, scopes: [scope(p.root, { activeSkelIds: ["1"], updatedAt: iso(-6_500) })] }],
+    ["future plan", { sessions: { [SID]: [plan({ steps: [{ skelId: "1", status: "in_progress", files: ["b.js"] }], updatedAt: iso(-12_570) })] }, scopes: [] }],
+  ]) {
+    const q = project(t);
+    filled(q);
+    deepPairing(q, opts);
+    const r = q.skel("finalize");
+    assert.notEqual(r.status, 0, label);
+    assert.match(r.stderr, /future scope timestamp/, label);
+    assert.match(q.read("a.js"), /SKEL\[1\]/, label);
+  }
 });

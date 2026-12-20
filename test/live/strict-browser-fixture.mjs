@@ -449,12 +449,12 @@ export function createFixture({ prefix }) {
 
   /** Our direct children only, except those `keep` (a running launch) accounts for. */
   async function stopOwned(keep = null) {
-    const started = Date.now();
+    const started = performance.now();
     const targets = () => { const k = keep ? corePids(keep) : new Set(); return childPids().filter((p) => !k.has(p)); };
-    while (Date.now() - started < 10000) {
+    while (performance.now() - started < 10000) {
       const kids = targets();
       if (!kids.length) return true;
-      const sig = Date.now() - started < 2000 ? "SIGTERM" : "SIGKILL";
+      const sig = performance.now() - started < 2000 ? "SIGTERM" : "SIGKILL";
       for (const pid of kids) {
         if (stat(pid)?.ppid !== process.pid) continue; // re-check just before signalling
         try { process.kill(pid, sig); } catch { /* exited meanwhile */ }
