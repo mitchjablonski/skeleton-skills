@@ -27,7 +27,7 @@ function fixture(t) {
 
 test('enrollment leases round trip, approve, close and reject stale releases', t => {
   const f = fixture(t);
-  assert.deepEqual(f.store.read(), { status: 'absent', record: null });
+  assert.deepEqual(f.store.read(), { status: 'absent', record: null, locked: false });
   f.finish();
   const lease = clone(f.take());
   assert.equal(typeof lease.launchId, 'string');
@@ -84,7 +84,7 @@ test('unreadable records cannot supply inferred predecessor evidence', t => {
   const records = fs.readdirSync(f.directory).filter(name => name.endsWith('.json'));
   assert.equal(records.length, 1);
   fs.writeFileSync(path.join(f.directory, records[0]), '{broken');
-  assert.deepEqual(f.store.read(), { status: 'unreadable', record: null });
+  assert.deepEqual(f.store.read(), { status: 'unreadable', record: null, locked: false });
   bad(() => f.begin());
   bad(() => f.take());
 });
@@ -98,12 +98,55 @@ test('only an explicit first enrollment and its own attempt can establish the fi
   bad(() => f.take());
   bad(() => f.store.finishEnrollment({ ...attempt, attemptId: 'f'.repeat(64) }, f.selection));
   bad(() => f.store.finishEnrollment(attempt, { ...f.selection, sessionId: 'other' }));
-  assert.deepEqual(f.store.read(), { status: 'enrolling', record: attempt });
+  assert.deepEqual(f.store.read(), { status: 'enrolling', record: attempt, locked: false });
   f.store.finishEnrollment(attempt, f.selection);
   bad(() => f.take(f.selection, f.mkdir('copy')));
   const lease = f.take();
   bad(() => f.store.close(lease, { ...f.selection, phase: 'fill' }));
   bad(() => f.store.close(lease, { ...f.selection, revision: 1, authorityInstanceId: '1'.repeat(64) }));
+  assert.equal(f.store.check(lease), true);
+});
+
+test('read reports a lock even before the first record and never clears it', t => {
+  const f = fixture(t);
+  const mkdir = fs.mkdirSync;
+  t.mock.method(fs, 'mkdirSync', (dir, options) => {
+    mkdir(dir, options);
+    return mkdir(dir, options); // Another enrollment won and has not written yet.
+  }, { times: 1 });
+  assert.throws(() => f.begin(), { code: 'busy' });
+  assert.deepEqual(f.store.read(), { status: 'absent', record: null, locked: true });
+  assert.throws(() => f.begin(), { code: 'busy' });
+});
+
+test('a lock that vanishes after mkdir is busy for take and retried only for retirement', t => {
+  const f = fixture(t); f.finish();
+  const mkdir = fs.mkdirSync;
+  let collide = true;
+  t.mock.method(fs, 'mkdirSync', (dir, options) => {
+    mkdir(dir, options);
+    if (collide) {
+      collide = false;
+      try { mkdir(dir, options); } finally { fs.rmdirSync(dir); }
+    }
+  });
+  assert.throws(() => f.take(), { code: 'busy' });
+  const lease = f.take();
+  collide = true;
+  assert.equal(f.store.close(lease, f.selection), true);
+  const next = f.take();
+  collide = true;
+  assert.equal(f.store.end(next, { projectId: 'project', sessionId: 'session', reviewRoundId: 'round',
+    generationSequence: 1, instanceId: 'd'.repeat(64), requestSha256: 'e'.repeat(64) }), true);
+  assert.equal(f.store.read().locked, false);
+});
+
+test('failure acquiring a lock is never retried as contention', t => {
+  const f = fixture(t); f.finish();
+  const lease = f.take();
+  const mkdir = t.mock.method(fs, 'mkdirSync', () => { throw Object.assign(Error(), { code: 'EIO' }); });
+  assert.throws(() => f.store.close(lease, f.selection), { code: 'store-outcome-unknown' });
+  assert.equal(mkdir.mock.callCount(), 1);
   assert.equal(f.store.check(lease), true);
 });
 
@@ -116,6 +159,7 @@ test('read and check never contend with the writer, only a mkdir collision repor
   const before = fs.readdirSync(f.directory);
   assert.equal(f.store.check(clone(lease)), true);
   assert.equal(f.store.read().status, 'open');
+  assert.equal(f.store.read().locked, true);
   assert.throws(() => f.store.close(lease, f.selection), { code: 'busy' });
   assert.deepEqual(fs.readdirSync(f.directory), before);
   assert.deepEqual(fs.readdirSync(lock), []);
@@ -144,6 +188,7 @@ for (const fault of ['rename', 'directory sync', 'release']) {
     assert.throws(() => writer.take({ selection: f.selection, projectIdentity: f.projectIdentity,
       storeParent: f.storeParent }), { code: 'store-outcome-unknown' });
     assert.equal(f.store.read().status, fault === 'rename' ? 'closed' : 'open');
+    assert.equal(f.store.read().locked, fault !== 'release');
     assert.equal(fs.readdirSync(f.directory).some(name => name.endsWith('-lock')), fault !== 'release');
   });
 }
