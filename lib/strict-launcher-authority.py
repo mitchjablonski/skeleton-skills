@@ -105,9 +105,10 @@ class _Worker:
         return replies[0]["binding"], None
 
     # What the launcher calls. The process starts no others, so its own exit is the
-    # whole proof. StopHandoff still poll()s it, so it can't be own_pinned_child, which
-    # can't prove an exit that a poll() has already reaped. Here only exited()
-    # decides that the process is gone, for retirement and teardown alike.
+    # whole proof. own_pinned_child doesn't fit: its stop kills at once, which could cut
+    # a commit in half, and its exit proof says nothing about the history. Here only
+    # exited() reaps the process, for retirement and teardown alike. The other phases
+    # only look, without reaping.
 
     def stop(self, process):
         try:
