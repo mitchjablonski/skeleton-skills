@@ -319,21 +319,24 @@ assert launch() is None, launch.trouble
 test("a launch that keeps its directories doesn't block the next, which lists them and leaves them alone", (t) => {
   python(setup(t), String.raw`
 lock, runs, records = base + "/store/history-v1/authority-v1/.authority-lock", D["home"], []
-history = real()["history"]
-def noting(c):
-    records.append(c.published("directories"))
-    return history(c)
+def noting():  # The phase remembers an unknown outcome, so each launch makes its own.
+    history = real()["history"]
+    def phase(c):
+        records.append(c.published("directories"))
+        return history(c)
+    return phase
 def browser_dies(c):  # The other way to keep them: an exit nobody can prove.
+    time.sleep(1)  # The scope reports what the browser started several times a second. Killed sooner, it may not have.
     c.published("browser").process.kill()
     return {"phase": c.phase, "ok": False, "code": "step-failed"}
 open(lock, "w").close()
-refused("history", "store-outcome-unknown", "retained", kept=2, history=noting)
+refused("history", "store-outcome-unknown", "retained", kept=2, history=noting())
 assert events == []
 os.unlink(lock)
 refused("agent", "step-failed", "unproven", kept=4, agent=browser_dies)
 before = sorted(os.walk(runs))
 assert len(os.listdir(runs)) == 4 and not [f for _, _, files in before for f in files], "no URL is left"
-assert launch(kept=4, restarts=1, history=noting) is None and reached == list(REAL) * 2, launch.trouble
+assert launch(kept=4, restarts=1, history=noting()) is None and reached == list(REAL) * 2, launch.trouble
 assert sorted(os.walk(runs)) == before
 first, *later = records
 mine = lambda record: {record["storePlan"]["scratch"], record["privatePath"]}
