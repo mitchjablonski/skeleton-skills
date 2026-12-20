@@ -72,10 +72,17 @@ def check_short_status():
 
     # The same bytes in an ordinary read must remain ordinary terminal text.
     expect = admission['terminal_host']['expect_terminal']
-    io = SimpleNamespace(pidfd_open=Mock(return_value=11), close=Mock(), read=Mock(return_value=line))
-    with patch.dict(expect.__globals__, select=SimpleNamespace(select=lambda *_: ([10], [], [])), os=io):
-        expect(10, line, terminal=owner, phase='banner')
-        io.close.assert_called_once_with(11)
+    for received in (line, b'X' + line[1:]):
+        io = SimpleNamespace(pidfd_open=Mock(return_value=11), close=Mock(), read=Mock(return_value=received))
+        with patch.dict(expect.__globals__, select=SimpleNamespace(select=lambda *_: ([10], [], [])), os=io):
+            try:
+                expect(10, line, terminal=owner, phase='banner')
+            except TerminalReadFailure as error:
+                assert received != line and str(error) == 'terminal-response-invalid' and error.phase == 'banner'
+            else:
+                assert received == line, 'accepted different bytes of the same length'
+            io.read.assert_called_once_with(10, len(line))
+            io.close.assert_called_once_with(11)
 
 
 def check_finalization_exit():
