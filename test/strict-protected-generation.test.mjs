@@ -25,7 +25,8 @@ def authority(fd):
     given["authority"], given["links"] = kinds([fd]), {os.readlink("/proc/self/fd/%d" % fd)}
     return "authority"
 def console(fds):
-    given["console"] = kinds(fds)
+    given["console"], given["order"] = kinds(fds), [os.readlink("/proc/self/fd/%d" % fd) for fd in fds]
+    assert not any(os.get_inheritable(fd) for fd in fds)
     given["links"] |= {os.readlink("/proc/self/fd/%d" % fd) for fd in fds}
     return "console"
 def one(**options):
@@ -60,6 +61,9 @@ for options, extra in (({}, 0), ({"refresh": True}, 1), ({"launch_check": True},
         assert made.descriptors == given["links"] and len(made.descriptors) == 3 + 2 * extra
         assert (made.enrollment, made.authority, made.console, made.reconcile_history) == (enrollment, "authority", "console", settled)
         assert (made.restart is not None, made.launch is not None) == ("refresh" in options, "launch_check" in options)
+        # The console gets the restart challenge first, then the launch one.
+        ours = [os.readlink("/proc/self/fd/%d" % pipe.fileno()) for c in (made.restart, made.launch) if c for pipe in (c.request, c.reader)]
+        assert given["order"][2:] == ours, (given["order"], ours)
         kept = [int(fd) for fd in held().keys() - before.keys()]
         assert sorted(kinds(kept)) == sorted(["pipe read"] + pipes * extra), kinds(kept)
         assert {os.readlink("/proc/self/fd/%d" % fd) for fd in kept} < made.descriptors
@@ -157,6 +161,7 @@ def fails(_):
 stage = staged()
 kept = [int(fd) for fd in held().keys() - before.keys()]
 assert kinds(kept) == ["socket both"], "only the console's end"
+assert not os.get_inheritable(kept[0]), "an exec'd child must not keep it open"
 assert given["process"].poll() is None
 stage.close()
 stage.close()

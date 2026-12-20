@@ -142,8 +142,9 @@ class AuthorityStage:
 
     stage_console takes that end, once, whether or not it succeeds. If no console
     is ever staged, the owner must close() this: the end is the only one left, so the
-    authority then reads end of file. close() never stops the authority's process.
-    That belongs to whoever launched it.
+    authority then reads end of file, unless a child forked without exec still has
+    a copy. close() never stops the authority's process. That belongs to whoever
+    launched it. Use a stage from one thread only.
     """
 
     def __init__(self, enrollment, authority, reconcile_history, console_end, descriptors):
@@ -176,7 +177,8 @@ def stage_authority(enrollment, launch_authority, *, reconcile_history):
     enrollment. Return literal True only if all earlier mutations are settled.
     Neither a new supervisor's empty ledger nor a matching receipt alone is
     sufficient. Keep writers excluded through staging and admission: from this
-    call, through stage_console, which doesn't check again.
+    call, through stage_console, which doesn't check again, to LaunchAdmission.admit,
+    which does.
     """
     if enrollment is None or not callable(reconcile_history) or reconcile_history(enrollment) is not True:
         raise RuntimeError('store-outcome-unknown')

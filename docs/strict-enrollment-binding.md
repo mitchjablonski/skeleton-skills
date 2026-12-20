@@ -142,11 +142,16 @@ has already closed the authority's end.
 | --- | --- |
 | Either call fails | It closes every descriptor it opened or took over. Stopping a process that did start is its launcher's job |
 | The console call fails | The stage is used up, because that console may already have reached the authority |
-| The console call never comes | The owner must call `stage.close()`. The authority then reads end of file |
+| The console call never comes | The owner must call `stage.close()`. The authority then reads end of file, unless a child forked without exec still has a copy of that end |
 | The console call comes twice | The second refuses and leaves the first generation alone |
 
-History is checked once, in the first call. The host must keep other writers out from then
-until admission. Nothing here enforces that, or ties the authority to the launcher's life.
+Staging checks history once, in the first call. `LaunchAdmission.admit` checks it again, on
+first admission and on every restart. Neither check keeps writers out: from the first call
+until admission, that is the host's job.
+
+`stage_console` doesn't notice an authority that has died since the first call. The launcher's
+check of its owned children does, so the authority must be one of them. Nothing here ties
+the authority to the launcher's life. Use a stage from one thread only.
 
 ## Peer loss, recovery and planned restart
 
