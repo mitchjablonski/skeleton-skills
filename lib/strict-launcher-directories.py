@@ -30,6 +30,7 @@ _PinnedExecError = _EXEC["PinnedExecError"]
 
 SCHEMA = "strict-launcher-directories/v1"
 _PREFLIGHT_SCHEMA = "strict-launcher-preflight/v1"
+_PRIVATE_PATH_MAX_BYTES = 50
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
 
 _UNAVAILABLE_DIR_CODES = frozenset((
@@ -327,6 +328,12 @@ def make_directories(
             or not _is_canonical_abs(private_path)
             or not _safe_stage_name(stage_name)
         ):
+            return _refuse("evidence-invalid")
+        try:
+            private_bytes = private_path.encode("utf-8")
+        except UnicodeEncodeError:
+            return _refuse("evidence-invalid")
+        if len(private_bytes) > _PRIVATE_PATH_MAX_BYTES:
             return _refuse("evidence-invalid")
         history_root = os.path.join(store_parent, "history-v1")
         if (

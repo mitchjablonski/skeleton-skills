@@ -235,6 +235,11 @@ open(plain, "w").close()
 for node in (plain, os.path.dirname(plain)):  # There, but it can't be started.
     check(launch(node=node), "listener", "step-failed", "stopped")
 assert len(links) == 2
+hidden = os.path.dirname(plain) + "/hidden"
+os.mkdir(hidden, 0)  # It can't be searched, so nothing shows that the file is missing.
+check(launch(node=hidden + "/node"), "listener", "step-failed", "stopped")
+os.chmod(hidden, 0o700)
+refused("prerequisite-unavailable", node=hidden + "/node")
 class Removes(Link):  # Node disappears between the check and the start.
     def __init__(self):
         super().__init__()
@@ -256,6 +261,38 @@ assert len(pids) == 4
 convert = a["_page_binding"]
 assert [convert({**good, "phase": p})["phase"] for p in ("skeleton", "fill", "finalized")] == ["scaffold", "fill", "done"]
 assert [convert({**good, "revision": r}) for r in (True, 1.0, "1", None, -1, 1 << 53)] == [None] * 6
+`);
+});
+
+test("a failure right after the worker starts still stops it", linux, (t) => {
+  python(selection(t), String.raw`
+class Stuck:
+    """The worker's end of the link, whose first close fails."""
+    def __init__(self, end):
+        self.end, self.fileno, self.failed = end, end.fileno, False
+    def close(self):
+        if not self.failed:
+            self.failed = True
+            raise OSError("close failed")
+        self.end.close()
+class Link(a["_Link"]):
+    def __init__(self):
+        super().__init__()
+        self.child = Stuck(self.child)
+def lost(node, link, updates):
+    child = start(node, link, updates)
+    os.close(updates.fileno())  # Closing the file object now fails.
+    return child
+names = a["make_adapter"].__globals__
+for name, value, good in (("_Link", Link, a["_Link"]), ("_start", lost, start)):
+    names[name] = value
+    check(launch(), "listener", "step-failed")
+    names[name] = good
+    assert len(pids) == 1
+    gone()
+    pids.clear()
+    check(launch(), "agent", "prerequisite-unavailable")
+    pids.clear()
 `);
 });
 
@@ -291,7 +328,9 @@ console = G["Generation"](None, None, None, None, frozenset(), None, launch=chal
 for other in (console.launch_report(), console.fresh_report()):
     assert other.origin is console and other.state == seen
     refused("another phase's report", other, generation=console)
-    refused("selected", report(), report=other)
+    # A good report doesn't help if the selector offers it, whatever readiness published.
+    for published in (other, report(origin=console)):
+        refused("selected", published, generation=console, report=report(origin=console))
 check(launch(published=report(origin=console), generation=console), "agent", "prerequisite-unavailable")
 pids.clear()
 refused("plain state", seen)
@@ -538,6 +577,7 @@ fresh()
 link = a["_Link"]()
 number = chosen["updates"].fileno()
 child = start(chosen["node"], link, chosen["updates"])
+link.child.close()  # As the phase does once it owns the worker.
 request = {"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": number}
 link.parent.sendall(json.dumps(request).encode() + b"\n" + json.dumps(request).encode() + b"\n")
 assert child.wait(timeout=5) == 1

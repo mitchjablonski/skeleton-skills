@@ -220,9 +220,9 @@ and all other slots are empty, so it stops at `preflight` with
 
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
-- `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`.
+- `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
 
-**Long-lived pinned spawn (`sts-wump`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables. Process-group `stop`/`exited` callbacks latch each handle once exit is proven so a later `stop` never signals a reused PGID. Process-group exit proof covers members of the child's session/process group only; descendants that call `setsid()` escape group tracking.
+**Long-lived pinned spawn (`sts-wump`, `sts-cg84`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, validate every descriptor in `pass_fds` with `os.fstat(fd)` before opening the executable (so a closed descriptor cannot collide with the executable fd), set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `own_pinned_child` always starts a new session (`start_new_session=True`). `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables and transfers stdio without reaping the leader early. Process-group `stop`/`exited` callbacks keep the leader unreaped via `os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)` until no other member belongs to the process group or session, send `SIGKILL` to the group and rescan before reaping (blocking forking descendants from slipping past the scan), and latch the handle so a later `stop` never signals a reused PGID. When other code calls `poll()` or `wait()` on the handle first, `exited()` returns `None` (so `lost_child()` detects the dead child and stops before the next phase), `stop()` skips signaling, and teardown reports `unproven`. Descendants that call `setpgid()` stay visible via session ID (`exited()` stays `False`, though `os.killpg` only signals the leader's process group); descendants that call `setsid()` escape group and session tracking.
 
 **Lifecycle.** The first nine phases of `PHASES` are the startup trace. When an
 owned lasting child exits, or a signal arrives once the session is running, the
@@ -278,6 +278,77 @@ will never come from `PATH`, the workspace or an operator-supplied executable.
 **Not shown yet:** any real phase, namespace or client. The tests use injected
 adapters and plain child processes.
 
+## History phase
+
+`lib/strict-launcher-history.py` is a **provisional** adapter, for Codex to take
+over or review. **Its slot is still empty.** It only reopens history. It never
+enrolls, and it starts nothing that outlives it.
+
+**What it does.** It runs the pinned Node twice, each time as a one-shot helper
+(`lib/strict-launcher-history-helper.mjs`):
+1. **Inspect** only reads. It checks the mount, a leftover authority lock, saved
+   stop requests, the enrollment pin and the selection. It can only refuse.
+2. **Open** runs `checkRetainedStopReceipt` (if an earlier session has a saved
+   stop) and `reopenSelectedHistory`. Only these can accept. They take locks and
+   sync, so this step runs inside `mutation()`.
+
+**Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
+
+| Input | Value |
+| --- | --- |
+| `selection` | The eight fields `reopenSelectedHistory` takes, including `authorityInstanceId`, the enrollment pin |
+| `projectIdentity` | The enrolled project's `path`, `dev` and `ino`. No stored record holds them |
+| `savedStop` | `None`, which is the host saying there is none, or an earlier session's `storeParent` and stop `pins` |
+
+**Published:** `enrollment` (the object every later phase must pass on), `selection`,
+`projectIdentity` and `captures`, the checked capture store path.
+
+| Refusal | Cause |
+| --- | --- |
+| `prerequisite-unavailable` | No pins, no usable operator mount policy, or a first enrollment |
+| `evidence-invalid` | Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
+| `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
+
+**An unknown outcome is not remembered.** The adapter keeps it only in memory, and
+any refusal ends the launcher process, so in practice that protects nothing. The next
+start forgets it, and may accept a good read after a failed sync. Only a leftover lock
+or a saved stop request persists, because it is on disk and nothing here clears it.
+This is safe only while the slot is empty.
+
+**Project changes it can't see:**
+- a directory deleted and recreated that gets the same inode number at the same path;
+- a disk image or snapshot restored with the same path, device and inode;
+- any change to the files inside. Only captures cover content;
+- a swap after `directories` looked.
+
+It can also refuse an unchanged project, because device numbers may change across a reboot.
+
+**Questions for Codex.** The numbers are fixed, because #75 refers to them.
+
+Blocks attaching this slot:
+- **1.** Where do the enrollment pin and the project identity live, who writes them at
+  enrollment, and who updates the selection after each commit?
+- **3.** A new launcher process has no memory of an unknown outcome. Where is it recorded?
+- **4.** How does the host learn of an earlier saved stop without being told? This phase
+  can only see requests beside its own history.
+- **6.** Who does the first enrollment, and in which phase?
+- **7.** Who keeps other writers out between this check and the authority opening the store?
+
+Blocks `restart`:
+- **5.** A receipt matches only a revoked session, and only a live one can be reopened. So any
+  saved request beside a live history refuses. Is that right?
+
+Blocks the `authority` and `console` slots:
+- **9.** `stage_generation` starts the authority and the console in one call. Which phase owns it?
+
+Can wait:
+- **2.** `withProtectedHistory` answers `history-reconciliation-required` for both a definite
+  refusal and a storage error, and `history-refused` can hide a failed sync. This phase
+  calls both unknown. The mount and filesystem checks also hide read errors, which
+  show up here as a missing policy or `evidence-invalid`. Can the library tell them apart?
+- **8.** `bind_stop_reconciliation` runs Node by path, not through `run_pinned_helper`. Should it change?
+- **10.** Should the project identity leave out the device number, as the mount approval does?
+
 ## Listener phase
 
 `lib/strict-launcher-listener.py` is a draft adapter. **Its slot is still
@@ -302,7 +373,7 @@ state answer against the selected binding, and revokes that tab.
 
 | From | Value | Why |
 | --- | --- | --- |
-| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`. Never looked up in `PATH` |
+| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`, including a file in a directory the launcher can't search. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
@@ -351,6 +422,83 @@ What the listener does:
 - **Update writer:** the authority side, above.
 - **Code issuance:** Codex owns it, and Claude owns the page side. The first version
   is read-only.
+
+## Browser phase
+
+`lib/strict-launcher-browser.py` is a draft adapter. **Its slot is still empty.**
+
+**What it does.** It creates a fresh profile, mints the listener's one-time URL,
+starts headless Chrome on that profile, and publishes `process` only after the
+listener reports that the URL's tab loaded the selected capture. There is no
+other browser or profile to fall back to, and the URL is never printed.
+- **The URL** isn't in any command line, environment or refusal. The launcher sends
+  it over a private socket to the scope process below, which writes it to Chrome's own
+  `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
+  of the same user can read that file until cleanup. A command line would be readable
+  by every user on the machine. The token works once.
+- **Processes:** the scope process starts Chrome and adopts every helper it leaves
+  behind. When the launcher hangs up or dies, or Chrome exits, it kills and reaps
+  them all and then removes the profile. Its exit status 0 is the only exit proof.
+- **Outside hosts:** a Chrome resolver rule blocks every host name. It doesn't block a
+  numeric address.
+- **Closing the browser ends the session,** as for any lasting child.
+
+**Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
+hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the
+launcher kills it and every process it recorded:
+- The scope looks for new processes every 0.2 seconds and sends the launcher a pidfd
+  for each, checked after opening, so a reused pid is never signalled. The launcher
+  also looks once itself before it kills a stuck scope.
+- A forced stop is always `unproven`. If the scope dies, nothing records new processes
+  after it. A helper started at any time from just before that until teardown isn't
+  stopped, and keeps running.
+- `Preferences` is unlinked in every case. The rest of the profile stays unless exit
+  is proven. A helper that survived could still write to it.
+
+**Inputs:** the listener phase's published value, a verified absolute path of the
+Chrome binary (required, never from `PATH`), and `privatePath` and `storePlan` from
+`directories`. A missing binary is `prerequisite-unavailable`. The phase refuses
+unless the private directory:
+- is owned by this user with mode 0700, and has no symlink in its path;
+- is apart from the plan's scratch, project and store directories and every
+  `writableBinds` entry;
+- has a path of at most 50 bytes. Chrome keeps a socket under it, and crashes when
+  that socket's path is too long.
+
+**Read-only agent binds aren't checked,** because the plan doesn't list them. If it
+ever has a `readOnlyBinds` list, an overlap with that refuses too. So does a plan
+with any field this phase doesn't know, so a list under another name can't be missed.
+
+**Real Chrome.** This opt-in probe runs the phase with headless Chrome and the real
+listener. It uses loopback and disposable directories only:
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
+  test/live/strict-launcher-browser-probe.py <absolute node path>
+```
+
+On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
+- the startup page opened with `Sec-Fetch-Site: none` and `Sec-Fetch-Mode: navigate`,
+  the tab connected, and the phase published;
+- the same unused URL opened from another page was `same-site` and refused, and then
+  worked when opened directly. A second browser given the spent URL was refused;
+- no readable command line or environment held the token, sampled about every 50 ms;
+- no process or profile was left after a normal stop or a killed launcher;
+- with the scope killed first, cleanup was `unproven`, no Chrome process ran on, and
+  no file left in the profile held the token as plain bytes;
+- every temporary file that Chrome was seen to open or map was in the profile, not
+  elsewhere in `/tmp` or in `/dev/shm`.
+
+**What it can't show:**
+- The environments and open sockets of some helper processes couldn't be read, so
+  the token, outside-connection and temporary-file checks don't fully cover those.
+- It doesn't test a person pressing reload. The page has dropped the token by then.
+
+**Before the slot is filled:**
+- Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
+  the one place to change.
+- A person can't see a headless page. The windowed start is left for the watched
+  session with Mitch.
 
 ## Connection lifetime
 
