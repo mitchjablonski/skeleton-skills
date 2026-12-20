@@ -46,7 +46,7 @@ _URL_FILE = "data/Default/Preferences"
 _EMPTY_SECONDS = 0.3
 _WINDOW_DISPLAY = ":0"  # WSLg's X display. Window mode only.
 _TMPFS_MAGIC = 0x01021994
-_PHRASE = re.compile(r"[a-z]{3,12}(?: [a-z]{3,12}){2,4}")  # isWindowPhrase() in strict-capture-view-dom.mjs.
+_PHRASE = re.compile(r"[a-z]{3,12}(?: [a-z]{3,12}){2,4}")  # The page accepts the same phrases, in isWindowPhrase().
 _PLAN_KEYS = {"storeParent", "project", "scratch", "agentHome", "writableBinds", "readOnlyBinds"}
 
 
