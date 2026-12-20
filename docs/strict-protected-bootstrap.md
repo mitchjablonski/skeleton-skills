@@ -527,6 +527,33 @@ worker. It returns exactly:
 | `step-failed` | Node didn't start |
 | `store-outcome-unknown` | History wasn't shown to be settled, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
 
+### Stopping an approval
+
+`lib/strict-launcher-approval-stop.py` is the `stop` phase for a run that approves a skeleton
+with no agent. **Nothing is attached**, and that command isn't built yet. An ordinary launch
+keeps its own `stop`, which must prove the agent's exit first.
+
+1. It checks that the run opened a skeleton, at the selection that `history` published.
+2. It retires the authority, as above. That also ends the console's channel and the listener.
+3. It publishes `schema` (`strict-launcher-approval-stop/v1`), `selection`, the final state with
+   the same eight fields as `history`'s, and `approved`, `True` if that state is a fill.
+
+**Accepted final states:** the one the run opened, or a higher revision of the same project,
+session, round and authority instance. That is a recapture if it is still a skeleton, and an
+approval if it is a fill.
+
+**Not proven here:** that any process other than the authority has exited. The launcher proves
+that next, and only then may the history lease be closed with `selection`.
+
+| Refusal | Cause |
+| --- | --- |
+| `prerequisite-unavailable` | No `history` or `authority` record |
+| `evidence-invalid` | The run didn't open a skeleton, or the authority opened another state |
+| `store-outcome-unknown` | The authority didn't settle, or its final state isn't an accepted one |
+
+Once terminal input has opened, the launcher reports every refusal as `store-outcome-unknown`.
+After any refusal the files are kept, and an operator has to look at the history.
+
 ## Console phase
 
 `lib/strict-launcher-console.py` and `lib/strict-launcher-console-worker.mjs`
