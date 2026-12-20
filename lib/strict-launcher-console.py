@@ -278,7 +278,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
     or a descriptor dict `{"tty", "acquireCtty", "closeAfterSpawn", "release"}` with
     a callable `release`, or `None`. Pre-opened dicts and `PrivateTerminal` instances
     passed directly are refused so terminal ownership always starts inside
-    `context.own(...)`, including on interrupted acquisition. `_release_terminal`
+    `context.own_stream(...)`, including on interrupted acquisition. `_release_terminal`
     returns `True` only after a proven release. `stage_console` defaults to the
     merged `strict-protected-generation.py` implementation (#602).
     """
@@ -360,7 +360,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
         if _child_exited_non_destructive(stage.authority):
             return _refuse("step-failed")
 
-        # Factory-only contract: terminal ownership must live inside context.own
+        # Factory-only contract: terminal ownership must live inside context.own_stream
         # so interrupted acquisition (e.g. SIGTERM inside factory) still releases.
         if not callable(terminal_spec):
             return _refuse("evidence-invalid")
@@ -372,7 +372,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
                 raise context.NotAcquired("terminal-unavailable") from err
 
         try:
-            acquired = context.own(acquire_terminal, _release_terminal)
+            acquired = context.own_stream(acquire_terminal, _release_terminal)
         except context.NotAcquired:
             return _refuse("prerequisite-unavailable")
         terminal = acquired.descriptor() if isinstance(acquired, PrivateTerminal) else acquired
@@ -441,7 +441,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
             return ok_closed
 
         try:
-            gate = context.own(acquire_gate, release_gate)
+            gate = context.own_stream(acquire_gate, release_gate)
         except context.NotAcquired:
             return _refuse("prerequisite-unavailable")
 
@@ -506,7 +506,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
                     pass
 
         if callable(getattr(generation, "close_reports", None)):
-            context.own(lambda: generation, _close_reports)
+            context.own_stream(lambda: generation, _close_reports)
         else:
             return _refuse("evidence-invalid")
 

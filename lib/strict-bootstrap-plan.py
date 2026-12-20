@@ -8,6 +8,7 @@ or prove shutdown. An observed step here is never evidence for that supervisor.
 PHASES = ("preflight", "directories", "history", "authority", "console", "readiness",
           "listener", "browser", "agent", "stop", "restart")
 _CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
+_STORE_OUTCOME_PHASES = ("history", "authority", "readiness", "listener", "browser", "agent", "stop", "restart")
 _STORE_PHASES = ("history", "authority", "stop", "restart")
 
 
@@ -24,7 +25,7 @@ def render_host_fallback(phase):
         "A process may still be running. Treat files it could reach as untrusted.",
         "Use host controls outside the session to stop its processes and verify shutdown before proceeding.",
     ]
-    if not known or phase in _STORE_PHASES:
+    if not known or phase in _STORE_OUTCOME_PHASES:
         lines.append("A write may have completed. Only after shutdown is verified, reconcile "
                      "private history on the host. Do not edit records or remove locks by hand.")
     return "\n".join(lines)
@@ -53,6 +54,8 @@ def _cleanup(probe, phase, code):
         return "unproven"
     if state == "not-started" and phase in ("preflight", "directories"):
         return state
+    if code == "store-outcome-unknown" and phase in ("readiness", "listener", "browser", "agent") and state == "stopped":
+        return "unproven"
     if phase == "stop" and not (code == "store-outcome-unknown" and state == "retained"):
         return "unproven"
     if phase != "preflight" and state in ("stopped", "retained"):

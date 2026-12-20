@@ -346,13 +346,13 @@ def _own_browser(context, browser, places):
             pinned.close()
             raise context.NotAcquired("evidence-invalid")
         return pinned
-    return context.own(opened, lambda pinned: pinned.close() is None)
+    return context.own_stream(opened, lambda pinned: pinned.close() is None)
 
 
 def _own_scope(context, browser, profile, *, lasting=True):
     """Start the scope, with the open browser, from a Python that only root can change."""
     python = os.path.realpath(_PYTHON)
-    scope = context.own(lambda: _Scope(profile), _Scope.close)
+    scope = context.own_stream(lambda: _Scope(profile), _Scope.close)
     return _EXEC["own_pinned_child"](
         context, python, _EXEC["digest_now"](python), ["-I", "-S", "-B", str(Path(__file__).resolve()), str(browser.fd), str(profile.folder), profile.root],
         stdin=scope.theirs, pass_fds=(browser.fd, profile.folder), lasting=lasting, wrap=scope.started)

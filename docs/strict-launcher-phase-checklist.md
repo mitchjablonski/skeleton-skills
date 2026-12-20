@@ -32,7 +32,7 @@ When a launch or lifecycle step refuses, the host renders only the fixed lines f
 | `evidence-invalid` | `The launcher could not verify the required evidence.` | `Strict launch refused: launch evidence could not be verified.` | all 11 phases | Resolve the reported cleanup state first, inspect receipt pins, readiness, or enrollment state on the host, and treat the refused launch as unverified. |
 | `step-failed` | `The step failed.` | `Strict launch stopped: a launcher step failed.` | all 11 phases | Inspect cleanup state below and host logs before starting a fresh launch. |
 | `deadline-exceeded` | `The step timed out.` | `Strict launch stopped: a launcher step exceeded its deadline.` | all 11 phases | Treat timed-out teardown or child waits as possibly still running until verified stopped. |
-| `store-outcome-unknown` | `A write may have completed.` | `Strict launch stopped: storage outcome could not be confirmed.` | `history`, `authority`, `stop`, `restart` | Verify shutdown first, then follow the host recovery guidance below before any reopen or restart. |
+| `store-outcome-unknown` | `A write may have completed.` | `Strict launch stopped: storage outcome could not be confirmed.` | `history`, `authority`, `readiness`, `listener`, `browser`, `agent`, `stop`, `restart` | Verify shutdown first, then follow the host recovery guidance below before any reopen or restart. |
 
 ## 3. Cleanup states, fallback, and read-only inspection
 
@@ -48,7 +48,7 @@ Every bootstrap refusal carries the fixed status disclaimer:
 | `unproven` | all 11 phases | `A process may still be running. Treat files it could reach as untrusted. Use the launcher's stop and verify shutdown before proceeding.` | Default boundary-in-doubt state; stop session processes and verify exit before any inspection or retry. |
 | `stop` + `unproven` | `stop` | `A process may still be running. Treat files it could reach as untrusted. Use host controls outside the session to stop its processes and verify shutdown before proceeding.` | Mandatory whenever a `stop` refusal leaves cleanup unproven; launcher-local stop cannot certify namespace exit. |
 | `unreadable` | any phase (unverified) | `Launcher status could not be read.` | Paired with the `unproven` sentence and unverified disclaimer; `strictState: unverified` stays unverified, treat processes as possibly still running. |
-| Host fallback (`render_host_fallback`) | any phase | `Launcher status unavailable during <phase>. Strict status remains unverified.` / `A process may still be running. Treat files it could reach as untrusted.` / `Use host controls outside the session to stop its processes and verify shutdown before proceeding.` | Omit ` during <phase>` if phase is unknown. For store phases (`history`, `authority`, `stop`, `restart`) or unknown phase, append: `A write may have completed. Only after shutdown is verified, reconcile private history on the host. Do not edit records or remove locks by hand.` |
+| Host fallback (`render_host_fallback`) | any phase | `Launcher status unavailable during <phase>. Strict status remains unverified.` / `A process may still be running. Treat files it could reach as untrusted.` / `Use host controls outside the session to stop its processes and verify shutdown before proceeding.` | Omit ` during <phase>` if phase is unknown. For store phases (`history`, `authority`, `readiness`, `listener`, `browser`, `agent`, `stop`, `restart`) or unknown phase, append: `A write may have completed. Only after shutdown is verified, reconcile private history on the host. Do not edit records or remove locks by hand.` |
 
 When `code` is `store-outcome-unknown`, `renderBootstrapRefusal` also prints:
 
@@ -65,3 +65,5 @@ When read-only state inspection (`test/live/strict-state-inspect.mjs`) reports `
 - **Never re-enter a decision code:** after any refusal or unknown outcome, do not retype an earlier `approve CODE`.
 - **Never bypass the protected channel:** never paste a decision listener URL into a normal browser and never run host recovery inside an agent session.
 - **Keep claims honest:** never cite fixture output, a runtime receipt, or this checklist as release or runtime containment evidence (`strictState: unverified`).
+
+Supervisor reports may use `store-outcome-unknown` during readiness, listener, browser, or agent after interactive input may have opened. Cleanup must be retained or unproven, never stopped. These reporting phases acquire no direct store mutation rights; adapter replies remain restricted to history, authority, stop, and restart. Verify shutdown and preserve private files, then reconcile host storage before reopening.
