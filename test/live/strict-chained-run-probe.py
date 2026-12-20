@@ -26,6 +26,8 @@ HERE = Path(__file__).resolve().parent
 admission = runpy.run_path(str(HERE / 'strict-namespace-admission-probe.py'))
 actual = runpy.run_path(str(HERE / 'strict-actual-fill-probe.py'))
 checkpoint = actual['load']('chained_candidate', 'strict-candidate-probe.py').load_checkpoint()
+observe_runtime = runpy.run_path(str(HERE / 'strict-runtime-receipt.py'))['observe_pinned_runtime']
+PINS = {}  # the operator's digests, set by main
 seccomp_program = runpy.run_path(str(HERE / 'strict-desktop-seccomp.py'))['seccomp_program']
 capture, lifecycle, terminal_host = (admission[name] for name in ('capture', 'lifecycle', 'terminal_host'))
 PENDING, FILLED = 'throw Error("SKEL_TODO");', 'return 2;'
@@ -116,16 +118,43 @@ class ClientDescriptors:
 
     The report covers one process, the fill itself: the first CLI process run with -p.
     The earlier --version process and any CLI helper are checked but not counted.
+    The CLI holds a pidfd for each shell it runs. One passes only with proof that its target is in this sandbox.
+    Once the shell exits there is no proof, until the CLI closes the pidfd. Every exited one looks the same, so
+    two such samples count only if the process held one under the same number each of two times in a row. One
+    such sample counts with any sample, before or after, that found something unexplained under that number.
     """
 
-    def __init__(self, client):
+    EXITED = 'pidfd for an exited process'
+
+    def __init__(self, client, namespace):
+        self.namespace = namespace  # the sandbox init's PID namespace, as the host reads it
         self.client, self.main, self.seen, self.unexplained, self.samples = os.stat(client), None, set(), set(), 0
+        self.exited = {}  # by process: its pidfds without a target, when last sampled
+        self.ever_exited = set()
 
     @staticmethod
-    def explain(pid, name, link):
+    def pidfd_target(pid, name):
+        """The target's PID as the host sees it, 0 or less if it has exited or is out of sight. None if this is no pidfd now."""
+        rows = [line.split() for line in Path(f'/proc/{pid}/fdinfo/{name}').read_text().splitlines()]
+        return next((int(row[1]) for row in rows if row[0] == 'Pid:'), None)
+
+    def explain(self, pid, name, link):
         path = f'/proc/{pid}/fd/{name}'
         if link in ('anon_inode:[eventpoll]', 'anon_inode:[eventfd]', 'anon_inode:inotify'):
             return link
+        if link == 'anon_inode:[pidfd]':
+            # A pidfd shows -1 once its target is gone, so the same PID before and after means it was not reused.
+            target, home = self.pidfd_target(pid, name), None
+            if target is not None and target > 0:
+                try:
+                    home = os.readlink(f'/proc/{target}/ns/pid')
+                except FileNotFoundError:
+                    pass  # exited since
+                again = self.pidfd_target(pid, name)
+                if home == self.namespace and again == target:
+                    return 'pidfd for a process in this sandbox'
+                target = again
+            return self.EXITED if target == -1 and home in (None, self.namespace) else None
         if link.startswith('socket:['):
             # A socket from the host's network namespace is missing from these lists.
             for table, column in {'unix': 6, 'tcp': 9, 'tcp6': 9, 'udp': 9, 'udp6': 9, 'netlink': 9}.items():
@@ -138,7 +167,7 @@ class ClientDescriptors:
 
     def sample(self, pids):
         for pid in pids:
-            proc, unexplained = Path('/proc') / str(pid), set()
+            proc, unexplained, exited = Path('/proc') / str(pid), set(), set()
             try:
                 if not os.path.samestat(os.stat(proc / 'exe'), self.client):
                     continue
@@ -159,10 +188,16 @@ class ClientDescriptors:
                     kind = None
                 if kind is None:
                     unexplained.add((pid, name, link))
+                elif kind == self.EXITED:
+                    exited.add((pid, name, link))
                 elif pid == self.main:
                     self.seen.add((int(name), kind))
-            check(not unexplained & self.unexplained, 'unexpected client descriptors: ' + json.dumps(sorted(unexplained)))
+            refused = (unexplained & (self.unexplained | self.ever_exited)
+                       | exited & (self.unexplained | self.exited.get(pid, set())))
+            check(not refused, 'unexpected client descriptors: ' + json.dumps(sorted(refused)))
             self.unexplained |= unexplained
+            self.exited[pid] = exited
+            self.ever_exited |= exited
             self.samples += pid == self.main
 
     def report(self):
@@ -192,10 +227,13 @@ class ChainedLauncher(admission['NamespaceLauncher']):
     def __init__(self, client, node, scratch, case, check_pins):
         super().__init__(node, scratch, check_pins, 'stubborn', protected=True, finalization=True)
         self.client, self.case = client, case
-        self.owned = ExitStack()
+        self.owned, self.receipt = ExitStack(), None
 
     def launch_namespace(self, label, stage, workspace):
         check(stage is not None and workspace.capture_ready(), 'stage unavailable')
+        # Evidence of what this run used. It is compared with nothing but itself and supports no profile (#79).
+        self.stage_path = stage
+        self.receipt = self.observe()
         host = self.scratch / (self.case + '-cli')
         host.mkdir(mode=0o700)
         pins = {}
@@ -233,11 +271,25 @@ class ChainedLauncher(admission['NamespaceLauncher']):
 
     def run_client(self, active):
         """The CLI exits; its detached writer stays alive and becomes the pinned worker."""
-        held = ClientDescriptors(self.client)
+        held = ClientDescriptors(self.client, os.readlink(f'/proc/{self.fill.init_pid}/ns/pid'))
         done = self.fill.complete(held.sample)
         self.isolation['clientDescriptors'] = held.report()
         self.pin(active.namespace, 'worker', done.writer_pid, self.run.fd(os.pidfd_open(done.writer_pid)))
         return done
+
+    def observe(self):
+        """Check every executable against the operator's digests before running any of them."""
+        receipt = observe_runtime(self.client, self.node, self.stage_path, PINS)
+        check('descriptor' in receipt, 'runtime observation cleanup unproven')
+        return receipt
+
+    def finalization_worker(self, generation, role, *args, **options):
+        # Each of these runs Node on the host: first to revoke admissions, then, with the stop proven, to capture.
+        if self.receipt is not None:
+            found, expected = self.observe()['descriptor'], self.receipt['descriptor']
+            changed = sorted(name for name in expected if found[name] != expected[name])
+            check(not changed, 'runtime changed since the start: ' + ', '.join(changed))
+        return super().finalization_worker(generation, role, *args, **options)
 
     def cleanup(self):
         try:
@@ -256,7 +308,12 @@ def admit(launcher, selected, stage):
     terminal_host['read_console_status'](terminal.master, selected.expected, terminal=terminal, phase='initial-status')
     launcher.stage_listener(selected)
     launcher.require_listener(generation)
-    return launcher.admit_capture(selected, initial, stage)
+    admitted = launcher.admit_capture(selected, initial, stage)
+    if admitted is None:  # A slow check refuses as well, so say which one it was.
+        raise RuntimeError('not admitted: ' + str(
+            launcher.launch_refusal or launcher.listener_refusal
+            or ('a peer exited' if not launcher.peers_live(generation) else 'launch state, history or stage')))
+    return admitted
 
 
 def exercise(client, node, scratch, case, check_pins):
@@ -273,6 +330,9 @@ def exercise(client, node, scratch, case, check_pins):
         active = launcher.active
         done = launcher.run_client(active)
         check(capture['snapshot']((selected,)) == before and launcher.peers_live(active.generation), 'host state changed during the fill')
+        used = launcher.receipt['descriptor']
+        check(used['client_version'] == done.client['clientVersion'] and used['filesystem_type'] == launcher.isolation['mounts']['/work'].split()[3],
+              'the receipt does not describe the client or filesystem inside the namespace')
         refused = None
         try:
             receipt = launcher.finalize_active(active)
@@ -300,7 +360,7 @@ def exercise(client, node, scratch, case, check_pins):
         else:
             check(stores['refusal'] is None and stores['completion'] and stores['published']['files'] == final
                   and stores['finalCaptureVersion'] == receipt['finalCaptureVersion'], 'publication')
-        return {'case': case, 'client': done.client, 'isolation': launcher.isolation,
+        return {'case': case, 'client': done.client, 'isolation': launcher.isolation, 'runtimeReceipt': launcher.receipt,
                 'writerLogBytesAfterClientExit': done.log_bytes, 'outcome': 'refused' if refused else 'published',
                 **{key: stores[key] for key in ('approvedCaptureVersion', 'finalCaptureVersion', 'stopKind', 'wrapperExit', 'refusal')},
                 'outputVersion': None if refused else stores['published']['outputVersion']}
@@ -343,6 +403,9 @@ def main(description=__doc__, prefix='strict-chained-run-', exercise=exercise, c
     validate = runpy.run_path(str(HERE / 'strict-client-probe.py'))['validate_pin']
     pins = (('client', args.client, args.client_sha256), ('node', args.node, args.node_sha256),
             ('bwrap', '/usr/bin/bwrap', args.bwrap_sha256))
+
+    PINS.update(client_sha256=args.client_sha256, client_entrypoint_sha256=args.client_sha256,
+                node_sha256=args.node_sha256, bwrap_sha256=args.bwrap_sha256)
 
     def check_pins():
         found = {}

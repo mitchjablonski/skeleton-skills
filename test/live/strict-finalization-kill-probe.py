@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import select
 import shutil
 import signal
 import subprocess
@@ -44,7 +43,7 @@ def finished_stop(client, node, root):
 
 
 def files(directory):
-    """Every file and directory below, with its identity and times, so any write shows."""
+    """Every regular file below, with its identity and times, so any write to one shows. Not directories or links."""
     return {str(item.relative_to(directory)): (info.st_ino, info.st_size, info.st_mtime_ns) for item in sorted(directory.rglob('*'))
             for info in [item.lstat()] if item.is_file()}
 
@@ -68,8 +67,7 @@ def exercise(client, node, scratch, case, check_pins):
     process = subprocess.Popen([*worker, 'run', point], env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0)
     worker_fd = os.pidfd_open(process.pid)
     try:
-        check(select.select([process.stdout], [], [], 20)[0], 'worker did not report')
-        line = process.stdout.readline().decode().strip()
+        line = kills['read_line'](process.stdout, 20, 'worker did not report').decode().strip()
         check(line == ('finished' if point == 'none' else point), f'worker reported {line!r}, not {point}')
         started = lifecycle['started_at'](process.pid) if point != 'none' else None
         if point != 'none':
@@ -83,6 +81,8 @@ def exercise(client, node, scratch, case, check_pins):
         check(current.exists() == pointer, 'publication pointer')
         locks = [str(item.relative_to(directory)) for item in directory.rglob('*lock')]
         check(locks == ([lock] if lock else []), f'locks: {locks}')
+        temporary = [item.parent.name for item in directory.rglob('.*.tmp')]
+        check(temporary == (['authority'] if case == 'authority-before-rename' else []), f'temporary files: {temporary}')
         output = json.loads((directory / 'intent.json').read_bytes())['next']['outputVersion']
         result = {'case': case, 'killedAt': None if point == 'none' else point, 'lockLeft': lock}
 
@@ -110,8 +110,10 @@ def exercise(client, node, scratch, case, check_pins):
         answers = fresh(*(name for name, _ in continuation))
         check(answers == [answer for _, answer in continuation], f'continued: {answers}')
         check(not pointer or current.stat().st_ino == pointer_identity, 'the pointer was replaced twice')
-        # Asking again changes nothing.
+        # Asking again gives the same answers and writes nothing.
+        settled = files(directory)
         check(fresh('begin', 'recover', 'resolve') == [['completed'], SELECTED, SELECTED], 'exact retry')
+        check(files(directory) == settled, 'an exact retry wrote something')
     finally:
         try:
             signal.pidfd_send_signal(worker_fd, signal.SIGKILL)  # Only a failed check leaves it running.
