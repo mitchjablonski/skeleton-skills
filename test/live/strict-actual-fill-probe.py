@@ -92,16 +92,17 @@ def contained_fill(client,node,stage,tree,case,checkpoint,namespace_fds,seccomp_
       try:handles[pid]=os.pidfd_open(pid)
       except ProcessLookupError:pass # observed short-lived child exited before handle acquisition
     return observed
-   def completed():
-    census()
+   def completed(observe):
+    observed=census()
+    if observe is not None:observe(observed)
     if process.poll() is not None:raise RuntimeError('supervisor exited early')
     if (control/'client-complete.json').exists() and (control/'supervisor-complete').exists():
      try:return read_json(control/'client-complete.json')
      except json.JSONDecodeError:return None
     return None
-   def complete():
+   def complete(observe=None):
     (control/'go').touch()
-    return finish_client(wait_until(completed,'actual CLI complete',90),control,case,namespace,census)
+    return finish_client(wait_until(lambda:completed(observe),'actual CLI complete',90),control,case,namespace,census)
    yield SimpleNamespace(process=process,init_pid=init_pid,init_fd=init_fd,namespace=namespace,handles=handles,complete=complete)
  finally:
   try:

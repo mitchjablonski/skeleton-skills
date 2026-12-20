@@ -37,7 +37,10 @@ StopHandoff, StopUnproven = handoff['StopHandoff'], handoff['StopUnproven']
 
 
 class FinalizationRefused(StopUnproven):
-    """The stop is recorded, but the host worker refused the final capture with this code."""
+    """The namespace stop was proven, but the host worker refused completion with this code.
+
+    COMPLETION_STOP means it did not accept the stored stop evidence.
+    """
 
 
 runtime_policy = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-runtime-policy.py'))

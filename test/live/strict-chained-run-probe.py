@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -39,39 +40,67 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
+class Mount(NamedTuple):
+    access: str
+    flags: str
+    propagation: str
+    kind: str
+    device: str
+    root: str
+
+
 def mount_table(pid):
-    """{mount point: (ro or rw, filesystem type)} from the kernel's list. A stacked mount refuses."""
+    """{mount point: Mount} from the kernel's list. A stacked mount refuses."""
     table = {}
     for line in Path(f'/proc/{pid}/mountinfo').read_text().splitlines():
         fields, source = (part.split() for part in line.split(' - ', 1))
         check(pid == 'self' or fields[4] not in table, 'stacked mount at ' + fields[4])
-        table[fields[4]] = (fields[5].split(',')[0], source[0])
+        options, tags = fields[5].split(','), ' '.join(fields[6:])
+        table[fields[4]] = Mount(options[0], '+'.join(name for name in ('nosuid', 'nodev') if name in options) or 'none',
+                                 'shared' if 'shared:' in tags else 'slave' if 'master:' in tags else 'private',
+                                 source[0], fields[2], fields[3])
     return table
 
 
 def mounts(pid, binds):
-    """Every mount in the namespace must be expected, with the expected access and source."""
-    found = mount_table(pid)
-    expected = {'/': ('rw', 'tmpfs'), '/proc': ('rw', 'proc'), '/dev': ('rw', 'tmpfs'),
-                '/dev/pts': ('rw', 'devpts'), '/tmp': ('rw', 'tmpfs')}
-    sources = {**binds, **{f'/dev/{name}': ('rw', f'/dev/{name}') for name in ('null', 'zero', 'full', 'random', 'urandom', 'tty')}}
+    """Every mount in the namespace must be expected: its options, propagation, type, device and root."""
+    found, host = mount_table(pid), mount_table('self')
+    expected = {}
+    # Mounts Bubblewrap creates: the root must be the filesystem's own, on a device the host does not have mounted.
+    for point, flags, kind, root in (('/', 'nosuid+nodev', 'tmpfs', '/newroot'), ('/proc', 'nosuid+nodev', 'proc', '/'),
+                                     ('/dev', 'nosuid+nodev', 'tmpfs', '/'), ('/dev/pts', 'nosuid', 'devpts', '/'),
+                                     ('/tmp', 'nosuid+nodev', 'tmpfs', '/')):
+        device = found[point].device if point in found else None
+        check(device not in {mount.device for mount in host.values()}, 'host filesystem at ' + point)
+        expected[point] = Mount('rw', flags, 'private', kind, device, root)
+
+    def bound(access, source, flags='nosuid+nodev', propagation='private'):
+        real = os.path.realpath(source)
+        point = max((p for p in host if real == p or real.startswith(p.rstrip('/') + '/')), key=len)
+        root = os.path.normpath(os.path.join(host[point].root, os.path.relpath(real, point)))
+        return Mount(access, flags, propagation, host[point].kind, host[point].device, root)
+
+    sources = dict(binds)
     for root in ('/usr', '/lib', '/lib64'):
         if os.path.isdir(root):
             sources[root] = ('ro', root)
             # Bubblewrap binds recursively, so mounts the host has below these trees come too.
             real = os.path.realpath(root)
-            for point, (_, kind) in mount_table('self').items():
-                if point.startswith(real + '/'):
-                    expected[root + point[len(real):]] = ('ro', kind)
+            sources.update({root + point[len(real):]: ('ro', point) for point in host if point.startswith(real + '/')})
     for point, (access, source) in sources.items():
+        expected[point] = bound(access, source)
+    for name in ('null', 'zero', 'full', 'random', 'urandom', 'tty'):
+        # Device nodes keep their device, and Bubblewrap leaves them receiving mounts from a shared host /dev.
+        node = sources[f'/dev/{name}'] = ('rw', f'/dev/{name}')
+        expected[f'/dev/{name}'] = bound(*node, 'nosuid', 'slave' if host.get('/dev', host['/']).propagation == 'shared' else 'private')
+    for point, (_, source) in sources.items():
         check(os.path.samestat(os.stat(f'/proc/{pid}/root{point}'), os.stat(source)), 'unexpected source at ' + point)
-        expected[point] = (access, found.get(point, (None, None))[1])
     check(found == expected, 'unexpected mounts: ' + json.dumps(sorted(set(found.items()) ^ set(expected.items()))))
     return {point: ' '.join(value) for point, value in sorted(found.items())}
 
 
 def descriptors(pid):
-    """The waiting init process holds only /dev/null, so the CLI can inherit nothing else."""
+    """The waiting init process holds only /dev/null."""
     found = {}
     for name in os.listdir(f'/proc/{pid}/fd'):
         link = f'/proc/{pid}/fd/{name}'
@@ -80,6 +109,65 @@ def descriptors(pid):
         found[name] = '/dev/null' if null else os.readlink(link)
     check(found == dict.fromkeys('012', '/dev/null'), 'unexpected descriptors: ' + json.dumps(found))
     return found
+
+
+class ClientDescriptors:
+    """Samples what running CLI processes hold. Anything not explained as the namespace's own in two samples refuses.
+
+    The report covers one process, the fill itself: the first CLI process run with -p.
+    The earlier --version process and any CLI helper are checked but not counted.
+    """
+
+    def __init__(self, client):
+        self.client, self.main, self.seen, self.unexplained, self.samples = os.stat(client), None, set(), set(), 0
+
+    @staticmethod
+    def explain(pid, name, link):
+        path = f'/proc/{pid}/fd/{name}'
+        if link in ('anon_inode:[eventpoll]', 'anon_inode:[eventfd]', 'anon_inode:inotify'):
+            return link
+        if link.startswith('socket:['):
+            # A socket from the host's network namespace is missing from these lists.
+            for table, column in {'unix': 6, 'tcp': 9, 'tcp6': 9, 'udp': 9, 'udp6': 9, 'netlink': 9}.items():
+                rows = Path(f'/proc/{pid}/net/{table}').read_text().splitlines()[1:]
+                if link[8:-1] in (row.split()[column] for row in rows):
+                    return table + ' socket'
+        if link.startswith('/') and os.path.samestat(os.stat(path), os.stat(f'/proc/{pid}/root{link}')):
+            return link
+        return None
+
+    def sample(self, pids):
+        for pid in pids:
+            proc, unexplained = Path('/proc') / str(pid), set()
+            try:
+                if not os.path.samestat(os.stat(proc / 'exe'), self.client):
+                    continue
+                arguments = (proc / 'cmdline').read_bytes().split(b'\0')
+                names = os.listdir(proc / 'fd')
+            except OSError:
+                continue  # exited, or not a process this user may inspect
+            if self.main is None and arguments[1:2] == [b'-p']:
+                self.main = pid
+            for name in names:
+                try:
+                    link = os.readlink(proc / 'fd' / name)
+                except OSError:
+                    continue  # closed since the listing
+                try:
+                    kind = self.explain(pid, name, link)
+                except OSError:
+                    kind = None
+                if kind is None:
+                    unexplained.add((pid, name, link))
+                elif pid == self.main:
+                    self.seen.add((int(name), kind))
+            check(not unexplained & self.unexplained, 'unexpected client descriptors: ' + json.dumps(sorted(unexplained)))
+            self.unexplained |= unexplained
+            self.samples += pid == self.main
+
+    def report(self):
+        check(self.samples >= 2 and {(0, '/dev/null'), (1, 'unix socket'), (2, 'unix socket')} <= self.seen, 'client descriptors not observed')
+        return {'samples': self.samples, 'seen': [f'{fd} {kind}' for fd, kind in sorted(self.seen)]}
 
 
 def isolation(fill, binds):
@@ -145,7 +233,9 @@ class ChainedLauncher(admission['NamespaceLauncher']):
 
     def run_client(self, active):
         """The CLI exits; its detached writer stays alive and becomes the pinned worker."""
-        done = self.fill.complete()
+        held = ClientDescriptors(self.client)
+        done = self.fill.complete(held.sample)
+        self.isolation['clientDescriptors'] = held.report()
         self.pin(active.namespace, 'worker', done.writer_pid, self.run.fd(os.pidfd_open(done.writer_pid)))
         return done
 

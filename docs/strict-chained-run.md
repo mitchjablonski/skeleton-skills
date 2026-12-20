@@ -51,14 +51,29 @@ role, as in the [admission probe](strict-namespace-admission.md).
 - **Network and desktop.** The namespace has its own network with only `lo`, no
   desktop variables or paths, and the vsock filter.
 - **Environment and home.** Nothing is inherited, and the home is empty and disposable.
-- **Mounts.** The kernel's mount list must equal the expected set exactly, with the
-  expected access, and each bind must be the expected source. Only `/work`,
+- **Mounts.** The kernel's mount list must equal the expected set exactly: access,
+  `nosuid`, `nodev`, propagation, type, device and root. Binds and host submounts
+  must have the host's own device and root. `/`, `/proc`, `/dev`, `/dev/pts` and
+  `/tmp` must be on devices the host does not have mounted. No mount may be shared or,
+  except for the six device nodes, a slave of a host mount. Only `/work`,
   `/home/agent` and `/control` are writable host directories. `/usr`, `/lib`,
   `/lib64`, the pinned executables, the fixture script and two generated `/etc`
   files are read-only.
-- **Descriptors.** The waiting init process may hold only `/dev/null` on 0, 1 and 2,
-  so the CLI can inherit nothing else. Before this check was added, descriptor 2
-  was a writable host log file. The supervisor now drops it.
+- **Descriptors.** The waiting init process may hold only `/dev/null` on 0, 1 and 2.
+  Before this check was added, descriptor 2 was a writable host log file. The
+  supervisor now drops it.
+
+**Hosts with a shared `/` are refused.** That is the usual systemd default.
+Bubblewrap turns the sandbox's copies of shared host mounts into slaves, so a later
+host mount could appear inside. This WSL host's `/` is private, so it passes. Its
+`/dev` is shared, so the device nodes are slaves here. Supporting hosts with a
+shared `/` belongs to the supported profile (#79).
+
+While the CLI runs, the host also samples its descriptors, about every 50 ms. Files must resolve to the same file inside the namespace, and sockets must be
+listed in the namespace's own network tables. Only epoll, eventfd and inotify
+objects are otherwise accepted. Anything else seen in two samples refuses. At least
+two samples must come from the CLI process doing the fill, not from its `--version`
+run or a helper. A descriptor held only between samples is not seen.
 
 Bubblewrap also brings in whatever the host has mounted below `/usr` and `/lib`. On
 this WSL host that is kernel modules, GPU libraries and the Windows drivers folder
@@ -83,14 +98,15 @@ host worker that would have published, and the separate checker must derive the 
 
 Observed on 2026-12-18 with the command above: Claude Code 2.1.353, Node 20.20.0,
 Bubblewrap 0.9.0, Python 3.12.3, kernel 6.6.87.2-microsoft-standard-WSL2. Three
-runs of these six cases passed, in 18.9 to 20.7 seconds. Each removed its scratch, and
-no fixture process was left. Every published case gave the same versions:
+runs of these six cases passed with the checks above, in 15.3 to 15.8 seconds. Each
+removed its scratch, and no fixture process was left. Every published case gave the same versions:
 
 - approved capture `38446e1e35dd0965906d9cf93fb4c66c50b189272b005aee028470da4ab55ff9`
 - final capture `1c8a6e9318d30a88bd60a00481f998e1198c0a6e7db1d57e81b85c88575c764a`
 - published output `be735584b8d57c20d85e91e5eab20eaecd783b4e162cd3082f3afbbfb008f552`
 
-Fifteen deliberate breaks each made the run fail:
+Fifteen deliberate breaks each made an earlier version of this fixture fail. They
+were not rerun after the mount and CLI descriptor checks were extended:
 
 - **Isolation:** no vsock filter, an extra mount, a writable `/etc/passwd`, a swapped
   bind source, a leaked directory descriptor, and keeping the host log on descriptor 2.
@@ -98,6 +114,16 @@ Fifteen deliberate breaks each made the run fail:
   stage after it was approved, and editing the wrong fence.
 - **Refusals:** dropping the exterior, member or mode edit, not undoing the mode change
   in its control, and hiding the worker's refusal code.
+
+**The extended checks have no live deliberate-break evidence.** A batch of live breaks
+was prepared but blocked before it ran, because it would have exposed host files and
+sockets to the CLI. Instead the checks were tried offline, with no namespace or CLI.
+Ten altered mount lists each refused:
+a host filesystem or subdirectory at `/tmp`, the host's `/proc`, a submount with
+another device or root, a missing `nosuid` or `nodev`, and slave or shared
+propagation. The descriptor check refused an ordinary process holding an extra pipe,
+a socket missing from its network tables, and samples taken only from a process that
+was not the fill.
 
 ## What it does not show
 
