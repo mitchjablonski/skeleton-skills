@@ -122,6 +122,7 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
   'strict-authority-file.mjs',
   'strict-human-channel.mjs',
   'strict-authority-child.mjs',
+  'strict-launcher-console-worker.mjs',
   'strict-protected-publication.mjs',
   'strict-output-store.mjs',
   'strict-host-finalization.mjs',
