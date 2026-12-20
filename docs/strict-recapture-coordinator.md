@@ -34,14 +34,21 @@ service routing, enrollment, anti-rollback or live evidence. Strict stays disabl
 `test/fixtures/strict-recapture-after-stop.mjs` calls the coordinator only after
 the stop store has retired the exact generation. It then holds the stop lock until
 the authority answers, so no new generation can register in between. The fixture
-captures the stage itself, so a caller cannot pass in an earlier capture. It
+captures the stage itself, so a caller cannot pass in an earlier capture. The
+host binds the stage to the generation as an open descriptor before that
+generation starts, and the path is not resolved again. It
 refuses, without publishing or changing the authority, when:
 
 - the stop store will not retire the generation (`teardown-unproven`);
 - a newer generation has registered, even one since retired (`generation`);
 - another process holds the stage open (`writer-alive`);
 - the request names another project, session or round (`context`);
+- the stage handle is closed or bound to another generation (`stage`);
 - the stage cannot be captured (`capture`).
+
+After a lost acknowledgment the host calls the coordinator's `retry` with the same
+intent. That reads no stage and publishes nothing, so it works after the stage
+is gone. Calling the fixture again would read the stage a second time.
 
 A request naming a superseded pair or revision is refused by the authority. The
 new capture is already stored by then and stays as an orphan blob. After a changed
