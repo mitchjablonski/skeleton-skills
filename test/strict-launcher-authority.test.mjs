@@ -37,19 +37,18 @@ class Console:
         body = json.dumps({"version": 1, "sequence": self.sequence, "operation": operation, "args": args}, separators=(",", ":")).encode()
         self.socket.sendall(struct.pack(">I", len(body)) + body)
         return json.loads(self.exactly(struct.unpack(">I", self.exactly(4))[0]))["result"]
-    def approve(self):
-        return self.call("verifyAndCommit", action="approve", requestId="approve", code=D["code"])
     def miss(self):
-        """A wrong code. It is counted durably, but the binding stays the same."""
-        return self.call("verifyAndCommit", action="approve", requestId="miss", code="00000000")
+        """A wrong code. In a fill this is the durable commit that leaves the session live."""
+        return self.call("verifyAndCommit", action="reshape", requestId="miss", code="00000000")
+    def reshape(self):
+        return self.call("verifyAndCommit", action="reshape", requestId="reshape", code=D["code"])
 def waiting(pipe):
     """What the listener would read now: its updates, or b'' at end of file, or None if nothing came."""
     return pipe.read(65536) if select.select([pipe], [], [], 0)[0] else None
 def inside(pid):
     return {int(fd): os.readlink("/proc/%d/fd/%s" % (pid, fd)) for fd in os.listdir("/proc/%d/fd" % pid)}
 UNAVAILABLE = {"kind": "rejected", "code": "unavailable"}
-stage_fd = os.open(D["plan"]["project"], os.O_RDONLY | os.O_DIRECTORY)
-host = {"stage": stage_fd, "reconcileHistory": lambda enrollment: enrollment is published["history"]["enrollment"]}
+host = {"reconcileHistory": lambda enrollment: enrollment is published["history"]["enrollment"]}
 phase = a["make_authority"](lambda c: host, worker=D["worker"])
 published = {}
 def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped", exposed=False):
@@ -106,14 +105,13 @@ def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup=
 `;
 
 // The launcher runs `python` and returns its `result`.
-function authority(t, fault) {
-  const f = fixture(t), { tools, store } = f.places;
+function authority(t, fault, approved = true) {
+  const f = fixture(t, { approved }), { tools, store } = f.places;
   const { authorityInstanceId, ...state } = f.pin;
   const extra = { worker: path.join(tools, "worker.mjs"), lock: path.join(store, "history-v1/authority-v1/.authority-lock"),
-    binding: { ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null } };
-  extra.code = deriveHumanCode(extra.binding, "approve", key);
-  extra.approved = { ...extra.binding, phase: "fill", revision: 1,
-    approvedVersion: state.reviewVersion, approvedCaptureVersion: state.captureVersion };
+    binding: { ...state, protocolVersion: 2, approvedVersion: approved ? state.reviewVersion : null,
+      approvedCaptureVersion: approved ? state.captureVersion : null } };
+  if (approved) extra.code = deriveHumanCode(extra.binding, "reshape", key);
   // The real worker, after the same synthetic operator metadata and at most one fault.
   f.worker = (fault = "") => fs.writeFileSync(extra.worker, `import fs from "node:fs";
 import { mock } from "node:test";
@@ -149,7 +147,7 @@ test("the authority slot is empty, and nothing else in the product names the ada
   }
 });
 
-test("the authority holds only its channel, its launcher's link, the updates and the stage", t => {
+test("the authority holds only its channel, its launcher's link and the updates", t => {
   const f = authority(t);
   const found = f.launch(String.raw`
 seen = {}
@@ -170,14 +168,14 @@ def use(c, made, console):
     seen["writers"] = [fd for fd, link in fds.items() if link == pipe].__len__()
     seen["files"] = [link for link in fds.values() if link.startswith("/") and link != "/dev/null"]
     seen["launcher"] = list(own.values()).count(pipe)
-    seen["shared"] = sorted(set(fds.values()) & set(own.values()) - {"/dev/null", pipe, D["plan"]["project"]} - {l for l in own.values() if l.startswith("anon")})
+    seen["shared"] = sorted(set(fds.values()) & set(own.values()) - {"/dev/null", pipe} - {l for l in own.values() if l.startswith("anon")})
     seen["state"] = console.call("state")
     seen["quiet"] = waiting(updates)
 result = [launch(use), seen]`);
   const { phase, revision, reviewVersion, captureVersion } = f.extra.binding;
   assert.deepEqual(found, ["opened", { arguments: true, environment: "", session: true,
     keys: ["binding", "process", "retire", "schema", "stage", "updates"], binding: f.extra.binding, std: ["/dev/null", "/dev/null"],
-    sockets: 2, writers: 1, files: [f.places.project], launcher: 1, shared: [],
+    sockets: 2, writers: 1, files: [], launcher: 1, shared: [],
     state: { phase, revision, reviewVersion, captureVersion, admissions: "live" }, quiet: null }]);
 });
 
@@ -186,11 +184,9 @@ test("each commit is sent before its reply, and ending the session closes the up
   f.launch(String.raw`
 def use(c, made, console):
     updates = made["updates"]
-    assert console.call("verifyAndCommit", action="approve", requestId="wrong", code="00000000")["kind"] in ("mismatch", "rejected")
-    waiting(updates)  # A refused code may repeat the binding.
-    assert console.approve()["kind"] == "committed"
-    assert json.loads(waiting(updates)) == D["approved"], "already there when the reply arrives"
-    assert console.approve()["kind"] == "committed" and waiting(updates) is None, "an exact retry commits nothing"
+    assert console.miss()["kind"] == "mismatch"
+    assert json.loads(waiting(updates)) == D["binding"], "already there when the reply arrives"
+    assert console.miss()["kind"] == "mismatch" and waiting(updates) is None, "an exact retry commits nothing"
     assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
     assert waiting(updates) == b"" and console.call("state")["admissions"] == "revoked"
     found = made["retire"](10)  # An ended session is never settled: a reopen can't tell it from a failed read.
@@ -199,28 +195,15 @@ assert launch(use, cleanup="unproven") == "opened"
 result = None`);
 });
 
-test("a failed observation, a full pipe or a lost listener closes the updates and stops further commits", t => {
+test("a full pipe or a lost listener closes the updates and stops further commits", t => {
   // The last command never reached the store, so it leaves nothing in doubt.
   const after = String.raw`
     assert console.call("recapture", requestId="later") == UNAVAILABLE
     found = made["retire"](10)
-    assert found["settled"] is True and found["binding"] == D["approved"], found
+    assert found["settled"] is True and found["binding"] == D["binding"], found
 assert launch(use) == "opened"
 result = None`;
-  const f = authority(t);
-  const unquiet = temporary(t, "unquiet");
-  fs.symlinkSync("plan.js", path.join(unquiet, "link"));
-  f.launch(String.raw`
-host["stage"] = os.open(${JSON.stringify(unquiet)}, os.O_RDONLY | os.O_DIRECTORY)
-def use(c, made, console):
-    assert console.approve() == UNAVAILABLE
-    assert waiting(made["updates"]) == b""
-    assert console.call("recapture", requestId="later") == UNAVAILABLE
-    # Nothing was written, but the answer is the same as after a failed write.
-    assert made["retire"](10)["code"] == "history-unsettled"
-assert launch(use, cleanup="unproven") == "opened"
-result = None`);
-  f.launch(String.raw`
+  authority(t).launch(String.raw`
 def use(c, made, console):
     updates, pid = made["updates"], made["process"].pid
     pipe = os.readlink("/proc/self/fd/%d" % updates.fileno())
@@ -231,27 +214,48 @@ def use(c, made, console):
             os.write(other, b" " * 4096)
     except BlockingIOError:
         os.close(other)
-    assert console.approve()["kind"] == "committed"
+    assert console.miss()["kind"] == "mismatch"
     while waiting(updates):  # Only the filler, then end of file.
         pass
     assert updates.read(1) == b""${after}`);
   authority(t).launch(String.raw`
 def use(c, made, console):
     made["updates"].close()
-    assert console.approve()["kind"] == "committed"${after}`);
+    assert console.miss()["kind"] == "mismatch"${after}`);
   const small = authority(t);
   small.smallUpdates();
   small.launch(String.raw`
 def use(c, made, console):
-    assert console.approve()["kind"] == "committed"
+    assert console.miss()["kind"] == "mismatch"
     assert waiting(made["updates"]) == b"", "an update over the limit is never sent, even in part"${after}`);
-  // The control: a quiet workspace and a reader.
+  // The control: a reader.
   authority(t).launch(String.raw`
 def use(c, made, console):
-    assert console.approve()["kind"] == "committed"
+    assert console.miss()["kind"] == "mismatch"
     assert console.call("recapture", requestId="later") != UNAVAILABLE
 assert launch(use) == "opened"
 result = None`);
+});
+
+test("it opens approved fills only, and never observes the workspace", t => {
+  const refused = authority(t, "", false);
+  assert.deepEqual(refused.launch(String.raw`
+asked = []
+a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: asked.append("process")
+result = [launch(phase=a["make_authority"](lambda c: asked.append("host"), worker=D["worker"])), asked]`),
+  [["authority", "evidence-invalid", "stopped"], []], "a skeleton starts nothing");
+  const f = authority(t), files = () => fs.readdirSync(f.root, { recursive: true }).sort();
+  const before = [fs.readFileSync(f.record), files()];
+  f.launch(String.raw`
+def use(c, made, console):
+    # The right code: a wrong one would be a mismatch.
+    assert console.reshape() == UNAVAILABLE and waiting(made["updates"]) == b""
+    assert console.miss() == UNAVAILABLE and console.call("state")["admissions"] == "live"
+    found = made["retire"](10)  # The reply is the same as after a failed write, so an operator decides.
+    assert (found["settled"], found["code"]) == (False, "history-unsettled"), found
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+  assert.deepEqual([fs.readFileSync(f.record), files()], before, "and it changed nothing");
 });
 
 test("retirement proves the final binding once, without a signal, also after the console is gone", t => {
@@ -264,10 +268,10 @@ def use(c, made, console):
     assert made["retire"](0)["binding"] == D["binding"], "the first answer is kept"
 assert launch(use) == "opened"
 def console_gone(c, made, console):
-    assert console.approve()["kind"] == "committed"
+    assert console.miss()["kind"] == "mismatch"
     console.socket.close()
     assert made["process"].wait(5) == 0, "it ends without its console"
-    assert made["retire"](10)["binding"] == D["approved"]
+    assert made["retire"](10)["binding"] == D["binding"]
 assert launch(console_gone) == "opened"
 result = None`);
   authority(t).launch(String.raw`
@@ -286,25 +290,25 @@ test("retirement settles nothing it can't prove, and never stops the process its
     // The launcher hears of this even with no listener left.
     "updates-close-failed": [`const close = fs.closeSync;
 mock.method(fs, "closeSync", fd => { if (fd > 2 && fd < 100000 && fs.fstatSync(fd).isFIFO()) throw Error("close failed"); close(fd); });`, `made["updates"].close()`],
-    // The new record is in place, but the commit reports failure.
-    "history-unsettled": [`const rename = fs.renameSync, sync = fs.fsyncSync; let renamed = false;
-mock.method(fs, "renameSync", (...args) => { rename(...args); renamed = true; });
-mock.method(fs, "fsyncSync", fd => { if (renamed) { renamed = false; throw Error("sync failed"); } sync(fd); });`, `assert console.approve() == UNAVAILABLE`],
   };
   // In these the history is live at the known binding, and a later command succeeds.
-  const renameFails = `const rename = fs.renameSync; let failed = false;
+  const renameFails = id => `const rename = fs.renameSync; let failed = false;
 mock.method(fs, "renameSync", (from, to) => {
-  if (!failed && /"requestId":"(end|miss)"/.test(fs.readFileSync(from))) { failed = true; throw Error("rename failed"); }
+  if (!failed && String(fs.readFileSync(from)).includes('"requestId":"${id}"')) { failed = true; throw Error("rename failed"); }
   rename(from, to);
 });`;
+  // The new record is in place, but the commit reports failure.
+  const syncFails = `const rename = fs.renameSync, sync = fs.fsyncSync; let renamed = false;
+mock.method(fs, "renameSync", (...args) => { rename(...args); renamed = true; });
+mock.method(fs, "fsyncSync", fd => { if (renamed) { renamed = false; throw Error("sync failed"); } sync(fd); });`;
   const live = `
     assert console.call("state")["admissions"] == "live"`;
   const uncertain = [
-    [cases["history-unsettled"][0], `assert console.miss() == UNAVAILABLE${live}`],
-    [renameFails, `assert console.miss() == UNAVAILABLE${live}`],
-    [renameFails, `assert console.call("endSession", requestId="end") == UNAVAILABLE${live}`],
-    [renameFails, `made["updates"].close()
-    assert console.approve()["kind"] == "committed"  # The lost listener makes the worker close its end now.
+    [syncFails, `assert console.miss() == UNAVAILABLE${live}`],
+    [renameFails("miss"), `assert console.miss() == UNAVAILABLE${live}`],
+    [renameFails("end"), `assert console.call("endSession", requestId="end") == UNAVAILABLE${live}`],
+    [renameFails("end"), `made["updates"].close()
+    assert console.miss()["kind"] == "mismatch"  # The lost listener makes the worker close its end now.
     assert console.call("endSession", requestId="end") == UNAVAILABLE${live}`],
   ].map(example => ["history-unsettled", example]);
   // The report of that failed close fails too, once, with the link otherwise usable.
@@ -315,7 +319,7 @@ mock.method(fs, "writeSync", (fd, data, ...rest) => {
   if (!failed && fd === 0 && String(data).includes("close-failed")) { failed = true; throw Error("report failed"); }
   return write(fd, data, ...rest);
 });`, `${closeFails[1]}
-    assert console.approve()["kind"] == "committed"  # The lost listener makes the worker close its end now.
+    assert console.miss()["kind"] == "mismatch"  # The lost listener makes the worker close its end now.
     assert console.call("state")["admissions"] == "live"`];
   for (const [code, [fault, act]] of [...Object.entries(cases), ...uncertain, ["exit-failed", reportFails]]) authority(t, fault).launch(String.raw`
 def use(c, made, console):
@@ -366,14 +370,14 @@ const rename = fs.renameSync; mock.method(fs, "renameSync", (...args) => { busy 
   const run = (f, cleanup) => f.launch(`
 def use(c, made, console):
     console.sequence = 1
-    body = json.dumps({"version": 1, "sequence": 1, "operation": "verifyAndCommit", "args": {"action": "approve", "code": D["code"], "requestId": "approve"}}, separators=(",", ":")).encode()
+    body = json.dumps({"version": 1, "sequence": 1, "operation": "verifyAndCommit", "args": {"action": "reshape", "code": "00000000", "requestId": "miss"}}, separators=(",", ":")).encode()
     console.socket.sendall(struct.pack(">I", len(body)) + body)
     until = time.monotonic() + 5
     while not os.path.lexists(D["lock"]):
         assert time.monotonic() < until
 assert launch(use, cleanup="${cleanup}") == "opened"
 with open(${JSON.stringify(f.record)}) as file:
-    result = [json.load(file)["authority"]["state"]["revision"], os.path.lexists(D["lock"])]`);
+    result = [json.load(file)["current"]["roundMismatchCount"], os.path.lexists(D["lock"])]`);
   const finishes = authority(t, slow(500));
   assert.deepEqual(run(finishes, "stopped"), [1, false]);
   const stuck = authority(t, slow(5000));
@@ -403,12 +407,8 @@ result = {
     "nothing configured": launch(phase=a["authority"]),
     "an extra input": given(extra=1),
     "no reconciliation": given(reconcileHistory=None),
-    "a stage path": given(stage=D["plan"]["project"]),
-    "a stage that is a file": given(stage=os.open(D["worker"], os.O_RDONLY)),
-    "a closed stage": given(stage=999),
     "none of these": launch(),
-}`), { "nothing configured": refused("prerequisite-unavailable"), "an extra input": invalid, "no reconciliation": invalid,
-    "a stage path": invalid, "a stage that is a file": invalid, "a closed stage": invalid, "none of these": "opened" });
+}`), { "nothing configured": refused("prerequisite-unavailable"), "an extra input": invalid, "no reconciliation": invalid, "none of these": "opened" });
   assert.deepEqual(f.launch(common + String.raw`
 found = {
     "unsettled history": given(reconcileHistory=lambda e: False),
@@ -425,7 +425,7 @@ result = found`), { "unsettled history": unsettled, "a truthy answer": unsettled
     "another node file": invalid, "node from the workspace": invalid, "none of these": "opened" });
   assert.deepEqual(f.launch(common + String.raw`
 found = {}
-found["another selection"] = publishes("history", "selection", revision=1)
+found["another selection"] = publishes("history", "selection", revision=2)
 found["another instance"] = publishes("history", "selection", authorityInstanceId="0" * 64)
 found["a lock left since history"] = launch(between=lambda c: os.mkdir(D["lock"], 0o700))
 assert os.path.isdir(D["lock"])
@@ -439,7 +439,7 @@ result = [found, launch()]`), [{ "another selection": unknown, "another instance
     "a lock left since history": unknown, "another operation": unknown }, "opened"]);
   const reply = binding => `fs.writeSync(0, ${JSON.stringify(JSON.stringify({ binding }) + "\n")}); await new Promise(() => setInterval(() => {}, 1000));`;
   for (const [name, fault, seconds] of [["exits", "process.exit(0);"], ["never answers", "await new Promise(() => setInterval(() => {}, 1000));", 2],
-    ["another answer", reply({})], ["another state", reply({ ...f.extra.binding, revision: 1 })]]) {
+    ["another answer", reply({})], ["another state", reply({ ...f.extra.binding, revision: 2 })]]) {
     f.worker(fault);
     assert.deepEqual(f.launch(`result = launch(seconds=${seconds ?? 15})`), unknown, name);
   }
@@ -499,7 +499,7 @@ def use(c, made, console):
     while (os.getppid() == launcher or not gone()) and time.monotonic() < until:
         time.sleep(0.01)
     try:
-        reply = console.approve()
+        reply = console.miss()
     except (EOFError, OSError):
         reply = "closed"
     with open(${JSON.stringify(report + ".new")}, "w") as file:
