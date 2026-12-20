@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import signal
 import time
 
 _LIB = Path(__file__).resolve().parent
@@ -31,6 +32,7 @@ _DIGESTS = ("reviewVersion", "captureVersion", "authorityInstanceId")
 _MAX_INT = 2 ** 53 - 1
 _RELEASE_SECONDS = 1.8  # The launcher stops waiting for a release after 2.
 _CHECK_SECONDS = 5
+_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 # Refusals known before anything is written. Any other word is an unknown outcome.
 _INSPECTED = {
     "no-mount-policy": "prerequisite-unavailable",
@@ -106,7 +108,13 @@ class _OwnTime:
         return max(0, self._until - time.monotonic())
 
     def own_child(self, start, stop, exited, *, lasting):
-        self._child = (start(), stop, exited)
+        # Nothing may interrupt this between the fork and the assignment, or nobody would own
+        # the helper. It inherits the blocked signals, but is only ever stopped with SIGKILL.
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            self._child = (start(), stop, exited)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
         return self._child[0]
 
     def finish(self):
