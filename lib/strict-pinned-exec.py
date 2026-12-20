@@ -79,6 +79,22 @@ def safe_ancestors(directory, *, require_root=False):
         current = parent
 
 
+def writable_parent(path, allow_self_owned):
+    """Whether others can write to a folder above `path`, sticky or not. With
+    allow_self_owned, for tests, only the file's own folder has to be safe. A folder
+    that can't be read isn't reported here: open_pinned_executable() says why."""
+    own = folder = os.path.dirname(path)
+    while True:
+        try:
+            if os.lstat(folder).st_mode & 0o022 and (folder == own or allow_self_owned is not True):
+                return True
+        except OSError:
+            return False
+        if folder == "/":
+            return False
+        folder = os.path.dirname(folder)
+
+
 def _stat_tuple(info):
     return (
         info.st_dev,

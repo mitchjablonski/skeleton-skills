@@ -273,6 +273,49 @@ if os.geteuid() != 0:
         if os.path.exists(tmp_node):
             os.unlink(tmp_node)
 
+# No folder above Node may be writable by others, sticky or not. Each refusal has the
+# same file with only that put right.
+def node_code(path, self_owned=True):
+    with open(path, "rb") as f:
+        r = valid_receipt(hashlib.sha256(f.read()).hexdigest())
+    pf = make_ok_preflight(expected_receipt=r, observe_runtime=lambda p, c: r, node_path=path, allow_self_owned_node=self_owned)
+    result = run_with({"preflight": pf, "directories": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}})
+    return "passes" if result["phase"] == "directories" else result["code"]
+import atexit, shutil
+home = tempfile.mkdtemp(prefix="strict-node-home-")
+atexit.register(shutil.rmtree, home, ignore_errors=True)
+os.chmod(home, 0o750)  # As a home folder often is.
+nvm = home + "/.nvm/versions/node/v22.0.0/bin"  # nvm's own layout and modes.
+os.makedirs(nvm)
+for folder, _, _ in os.walk(home + "/.nvm"):
+    os.chmod(folder, 0o755)
+with open(nvm + "/node", "wb") as f:
+    f.write(b"\x7fELF and the rest")  # Never run.
+os.chmod(nvm + "/node", 0o755)
+assert node_code(nvm + "/node") == "passes"
+for mode in (0o1777, 0o1775, 0o1757):
+    os.chmod(nvm, mode)
+    assert node_code(nvm + "/node") == "evidence-invalid", oct(mode)
+    os.chmod(nvm, 0o755)
+    assert node_code(nvm + "/node") == "passes"
+# A real host leaves allow_self_owned_node off. Then a root-owned Node passes, unless a
+# folder anywhere above it is open, and nvm's never does, because it is the user's own.
+if os.geteuid() != 0:
+    assert node_code(nvm + "/node", self_owned=False) == "evidence-invalid"
+    system, real_lstat = os.path.realpath("/usr/bin/python3"), os.lstat  # Any root-owned program will do.
+    assert node_code(system, self_owned=False) == "passes"
+    for folder in (os.path.dirname(system), "/usr", "/"):
+        def open_to_others(path, *args, **options):
+            info = real_lstat(path, *args, **options)
+            return os.stat_result((info.st_mode | 0o1777, *info[1:])) if path == folder else info
+        os.lstat = open_to_others
+        try:
+            assert node_code(system, self_owned=False) == "evidence-invalid", folder
+            assert node_code(nvm + "/node") == "passes", "a test's own copy may sit under /tmp"
+        finally:
+            os.lstat = real_lstat
+    assert node_code(system, self_owned=False) == "passes"
+
 # Happy path publishes exact strict-launcher-preflight/v1 record with isolation checks.
 seen = {}
 expected_r = valid_receipt()

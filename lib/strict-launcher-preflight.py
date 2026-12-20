@@ -25,6 +25,7 @@ _select_runtime = _RUNTIME["select_runtime"]
 _canonical_receipt = _RUNTIME["canonical_receipt"]
 _is_canonical_abs = _EXEC["is_canonical_abs"]
 _open_pinned_executable = _EXEC["open_pinned_executable"]
+_writable_parent = _EXEC["writable_parent"]
 _PinnedExecError = _EXEC["PinnedExecError"]
 
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
@@ -153,6 +154,8 @@ def make_preflight(
         # Downstream phases re-verify and execute from one open descriptor via strict-pinned-exec.py.
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
+        if _is_canonical_abs(node_path) and _writable_parent(node_path, allow_self_owned_node):
+            return _refuse("evidence-invalid")
         pinned = None
         try:
             pinned = _open_pinned_executable(
