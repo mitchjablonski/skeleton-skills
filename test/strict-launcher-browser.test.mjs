@@ -629,6 +629,7 @@ def scope(swap):
     os.symlink(base + "/parent", base + "/link")
     os.mkdir(base + "/elsewhere")
     fill(base + "/elsewhere/own")
+    os.chmod(base + "/elsewhere/own", 0o751)
     root = base + "/link/own"
     program, folder = os.open(base + "/bin/browser", os.O_RDONLY), b["_open_root"](root)
     open(base + "/parent/own/old", "w").close()  # Shows that the opened one was emptied.
@@ -665,6 +666,7 @@ for swap, other in ((folder_swapped, "/parent/own"), (parent_swapped, "/elsewher
     before = scope(swap)
     assert everything(base + "/elsewhere") == before
     assert everything(base + other) == [base + other + name for name in ("/data", "/data/Default", "/data/Default/History", "/keep")], swap.__name__
+    assert os.stat(base + other).st_mode & 0o777 == 0o751, "not even its mode changes"
     assert not os.path.exists(base + "/bin/pids"), "no browser on another directory"
 # The launcher never opens a link as the profile.
 try:
