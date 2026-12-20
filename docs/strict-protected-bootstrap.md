@@ -416,6 +416,37 @@ This is safe only while the slot is empty.
 
 It can also refuse an unchanged project, because device numbers may change across a reboot.
 
+#### Project enrollment index (unattached)
+
+`lib/strict-launcher-enrollment.mjs` supplies `openLauncherEnrollment(directory, projectId)`
+for the outside host. The host must pin one private, pre-provisioned 0700 ext4
+directory across launches, outside scratch, projects and histories. The index
+keys records and writer locks by project. It is neither a rollback anchor nor
+proof of the current contents of a history.
+
+1. `read()` returns `{status, record}`. Only an absent record permits first
+   enrollment with explicit `predecessor: null`. A successor needs the exact
+   ended predecessor after independent stop verification. The host calls
+   `beginEnrollment({sessionId, storeParent, projectIdentity, predecessor})`
+   before creating history, then `finishEnrollment(attempt, selection)` with the
+   returned attempt and first verified selection. An interrupted enrollment
+   stays unavailable to launch.
+2. `take({selection, projectIdentity, storeParent})` changes closed to open and
+   returns a fresh JSON lease including the saved stop, if any. Only a writer
+   lock collision reports `busy`. A persistent open lease needs reconciliation.
+   Neither `read()` nor `check(lease)` writes or acquires a lock. A true check
+   is a point-in-time comparison, and the host must still reconcile history.
+3. Serialize admission with retirement. After proven exit and locked comparison,
+   `close(lease, finalSelection)` pins the same session and authority instance.
+   Only `end(lease, stopPins)` records a terminal transition, after independent
+   proof of the synced stop and exit. The stop instance identifies the receipt
+   store, distinct from the authority instance.
+
+A lost reply or `store-outcome-unknown` requires outside-host reconciliation.
+Never expire locks or infer success from a subsequent read. A release can fail
+after its lock disappears. The host still needs to carry this uncertainty
+across processes before attaching the adapter.
+
 **Questions for Codex.** The numbers are fixed, because #75 refers to them.
 
 Blocks attaching this slot:
