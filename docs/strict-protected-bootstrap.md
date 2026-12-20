@@ -431,8 +431,15 @@ launch runs, so nothing is captured then:
 - **Approved fills only.** A skeleton is refused before the worker starts. Approving one needs
   a separate step with no agent, which isn't built. The refusal belongs to this phase, not to
   the worker, so that step can have its own rules.
-- **A reshape is answered `unavailable`.** It changes nothing, but it closes the updates, so the
-  session ends, and an operator has to settle it.
+- **A reshape is answered `unavailable`.** It changes nothing in the history, but it closes the
+  updates. After that this launch can only end the session, and its cleanup is `unproven`.
+
+**What the next launch does today:**
+- **After a refused reshape** it opens normally, because the history is unchanged. Nothing
+  records that the last launch ended `unproven`.
+- **After an ended session** `history` refuses with `evidence-invalid`, every time.
+- **No operator command exists for either case.** Refusing the next launch until the last one is
+  settled comes with A3, the enrollment record on #75.
 
 **Blocker before the slot can be attached:**
 - **A3, history lease and stop proof.** Nothing keeps other writers out between the history
