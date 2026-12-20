@@ -184,13 +184,19 @@ still connect the [F5 custody adapter](strict-filesystem-boundary.md#retaining-t
 protect those pins and reconcile unknown writes across a crash.
 
 The host reopens the acknowledged stop receipt and installs the captured
-output as an immutable version. It checks that publication refuses before
-final-output authority exists. After the finalizer records authority, the
+output as an immutable version. After the finalizer records authority, the
 worker begins publication, reopens the journal and recovers the exact pending
-intent. A second reopen resolves the same completed selection and accepts an
-exact retry. The worker compares the selected fixture file with the retained
+intent. A second reopen resolves the same completed selection. The worker
+compares the selected fixture file with the retained
 capture. A borrowed fill or duplicate finalization refuses. The receipt grants
 no restart.
+
+The six-second report deadline covers one publication. The offline
+[`check-finalization-retries` test](../test/strict-host-finalization.test.mjs)
+uses the same worker on separate, fresh stores. It also checks refusal before
+final-output authority exists, reads the final capture through a fresh authority
+handle and repeats both the authority record and completed publication request.
+The live worker never retries a timed-out operation.
 
 The runs report `protectedFinalizationChecked: true` and
 `strictState: unverified`. Human-observed WSLg runtime qualification remains
@@ -347,6 +353,18 @@ call limit was reached. Failed decisions carry no state-read label.
 The timer can fire while a reply waits to be read. It does not identify
 which process was slow. These labels never change a decision, the public
 channel result, or the timeout. No raw error or terminal input is reported.
+
+During a later terminal status check, the complete fixed state-unavailable
+line refuses immediately with `terminal-state-unavailable`. The byte count
+alone cannot identify that reply. A partial line still has the original
+deadline. Neither outcome retries the command.
+
+If the finalization worker misses its report deadline, the probe reports
+`finalization-report-timeout` with the worker role, elapsed time since
+setup, exit status at observation, read duration and budget, byte count
+and whether EOF was observed. It keeps the scratch directory and fails.
+Malformed reports and unproven cleanup remain errors. No receipt contents
+are included in the timeout report.
 
 The protected fixture also watches the owned control-console pidfd while
 it reads the terminal. A console that exits with the fixture watchdog

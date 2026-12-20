@@ -561,12 +561,20 @@ function stageManagedFinalization(t) {
   return { directory, completed, receipt, args, runWorker, checkedWorker };
 }
 
-linux("the protected finalization worker selects the managed version from retained stage bytes", t => {
+function checkManagedSelection(t, role) {
   const { directory, completed, receipt, args, checkedWorker } = stageManagedFinalization(t);
-  const result = JSON.parse(checkedWorker("verify-finalization-receipt", args));
+  const result = JSON.parse(checkedWorker(role, args));
   assert.deepEqual(result, { finalCaptureVersion: receipt.finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion });
   const pointer = JSON.parse(fs.readFileSync(path.join(directory, "managed-publication", "current.json"), "utf8"));
   assert.equal(fs.readFileSync(path.join(directory, "managed-outputs", pointer.outputVersion, "plan.js"), "utf8"), completed);
+}
+
+linux("the protected finalization worker selects the managed version from retained stage bytes", t => {
+  checkManagedSelection(t, "verify-finalization-receipt");
+});
+
+linux("managed finalization refuses early publication and accepts exact retries on disk", t => {
+  checkManagedSelection(t, "check-finalization-retries");
 });
 
 linux("the protected finalization worker refuses a mismatched final read of the selected bytes", t => {

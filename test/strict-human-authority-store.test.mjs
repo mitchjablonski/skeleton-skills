@@ -5,7 +5,7 @@ import path from 'node:path';
 import {fork} from 'node:child_process';
 import {captureStrictManifest} from '../lib/strict-capture.mjs';
 import {createCaptureStore} from '../lib/strict-capture-store.mjs';
-import {createHumanAuthorityStore,openHumanAuthorityStore,openHumanAuthorityHistory} from '../lib/strict-human-authority-store.mjs';
+import {createHumanAuthorityStore,openHumanAuthorityStore,openHumanAuthorityHistory,preparePinnedHumanAuthorityStore} from '../lib/strict-human-authority-store.mjs';
 import {HUMAN_AUTHORITY_POLICY} from '../lib/strict-human-authority.mjs';
 import {deriveHumanCode} from '../lib/strict-human-command.mjs';
 import {humanRecordInstanceId} from '../lib/strict-anchor-head.mjs';
@@ -25,6 +25,54 @@ function fixture(t,caps={}){
  const command=(requestId,action='approve')=>{const r=record(),key=Buffer.from(r.epochs.at(-1).keyHex,'hex');return {requestId,action,code:deriveHumanCode(r.authority.state,action,key)};};
  return {base,dir,store,deps,count,record,command,capture,captures,enrollment,context:{projectId:'p',sessionId:'s'}};
 }
+linux('prepared enrollment pins the original record before installation and returns a pinned command handle',t=>{
+ const f=fixture(t),dir=path.join(f.base,'prepared'),file=path.join(dir,'human-authority.json');
+ const prepared=preparePinnedHumanAuthorityStore(dir,f.enrollment,f.deps);
+ assert.ok(Object.isFrozen(prepared));
+ assert.deepEqual(Reflect.ownKeys(prepared).sort(),['authorityInstanceId','install']);
+ assert.match(prepared.authorityInstanceId,/^[a-f0-9]{64}$/);
+ assert.equal(fs.existsSync(dir),false);
+ const before={...f.count};
+ f.enrollment.state.sessionId='changed';
+ f.enrollment.policy.commandCap=1;
+ const store=prepared.install();
+ assert.deepEqual(f.count,before);
+ assert.deepEqual(Reflect.ownKeys(store).sort(),['endSession','recapture','state','verifyAndCommit']);
+ assert.deepEqual(store.state(),f.store.state());
+ const record=JSON.parse(fs.readFileSync(file));
+ assert.equal(record.context.sessionId,'s');
+ assert.equal(record.policy.commandCap,20);
+ assert.equal(humanRecordInstanceId(record),prepared.authorityInstanceId);
+ assert.notEqual(humanRecordInstanceId(f.record()),prepared.authorityInstanceId);
+ assert.throws(()=>prepared.install(),/already attempted/);
+ fs.copyFileSync(path.join(f.dir,'human-authority.json'),file);
+ assert.deepEqual(store.state(),{kind:'rejected',code:'unavailable'});
+});
+linux('prepared enrollment is spent after a lost capture or a failed post-rename sync',t=>{
+ const f=fixture(t);
+ let missing=false;
+ const captureStore={get(id){if(missing)throw Error('capture lost');return f.captures.get(id);},put:f.deps.captureStore.put};
+ const lost=path.join(f.base,'lost');
+ const first=preparePinnedHumanAuthorityStore(lost,f.enrollment,{...f.deps,captureStore});
+ missing=true;
+ assert.throws(()=>first.install(),/capture lost/);
+ assert.equal(fs.existsSync(lost),false);
+ missing=false;
+ assert.throws(()=>first.install(),/already attempted/);
+ for(const point of ['directory','release']){
+  const dir=path.join(f.base,point),file=path.join(dir,'human-authority.json');
+  const prepared=preparePinnedHumanAuthorityStore(dir,f.enrollment,{...f.deps,storageOperations:{
+   fsyncSync(fd){
+    if(fs.readlinkSync('/proc/self/fd/'+fd)===dir&&fs.existsSync(file)
+       &&fs.existsSync(path.join(dir,'.authority-lock'))===(point==='directory'))throw Error('lost sync '+point);
+    fs.fsyncSync(fd);
+   }
+  }});
+  assert.throws(()=>prepared.install(),new RegExp('lost sync '+point));
+  assert.equal(humanRecordInstanceId(JSON.parse(fs.readFileSync(file))),prepared.authorityInstanceId);
+  assert.throws(()=>prepared.install(),/already attempted/);
+ }
+});
 linux('fixed human namespace, redacted handle and reopen preserve durable approval',t=>{
  const f=fixture(t);assert.deepEqual(Object.keys(f.store).sort(),['endSession','recapture','state','verifyAndCommit']);
  const c=f.command('approve'),result=f.store.verifyAndCommit(c);assert.equal(result.kind,'committed');
