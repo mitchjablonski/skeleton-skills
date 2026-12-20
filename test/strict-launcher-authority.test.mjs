@@ -858,6 +858,10 @@ def gone(c):
 def link(c):
     gone(c)
     os.symlink(${JSON.stringify(aside)}, ${JSON.stringify(project)})
+def device(c):
+    c.published("history")["projectIdentity"]["dev"] += 1
+found = approval(between=device)
+assert found[0][:2] == refused and not started, ("the same inode on another device", found)
 for change in (gone, link):
     found = approval(between=change)
     if change is link:
@@ -959,6 +963,22 @@ result = None`);
   assert.equal(f.index.close({ launchId, selection, projectIdentity, storeParent, savedStop }, final), true);
   fs.writeFileSync(f.helper, good);
   f.approval(`assert ordinary(APPROVED) == "opened"\nresult = None`);
+});
+
+test("each exported adapter refuses the other command's phase and starts nothing", t => {
+  const shipped = String.raw`
+started = []
+a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: started.append(1)
+def opens(adapter):
+    """What make_history fixed. Without pins from a host, both refuse before they use it."""
+    return dict(zip(adapter.__code__.co_freevars, adapter.__closure__))["opens"].cell_contents
+assert [opens(h["history"]), opens(h["approval_history"])] == ["fill", "skeleton"]
+`;
+  const refused = ["authority", "evidence-invalid"];
+  assert.deepEqual(authority(t).launch(`${APPROVAL}${shipped}
+result = [approval(phase=a["approval_authority"])[0][:2], started]`), [refused, []], "a fill");
+  assert.deepEqual(approval(t).approval(`${shipped}
+result = [approval(phase=a["authority"])[0][:2], started]`), [refused, []], "a skeleton");
 });
 
 // Today's behaviour. Codex has been asked to change both.
