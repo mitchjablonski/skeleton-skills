@@ -136,18 +136,31 @@ def make_phases(host=None):
         run = context.published("agent")
         if not run.closed or run.handoff is not None:
             return _result(context, "evidence-invalid")
+
         def request(namespace, started, deadline):
             path = host.request_stop(namespace, started, deadline)
             if path not in ("graceful", "forced"):
                 raise RuntimeError("unproven stop disposition")
             return path
 
+        def prove(namespace, deadline):
+            if host.prove(namespace, deadline) is not True:
+                return False
+            # The registered owner must reap and latch group exit first.
+            # StopHandoff.wait() can then only read the cached return code.
+            while time.monotonic() < deadline:
+                exited = host.exited(namespace)
+                if exited is not False:
+                    return exited is True and type(namespace.wrapper.returncode) is int
+                time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+            return False
+
         # The writers may still be committing. If physical stop fails, forced
         # teardown cannot tell us what landed. Reserve a third of the budget
         # for retirement without extending the launcher's absolute deadline.
         with context.mutation():
             handoff = run.handoff = _HANDOFF["StopHandoff"](
-                host.terminate, host.prove, context.remaining() * 2 / 3)
+                host.terminate, prove, context.remaining() * 2 / 3)
             handoff.own(run.namespace, run.namespace.wrapper)
             receipt = handoff.stop_planned(run.namespace, request)
             # Check before intentional retirement. Peer loss forbids restart.
