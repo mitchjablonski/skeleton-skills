@@ -283,6 +283,20 @@ and carries on can't be stopped from here. It also can't interrupt an
 `acquire` or `start` in progress, a system call the kernel won't interrupt, or C
 code that doesn't return. Those refuse once they finish, so keep them short.
 
+**The whole launch** has no deadline of its own. These limits bound it:
+- **Startup:** the nine phase limits add up to 200 seconds.
+- **Human waits** are extra, at most 600 seconds each. Nothing limits how many a phase makes.
+- **The session** has no limit.
+- **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
+- **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
+  for each admission closed, each child forced to stop and each thing released. There
+  is no overall limit, because nothing limits how many of those there are.
+
+These aren't hard limits. The launcher stops a call by raising in it, which can't
+interrupt an `acquire()`, a system call the kernel won't interrupt, C code that doesn't
+return, or an adapter that catches `BaseException`. Cleanup that a call runs while it
+is being interrupted isn't timed either.
+
 **Teardown.** Every refusal, exception and signal takes the same route: close
 admission, stop children newest first, prove every exit, then release the rest
 newest first. All exit proofs share one deadline. Every unproven child still gets
@@ -497,6 +511,38 @@ with any field this phase doesn't know, so a list under another name can't be mi
   the one place to change.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
+
+## Offline rehearsal
+
+`test/strict-launcher-rehearsal.test.mjs` runs every real phase in one launch, in the
+real order: `preflight`, `directories`, `history`, `readiness`, `listener` and
+`browser`. Each select in it only picks published fields, so a phase that doesn't fit
+the one before it fails there. It covers a clean run and a restart, a refusal in each
+real phase, a child lost before the next phase, a listener that is stopped, phases that
+run out of time, and teardown in reverse order. After every launch it looks in `/proc`
+for any process left behind. The launcher's own slots are unchanged, and it still
+refuses without the injected phases.
+
+**It doesn't prove** that a launch works, and strict stays `unverified`:
+- The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
+  sandbox starts, no real authority opens the store, and no stop is saved.
+- The browser is a script, not Chrome. Preflight's observations are made up, and so is
+  the operator metadata that history checks: its mount policy and the mount table.
+- The authority's binding comes from the host's pins, not from a store it opened. It
+  never sends an update, so nothing crosses the update pipe.
+- A restart reuses the same selection, so a session that moved on isn't covered.
+
+**What doesn't fit yet:**
+- `stage_generation` starts the authority and the console in one call, so neither
+  phase can use it. The stand-ins build the `Generation` by hand, from private parts.
+  A split into two calls is drafted and waits for Codex
+  ([#75 comment](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7877138852)).
+- The directory paths are fixed by the host. After a launch that keeps its files
+  (`retained` or `unproven`), the next one refuses at `directories`. Nothing clears
+  them or picks new names. New names for each launch are in progress (`sts-w55t`).
+- Preflight publishes a path and digest for Node but nothing for the browser, so the
+  browser phase takes a path that no phase has checked. The check is built and in
+  review (`sts-ilrg`).
 
 ## Connection lifetime
 
