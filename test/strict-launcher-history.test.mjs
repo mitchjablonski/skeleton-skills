@@ -374,7 +374,8 @@ test("Node runs only as the pinned file", t => {
 });
 
 test("the real directories adapter feeds history, and history feeds the real readiness adapter", t => {
-  const f = fixture(t), scratch = path.join(f.places.scratch, "launch"), home = path.join(f.places.private, "launch");
+  const f = fixture(t), scratch = f.places.scratch, home = fs.mkdtempSync("/tmp/skh-"); // Their parents. A private path can be 50 bytes.
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   // The console stand-in answers over the pipes of a real stage_generation.
   const answer = f.python(String.raw`
 r = runpy.run_path("lib/strict-launcher-readiness.py")
@@ -420,7 +421,7 @@ def attempt(changes={}, copied=False):
     def listener(c):
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
     real = make_directories(store_parent=D["plan"]["storeParent"], project=D["plan"]["project"],
-                            scratch_path=${JSON.stringify(scratch)}, private_path=${JSON.stringify(home)})
+                            scratch_parent=${JSON.stringify(scratch)}, private_parent=${JSON.stringify(home)})
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": real_preflight, "directories": real,
         "history": adapter, "console": console, "readiness": r["make_adapter"](select), "listener": listener})
     return [result[k] for k in ("phase", "code", "cleanup")]
