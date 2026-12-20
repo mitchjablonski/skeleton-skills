@@ -33,7 +33,7 @@ export function temporary(t, name) {
 }
 
 // One enrolled session under its own store parent, and the host's pins for it.
-export function enroll(plan, sessionId, { approved = false } = {}) {
+export function enroll(plan, sessionId, { approved = true } = {}) {
   const source = path.join(plan.project, "plan.js");
   const observe = () => {
     const fd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -93,7 +93,7 @@ def directories(c):
                            "firstEnrollment": D.get("firstEnrollment", False), **D.get("history", {})}})
     return ok(c)
 def authority(c):
-    got.append({name: value for name, value in c.published("history").items() if name != "holdsLease"})
+    got.append({name: "callable" if callable(value) else value for name, value in c.published("history").items()})
     proofs.append(c.reopen_proof())
     return ok(c)
 def agent(c):
@@ -106,7 +106,8 @@ def agent(c):
 def restart(c):
     c.publish("stopped")
     return ok(c)
-adapter = h["make_history"](lambda c: D["pins"], helper=D["helper"])
+# The command that fits the enrolled session: an approval if it is still a skeleton.
+adapter = h["make_history"](lambda c: D["pins"], opens=D["opens"], helper=D["helper"])
 def run(history=adapter, deadlines=None, restarts=0, first=directories):
     got.clear(); proofs.clear()
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": first,
@@ -152,7 +153,7 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
     const record = path.join(places.index, name);
     return { record, enrolled: fs.readFileSync(record, "utf8") };
   };
-  const data = { ...enrollAgain(), plan, privatePath: places.private, helper, identity: { dev, ino },
+  const data = { ...enrollAgain(), opens: f.pin.phase, plan, privatePath: places.private, helper, identity: { dev, ino },
     node: { path: node, sha256: sha256(fs.readFileSync(node)), allowSelfOwned: true },
     pins: { selection: f.pin, projectIdentity: enrolled, enrollmentIndex: places.index } };
   f.python = (code, changes = {}) => {
