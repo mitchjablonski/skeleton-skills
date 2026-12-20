@@ -1,9 +1,9 @@
 """#75 browser phase: open the review page in a browser this launch owns. Not attached.
 
-`lib/strict-launcher.py` still has None in its browser slot. Headless only, so a
-person can't see the page yet. There is no fallback: no other profile, no other
-browser, and the URL is never printed. See docs/strict-protected-bootstrap.md,
-"Browser phase".
+`lib/strict-launcher.py` still has None in its browser slot. Headless unless the code
+that builds the phase asks for a window, and nothing does yet. There is no fallback:
+no other profile, no other browser, and the URL is never printed. See
+docs/strict-protected-bootstrap.md, "Browser phase".
 
 The launcher runs this file again as a scope: a small process that receives the
 URL on its stdin, starts the browser, and adopts every helper it leaves behind.
@@ -16,6 +16,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import select
 import runpy
 import shutil
@@ -43,6 +44,9 @@ _RECORD_SECONDS = 0.2
 _ASK_SECONDS, _FORCE_SECONDS = 1.3, 0.3
 _URL_FILE = "data/Default/Preferences"
 _EMPTY_SECONDS = 0.3
+_WINDOW_DISPLAY = ":0"  # WSLg's X display. Window mode only.
+_TMPFS_MAGIC = 0x01021994
+_PHRASE = re.compile(r"[a-z]{3,12}(?: [a-z]{3,12}){2,4}")  # isWindowPhrase() in strict-capture-view-dom.mjs.
 _PLAN_KEYS = {"storeParent", "project", "scratch", "agentHome", "writableBinds", "readOnlyBinds"}
 
 
@@ -124,20 +128,22 @@ def _record(scope, held):
 
 # --- The scope process ---
 
-def _start_browser(browser, root):
-    """The only place the browser starts: from the descriptor that the launcher checked."""
+def _start_browser(browser, root, display):
+    """The only place the browser starts: from the descriptor that the launcher checked.
+    With a display it opens a window there. Nothing else differs from headless."""
     # No debugging switch, no --no-sandbox and no URL: Chrome opens the one in its
     # Preferences. The resolver rule keeps it from looking up any outside host. TMPDIR
     # and --disable-dev-shm-usage keep its socket directory and shared memory inside the
     # profile, so a forced stop leaves nothing elsewhere.
-    switches = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+    switches = ["--ozone-platform=x11" if display else "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                 "--disable-extensions", "--disable-background-networking", "--disable-dev-shm-usage",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", f"--user-data-dir={root}/data"]
     try:
         return _EXEC["spawn_open_pinned"](
             browser, switches, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             pass_fds=(), cwd="/", start_new_session=True, preexec_fn=_EXEC["make_pdeathsig_preexec"](), cloexec_exe=True,
-            env={"HOME": root, "TMPDIR": root, "PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": "disabled:"})
+            env={"HOME": root, "TMPDIR": root, "PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": "disabled:",
+                 **({"DISPLAY": display, "XAUTHORITY": "/dev/null"} if display else {})})
     finally:
         os.close(browser)
 
@@ -194,11 +200,12 @@ def _scope(browser, folder, root):
     if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         return 0  # Nothing started.
     try:
-        url = sys.stdin.buffer.readline(_MAX_URL)
+        line = sys.stdin.buffer.readline(_MAX_URL)
         # Chrome can only be given a path, so it isn't started on another directory.
-        if url.endswith(b"\n") and os.path.samestat(os.fstat(folder), os.lstat(root)):
-            _write_profile(folder, url[:-1].decode("ascii"))
-            _watch(_start_browser(int(browser), root))
+        if line.endswith(b"\n") and os.path.samestat(os.fstat(folder), os.lstat(root)):
+            url, _, display = line[:-1].decode("ascii").partition(" ")  # No display: headless.
+            _write_profile(folder, url)
+            _watch(_start_browser(int(browser), root, display))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
     finally:
@@ -256,6 +263,13 @@ def _private(directory, plan):
         return False
 
 
+def _on_tmpfs(folder):
+    """Whether the open directory is in memory. Asked of the descriptor, not of a path."""
+    info = ctypes.create_string_buffer(256)  # struct statfs, which starts with a long f_type.
+    return (ctypes.CDLL(None, use_errno=True).fstatfs(folder, info) == 0
+            and ctypes.c_long.from_buffer(info).value == _TMPFS_MAGIC)
+
+
 class _Scope:
     """The launcher's handle on one scope process and on what it reported."""
 
@@ -274,9 +288,9 @@ class _Scope:
         self.theirs.close()
         return True
 
-    def open(self, url):
+    def open(self, url, display):
         self.theirs.close()  # Only now: before the scope is owned, nothing may fail.
-        self.link.sendall(url.encode() + b"\n")
+        self.link.sendall((f"{url} {display}" if display else url).encode() + b"\n")
 
     def receive(self):
         """Take the pidfds sent so far. They stay readable after the scope is gone."""
@@ -359,8 +373,23 @@ def _own_scope(context, browser, profile, *, lasting=True):
 
 
 def make_adapter():
+    """Headless: nobody can see the page."""
+    return _adapter(None, None)
+
+
+def make_window_adapter(phrase):
+    """Show the page in a window on the person's display. The page shows `phrase`, which the
+    caller has printed in the person's terminal. It stays the same if the launcher restarts.
+    Only code chooses this mode: there is no argument, variable or published value for it."""
+    if type(phrase) is not str or not _PHRASE.fullmatch(phrase):
+        raise ValueError("invalid window phrase")
+    return _adapter(_WINDOW_DISPLAY, phrase)
+
+
+def _adapter(display, phrase):
     """Nothing is selected: the browser is the one `preflight` published, and the profile
-    goes in the privatePath that `directories` published."""
+    goes in the privatePath that `directories` published. Only tests call this directly,
+    to name another display."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
@@ -391,8 +420,11 @@ def make_adapter():
 
         profile = context.own(make_profile, _Profile.remove)
         context.holds_review_url(profile.forget)
+        # A window leaves more copies of the page and its URL in the profile, so keep them off the disk.
+        if display and not _on_tmpfs(profile.folder):
+            return refuse("evidence-invalid")
         scope = _own_scope(context, browser, profile)
-        scope.open(listener.mint(context.remaining()))
+        scope.open(listener.mint(context.remaining(), phrase), display)
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
         while not listener.viewed(context.remaining()):
             if scope.exited() is not False:

@@ -1,5 +1,6 @@
 // #75: the unattached browser phase adapter with the real listener and a fake
-// browser process. No real browser, display or desktop. Strict stays unverified.
+// browser process. No real browser, display or desktop: window mode only gives the
+// stand-in an address, which it records and never opens. Strict stays unverified.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -33,6 +34,7 @@ def another(*_):
         f.write(str(spawn().pid))
     os.rename(here + "/late.new", here + "/late")
 signal.signal(signal.SIGUSR1, another)
+signal.signal(signal.SIGUSR2, lambda *_: sys.exit(0))  # As when its window is closed.
 helper = spawn()
 with open(here + "/pids.new", "w") as f:
     json.dump([os.getpid(), helper.pid], f)
@@ -56,7 +58,9 @@ def call(method, path, body=None, **headers):
 if mode != "silent":
     tab = call("POST", "/api/bind", json.dumps({"nonce": nonce}), Origin=origin, Content_Type="application/json")["tab"]
     if mode != "no view":
-        call("GET", "/api/view", x_skel_tab=tab, x_skel_req="R" * 43)
+        with open(here + "/view.new", "w") as f:
+            json.dump(call("GET", "/api/view", x_skel_tab=tab, x_skel_req="R" * 43), f)
+        os.rename(here + "/view.new", here + "/view")
 until = time.monotonic() + 60
 while time.monotonic() < until:
     time.sleep(1)
@@ -93,10 +97,18 @@ function setup(t) {
 }
 
 const prelude = (given) => String.raw`
-import hashlib, json, os, runpy, shutil, signal, socket, subprocess, sys, threading, time, traceback
+import hashlib, json, os, re, runpy, shutil, signal, socket, subprocess, sys, threading, time, traceback
 m = runpy.run_path("lib/strict-launcher.py")
 b = runpy.run_path("lib/strict-launcher-browser.py")
 Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
+assert not {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"} & set(os.environ), "these tests have no display"
+asked, opening = [], b["_Scope"].open
+def guarded(self, url, display):  # No test may name the person's display, even to a stand-in.
+    asked.append(display)
+    assert display in (None, TEST_DISPLAY), "not a test display"
+    return opening(self, url, display)
+b["_Scope"].open = guarded
+TEST_DISPLAY = ":test-only"  # No X client could parse it.
 given = json.loads(${JSON.stringify(JSON.stringify(given))})
 base, state, generation = given["base"], given["state"], object()
 private = base + "/private"
@@ -165,7 +177,7 @@ def ended(process):
         assert time.monotonic() < until, "still running"
         time.sleep(0.01)
     return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
-def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
+def launch(agent=agent, seconds=10, exit_seconds=10, browser_phase=b["make_adapter"](), stop=None, **changes):
     record = {"privatePath": private, "storePlan": plan, **changes}
     program = record.pop("browser", base + "/bin/browser")
     def preflight(c):
@@ -175,7 +187,7 @@ def launch(agent=agent, seconds=10, exit_seconds=10, **changes):
     def directories(c):
         c.publish(record)
         return ok(c)
-    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener, "browser": b["make_adapter"](), "agent": shown(agent)}
+    steps = {**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": directories, "readiness": readiness, "listener": listener, "browser": browser_phase, "agent": shown(agent), "stop": shown(stop or ok)}
     return m["rehearse_launcher"](steps, {"browser": seconds}, exit_seconds=exit_seconds)
 def check(refusal, phase, code, cleanup="stopped", **more):
     assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup, **more}, refusal
@@ -254,6 +266,115 @@ check(launch(agent), "agent", "prerequisite-unavailable")
 scope, main, helper = seen
 assert scope.returncode == 0 and not alive(main) and not alive(helper) and os.listdir(private) == []
 assert not opened("self"), "teardown closes the binary"
+`);
+});
+
+/** Window mode needs its private directory in memory, and everything else can stay. */
+function inMemory(t) {
+  const given = setup(t);
+  const memory = fs.mkdtempSync("/dev/shm/strict-window-");
+  t.after(() => fs.rmSync(memory, { recursive: true, force: true }));
+  return { ...given, memory };
+}
+const TMPFS = 0x01021994;
+const windowed = String.raw`
+phrase = " ".join(("amber", "river", "stone"))  # Joined here, because this script is in a command line itself.
+window = b["_adapter"](TEST_DISPLAY, phrase)
+def view():
+    with open(base + "/bin/view") as f:
+        return json.load(f)
+`;
+
+test("window mode differs from headless only in one switch and two variables, and its phrase reaches only the page", linux, (t) => {
+  python(inMemory(t), windowed + String.raw`
+private = given["memory"]
+def run(**how):
+    seen = []
+    def agent(c):
+        scope, (main, helper) = c.published("browser").process.pid, pids()
+        root = profile()
+        raw = {(pid, name): open("/proc/%d/%s" % (pid, name), "rb").read().decode()
+               for pid in (os.getpid(), c.published("listener").process.pid, scope, main, helper) for name in ("cmdline", "environ")}
+        nonce = urls[-1].partition("#n=")[2]
+        for where, text in raw.items():
+            assert nonce not in text and phrase not in text, where
+            assert TEST_DISPLAY not in text or where in ((main, "environ"), (helper, "environ"), (os.getpid(), "cmdline")), where
+        argv = [a.replace(root, "ROOT") for a in raw[main, "cmdline"].split("\0")[:-1]]
+        assert not [a for a in argv if "http" in a or re.search("[0-9A-Z]{4}-[0-9A-Z]{4}", a) or "debug" in a or "sandbox" in a], argv
+        seen.append((argv[3:], sorted(row.replace(root, "ROOT") for row in raw[main, "environ"].split("\0") if row), view().get("windowPhrase")))
+        return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+    check(launch(agent, **how), "agent", "prerequisite-unavailable")
+    assert os.listdir(private) == [] and not any(map(alive, pids()))
+    return seen[0]
+headless, shown_window = run(), run(browser_phase=window)
+(argv, env, words), (window_argv, window_env, window_words) = headless, shown_window
+assert argv[0] == "--headless=new" and window_argv == ["--ozone-platform=x11"] + argv[1:], (argv, window_argv)
+assert len(argv) == 9 and argv[-1] == "--user-data-dir=ROOT/data", argv
+assert env == ["DBUS_SESSION_BUS_ADDRESS=disabled:", "HOME=ROOT", "PATH=/usr/bin:/bin", "TMPDIR=ROOT"], env
+assert window_env == sorted(env + ["DISPLAY=" + TEST_DISPLAY, "XAUTHORITY=/dev/null"]), window_env
+assert words is None and window_words == phrase
+assert asked == [None, TEST_DISPLAY]
+`);
+});
+
+test("only code asks for a window, its display is fixed, and these tests refuse that display", linux, (t) => {
+  python(inMemory(t), windowed + String.raw`
+import inspect
+private = given["memory"]
+make = b["make_window_adapter"]
+assert str(inspect.signature(b["make_adapter"])) == "()" and str(inspect.signature(make)) == "(phrase)"
+check(launch(browser_phase=make(phrase)), "browser", "step-failed")
+assert asked == [":0"], asked
+assert not os.path.exists(base + "/bin/pids") and os.listdir(private) == [], "the guard stopped it before any browser"
+check(launch(browser_phase=window), "agent", "prerequisite-unavailable")  # The control: the same, on the test display.
+for bad in (None, "", "amber river", phrase + "\n", phrase.upper(), phrase.encode(), phrase + " --flag", "ab river stone"):
+    try:
+        make(bad)
+    except ValueError:
+        continue
+    raise AssertionError(bad)
+`);
+});
+
+test("window mode refuses a private directory that isn't on tmpfs", linux, (t) => {
+  const given = inMemory(t);
+  const disk = [given.base, "/var/tmp", ROOT].find((dir) => fs.statfsSync(dir).type !== TMPFS);
+  assert.ok(disk, "this test needs one writable directory on a disk");
+  const onDisk = fs.mkdtempSync(path.join(disk, "w-"));
+  t.after(() => fs.rmSync(onDisk, { recursive: true, force: true }));
+  python({ ...given, onDisk }, windowed + String.raw`
+private = given["onDisk"]
+check(launch(browser_phase=window), "browser", "evidence-invalid")
+assert urls == [] and asked == [] and os.listdir(private) == [], "refused before there was a URL"
+check(launch(), "agent", "prerequisite-unavailable")  # Headless has no such rule.
+private = given["memory"]
+check(launch(browser_phase=window), "agent", "prerequisite-unavailable")
+`);
+});
+
+test("closing the window ends the session through the normal stop", linux, (t) => {
+  python(inMemory(t), windowed + String.raw`
+private = given["memory"]
+events = []
+def agent(c):
+    # It ends by itself later, so a close that goes unnoticed can't hang the test.
+    until = time.monotonic() + 8
+    c.own_child(lambda: None, lambda _: events.append("agent stopped"), lambda _: "agent stopped" in events or time.monotonic() > until)
+    scope = c.published("browser").process
+    def close():
+        events.append("closed")
+        os.kill(pids()[0], signal.SIGUSR2)
+    threading.Timer(0.5, close).start()
+    events.append(("running", scope, until))
+    return ok(c)
+def stop(c):
+    (_, scope, until) = events[0]
+    assert events[1:] == ["closed"] and time.monotonic() < until and scope.returncode == 0, events
+    events.append("stop")
+    return ok(c)
+assert launch(agent, browser_phase=window, stop=stop) is None, "a normal end, not a refusal"
+assert events[1:] == ["closed", "stop", "agent stopped"], events
+assert os.listdir(private) == [] and not any(map(alive, pids()))
 `);
 });
 
