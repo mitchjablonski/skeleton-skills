@@ -1,8 +1,8 @@
 """#75 authority phase: own the human authority, with no console yet. Not attached.
 
 `lib/strict-launcher.py` still has None in its authority slot, and make_authority()
-refuses without a host(context). One thing blocks it: nothing holds the history lease and
-the earlier stop proof through admission. It opens approved fills only, and never observes
+refuses without a host(context). One thing blocks it: it doesn't check the history lease
+yet, at its start or at admission. It opens approved fills only, and never observes
 the workspace. See docs/strict-protected-bootstrap.md, "Authority phase".
 
 It publishes the AuthorityStage that the console phase passes to stage_console(), and

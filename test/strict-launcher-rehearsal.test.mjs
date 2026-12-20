@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
+import { enrollProject, useStandIn } from "./fixtures/strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -55,7 +56,7 @@ function setup(t) {
   fs.writeFileSync(at("tools/browser.py"), BROWSER, { mode: 0o755 });
   fs.writeFileSync(at("tools/browser"), elfFor(at("tools/browser.py")), { mode: 0o755 });
   // The real history helper, after the same synthetic operator metadata.
-  fs.writeFileSync(at("tools/helper.mjs"), `import { mock } from "node:test";
+  fs.writeFileSync(at("tools/helper.mjs"), `${useStandIn}import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
 mockOperatorMetadata(mock, ${JSON.stringify(at("store"))});
 await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
@@ -82,8 +83,11 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   selection.authorityInstanceId = humanRecordInstanceId(JSON.parse(fs.readFileSync(record)));
   fs.rmdirSync(at("scratch")); // directories makes one for each launch.
   const { dev, ino } = fs.statSync(at("project")), before = fs.readFileSync(record);
+  const pins = { selection, projectIdentity: { path: at("project"), dev, ino }, enrollmentIndex: at("tools/index") };
+  fs.mkdirSync(pins.enrollmentIndex, { mode: 0o700 });
+  enrollProject(pins.enrollmentIndex, { ...pins, storeParent: at("store") });
   return { base, home, unchanged: () => assert.deepEqual(fs.readFileSync(record), before, "no launch changes the authority record"), node, nodeSha: createHash("sha256").update(fs.readFileSync(node)).digest("hex"), nodeVersion: process.versions.node,
-    pins: { selection, projectIdentity: { path: at("project"), dev, ino }, savedStop: null } };
+    pins };
 }
 
 const PRELUDE = String.raw`
@@ -178,10 +182,28 @@ def real(**host):
             browser_path=host["browser"], allow_self_owned_browser=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
             scratch_parent=D["home"], private_parent=host["private"]),
-        "history": load("launcher-history")["make_history"](lambda c: host["pins"], helper=tools + "/helper.mjs"),
+        "history": patient(load("launcher-history")["make_history"])(lambda c: host["pins"], helper=tools + "/helper.mjs"),
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness, noninteractive=True),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
         "browser": load("launcher-browser")["make_adapter"]()}
+
+# A busy disk can hold the syncs that close the lease for longer than the launcher's 2 s.
+m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+def patient(make_history):
+    make_history.__globals__["_RELEASE_SECONDS"] = 7.5
+    return make_history
+def lease(status=None):
+    """The project's enrollment record, after settling it as an operator would if it has this status."""
+    name, = os.listdir(tools + "/index")
+    with open(tools + "/index/" + name, "r+") as file:
+        found = json.load(file)
+        if found["status"] == status:
+            found = {**found, "status": "closed"}
+            del found["launchId"]
+            file.seek(0)
+            file.truncate()
+            file.write(json.dumps(found, sort_keys=True, separators=(",", ":")) + "\n")
+    return found["status"]
 
 def updating(c):
     """The authority stand-in, with an update to the browser once preflight has seen it."""
@@ -274,7 +296,8 @@ result = launch()
 assert result is None and reached == list(REAL), (result, launch.trouble)
 stops, releases = [[phase for kind, phase in events if kind == wanted] for wanted in ("stop", "release")]
 assert stops == ["browser", "listener", "console", "authority"], stops  # The agent had already exited.
-assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "directories", "directories", "directories"], releases
+assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "history", "directories", "directories", "directories"], releases
+assert lease() == "closed"
 result = launch(restarts=1)
 assert result is None and reached == list(REAL) * 2, (result, launch.trouble)
 `);
@@ -342,6 +365,9 @@ refused("history", "store-outcome-unknown", "retained", kept=2, history=noting()
 assert events == []
 os.unlink(lock)
 refused("agent", "step-failed", "unproven", kept=4, agent=browser_dies)
+refused("history", "evidence-invalid", kept=4, history=noting())  # The lease is still open.
+records.pop()
+assert lease("open") == "closed"
 before = sorted(os.walk(runs))
 assert len(os.listdir(runs)) == 4 and not [f for _, _, files in before for f in files], "no URL is left"
 assert launch(kept=4, restarts=1, history=noting()) is None and reached == list(REAL) * 2, launch.trouble
