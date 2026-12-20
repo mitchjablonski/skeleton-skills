@@ -246,7 +246,7 @@ test("it opens approved fills only, and never observes the workspace", t => {
 asked = []
 a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: asked.append("process")
 result = [launch(), asked]`),
-  [["authority", "evidence-invalid", "retained"], []], "a skeleton starts nothing");
+  [["authority", "evidence-invalid", "stopped"], []], "a skeleton starts nothing");
   const f = authority(t), files = () => fs.readdirSync(f.root, { recursive: true }).sort();
   const before = [fs.readFileSync(f.record), files()];
   f.launch(String.raw`
@@ -685,9 +685,10 @@ make_directories = runpy.run_path("lib/strict-launcher-directories.py")["make_di
 stop = runpy.run_path("lib/strict-launcher-approval-stop.py")["stop"]
 approving = a["make_authority"]("skeleton", worker=D["worker"])
 FIRST = D["pins"]["selection"]
-def approval(use=None, between=None, phase=approving, stop=stop, whole=False, directories=directories):
+def approval(use=None, between=None, phase=approving, stop=stop, whole=False, directories=directories, fails=None):
     """The refusal, the state that stop published, the record's status, and how the authority
-    ended by itself. With whole, the command's exit code and line instead of the refusal."""
+    ended by itself. With whole, the command's exit code and line instead of the refusal.
+    The phase that fails names does its work first, and then refuses."""
     settle()
     before, consoles, seen = held(), [], {}
     launcher = m["rehearse_launcher"].__globals__
@@ -730,6 +731,13 @@ def approval(use=None, between=None, phase=approving, stop=stop, whole=False, di
         return ok(c)
     table = {**{p: ok for p in PHASES}, "preflight": pinned, "directories": directories, "history": adapter,
         "authority": opening, "console": console, "readiness": readiness, "browser": browser, "stop": stopping}
+    if fails:
+        work = table[fails]
+        def failing(c):
+            work(c)
+            consoles[0].socket.close()
+            return {"phase": c.phase, "ok": False, "code": "step-failed"}
+        table[fails] = failing
     if whole:
         with contextlib.redirect_stdout(io.StringIO()) as said:
             code = m["launch"]([], "usage", table, PHASES, command["report"])
@@ -934,6 +942,31 @@ def wrong(c):
     return ok(c)
 found = approval(use, stop=wrong, whole=True)
 assert found == [[1, ""], None, "open"], found`);
+});
+
+test("an approval run that fails early closes its record unchanged, and any later failure leaves it open", t => {
+  approval(t, String.raw`
+def breaks(c):
+    raise OSError("private")
+found = approval(between=breaks)
+assert found == [["authority", "step-failed", "stopped"], None, "closed", None] and record()["selection"] == FIRST, ("before the authority", found)
+found = approval(fails="console")
+assert found == [["console", "step-failed", "stopped"], None, "closed", None] and record()["selection"] == FIRST, ("no input yet", found)
+for late in ("readiness", "browser"):
+    found = approval(fails=late)
+    assert found[0][:2] == [late, "store-outcome-unknown"] and found[1:3] == [None, "open"], ("input had opened", found)
+def stop_fails(c):
+    raise OSError("private")
+found = approval(stop=stop_fails)
+assert found[0][0] == "stop" and found[1:3] == [None, "open"], ("nothing settled", found)
+def unproven(c):
+    c.own_child(object, lambda _: None, lambda _: None)
+    raise OSError("private")
+found = approval(between=unproven)
+assert found == [["authority", "step-failed", "unproven"], None, "open", None], ("an unproven exit", found)
+def use(c, made, console):
+    assert approve(console)["kind"] == "committed"
+assert approval(use) == COMMITTED, "the control"`);
 });
 
 test("after a failed close the launch's own folders are gone, but what settles the record is not", t => {

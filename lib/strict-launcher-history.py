@@ -147,9 +147,8 @@ def make_history(pins=None, *, opens="fill", helper=_HELPER):
     `enrollmentIndex`, the host's one directory of project enrollment records. The lease is
     taken only if the project's record holds the same selection, identity and store.
     `opens` is the only phase a closed record may be in, fixed by each command's table.
-    With "fill" the release closes the record only at the selection it opened. With
-    "skeleton", for the approval command, it closes it only at the state that the stop phase
-    gave to closeAt(), and otherwise leaves it open. `helper` is for tests."""
+    The release closes the record at the selection it opened. With "skeleton", for the
+    approval command, the stop phase replaces that through closeAt(). `helper` is for tests."""
     def adapter(context):
         def refuse(code):
             return {"phase": "history", "ok": False, "code": code}
@@ -201,11 +200,14 @@ def make_history(pins=None, *, opens="fill", helper=_HELPER):
                     and _valid_stop(value["savedStop"], (*private, index)))
 
         doubted = []
-        final = [selection] if opens == "fill" else []  # What the release may close at.
+        # What the release closes at: the last one. The launcher runs no release after a refusal
+        # once input has opened, nor after a failed stop. So while only the first one is here,
+        # no command can have reached the authority, or stop gave no other state.
+        final = [selection]
 
         def close_at(settled):
             """The approval command's stop phase calls this once, with what the authority proved."""
-            if final or not _valid_selection(settled):
+            if len(final) > 1 or not _valid_selection(settled):
                 raise RuntimeError("final selection refused")
             final.append(dict(settled))
 
@@ -233,7 +235,7 @@ def make_history(pins=None, *, opens="fill", helper=_HELPER):
         def give_back(lease):
             """The launcher calls this only if every exit is proven and no write is uncertain.
             Any answer but `closed` leaves the record open, or unknown. It is never retried."""
-            return bool(final) and not doubted and ask_later("close", _RELEASE_SECONDS, lease, final=final[0]) == "closed"
+            return not doubted and ask_later("close", _RELEASE_SECONDS, lease, final=final[-1]) == "closed"
 
         try:
             found = ask("inspect")  # Reads only, so a failed run leaves nothing in doubt.

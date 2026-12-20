@@ -402,7 +402,7 @@ enrolls, and it starts nothing that outlives it.
 | | `history`, for an ordinary launch | `approval_history`, for the approval-only command |
 | --- | --- | --- |
 | Opens a record closed at | `fill` | `skeleton` |
-| Closes it at | The selection it opened | The final selection that `stop` published |
+| Closes it at | The selection it opened | The final selection that `stop` published, or the one it opened after an early failure |
 | If the record is at the other phase | Refuses, and says to approve the skeleton first | Refuses, and says to start an ordinary launch |
 
 The wrong command is found by **Inspect**, so it leaves the record `closed`. The refusal is
@@ -410,7 +410,13 @@ The wrong command is found by **Inspect**, so it leaves the record `closed`. The
 
 **The approval's final selection** reaches the release through `closeAt(selection)`, which only
 `approval_history` publishes. `stop` calls it once, after the authority has proved its final
-state. **Without that call the record stays `open`,** also after a failed startup.
+state.
+
+**An early failure closes the record unchanged,** in both versions and by the same rule. Early means
+that terminal input never opened, so no command can have reached the authority. The launcher
+enforces this: it runs no release after a later refusal, a failed `stop`, an uncertain write or an
+exit that isn't proven. In those cases the record stays `open`. Either way, the close first
+compares the selection with the locked history.
 
 **Only this phase's own release closes the record.** No other phase or host callback may,
 including the agent phase's `host.retire`: a second close fails, and one made before every exit
@@ -422,7 +428,8 @@ is proven would let another launcher in too early.
 - **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
 - **A history that moved on.** The close reopens the locked history at the final selection, and
   refuses if it holds anything else.
-- **An approval run whose `stop` proved nothing,** even if nobody approved.
+- **An approval run that failed after input opened,** or whose `stop` proved nothing, even if
+  nobody approved.
 - **A close that fails** or takes more than 1.8 seconds. It is never retried. After a failed
   startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
   `unproven` cleanup.
