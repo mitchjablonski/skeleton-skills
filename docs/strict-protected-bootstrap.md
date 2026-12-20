@@ -389,13 +389,32 @@ adapters and plain child processes.
 over or review. **Its slot is still empty.** It only reopens history. It never
 enrolls, and it starts nothing that outlives it.
 
-**What it does.** It runs the pinned Node twice, each time as a one-shot helper
+**What it does.** It runs the pinned Node three times, each time as a one-shot helper
 (`lib/strict-launcher-history-helper.mjs`):
-1. **Inspect** only reads. It checks the mount, a leftover authority lock, saved
-   stop requests, the enrollment pin and the selection. It can only refuse.
-2. **Open** runs `checkRetainedStopReceipt` (if an earlier session has a saved
-   stop) and `reopenSelectedHistory`. Only these can accept. They take locks and
-   sync, so this step runs inside `mutation()`.
+1. **Inspect** only reads. It checks the project's enrollment record first, then the mount, a
+   leftover authority lock, saved stop requests, the enrollment pin and the selection.
+   It can only refuse.
+2. **Open** first takes the project's lease, which changes its record from `closed` to `open`.
+   Only then it runs `reopenSelectedHistory`, and `checkRetainedStopReceipt` if an earlier
+   session ended. So of two launchers started together, only the one with the lease touches the
+   history's locks. Only all of these together can accept. They take locks and sync, so this
+   step runs inside `mutation()`. If the mount's approval has to change, it closes the record again.
+3. **Close** runs at teardown. It reopens the history at the same selection and then changes
+   the record back to `closed`.
+
+**Only this phase's own release closes the record.** No other phase or host callback may,
+including the agent phase's `host.retire`: a second close fails, and one made before every exit
+is proven would let another launcher in too early.
+
+**When the record stays open.** Every later launch then refuses with `evidence-invalid`, and
+**no operator command exists yet to settle it**:
+- **Any unknown outcome** once the lease may have been taken, in any phase.
+- **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
+- **A history that moved on.** The close accepts only the selection this launch opened. So an
+  approval-only step needs its own close with the new selection.
+- **A close that fails** or takes more than 1.8 seconds. It is never retried. After a failed
+  startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
+  `unproven` cleanup.
 
 **Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
 
@@ -403,22 +422,20 @@ enrolls, and it starts nothing that outlives it.
 | --- | --- |
 | `selection` | The eight fields `reopenSelectedHistory` takes, including `authorityInstanceId`, the enrollment pin |
 | `projectIdentity` | The enrolled project's `path`, `dev` and `ino`. No stored record holds them |
-| `savedStop` | `None`, which is the host saying there is none, or an earlier session's `storeParent` and stop `pins` |
+| `enrollmentIndex` | The host's one directory of project enrollment records, outside the stores, the project and the scratch space. An earlier session's saved stop comes from the record, never from the caller |
 
 **Published:** `enrollment` (the object every later phase must pass on), `selection`,
-`projectIdentity` and `captures`, the checked capture store path.
+`projectIdentity`, `captures` (the checked capture store path), `lease` and `enrollmentIndex`.
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No pins, no usable operator mount policy, or a first enrollment |
-| `evidence-invalid` | Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
+| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, or a busy one. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
+| `evidence-invalid` | An enrollment record that isn't `closed`, can't be read or holds other pins. Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
 | `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
 
-**An unknown outcome is not remembered.** The adapter keeps it only in memory, and
-any refusal ends the launcher process, so in practice that protects nothing. The next
-start forgets it, and may accept a good read after a failed sync. Only a leftover lock
-or a saved stop request persists, because it is on disk and nothing here clears it.
-This is safe only while the slot is empty.
+**What isn't remembered:** an unknown outcome before the lease is taken, such as a failed
+read in "inspect" or an "open" that never ran. The next start forgets it. No authority,
+console or agent had started by then.
 
 **Project changes it can't see:**
 - a directory deleted and recreated that gets the same inode number at the same path;
@@ -465,10 +482,12 @@ Blocks attaching this slot:
 - **1.** Where do the enrollment pin and the project identity live, who writes them at
   enrollment, and who updates the selection after each commit?
 - **3.** A new launcher process has no memory of an unknown outcome. Where is it recorded?
+  **Answered:** the enrollment record stays `open`.
 - **4.** How does the host learn of an earlier saved stop without being told? This phase
-  can only see requests beside its own history.
+  can only see requests beside its own history. **Answered:** from the enrollment record.
 - **6.** Who does the first enrollment, and in which phase?
 - **7.** Who keeps other writers out between this check and the authority opening the store?
+  **Answered:** the lease, against other launchers. Tools that ignore the record aren't kept out.
 
 Blocks `restart`:
 - **5.** A receipt matches only a revoked session, and only a live one can be reopened. So any
@@ -506,15 +525,13 @@ launch runs, so nothing is captured then:
   updates. After that this launch can only end the session, and its cleanup is `unproven`.
 
 **What the next launch does today:**
-- **After a refused reshape** it opens normally, because the history is unchanged. Nothing
-  records that the last launch ended `unproven`.
-- **After an ended session** `history` refuses with `evidence-invalid`, every time.
-- **No operator command exists for either case.** Refusing the next launch until the last one is
-  settled comes with A3, the enrollment record on #75.
+- **After a refused reshape or an ended session** `history` refuses with `evidence-invalid`,
+  every time, because the enrollment record is still `open`.
+- **No operator command exists for either case.** Settling the record by hand is A3's open part.
 
 **Blocker before the slot can be attached:**
-- **A3, history lease and stop proof.** Nothing keeps other writers out between the history
-  check and the worker's open, or carries the earlier stop proof through admission.
+- **A3, history lease and stop proof.** `history` holds the lease, but this phase doesn't check
+  it yet, at its own start or at admission.
 
 **Host input.** `host(context)` returns exactly this:
 

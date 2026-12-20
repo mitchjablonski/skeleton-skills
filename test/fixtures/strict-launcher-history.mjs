@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { enrollProject, useStandIn } from "./strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
@@ -68,6 +69,17 @@ m = runpy.run_path("lib/strict-launcher.py")
 h = runpy.run_path("lib/strict-launcher-history.py")
 D = json.loads(sys.stdin.read())
 got, proofs, pids = [], [], []
+# A busy disk can hold the syncs of a release for longer than the launcher's 2 s.
+m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+h["make_history"].__globals__["_RELEASE_SECONDS"] = 7.5
+def record():
+    """The project's enrollment record, as it is on disk."""
+    with open(D["record"]) as file:
+        return json.load(file)
+def settle():
+    """Stands in for the operator: put the record back as it was enrolled."""
+    with open(D["record"], "w") as file:
+        file.write(D["enrolled"])
 def ok(c):
     return {"phase": c.phase, "ok": True}
 def preflight(c):
@@ -107,7 +119,7 @@ UNKNOWN = refused("store-outcome-unknown")
 
 // `python` leaves its answer in `result`. "opened" means every phase ran.
 export function fixture(t, options = {}) {
-  const places = Object.fromEntries(["store", "project", "scratch", "private", "tools"].map(name => [name, temporary(t, name)]));
+  const places = Object.fromEntries(["store", "project", "scratch", "private", "tools", "index"].map(name => [name, temporary(t, name)]));
   const plan = { storeParent: places.store, project: places.project, scratch: places.scratch,
     agentHome: "fresh-tmpfs", writableBinds: [places.scratch] };
   const operator = mockOperatorMetadata(t.mock, places.store);
@@ -117,7 +129,7 @@ export function fixture(t, options = {}) {
   fs.chmodSync(node, 0o755);
   // The real helper, after the same synthetic operator metadata and at most one fault.
   function shim(fault = "") {
-    fs.writeFileSync(helper, `import fs from "node:fs";
+    fs.writeFileSync(helper, `${useStandIn}import fs from "node:fs";
 import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
 const { state } = mockOperatorMetadata(mock, ${JSON.stringify(places.store)});
@@ -131,9 +143,18 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   const f = { ...enroll(plan, "session", options), plan, prelude: PRELUDE, places, shim, operator: operator.state, helper };
   const { dev, ino } = fs.statSync(places.project);
   const enrolled = { path: places.project, dev, ino };
-  const data = { plan, privatePath: places.private, helper, identity: { dev, ino },
+  // A new index, its record file, and that file as enrolled.
+  const enrollAgain = earlier => {
+    for (const name of fs.readdirSync(places.index)) fs.rmSync(path.join(places.index, name), { recursive: true });
+    f.index = enrollProject(places.index, { selection: f.pin, projectIdentity: enrolled, storeParent: places.store }, earlier);
+    const [name, ...more] = fs.readdirSync(places.index);
+    assert.ok(name.endsWith(".json") && more.length === 0);
+    const record = path.join(places.index, name);
+    return { record, enrolled: fs.readFileSync(record, "utf8") };
+  };
+  const data = { ...enrollAgain(), plan, privatePath: places.private, helper, identity: { dev, ino },
     node: { path: node, sha256: sha256(fs.readFileSync(node)), allowSelfOwned: true },
-    pins: { selection: f.pin, projectIdentity: enrolled, savedStop: null } };
+    pins: { selection: f.pin, projectIdentity: enrolled, enrollmentIndex: places.index } };
   f.python = (code, changes = {}) => {
     const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `${PRELUDE}\n${code}\nprint(json.dumps(result))`],
       { cwd: ROOT, input: JSON.stringify({ ...data, ...changes }), encoding: "utf8", env: {}, timeout: 60_000, killSignal: "SIGKILL" });
@@ -143,5 +164,7 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   };
   f.run = changes => { const result = f.python("result = run()", changes); return result === "opened" ? result : result.join(" "); };
   f.pins = changes => ({ pins: { ...data.pins, ...changes } });
+  f.reenroll = earlier => Object.assign(data, enrollAgain(earlier));
+  f.settle = () => fs.writeFileSync(data.record, data.enrolled);
   return Object.assign(f, { data });
 }
