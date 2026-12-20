@@ -547,6 +547,8 @@ which must prove the agent's exit first.
 
 1. It checks that the run opened a skeleton, at the selection that `history` published.
 2. It retires the authority, as above. That also ends the console's channel and the listener.
+   The authority's answer has no instance ID, so this phase copies it from the opening
+   selection. The proof that it's the same instance is the worker's own recheck of the store.
 3. It publishes `schema` (`strict-launcher-approval-stop/v1`) and `selection`, the final state with
    the same eight fields as `history`'s.
 
@@ -566,6 +568,10 @@ it's the same however the session ended, Ctrl-C included:
 | 1 | A refusal, or the result couldn't be read. Never assume an approval |
 | 2 | Wrong usage. Nothing was started |
 | 3 | Stopped cleanly, but not approved |
+| Any other | Unknown, for example after a signal killed the command. Never assume an approval |
+
+If the line can't be printed, as with a full disk or a closed pipe, the exit code stays the
+same. Ctrl-C is ignored once the run has ended.
 
 | Refusal | Cause |
 | --- | --- |
@@ -574,7 +580,10 @@ it's the same however the session ended, Ctrl-C included:
 | `store-outcome-unknown` | The authority didn't settle, or its final state isn't an accepted one |
 
 Once terminal input has opened, the launcher reports every refusal as `store-outcome-unknown`.
-After any refusal the files are kept, and an operator has to look at the history.
+After a refusal from this phase the files are kept, and an operator has to look at the
+history. The launcher can also refuse after this phase succeeded, if an exit isn't proven or
+a release fails. In the second case the other releases have already run, so the scratch
+directory may be gone.
 
 ## Console phase
 

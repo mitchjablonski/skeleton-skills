@@ -121,7 +121,7 @@ assert log == list(a["PHASES"]), log
 test("the exit code and the last line come from the final state, however the session ended", linux, () => {
   const line = { fill: "The skeleton is approved.", skeleton: "The skeleton is not approved. Run this command again to approve it." };
   const tail = " No agent was started. Strict status remains unverified.\n";
-  const command = (final, { interrupt = false, stop = "s['stop']" } = {}) => run(["-I", "-S", "-B", "-c", `
+  const command = (final, { interrupt = false, stop = "s['stop']", before = "", options } = {}) => run(["-I", "-S", "-B", "-c", `
 import os, runpy, signal, sys
 a, s = (runpy.run_path("lib/strict-launcher-" + name + ".py") for name in ("approve", "approval-stop"))
 def state(phase, revision):
@@ -160,7 +160,8 @@ table = {p: ok for p in a["PHASES"]}
 table.update(console=console, stop=stop)
 for name in a["PHASES"]:
     a["_ADAPTERS"][name] = table[name]
-sys.exit(a["main"]([]))`]);
+${before}
+sys.exit(a["main"]([]))`], options);
   for (const interrupt of [false, true]) for (const [final, status] of [["fill", 0], ["skeleton", 3]]) {
     const { status: code, stdout, stderr } = command(final, { interrupt });
     assert.deepEqual([code, stdout, stderr], [status, line[final] + tail, ""]);
@@ -171,6 +172,38 @@ sys.exit(a["main"]([]))`]);
   for (const stop of ["ok", "lambda c: c.publish({'selection': {'phase': 'finalized'}}) or ok(c)", "lambda c: c.publish({'selection': {'phase': []}}) or ok(c)"]) {
     const { status, stdout } = command("fill", { stop });
     assert.deepEqual([status, stdout], [1, "The result could not be read. Do not assume that the skeleton is approved." + tail], stop);
+  }
+  // Output that can't be written changes nothing. Python alone would exit with 120.
+  const full = fs.openSync("/dev/full", "w");
+  const broken = "r, w = os.pipe(); os.close(r); os.dup2(w, FD); os.close(w)";
+  try {
+    for (const [final, status, fd] of [["fill", 0, 1], ["skeleton", 3, 1], ["other", 1, 2]]) {
+      const stdio = ["ignore", "pipe", "pipe"];
+      stdio[fd] = full;
+      for (const given of [{ options: { stdio } }, { before: broken.replace("FD", fd) }, { before: `os.close(${fd})` },
+        { before: `sys.${fd === 1 ? "stdout" : "stderr"} = None` }]) {
+        const { status: code, stdout, stderr } = command(final, given);
+        assert.deepEqual([code, stdout || "", stderr || ""], [status, "", ""], `${final} ${JSON.stringify(given)}`);
+      }
+    }
+  } finally { fs.closeSync(full); }
+  // A signal after the run and before the line: Ctrl-C does nothing. Others end it with no result.
+  const late = (name) => `
+g = a["_launch"].__globals__
+say = g["_say"]
+def late(*args):
+    os.kill(os.getpid(), signal.${name})
+    say(*args)
+g["_say"] = late`;
+  for (const [final, status] of [["fill", 0], ["skeleton", 3]]) {
+    const { status: code, stdout, stderr } = command(final, { before: late("SIGINT") });
+    assert.deepEqual([code, stdout, stderr], [status, line[final] + tail, ""]);
+  }
+  const refusal = command("other", { before: late("SIGINT") });
+  assert.deepEqual([refusal.status, refusal.stderr], [1, refused.stderr]);
+  for (const name of ["SIGTERM", "SIGHUP"]) {
+    const { status, signal, stdout, stderr } = command("fill", { before: late(name) });
+    assert.deepEqual([status, signal, stdout, stderr], [null, name, "", ""]);
   }
 });
 

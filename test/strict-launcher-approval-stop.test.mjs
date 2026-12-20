@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ROOT, fixture, test } from "./fixtures/strict-launcher-history.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
+import { ROOT, fixture, key, test } from "./fixtures/strict-launcher-history.mjs";
 
 const url = name => JSON.stringify(pathToFileURL(path.join(ROOT, name)).href);
 const PRELUDE = String.raw`
@@ -22,7 +23,7 @@ def settled(**changes):
 class Process:
     returncode = 0
 seen, removed = [], []
-def run(authority, *, history=FIRST, input=True):
+def run(authority, *, history=FIRST, input=True, seconds=30):
     """What the launcher reports, and what stop published. An authority that is a dict stands in."""
     seen.clear(); removed.clear()
     over = []
@@ -51,7 +52,7 @@ def run(authority, *, history=FIRST, input=True):
         finally:
             seen.append(c._supervisor.published.get("stop"))
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "history": opened, "authority": made,
-        "readiness": readiness, "agent": last, "stop": stop})
+        "readiness": readiness, "agent": last, "stop": stop}, {"stop": seconds})
     return (result and [result[k] for k in ("phase", "code", "cleanup")]), seen[0]
 def fake(proof, *, opened=None, returncode=0):
     process = Process()
@@ -80,6 +81,15 @@ accepted(settled())
 accepted(settled(revision=1, captureVersion="b" * 64))
 accepted(settled(revision=1, phase="fill"))
 accepted(settled(revision=2, captureVersion="b" * 64, reviewVersion="c" * 64, phase="fill"))
+result = None`);
+});
+
+test("the authority gets only the time that this phase has left", t => {
+  fixture(t).python(String.raw`${PRELUDE}
+given = []
+for seconds in (7, 20):
+    assert run({**fake(None), "retire": lambda left: given.append(left) or settled()}, seconds=seconds)[0] is None
+    assert seconds - 2 < given[-1] <= seconds, (seconds, given)
 result = None`);
 });
 
@@ -126,14 +136,17 @@ result = None`);
 });
 
 // The real worker opens a skeleton directly: the ordinary authority phase is for fills only.
-test("a real authority that nobody used for an approval settles at the state it opened", t => {
+function real(t, python) {
   const f = fixture(t), worker = path.join(f.places.tools, "worker.mjs");
   fs.writeFileSync(worker, `import { mock } from "node:test";
 import { mockOperatorMetadata } from ${url("test/fixtures/strict-operator-metadata.mjs")};
 mockOperatorMetadata(mock, ${JSON.stringify(f.places.store)});
 await import(${url("lib/strict-launcher-authority-worker.mjs")});
 `);
+  const { authorityInstanceId, ...state } = f.pin;
+  const code = deriveHumanCode({ ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null }, "approve", key);
   f.python(String.raw`${PRELUDE}
+stage = os.open(D["plan"]["project"], os.O_RDONLY | os.O_DIRECTORY)  # What the approval observes.
 a = runpy.run_path("lib/strict-launcher-authority.py")
 launcher = m["rehearse_launcher"].__globals__  # A busy disk can hold a sync for longer than 2 s.
 launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
@@ -142,11 +155,11 @@ def authority(operation, **args):
         owned = c.own_stream(a["_Worker"], a["_Worker"].close)
         console, theirs = c.own_stream(socket.socketpair, lambda pair: all(end.close() is None for end in pair))
         updates, writer = c.own_stream(a["_open_pipe"], a["_close_both"])
-        fds = (theirs.fileno(), writer.fileno())
+        fds = (theirs.fileno(), writer.fileno(), stage)
         owned.process = c.own_child(lambda: subprocess.Popen([D["node"]["path"], D["worker"]], stdin=owned.theirs, pass_fds=fds),
                                     owned.stop, owned.exited)
         pids.append(owned.process.pid)
-        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1]}, 10)
+        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1], "stage": stage}, 10)
         theirs.close(); writer.close(); owned.theirs.close()
         body = json.dumps({"version": 1, "sequence": 1, "operation": operation, "args": args}, separators=(",", ":")).encode()
         console.settimeout(10)
@@ -156,14 +169,26 @@ def authority(operation, **args):
         return ok(c)
     return phase
 replies = []
+${python}
+for pid in pids:
+    assert not os.path.exists("/proc/%d" % pid)
+result = None`, { worker, code });
+}
+
+test("a real authority settles at the state it opened, or at the approval it committed", t => {
+  real(t, String.raw`
 found, published = run(authority("verifyAndCommit", action="approve", requestId="miss", code="0000-0000"))
 assert replies == ["mismatch"] and found is None and removed == ["scratch"], (replies, found)
 assert published["selection"] == FIRST
+found, published = run(authority("verifyAndCommit", action="approve", requestId="approve", code=D["code"]))
+assert replies[1:] == ["committed"] and found is None and removed == ["scratch"], (replies, found)
+assert published["selection"] == {**FIRST, "phase": "fill", "revision": 1}, published`);
+});
+
+test("a real authority whose session ended can't be settled", t => {
+  real(t, String.raw`
 # Nothing can settle an ended session, so this command must never offer it.
 found, published = run(authority("endSession", requestId="end"))
-assert replies[1:] == ["admissions-revoked"] and published is None and not removed, (replies, published)
-assert found == ["stop", "store-outcome-unknown", "unproven"], found
-for pid in pids:
-    assert not os.path.exists("/proc/%d" % pid)
-result = None`, { worker });
+assert replies == ["admissions-revoked"] and published is None and not removed, (replies, published)
+assert found == ["stop", "store-outcome-unknown", "unproven"], found`);
 });

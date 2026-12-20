@@ -38,16 +38,12 @@ _UNKNOWN = (1, "The result could not be read. Do not assume that the skeleton is
 
 
 def report(stopped):
-    """Say what the final history holds, never what was typed or answered on the way."""
+    """The exit code and line for what the final history holds, never what was typed or answered on the way."""
     try:
         code, text = _RESULTS[stopped["selection"]["phase"]]
     except (KeyError, TypeError):
         code, text = _UNKNOWN
-    try:
-        print(text + " No agent was started. Strict status remains unverified.", flush=True)
-    except Exception:
-        pass  # The exit code still says it.
-    return code
+    return code, text + " No agent was started. Strict status remains unverified."
 
 
 def main(argv):
