@@ -587,7 +587,7 @@ grandchild_pid = int(leader.stdout.read().strip())
 try:
     os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
     assert leader.returncode is None
-    assert captured_exited(leader) is False, "exited() ignored surviving process-group member"
+    assert captured_exited(leader) is None, "exited() ignored surviving process-group member"
     captured_stop(leader)
     assert captured_exited(leader) is True
     try:

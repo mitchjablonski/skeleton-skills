@@ -11,11 +11,8 @@ pinned-descriptor verification of the Node binary, and the ownership check of
 the browser binary all succeed. Strict remains
 unverified.
 """
-import hashlib
-import os
 from pathlib import Path
 import runpy
-import stat
 
 _LIB = Path(__file__).resolve().parent
 _SECCOMP = runpy.run_path(str(_LIB / "strict-desktop-seccomp.py"))
@@ -31,6 +28,7 @@ _is_canonical_abs = _EXEC["is_canonical_abs"]
 _open_pinned_executable = _EXEC["open_pinned_executable"]
 _writable_parent = _EXEC["writable_parent"]
 _open_pinned_browser = _EXEC["open_pinned_browser"]
+_digest_now = _EXEC["digest_now"]
 _PinnedExecError = _EXEC["PinnedExecError"]
 
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
@@ -61,24 +59,6 @@ def _evaluate_isolation(observation):
             return code
         return "evidence-invalid"
     return None
-
-
-def _digest_now(path):
-    """The file's SHA-256 as it is now. Judges nothing: a file that can't be read gets
-    a digest that matches nothing, and open_pinned_browser() then says why."""
-    digest = hashlib.sha256()
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return "0" * 64
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return "0" * 64
-        while chunk := os.read(fd, 1 << 20):
-            digest.update(chunk)
-    finally:
-        os.close(fd)
-    return digest.hexdigest()
 
 
 def _check_browser(path, excluded_roots, allow_self_owned):

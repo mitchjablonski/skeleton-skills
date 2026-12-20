@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -20,7 +21,7 @@ import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const url = (name) => pathToFileURL(path.join(ROOT, name)).href;
-const skip = process.platform !== "linux" ? "the launcher is Linux only" : process.arch !== "x64" ? "the browser stand-in is x86-64 code" : !process.geteuid?.() && "needs a non-root operator";
+const skip = process.platform !== "linux" ? "the launcher is Linux only" : elfSkip || !process.geteuid?.() && "needs a non-root operator";
 const test = (name, fn) => storeTest(name, { skip }, fn);
 
 // Opens its startup page as Chrome would, and leaves a detached helper behind.
@@ -39,18 +40,6 @@ if not os.path.exists(here + "/silent"):
     call("GET", "/api/view", x_skel_tab=tab, x_skel_req="R" * 43)
 time.sleep(60)
 `;
-
-// Preflight accepts only an ELF browser, so this small one runs the script above:
-// execve(script, argv, envp), or exit(127).
-function elfFor(script) {
-  const code = Buffer.from("488d3d21000000" + "488d742408" + "488b0c24" + "488d54ce08" + "b83b000000" + "0f05" + "bf7f000000" + "b83c000000" + "0f05", "hex");
-  const head = Buffer.alloc(120), size = BigInt(120 + code.length + Buffer.byteLength(script) + 1), at = 0x400000n;
-  Buffer.from("7f454c4602010100", "hex").copy(head);
-  [[16, 2], [18, 62], [52, 64], [54, 56], [56, 1]].forEach(([offset, value]) => head.writeUInt16LE(value, offset)); // Executable, x86-64, one segment.
-  [[20, 1], [64, 1], [68, 5]].forEach(([offset, value]) => head.writeUInt32LE(value, offset)); // Loaded to read and run.
-  [[24, at + 120n], [32, 64n], [80, at], [88, at], [96, size], [104, size], [112, 4096n]].forEach(([offset, value]) => head.writeBigUInt64LE(value, offset));
-  return Buffer.concat([head, code, Buffer.from(script + "\0")]);
-}
 
 function setup(t) {
   const base = fs.mkdtempSync(path.join(storeRoot(), "skr-"));
@@ -180,7 +169,7 @@ def real(**host):
                 "state": authority["binding"], "generation": generation}
     def for_listener(c):
         preflight, history, authority, generation = seen(c)
-        return {"node": preflight["node"]["path"], "captures": history["captures"], "state": authority["binding"],
+        return {"node": preflight["node"], "captures": history["captures"], "state": authority["binding"],
                 "generation": generation, "updates": authority["updates"]}
     return {
         "preflight": load("launcher-preflight")["make_preflight"](expected_receipt=host["receipt"], observe_runtime=lambda p, c: receipt,
@@ -282,7 +271,7 @@ result = launch()
 assert result is None and reached == list(REAL), (result, launch.trouble)
 stops, releases = [[phase for kind, phase in events if kind == wanted] for wanted in ("stop", "release")]
 assert stops == ["browser", "listener", "console", "authority"], stops  # The agent had already exited.
-assert releases == ["browser", "listener", "console", "authority", "authority", "directories", "directories", "directories"], releases
+assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "directories", "directories", "directories"], releases
 result = launch(restarts=1)
 assert result is None and reached == list(REAL) * 2, (result, launch.trouble)
 `);
@@ -314,7 +303,7 @@ for last, next_phase, children in (("listener", "browser", ("authority", "consol
         def then_lose(c):
             reply, process = adapter(c), process_of(c, lost)
             process.kill()
-            process.wait()
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # Only the phase may reap it.
             return reply
         refused(next_phase, "step-failed", **{last: then_lose})
         assert reached == [], lost

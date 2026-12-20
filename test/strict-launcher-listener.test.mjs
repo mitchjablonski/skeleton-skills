@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
+import { pinnedNode } from "./fixtures/pinned-node.mjs";
 import { parseDecisionCodes } from "../lib/strict-decision-codes.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -27,7 +28,7 @@ function selection(t) {
     const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
     try { return store.put(captureStrictManifest(fd, [{ path: "a.js", mode: "fenced" }])); } finally { fs.closeSync(fd); }
   });
-  return { second: { reviewVersion: second.shapeVersion, captureVersion: second.captureVersion }, node: process.execPath, captures, state: { protocolVersion: 2, projectId: "example-project",
+  return { second: { reviewVersion: second.shapeVersion, captureVersion: second.captureVersion }, node: pinnedNode(), captures, state: { protocolVersion: 2, projectId: "example-project",
     sessionId: "example-session", reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion,
     captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null, revision: 0 } };
 }
@@ -88,6 +89,13 @@ def check(refusal, phase, code, cleanup="stopped"):
 def gone():
     for pid in pids:
         assert not os.path.exists("/proc/%d" % pid), "a listener was left behind"
+def ended(process):
+    """Wait for its exit without reaping it: only the phase's own check may do that."""
+    until = time.monotonic() + 5
+    while (info := os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)) is None:
+        assert time.monotonic() < until, "still running"
+        time.sleep(0.01)
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
 def http_call(port, method, path, body=None, **headers):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     c.request(method, path, body, {"Sec-Fetch-Site": "same-origin", **{k.replace("_", "-"): v for k, v in headers.items()}})
@@ -224,29 +232,28 @@ def refused(code, **changes):
     assert (refusal["phase"], refusal["code"]) == ("listener", code), (changes, refusal)
     gone()
 refused("prerequisite-unavailable", node=None)
-for changes in (dict(node="node"), dict(captures="captures"), dict(node="/" + chosen["node"]), dict(captures="/" + chosen["captures"]),
-                dict(node="/usr/.." + chosen["node"]), dict(captures=chosen["captures"] + "/"), dict(state=None), dict(generation=None), dict(extra=1)):
+good_node = chosen["node"]
+at = lambda path: {**good_node, "path": path}
+for changes in (dict(node=good_node["path"]), *(dict(node={k: v for k, v in good_node.items() if k != key}) for key in good_node),
+                dict(captures="captures"), dict(captures="/" + chosen["captures"]), dict(captures=chosen["captures"] + "/"),
+                dict(state=None), dict(generation=None), dict(extra=1)):
     refused("evidence-invalid", **changes)
-assert pids == [], "nothing starts before the inputs are checked"
-refused("prerequisite-unavailable", node="/nonexistent/node")
 assert links == [], "refused before the link exists"
+for node in (at("node"), at("/" + good_node["path"]), at("/usr/.." + good_node["path"]), at(3), {**good_node, "sha256": "0" * 64},
+             {**good_node, "allowSelfOwned": False}, {**good_node, "allowSelfOwned": 1}):
+    refused("evidence-invalid", node=node)
+assert pids == [], "nothing starts before the file is checked"
+links.clear()
 plain = os.path.dirname(chosen["captures"]) + "/not-a-program"
 open(plain, "w").close()
-for node in (plain, os.path.dirname(plain)):  # There, but it can't be started.
-    check(launch(node=node), "listener", "step-failed", "stopped")
+for node in (plain, os.path.dirname(plain)):  # There, but not a program.
+    refused("evidence-invalid", node=at(node))
 assert len(links) == 2
 hidden = os.path.dirname(plain) + "/hidden"
-os.mkdir(hidden, 0)  # It can't be searched, so nothing shows that the file is missing.
-check(launch(node=hidden + "/node"), "listener", "step-failed", "stopped")
+os.mkdir(hidden, 0)  # It can't be searched.
+refused("prerequisite-unavailable", node=at(hidden + "/node"))
 os.chmod(hidden, 0o700)
-refused("prerequisite-unavailable", node=hidden + "/node")
-class Removes(Link):  # Node disappears between the check and the start.
-    def __init__(self):
-        super().__init__()
-        os.unlink(plain)
-a["make_adapter"].__globals__["_Link"] = Removes
-check(launch(node=plain), "listener", "prerequisite-unavailable", "stopped")
-a["make_adapter"].__globals__["_Link"] = Link
+refused("prerequisite-unavailable", node=at(hidden + "/node"))
 assert pids == []
 good = chosen["state"]
 for state in ({**good, "phase": "scaffold"}, {**good, "phase": "done"}, {**good, "phase": None}, {**good, "phase": []},
@@ -279,8 +286,8 @@ class Link(a["_Link"]):
     def __init__(self):
         super().__init__()
         self.child = Stuck(self.child)
-def lost(node, link, updates):
-    child = start(node, link, updates)
+def lost(context, node, link, updates):
+    child = start(context, node, link, updates)
     os.close(updates.fileno())  # Closing the file object now fails.
     return child
 names = a["make_adapter"].__globals__
@@ -413,14 +420,14 @@ for name, data in bad.items():
             os.write(write, data)
         if name in ("end of file", "cut off"):
             os.close(write)
-        assert child.wait(timeout=5) == 1, name
+        assert ended(child) == 1, name
         return ok(c)
     check(launch(browser, updates=os.fdopen(read, "rb", buffering=0)), "agent", "step-failed")
 # The authority finds out at its next write, before any teardown.
 def browser(c):
     child = c.published("listener").process
     child.kill()
-    child.wait(timeout=5)
+    ended(child)
     try:
         commit(changed)
     except BrokenPipeError:
@@ -431,7 +438,7 @@ check(launch(browser), "agent", "step-failed")
 def browser(c):
     commit(changed)
     commit(state)
-    assert c.published("listener").process.wait(timeout=5) == 1
+    assert c.published("listener").process.returncode is None and ended(c.published("listener").process) == 1
     return ok(c)
 check(launch(browser), "agent", "step-failed")
 `);
@@ -538,7 +545,7 @@ test("losing the listener after its phase refuses the launch", linux, (t) => {
 def browser(c):
     child = c.published("listener").process
     os.kill(child.pid, signal.SIGKILL)
-    child.wait(timeout=5)
+    ended(child)
     return ok(c)
 check(launch(browser), "agent", "step-failed")
 `);
@@ -567,16 +574,19 @@ launch(browser, deadlines={"browser": 60})`), { cwd: ROOT, env: {}, stdio: ["ign
 
 test("the worker also ends when its link closes or a request is out of turn", linux, async (t) => {
   python(selection(t), String.raw`
+class Alone:  # No launcher: the test owns the child.
+    NotAcquired = RuntimeError
+    own_child = staticmethod(lambda begin, stop, exited, lasting: begin())
 link = a["_Link"]()
 number = chosen["updates"].fileno()
-child = start(chosen["node"], link, chosen["updates"])
+child = start(Alone, chosen["node"], link, chosen["updates"])
 assert type(link.ask({"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": number}, 10)["port"]) is int
 link.close()
 assert child.wait(timeout=5) == 0
 fresh()
 link = a["_Link"]()
 number = chosen["updates"].fileno()
-child = start(chosen["node"], link, chosen["updates"])
+child = start(Alone, chosen["node"], link, chosen["updates"])
 link.child.close()  # As the phase does once it owns the worker.
 request = {"op": "open", "captures": chosen["captures"], "state": chosen["state"], "updates": number}
 link.parent.sendall(json.dumps(request).encode() + b"\n" + json.dumps(request).encode() + b"\n")
