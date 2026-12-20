@@ -45,6 +45,7 @@ _ASK_SECONDS, _FORCE_SECONDS = 1.3, 0.3
 _URL_FILE = "data/Default/Preferences"
 _EMPTY_SECONDS = 0.3
 _WINDOW_DISPLAY = ":0"  # WSLg's X display. Window mode only.
+_HEADLESS = "headless"
 _TMPFS_MAGIC = 0x01021994
 _PHRASE = re.compile(r"[a-z]{3,12}(?: [a-z]{3,12}){2,4}")  # The page accepts the same phrases, in isWindowPhrase().
 _PLAN_KEYS = {"storeParent", "project", "scratch", "agentHome", "writableBinds", "readOnlyBinds"}
@@ -203,9 +204,12 @@ def _scope(browser, folder, root):
         line = sys.stdin.buffer.readline(_MAX_URL)
         # Chrome can only be given a path, so it isn't started on another directory.
         if line.endswith(b"\n") and os.path.samestat(os.fstat(folder), os.lstat(root)):
-            url, _, display = line[:-1].decode("ascii").partition(" ")  # No display: headless.
+            # The display comes first, so nothing in the URL can be read as one.
+            display, _, url = line[:-1].decode("ascii").partition(" ")
+            if not url or not (display == _HEADLESS or display.startswith(":")):
+                raise ValueError("invalid request")
             _write_profile(folder, url)
-            _watch(_start_browser(int(browser), root, display))
+            _watch(_start_browser(int(browser), root, None if display == _HEADLESS else display))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
     finally:
@@ -290,7 +294,7 @@ class _Scope:
 
     def open(self, url, display):
         self.theirs.close()  # Only now: before the scope is owned, nothing may fail.
-        self.link.sendall((f"{url} {display}" if display else url).encode() + b"\n")
+        self.link.sendall(f"{display or _HEADLESS} {url}\n".encode())
 
     def receive(self):
         """Take the pidfds sent so far. They stay readable after the scope is gone."""
