@@ -38,6 +38,11 @@ check and lock release succeed. No missing history is created.
 At authority startup, `serveSelectedAuthority(endpoint, plan, selection,
 observeUnderLock)` repeats that check. It derives both directories from
 the verified layout and attaches the four-method server only on success.
+An attachment verified in `skeleton` accepts state, recapture and approval.
+It refuses `endSession` and reshape with `invalid-transition` before calling
+the store. This restriction survives approval on the same channel, even if
+the terminal sends another command before shutdown. Only a new attachment
+to a verified fill gets the ordinary fill operations.
 The handle it returns has `uncertain()`. With a writer, it is true once the
 authority answered any command `unavailable`, and it stays true. Without a
 writer nothing is tracked, so it is always true.
