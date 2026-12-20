@@ -24,6 +24,10 @@ Exit 0 means every case gave the expected result and scratch was removed. Exit 1
 means a failure, with scratch kept and its path printed. Exit 2 means bad arguments,
 a refused pin or an unsupported host.
 
+A finalization worker that misses its report deadline is a failure, never a refusal,
+so it also fails a case that expects one. The output names the case and the worker's
+role, as in the [admission probe](strict-namespace-admission.md).
+
 ## What happens
 
 1. The host stores the capture, then commits a mock approval of that exact capture.

@@ -1,0 +1,224 @@
+"""Disabled #75 adapters for one supervised fill and a same-selection restart.
+
+Use one make_phases() result per launcher run. The trusted host supplies the
+stored-capture copier, last runtime/window check, namespace owner and durable
+writer retirement. None of those capabilities comes from the project or CLI.
+"""
+import os
+from pathlib import Path
+import runpy
+import time
+
+_LIB = Path(__file__).resolve().parent
+_ADMISSION = runpy.run_path(str(_LIB / "strict-launch-admission.py"))
+_HANDOFF = runpy.run_path(str(_LIB / "strict-supervisor-handoff.py"))
+_selection_ok = runpy.run_path(str(_LIB / "strict-launcher-history.py"))["_valid_selection"]
+_STATE = ("phase", "revision", "reviewVersion", "captureVersion")
+
+
+def _result(context, code=None):
+    if code:
+        return {"phase": context.phase, "ok": False, "code": code}
+    return {"phase": context.phase, "ok": True}
+
+
+def _alive(process):
+    # Leave reaping to the phase that owns the child.
+    try:
+        return (process.returncode is None
+                and os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None)
+    except OSError:
+        return False
+
+
+def _binding(selection):
+    return {**{k: v for k, v in selection.items() if k != "authorityInstanceId"},
+            "protocolVersion": 2, "approvedVersion": selection["reviewVersion"],
+            "approvedCaptureVersion": selection["captureVersion"]}
+
+
+def _matches(binding, selection):
+    return (type(binding) is dict and type(binding.get("revision")) is int
+            and type(binding.get("protocolVersion")) is int and binding == _binding(selection))
+
+
+def _selected(history, authority, generation, listener, readiness):
+    selection, enrollment = history["selection"], history["enrollment"]
+    if not _selection_ok(selection) or selection["phase"] != "fill":
+        return None
+    selected = {key: selection[key] for key in selection if key != "authorityInstanceId"}
+    expected = {key: selected[key] for key in _STATE}
+    expected["admissions"] = "live"
+    binding = authority["binding"]
+    if (generation.enrollment is not enrollment or generation.authority is not authority["process"]
+            or enrollment["authorityInstanceId"] != selection["authorityInstanceId"]
+            or enrollment["expectedContext"] != {key: selected[key] for key in ("projectId", "sessionId")}
+            or enrollment["captureDirectory"] != history["captures"]
+            or listener.generation is not generation or readiness.origin is not generation
+            or readiness.sequence != -1 or type(readiness.requested_at) is not int
+            or _ADMISSION["_live_state"](readiness.state) != _ADMISSION["_live_state"](expected)
+            or not callable(authority.get("retire")) or not _matches(binding, selection)):
+        return None
+    return expected
+
+
+def make_phases(host=None):
+    """host.start returns an owned namespace with a wrapper. host.exited
+    must account for descendants independently, even on a failed start.
+    host.retire settles the remaining writers and lease after authority exit.
+    This is an ordinary stop, never a finalization or an endSession.
+    """
+    pending = None
+
+    def agent(context):
+        nonlocal pending
+        if host is None:
+            return _result(context, "prerequisite-unavailable")
+        prior, pending = pending, None  # Even an unsuccessful launch uses the proof up.
+        history, authority = context.published("history"), context.published("authority")
+        generation, listener = context.published("console"), context.published("listener")
+        browser, ready = context.published("browser"), context.published("readiness")
+        directories = context.published("directories")
+        expected = _selected(history, authority, generation, listener, ready)
+        if expected is None:
+            return _result(context, "evidence-invalid")
+        selection = dict(history["selection"])
+        if context.reopen_proof() is not (prior.token if prior else None):
+            return _result(context, "evidence-invalid")
+        peers = (generation.authority, generation.console, listener.process, browser.process)
+        if (len({peer.pid for peer in peers}) != len(peers)
+                or (prior is not None and not prior.matches(selection, history, generation, peers))):
+            return _result(context, "evidence-invalid")
+        workspace = directories["workspaceStage"]
+        if (str(workspace.path) != directories["stagePath"]
+                or str(workspace.scratch) != directories["storePlan"]["scratch"]
+                or directories["history"]["captures"] != history["captures"]):
+            return _result(context, "evidence-invalid")
+
+        def live(owner):
+            return (owner is generation and owner.enrollment is history["enrollment"]
+                    and listener.generation is owner and all(_alive(p) for p in peers))
+
+        gate = _ADMISSION["LaunchAdmission"](generation, expected, live)
+        run = _Fill(generation, selection, history, peers, gate, authority["retire"])
+        context.own_admission(run.close)
+
+        def materialize(review, capture):
+            manifest = host.materialize(context, history["captures"], review, capture, workspace.path)
+            return workspace.materialized() and workspace.bind_capture(manifest, capture)
+
+        def start(owner):
+            if (host.current(context, owner) is not True or not live(owner)
+                    or workspace.capture_ready() is not True):
+                return None
+            return context.own_child(lambda: host.start(owner, workspace), host.terminate, host.exited)
+
+        if not live(generation):
+            return _result(context, "step-failed")
+        # The browser has acknowledged the selected view. Read the dedicated
+        # launch challenge now, never the readiness or refresh pipe.
+        after = time.monotonic_ns()
+        report = generation.launch_report()
+        if (type(report.requested_at) is not int or not ready.requested_at < after <= report.requested_at
+                or report.requested_at > time.monotonic_ns()):
+            return _result(context, "evidence-invalid")
+        run.namespace = gate.admit(history["enrollment"], report, 0, materialize, start)
+        if run.namespace is None:
+            return _result(context, "evidence-invalid")
+        if not live(generation) or any(run.namespace.wrapper is p for p in peers):
+            return _result(context, "step-failed")
+        context.publish(run)
+        return _result(context)
+
+    def stop(context):
+        if host is None:
+            return _result(context, "prerequisite-unavailable")
+        run = context.published("agent")
+        if not run.closed or run.handoff is not None:
+            return _result(context, "evidence-invalid")
+        def request(namespace, started, deadline):
+            path = host.request_stop(namespace, started, deadline)
+            if path not in ("graceful", "forced"):
+                raise RuntimeError("unproven stop disposition")
+            return path
+
+        # The writers may still be committing. If physical stop fails, forced
+        # teardown cannot tell us what landed. Reserve a third of the budget
+        # for retirement without extending the launcher's absolute deadline.
+        with context.mutation():
+            handoff = run.handoff = _HANDOFF["StopHandoff"](
+                host.terminate, host.prove, context.remaining() * 2 / 3)
+            handoff.own(run.namespace, run.namespace.wrapper)
+            receipt = handoff.stop_planned(run.namespace, request)
+            # Check before intentional retirement. Peer loss forbids restart.
+            run.can_restart = all(_alive(peer) for peer in run.peers)
+            if (not run.drain(context) or host.retire(context, run.generation) is not True
+                    or context.remaining() <= 0):
+                raise RuntimeError("unsettled history")
+        context.publish(receipt)
+        return _result(context)
+
+    def restart(context):
+        nonlocal pending
+        if host is None:
+            return _result(context, "prerequisite-unavailable")
+        # Only called after the launcher has independently proved every exit
+        # and released the first launch's resources. Never stage a peer here.
+        run = context.published("agent")
+        if (pending is not None or not run.closed or not run.can_restart or run.handoff is None
+                or not run.handoff.consume_restart(run.namespace, context.published("stop"), time.monotonic_ns())):
+            return _result(context, "evidence-invalid")
+        pending = _Reopen(run)
+        context.publish(pending.token)
+        return _result(context)
+
+    return {"agent": agent, "stop": stop, "restart": restart}
+
+
+class _Fill:
+    def __init__(self, generation, selection, history, peers, gate, retire):
+        self.generation, self.selection, self.peers, self.gate = generation, selection, peers, gate
+        self.retire = retire
+        self.project = dict(history["projectIdentity"])
+        self.captures = history["captures"]
+        self.closed, self.can_restart = False, False
+        self.handoff, self.namespace = None, None
+
+    def drain(self, context):
+        # A cached acknowledgement belongs to this worker only. Compare to
+        # the selection copied at admission, never to the worker's live dict.
+        given = context.published("authority")
+        worker = self.peers[0]
+        seconds = context.remaining()
+        if (worker is not self.generation.authority or worker is not given["process"]
+                or given["retire"] is not self.retire or seconds <= 0):
+            return False
+        proof = self.retire(seconds)
+        return (context.remaining() > 0 and type(proof) is dict
+                and set(proof) == {"schema", "settled", "binding", "code"}
+                and proof["schema"] == "strict-launcher-authority-retirement/v1"
+                and proof["settled"] is True and proof["code"] is None
+                and _matches(proof["binding"], self.selection)
+                and type(worker.returncode) is int and worker.returncode == 0)
+
+    def close(self):
+        if self.namespace is None:
+            # A refused reconciliation may already have invalidated this gate.
+            self.gate.invalidate()
+            return True
+        self.closed = self.gate.close_for_stop(self.generation)
+        return self.closed
+
+
+class _Reopen:
+    def __init__(self, run):
+        # Other phases only get the opaque token, never old process controls.
+        self.token = object()
+        self.selection, self.project, self.captures = run.selection, run.project, run.captures
+        self.generation, self.enrollment, self.peers = run.generation, run.generation.enrollment, run.peers
+
+    def matches(self, selection, history, generation, peers):
+        return (self.selection == selection and self.project == history["projectIdentity"]
+                and self.captures == history["captures"] and generation is not self.generation
+                and generation.enrollment is not self.enrollment
+                and all(p is not old for p in peers for old in self.peers))

@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
-import { storeTest } from './ext4-store-root.mjs';
+import { storeRoot, storeTest } from './ext4-store-root.mjs';
 import { checkExit, runMatrix } from './live/strict-store-crash.mjs';
+import { matrix, reopen } from './fixtures/strict-store-boundaries.mjs';
+import { openStrictPublicationStore } from '../lib/strict-publication-store.mjs';
+
+const CRASH_URL = new URL('./live/strict-store-crash.mjs', import.meta.url).href;
 
 storeTest('F7 traces each real writer and checks completed stores without interrupting a process',
   { skip: process.platform !== 'linux' }, () => {
@@ -12,8 +19,52 @@ storeTest('F7 traces each real writer and checks completed stores without interr
         authority: ['write', 'file', 'rename', 'directory', 'unlock-directory', 'parent'],
         version: ['write', 'file', 'stage', 'rename', 'directory', 'parent'],
         current: ['write', 'file', 'rename', 'installed-file', 'directory', 'parent'],
+        journal: ['write', 'file', 'rename', 'directory', 'parent', 'unlock-directory', 'unlock-parent'],
       },
     });
+  });
+
+storeTest('publication journal SIGKILL at every barrier preserves lock/bytes and recovers cleanly after operator unlock',
+  { skip: process.platform !== 'linux' }, () => {
+    const journalKey = Buffer.alloc(32, 42);
+    const journalOptions = { projectId: 'p', projectKey: journalKey, verifyVersion: () => true, verifyIntent: () => true };
+    const points = matrix.journal;
+    const childCode = `import { runTracingWriter } from ${JSON.stringify(CRASH_URL)}; runTracingWriter('journal', process.argv[1], true);`;
+    for (const target of points) {
+      const cwd = fs.mkdtempSync(path.join(storeRoot(), 'skel-journal-sigkill-'));
+      try {
+        const child = spawnSync(process.execPath, ['--input-type=module', '-e', childCode, target], {
+          cwd, encoding: 'utf8', timeout: 30000, env: { LANG: 'C' },
+        });
+        const expected = points.slice(0, points.indexOf(target) + 1);
+        const seed = checkExit(child, expected, true);
+        const dir = path.join(cwd, 'fixture', 'store');
+        reopen(dir, 'journal', seed, target, true);
+        if (!['unlock-directory', 'unlock-parent'].includes(target)) {
+          const lockDir = path.join(dir, '.publication-lock');
+          const holder = JSON.parse(fs.readFileSync(path.join(lockDir, 'holder.json'), 'utf8'));
+          assert.equal(holder.pid, child.pid, `${target}: holder pid mismatch`);
+          // Simulate outside-host manual unlock after confirmed child death.
+          fs.rmSync(lockDir, { recursive: true });
+          const store = openStrictPublicationStore(dir, journalOptions);
+          if (['write', 'file'].includes(target)) {
+            for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.tmp'))) {
+              fs.unlinkSync(path.join(dir, name));
+            }
+            assert.deepEqual(store.resolve(), { kind: 'selection', current: null }, target);
+            assert.deepEqual(store.begin(seed.intent), { kind: 'pending', next: seed.intent.next }, target);
+            assert.deepEqual(store.recover(), { kind: 'selection', current: seed.intent.next }, target);
+            assert.deepEqual(store.begin(seed.intent), { kind: 'completed', next: seed.intent.next }, target);
+          } else {
+            assert.deepEqual(store.begin(seed.intent), { kind: 'pending', next: seed.intent.next }, target);
+            assert.deepEqual(store.recover(), { kind: 'selection', current: seed.intent.next }, target);
+            assert.deepEqual(store.begin(seed.intent), { kind: 'completed', next: seed.intent.next }, target);
+          }
+        }
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    }
   });
 
 test('F7 requires an exact mode and rejects missing or mismatched disposable distributions', () => {

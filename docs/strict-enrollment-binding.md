@@ -94,6 +94,68 @@ open completion, but its provenance, lifetime, one-use delivery and failure
 vectors need independent cross-review before implementation. This proposal
 adds no wire field, handshake, fifth operation or production entry point.
 
+## Readiness phase adapter
+
+`lib/strict-launcher-readiness.py` is a draft #75 adapter for steps 3 and 4. **Its slot is still
+empty**, because no earlier phase publishes its inputs yet, and strict stays `unverified`.
+Within the launcher's 5-second limit it:
+
+1. checks that the authority, its binding and the console's `Generation` belong to the selected enrollment;
+2. reads the console's initial report;
+3. sends a fresh challenge and reads the answer, which carries a new `state()` reply;
+4. requires both reports to match the binding, with live admissions, and both processes
+   still running.
+
+Only then does it publish the challenged `Report`. A missing report, an unavailable
+authority or an exited process gives `step-failed`, a late one `deadline-exceeded`, and
+anything malformed or different `evidence-invalid`.
+
+| From | Value needed |
+| --- | --- |
+| `history` | The host's enrollment object, and the pinned selection: project, session, round, phase, review and capture versions, and revision |
+| `authority` | Its `Popen`, started for that enrollment, and the ten-field `binding` its attachment returns |
+| `console` | The `Generation`, holding that same enrollment object and `Popen`, with its initial report unread, staged with `refresh=True` and `launch_check=True` |
+
+**Which challenge it uses.** A `Generation` has two, each usable once. The agent phase needs
+`launch` for its last check, so readiness uses the refresh one. The launcher has no other
+use for it, because a restart replaces the whole generation. The published report has sequence
+`-1`, so `LaunchAdmission` can't take it as that last check.
+
+**Open:** a commit after this report isn't caught here. The tests use stand-in
+peers over the real channel, with no terminal, store or client.
+
+## Staging in two calls
+
+The launcher has one phase for the authority and one for the console. So
+`lib/strict-protected-generation.py` stages them separately. `stage_generation` is still
+both in one call.
+
+1. `stage_authority(enrollment, launch_authority, *, reconcile_history)` requires settled
+   history, creates the socket pair and starts the authority. It returns an `AuthorityStage`.
+2. `stage_console(stage, launch_console, *, refresh=False, launch_check=False)` creates the
+   report pipes, starts the console and returns the `Generation`.
+
+**Between the calls** the stage owns one descriptor, the console's end of the socket. The host
+has already closed the authority's end.
+
+| Event | Result |
+| --- | --- |
+| Either call fails | It closes every descriptor it opened or took over. Stopping a process that did start is its launcher's job |
+| The console call fails | The stage is used up, because that console may already have reached the authority |
+| The console call never comes | The owner must call `stage.close()`. The authority then reads end of file, unless a child forked without exec still has a copy of that end |
+| The console call comes twice | The second refuses and leaves the first generation alone |
+
+Staging checks history once, in the first call. `LaunchAdmission.admit` checks it again, on
+first admission and on every restart. Neither check keeps writers out: from the first call
+until admission, that is the host's job.
+
+`stage_console` doesn't notice an authority that has died since the first call. The launcher's
+check of its owned children does, so the authority must be one of them. Nothing here ties
+the authority to the launcher's life. Use a stage from one thread only.
+
+Take a stage only from what the launcher's own `authority` phase published. The object isn't
+proof that history was checked. Admission checks that again.
+
 ## Peer loss, recovery and planned restart
 
 Latch any authority or console fault for this run. Invalidate every

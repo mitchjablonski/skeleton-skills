@@ -117,9 +117,10 @@ test("browser module's whole import graph is browser-safe (no node:, Buffer, pro
 test("no production module imports the renderer", () => {
   // The capture view's own modules, plus the disabled #77 listener prototype
   // and its browser app, which serve it. Their own test pins that nothing
-  // else loads the listener or app.
+  // else loads the listener or app. The unattached #75 worker checks one
+  // capture; test/strict-launcher-listener.test.mjs pins that nothing reaches it.
   const own = new Set(["strict-capture-view.mjs", "strict-capture-view-model.mjs", "strict-capture-view-dom.mjs",
-    "strict-decision-listener.mjs", "strict-decision-app.mjs"]);
+    "strict-decision-listener.mjs", "strict-decision-app.mjs", "strict-launcher-listener-worker.mjs"]);
   for (const f of readdirSync(new URL("../lib/", import.meta.url)).filter((n) => /\.(m?js|css)$/.test(n) && !own.has(n)))
     assert.doesNotMatch(src(f), /strict-capture-view/, f);
   for (const f of readdirSync(new URL("../bin/", import.meta.url)))
