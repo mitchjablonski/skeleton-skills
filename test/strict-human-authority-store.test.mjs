@@ -8,6 +8,7 @@ import {createCaptureStore} from '../lib/strict-capture-store.mjs';
 import {createHumanAuthorityStore,openHumanAuthorityStore,openHumanAuthorityHistory,preparePinnedHumanAuthorityStore} from '../lib/strict-human-authority-store.mjs';
 import {HUMAN_AUTHORITY_POLICY} from '../lib/strict-human-authority.mjs';
 import {deriveHumanCode} from '../lib/strict-human-command.mjs';
+import {openPinnedHumanAuthorityStore} from '../lib/strict-human-authority-store.mjs';
 import {humanRecordInstanceId} from '../lib/strict-anchor-head.mjs';
 const linux=(name,fn)=>test(name,{skip:process.platform!=='linux'},fn);
 function fixture(t,caps={}){
@@ -235,6 +236,63 @@ linux('parent barrier and lock cleanup faults never acknowledge retained success
   assert.equal(openHumanAuthorityStore(f.dir,f.context,f.deps).verifyAndCommit(c).kind,'committed');assert.deepEqual(f.count,before);assert.equal(f.record().commands.length,1);
  }
 });
+linux('pinned skeleton observation failures refuse without reserving approval or recapture requests',t=>{
+ for(const operation of ['verifyAndCommit','recapture']){
+  const f=fixture(t),file=path.join(f.dir,'human-authority.json'),lock=path.join(f.dir,'.authority-lock');
+  const bytes=fs.readFileSync(file),pin=humanRecordInstanceId(f.record()),counts={...f.count};
+  let broken=true,puts=0,observations=0;
+  const pinned=openPinnedHumanAuthorityStore(f.dir,f.context,{...f.deps,
+   observeUnderLock(){observations++;assert.equal(fs.existsSync(lock),true);if(broken)throw Object.assign(Error('observation failed'),{code:'ENOENT'});return f.capture;},
+   captureStore:{get:f.captures.get,put(value){puts++;return f.captures.put(value);}},
+  },pin);
+  const args=operation==='verifyAndCommit'?f.command('repairable'):{requestId:'repairable'};
+  assert.deepEqual(pinned[operation](args),{kind:'refused',reason:'capture-failed',requestId:'repairable'});
+  assert.equal(observations,1);assert.equal(puts,0);assert.equal(fs.existsSync(lock),false);
+  assert.deepEqual(fs.readFileSync(file),bytes);assert.deepEqual(f.count,counts);
+  assert.equal(f.record().commands.length,0);assert.equal(f.record().authority.journal.length,0);
+  broken=false;
+  const result=pinned[operation](args);
+  assert.equal(result.kind,operation==='verifyAndCommit'?'committed':'recaptured');
+  assert.equal(puts,1);assert.equal(f.record().commands.length,1);assert.equal(f.record().authority.journal.length,1);
+ }
+});
+linux('capture refusal is confined to pinned observer throws, excluding validation and publication errors',t=>{
+ for(const failure of ['unpinned','invalid-capture','publication','capture-reader']){
+  const f=fixture(t),file=path.join(f.dir,'human-authority.json'),bytes=fs.readFileSync(file);
+  let puts=0;
+  const deps={...f.deps,observeUnderLock(){if(failure==='unpinned')throw Error('observer');return failure==='invalid-capture'?{}:f.capture;},
+   captureStore:{get(id){if(failure==='capture-reader')throw Error('reader');return f.captures.get(id);},put(value){puts++;if(failure==='publication')throw Error('publication');return f.captures.put(value);}}};
+  const handle=failure==='unpinned'?openHumanAuthorityStore(f.dir,f.context,deps)
+   :openPinnedHumanAuthorityStore(f.dir,f.context,deps,humanRecordInstanceId(f.record()));
+  assert.deepEqual(handle.verifyAndCommit(f.command('approve')),{kind:'rejected',code:'unavailable'},failure);
+  assert.equal(puts,failure==='publication'?1:0,failure);
+  assert.deepEqual(fs.readFileSync(file),bytes);assert.equal(f.record().commands.length,0);
+ }
+});
+linux('a pinned capture refusal is acknowledged only after record sync and lock release',t=>{
+ for(const failure of ['none','sync','release']){
+  const f=fixture(t),file=path.join(f.dir,'human-authority.json'),lock=path.join(f.dir,'.authority-lock');
+  const bytes=fs.readFileSync(file);let observed=false,synced=false,released=false;
+  const sync=fs.fsyncSync,rmdir=fs.rmdirSync;
+  const syncMock=t.mock.method(fs,'fsyncSync',fd=>{
+   if(observed&&fs.readlinkSync('/proc/self/fd/'+fd)===file){synced=true;if(failure==='sync')throw Error('record sync');}
+   return sync(fd);
+  });
+  const releaseMock=t.mock.method(fs,'rmdirSync',(dir,...args)=>{
+   if(dir===lock&&observed){released=true;if(failure==='release')throw Error('release');}
+   return rmdir(dir,...args);
+  });
+  try{
+   const handle=openPinnedHumanAuthorityStore(f.dir,f.context,{...f.deps,observeUnderLock(){observed=true;throw Error('observer');}},humanRecordInstanceId(f.record()));
+   assert.deepEqual(handle.recapture({requestId:'capture'}),failure==='none'
+    ?{kind:'refused',reason:'capture-failed',requestId:'capture'}:{kind:'rejected',code:'unavailable'},failure);
+   assert.equal(synced,true,failure);assert.equal(released,true,failure);
+   assert.deepEqual(fs.readFileSync(file),bytes);assert.equal(f.record().commands.length,0);
+   assert.equal(fs.existsSync(lock),failure==='release');
+  }finally{syncMock.mock.restore();releaseMock.mock.restore();}
+ }
+});
+
 linux('publication failure cannot introduce a capture reference and wrong code cannot observe',t=>{
  const f=fixture(t);const file=path.join(f.base,'work','file');fs.writeFileSync(file,'// SKEL[1] body\nreturn 2;\n// /SKEL[1]\n');
  let attempted=0;const protectedStore={get:f.captures.get,put(){attempted++;throw Error('publication failure');}};

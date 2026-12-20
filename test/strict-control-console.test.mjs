@@ -160,6 +160,24 @@ test("locked rounds name the unlock and clear", async () => {
   }
 });
 
+test("a fresh capture refusal is conclusive only for approval or recapture", async () => {
+  const failure = echo({ kind: "refused", reason: "capture-failed" });
+  const { c } = make({ verify: [failure, committed()], recapture: [failure] });
+  const expected = await c.handle("approve K7M2-QX9D");
+  assert.match(expected[0], /couldn't be captured.*Nothing was recorded.*try again/);
+  assert.equal(c.kept(), null);
+  await c.handle("recapture");
+  assert.deepEqual(await c.handle("yes"), expected);
+  assert.equal(c.kept(), null);
+  assert.match((await c.handle("approve K7M2-QX9D"))[0], /Recorded/);
+  const retry = make({ verify: [unavailable, failure] }).c;
+  assert.deepEqual(await keepThenRetry(retry), [C.stillUnknown]);
+  assert.ok(retry.kept());
+  const reshape = make({ verify: [failure] }).c;
+  assert.deepEqual(await reshape.handle("reshape K7M2-QX9D"), [C.malformedReply]);
+  assert.ok(reshape.kept());
+});
+
 test("recapture: needs yes, warns and abandons a kept request, reports changed/unchanged/refused", async () => {
   const { m, c } = make({ verify: [unavailable], recapture: [echo({ kind: "recaptured", changed: true, revision: 3, reviewVersion: A, captureVersion: B }),
     echo({ kind: "recaptured", changed: false, revision: 3, reviewVersion: A, captureVersion: B }), echo({ kind: "refused", reason: "fill-phase" }),

@@ -48,17 +48,26 @@ verifyAndCommit({ action, code, requestId }) ->
   { kind: "committed", requestId, action, revision, reviewVersion, captureVersion, at }   // at: UTC ISO
   { kind: "mismatch", requestId, revision, reviewVersion, captureVersion, attemptsLeft }
   { kind: "locked", requestId, unlock: "recapture" | "new-session" }
+  { kind: "refused", requestId, reason: "capture-failed" } // approve only
   { kind: "rejected", requestId, code }                  // STRICT_REJECTIONS
   { kind: "journal-full", requestId }                    // R4: no new requests
   { kind: "record-unreadable", requestId }               // R3: outcome unknown, retry won't help
   { kind: "unavailable", requestId }                     // or a throw: outcome unknown
 recapture({ requestId }) ->
   { kind: "recaptured", requestId, changed, revision, reviewVersion, captureVersion }
-  { kind: "refused", requestId, reason: "fill-phase" | "locked" }
+  { kind: "refused", requestId, reason: "fill-phase" | "locked" | "capture-failed" }
   (plus rejected / journal-full / record-unreadable / unavailable as above)
 endSession({ requestId }) -> { kind: "admissions-revoked", requestId, at }   // closes new decisions only
 state() -> { phase, revision, reviewVersion, captureVersion, admissions? }   // admissions: "live" | "revoked"
 ```
+
+**Capture failure.** A pinned skeleton can return `capture-failed` if reading
+the project throws before capture publication. The authority must first check
+for replay and validate the stored capture. It then has to sync the record and
+release the lock successfully. A fresh refusal leaves the request unrecorded
+and the selection unchanged. Check the files before trying again. A refusal on
+a resend leaves the earlier outcome unknown. Storage errors and lost replies
+also remain unknown.
 
 **Order of checks.** The authority looks up an exact same-ID retry in its
 journal **before** checking the lock, the attempt cap, the current code or
