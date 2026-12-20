@@ -464,6 +464,9 @@ record holds this launch's lease. After any other answer, an error, or none with
 - it always answers `False` and never looks again;
 - the lease is never closed, whatever happens later.
 
+The 5 seconds cover the helper itself. Hashing the pinned Node file comes first and can't be cut
+short by them, so a very slow disk can take longer. The phase's own limit still applies.
+
 **What it doesn't promise:**
 - **One moment only.** It takes no lock, so nothing stops a change right after it. Other launchers
   are kept out because they can't take an `open` record, not because of this check.
