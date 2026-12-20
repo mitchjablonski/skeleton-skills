@@ -13,6 +13,7 @@ runs no teardown: children need their own parent-death handling.
 """
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import runpy
 import signal
@@ -24,12 +25,24 @@ _LIB = Path(__file__).resolve().parent
 _PLAN = runpy.run_path(str(_LIB / "strict-bootstrap-plan.py"))
 PHASES, _outcome, _cleanup = _PLAN["PHASES"], _PLAN["_outcome"], _PLAN["_cleanup"]
 _STORE_PHASES, render_host_fallback = _PLAN["_STORE_PHASES"], _PLAN["render_host_fallback"]
-STARTUP = PHASES[:PHASES.index("stop")]
+
+
+def _before_stop(phases):
+    return phases[:phases.index("stop")]
+
+
+STARTUP = _before_stop(PHASES)
+_OPTIONAL = ("listener", "browser", "agent", "restart")  # All that a command's phase list may leave out.
+
+
+def _valid_phases(phases):
+    return (type(phases) is tuple and phases == tuple(p for p in PHASES if p in phases)
+            and all(p in phases or p in _OPTIONAL for p in PHASES))
 
 _PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))["preflight"]
 _DIRECTORIES = runpy.run_path(str(_LIB / "strict-launcher-directories.py"))["directories"]
 
-# The only place an adapter can come from. Attach one by editing this table in a
+# The only place an adapter of this command can come from. Attach one by editing this table in a
 # reviewed change; None refuses. Never fill it from argv, env, a project or a file.
 _ADAPTERS = {
     "preflight": _PREFLIGHT,
@@ -193,7 +206,11 @@ class _Context:
 
 
 class _Supervisor:
-    def __init__(self, adapters, deadlines, exit_seconds=_EXIT_SECONDS):
+    def __init__(self, adapters, deadlines, exit_seconds=_EXIT_SECONDS, phases=PHASES):
+        """A run never reaches a phase outside `phases`, whatever `adapters` holds. With an
+        invalid list it refuses at preflight, before any adapter is called."""
+        valid = _valid_phases(phases)
+        self.phases, self.startup = (phases, _before_stop(phases)) if valid else ((), PHASES[:1])
         self.adapters, self.deadlines, self.exit_seconds = adapters, deadlines, exit_seconds
         self.pending = self.expired = self.armed = self.deferred = self.hold = self.writing = False
         self.context, self.phase, self.deadline, self.reopen = None, PHASES[0], 0.0, None
@@ -267,6 +284,8 @@ class _Supervisor:
     def step(self, phase):
         """One phase: None when it completed, else a refusal code."""
         self.phase, self.writing = phase, False
+        if phase not in self.phases:
+            return "evidence-invalid"
         adapter = self.adapters.get(phase)
         if adapter is None:
             return "prerequisite-unavailable"
@@ -274,7 +293,7 @@ class _Supervisor:
         self.context = _Context(self, phase)
 
         def call():
-            if phase in STARTUP and self.lost_child():  # Later, every child has been stopped.
+            if phase in self.startup and self.lost_child():  # Later, every child has been stopped.
                 return "step-failed"
             return _outcome(phase, adapter(self.context))
         try:
@@ -308,7 +327,7 @@ class _Supervisor:
 
     def generation(self):
         """Startup, session, stop. Returns a refusal, or None after a proven stop."""
-        for phase in STARTUP:
+        for phase in self.startup:
             code = self.step(phase)
             if code is not None:
                 return self.refuse(code)
@@ -429,27 +448,61 @@ def _render_report(refusal, nodes):
     return render_host_fallback(refusal["phase"])
 
 
+def _say(text, stream):
+    """Print it if that's possible. Python flushes again at exit, and failing there would
+    replace the exit code, so after a failure the rest goes to /dev/null."""
+    if stream is None:  # Closed before Python started.
+        return
+    try:
+        print(text, file=stream, flush=True)
+    except (OSError, ValueError):
+        try:
+            null = os.open(os.devnull, os.O_WRONLY | os.O_CLOEXEC)
+            os.dup2(null, stream.fileno())
+            if null != stream.fileno():  # They're equal if it was closed.
+                os.close(null)
+        except (OSError, ValueError):
+            pass  # The exit code becomes 120, which says nothing about the run.
+
+
 def _finish(refusal, nodes=_NODES):
     if refusal is None:
         return 0
     try:
-        print(_render(refusal, nodes), file=sys.stderr, flush=True)
+        text = _render(refusal, nodes)
     except Exception:
-        pass
+        return 1
+    _say(text, sys.stderr)
     return 1
 
 
-def rehearse_launcher(adapters, deadlines=None, *, restarts=0, exit_seconds=_EXIT_SECONDS):
+def rehearse_launcher(adapters, deadlines=None, *, restarts=0, exit_seconds=_EXIT_SECONDS, phases=PHASES):
     """Test only: run injected adapters and return the refusal. main() never calls this."""
-    return _Supervisor(adapters, {**_DEADLINES, **(deadlines or {})}, exit_seconds).run(restarts)
+    return _Supervisor(adapters, {**_DEADLINES, **(deadlines or {})}, exit_seconds, phases).run(restarts)
+
+
+def launch(argv, usage, adapters, phases, report=None):
+    """The whole command, for this file and strict-launcher-approve.py. Each passes its
+    own fixed table. After a proven stop, report(what `stop` published) gives the exit
+    code, in place of 0, and a line to print."""
+    # Isolated mode keeps PYTHONPATH and user site code out of the launcher.
+    if argv or not sys.flags.isolated or not sys.flags.no_site or sys.platform != "linux":
+        _say(usage, sys.stderr)
+        return 2
+    # run() handles signals itself, then puts this back. So a Ctrl-C after it, while the
+    # result is printed, can't replace the result with a traceback.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    supervisor = _Supervisor(adapters, _DEADLINES, phases=phases)
+    refusal = supervisor.run()
+    if refusal is None and report is not None:
+        code, text = report(supervisor.published.get("stop"))
+        _say(text, sys.stdout)
+        return code
+    return _finish(refusal)
 
 
 def main(argv):
-    # Isolated mode keeps PYTHONPATH and user site code out of the launcher.
-    if argv or not sys.flags.isolated or not sys.flags.no_site or sys.platform != "linux":
-        print(_USAGE, file=sys.stderr)
-        return 2
-    return _finish(_Supervisor(_ADAPTERS, _DEADLINES).run())
+    return launch(argv, _USAGE, _ADAPTERS, PHASES)
 
 
 if __name__ == "__main__":

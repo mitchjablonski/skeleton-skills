@@ -218,6 +218,18 @@ and all other slots are empty, so it stops at `preflight` with
 `prerequisite-unavailable`. It is not a supported launcher, and nothing in
 `skel` starts it. Run it as `/usr/bin/python3 -I -S lib/strict-launcher.py`.
 
+**Approval-only command.** `/usr/bin/python3 -I -S lib/strict-launcher-approve.py` will be
+where a person approves a skeleton, with no agent running. **It only refuses:** every slot
+is empty, so it stops at `preflight`.
+- **Same supervisor, own table.** Its phases are `preflight` to `browser`, then `stop`.
+- **No `agent` or `restart`.** The supervisor never runs a phase outside the command's
+  fixed list, even if a table holds an adapter for it.
+- **A wrong list refuses** at `preflight` with `evidence-invalid`, before any adapter runs. It
+  must keep the launcher's order, without repeats, and may leave out only `listener`,
+  `browser`, `agent` and `restart`.
+- **No switch between the two.** Neither command takes an argument or reads the
+  environment, so the file that is run decides.
+
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
 - `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "leftovers", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
@@ -562,6 +574,52 @@ worker. It returns exactly:
 | `evidence-invalid` | A skeleton, no lease check from `history`, another Node file, or Node inside the workspace or store |
 | `step-failed` | Node didn't start |
 | `store-outcome-unknown` | The lease check didn't answer yes, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
+
+### Stopping an approval
+
+`lib/strict-launcher-approval-stop.py` is the `stop` phase for a run that approves a skeleton
+with no agent. **Its slot is still empty.** An ordinary launch keeps its own `stop`,
+which must prove the agent's exit first.
+
+1. It checks that the run opened a skeleton, at the selection that `history` published.
+2. It retires the authority, as above. That also ends the console's channel and the listener.
+   The authority's answer has no instance ID, so this phase copies it from the opening
+   selection. The proof that it's the same instance is the worker's own recheck of the store.
+3. It publishes `schema` (`strict-launcher-approval-stop/v1`) and `selection`, the final state with
+   the same eight fields as `history`'s.
+
+**Accepted final states:** the one the run opened, or a higher revision of the same project,
+session, round and authority instance. That is a recapture if it is still a skeleton, and an
+approval if it is a fill.
+
+**Not proven here:** that any process other than the authority has exited. The launcher proves
+that next, and only then may the history lease be closed with `selection`.
+
+**What the command then says.** One fixed line, chosen only from the phase in `selection`, so
+it's the same however the session ended, Ctrl-C included:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Approved: the final state is a fill |
+| 1 | A refusal, or the result couldn't be read. Never assume an approval |
+| 2 | Wrong usage. Nothing was started |
+| 3 | Stopped cleanly, but not approved |
+| Any other | Unknown, for example after a signal killed the command. Never assume an approval |
+
+If the line can't be printed, as with a full disk or a closed pipe, the exit code stays the
+same. Ctrl-C is ignored once the run has ended.
+
+| Refusal | Cause |
+| --- | --- |
+| `prerequisite-unavailable` | No `history` or `authority` record |
+| `evidence-invalid` | The run didn't open a skeleton, or the authority opened another state |
+| `store-outcome-unknown` | The authority didn't settle, or its final state isn't an accepted one |
+
+Once terminal input has opened, the launcher reports every refusal as `store-outcome-unknown`.
+After a refusal from this phase the files are kept, and an operator has to look at the
+history. The launcher can also refuse after this phase succeeded, if an exit isn't proven or
+a release fails. In the second case the other releases have already run, so the scratch
+directory may be gone.
 
 ## Console phase
 
