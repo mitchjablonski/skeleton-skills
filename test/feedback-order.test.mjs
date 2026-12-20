@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync, spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { addSession, storeFeedback, takeFeedback, mergeRecords, lastReview, queueDir, historyDir, withFeedbackLock } from "../lib/feedback.mjs";
 import { readState } from "../lib/state.mjs";
 const BIN = fileURLToPath(new URL("../bin/skel.mjs", import.meta.url));
@@ -109,6 +110,7 @@ test("corrupt counter recovers verified maximum; duplicate ordinals refuse", t =
 test("serve replaces verified clock-only server instead of silently reusing it", { timeout: 60000 }, async t => {
   const { root } = fixture(t);
   const old = spawn(process.execPath, ["-e", 'const http=require("http");const server=http.createServer((req,res)=>res.end(JSON.stringify({serverId:"clock-only",pid:process.pid,feedbackEnabled:true,storeProtocol:2})));server.listen(0,"127.0.0.1",()=>console.log(server.address().port));']);
+  const replaced = new Promise(resolve => old.once("exit", () => resolve(true)));
   let current;
   try {
     const port = await new Promise((resolve, reject) => {
@@ -116,13 +118,19 @@ test("serve replaces verified clock-only server instead of silently reusing it",
       old.stdout.once("data", data => { clearTimeout(timer); resolve(Number(String(data).trim())); });
     });
     fs.writeFileSync(path.join(root, ".skeleton/serve.json"), JSON.stringify({ url: `http://127.0.0.1:${port}/`, serverId: "clock-only", pid: old.pid }));
-    current = spawn(process.execPath, ["--import", "data:text/javascript,Date.now=(()=>{let n=-1000;return()=>--n})()", BIN, "serve", "--send", "--port", "0"], { cwd: root, env: process.env });
+    // No limit on the old server's answer: if the machine stalls for 1.5 s, serve rightly refuses
+    // to replace it. skel.test.mjs tests that refusal.
+    const preload = "Date.now=(()=>{let n=-1000;return()=>--n})();AbortSignal.timeout=()=>new AbortController().signal";
+    current = spawn(process.execPath, ["--import", "data:text/javascript," + preload, BIN, "serve", "--send", "--port", "0"], { cwd: root, env: process.env });
     const url = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("replacement start timeout")), 15000);
-      let output = "";
+      let output = "", errors = "";
       current.stdout.on("data", data => { output += data; const match = output.match(/http:\/\/127\.0\.0\.1:\d+\//); if (match) { clearTimeout(timer); resolve(match[0]); } });
-      current.on("exit", code => { clearTimeout(timer); reject(new Error("server exited " + code)); });
+      current.stderr.on("data", data => { errors += data; });
+      // "close" comes after both streams have ended, so nothing it printed is missing.
+      current.on("close", (code, signal) => { clearTimeout(timer); reject(new Error(`server exited ${code ?? signal}: ${errors}${output}`)); });
     });
+    assert.ok(await Promise.race([replaced, delay(10000, false, { ref: false })]), "the old server was stopped, not left running");
     const token = JSON.parse(fs.readFileSync(path.join(root, ".skeleton/serve.json"), "utf8")).token;
     const headers = { "x-skeleton-token": token };
     const version = await (await fetch(new URL("api/version", url), { headers })).json();
