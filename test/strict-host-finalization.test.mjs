@@ -564,7 +564,14 @@ function stageManagedFinalization(t) {
 function checkManagedSelection(t, role) {
   const { directory, completed, receipt, args, checkedWorker } = stageManagedFinalization(t);
   const result = JSON.parse(checkedWorker(role, args));
-  assert.deepEqual(result, { finalCaptureVersion: receipt.finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion });
+  const expected = { finalCaptureVersion: receipt.finalCaptureVersion, stopEvidenceVersion: receipt.stopEvidenceVersion };
+  if (role === "check-finalization-retries") {
+    expected.retries = {
+      beforeRecord: { kind: "unavailable" }, beforeSelection: { kind: "selection", current: null },
+      reopenedCapture: receipt.finalCaptureVersion, recordedAgain: true, repeatedBegin: "completed",
+    };
+  }
+  assert.deepEqual(result, expected);
   const pointer = JSON.parse(fs.readFileSync(path.join(directory, "managed-publication", "current.json"), "utf8"));
   assert.equal(fs.readFileSync(path.join(directory, "managed-outputs", pointer.outputVersion, "plan.js"), "utf8"), completed);
 }

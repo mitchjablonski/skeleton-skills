@@ -235,7 +235,7 @@ test("pure text layer loaded only by the disabled control session", () => {
   assert.deepEqual([...src.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]), ["./strict-protocol.mjs"]);
   for (const bad of [/node:/, /process\./, /fetch\(/, /crypto|hmac/i]) assert.doesNotMatch(src, bad);
   for (const dir of ["lib", "bin"]) for (const f of readdirSync(new URL(`../${dir}/`, import.meta.url)))
-    if (dir !== "lib" || !["strict-control-console.mjs", "strict-control-session.mjs"].includes(f))
+    if (dir !== "lib" || !["strict-control-console.mjs", "strict-control-session.mjs", "strict-launcher-console-worker.mjs"].includes(f))
       assert.doesNotMatch(readFileSync(new URL(`../${dir}/${f}`, import.meta.url), "utf8"), /strict-control-(console|session)/, f);
 });
 

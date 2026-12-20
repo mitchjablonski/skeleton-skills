@@ -439,6 +439,102 @@ Can wait:
 - **8.** `bind_stop_reconciliation` runs Node by path, not through `run_pinned_helper`. Should it change?
 - **10.** Should the project identity leave out the device number, as the mount approval does?
 
+## Console phase
+
+`lib/strict-launcher-console.py` and `lib/strict-launcher-console-worker.mjs`
+are provisional adapters (**`sts-r6in`**). **`lib/strict-launcher.py` still
+has `None` in its `console` slot**, nothing in `skel` imports them, and
+strict status remains `unverified`.
+
+**What it does.** It validates the published `preflight` Node pin, `directories`
+excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
+`stage_console` from `#602` in `lib/strict-protected-generation.py`), and a
+host-supplied raw PTY **factory** (zero-argument callable returning a
+`PrivateTerminal` or descriptor dict with a callable `release`, owned via
+`context.own` so even interrupted acquisition such as `SIGTERM` during setup
+releases it; ready-made dicts and `PrivateTerminal` instances passed directly
+are refused, and `_release_terminal` returns `True` only after a proven
+release — never falling through on a missing callback). It also
+allocates and owns a dedicated gate pipe plus a duplicate of the PTY slave
+descriptor for the readiness-side input admission signal (`#75` comment
+`7878656616`). It then calls `stage_console(stage, launch_console, refresh=True,
+launch_check=True)` and starts `strict-launcher-console-worker.mjs` through
+`own_pinned_child(..., lasting=True)` with `make_pdeathsig_preexec()`
+(`PR_SET_PDEATHSIG` = `SIGKILL`), empty environment, `cwd="/"`, and only the
+six staging descriptors, the terminal descriptor, and the gate pipe read end
+inherited (8 descriptors total).
+- **Published value:** the `Generation` returned by `stage_console`, with its
+  initial report unread, both `restart` (readiness) and `launch` (agent
+  admission) challenge pipes open, and a single-use zero-argument
+  `generation.accept_input()` attached before `publish()`.
+  `generation.close_reports()` and the gate resources are owned on the
+  launcher's teardown stack (closing the gate read end in the parent right
+  after spawn so only the worker holds it).
+- **Non-destructive liveness check:** checks both `authority` and `console`
+  survival with `os.waitid(WEXITED | WNOHANG | WNOWAIT)` rather than `poll()`, so
+  neither `stage.authority` nor `console` is reaped externally and
+  `own_pinned_child`'s exit-proof latch stays intact (teardown reports
+  `stopped`, not `unproven`, when an exited child is proven gone).
+- **Parent-death cascade (`#75` comment `7860463153`):** if the launcher dies
+  (even while the console is `SIGSTOP`ped), `PR_SET_PDEATHSIG` kills the
+  console, closing the unnamed socketpair so the authority reads EOF and exits.
+- **Readiness-side input gate (`#75` comment `7878656616`, `#609`):** the
+  console worker starts **no** read on `terminalFd` before its readiness reply
+  (`restartReportFd`) closes after a live initial report and it receives exact
+  byte `0x01` followed by EOF on `gateFd`. `generation.accept_input()` checks
+  that both peers are still running (non-reaping), runs
+  `termios.tcflush(TCIFLUSH)` once through its duplicate slave descriptor,
+  writes exact `0x01`, closes the gate writer and duplicate slave, and returns
+  literal `True` (single-use; later calls or errors return `False`). Empty EOF,
+  malformed bytes, extra data, or data arriving before readiness closes refuses
+  admission with no banner and no terminal reads. Only after admission does the
+  worker print `CONTROL_BANNER` and attach an epoll-backed `tty.ReadStream`
+  (not a blocking `fs.createReadStream` threadpool read), so an idle console
+  exits promptly when the authority dies or `finish()` runs, without requiring
+  a keystroke. The `launch` challenge remains unused for `#604`.
+
+**Terminal boundary checks.** The adapter requires an open, unbuffered
+`io.FileIO` wrapping a character device under `/dev/pts/<N>` (fd `> 2`,
+`os.isatty`, owned by `os.geteuid()`, not overlapping `/mnt` or excluded roots),
+opened `O_RDWR` without `O_NONBLOCK`, in raw mode (`ECHO | ICANON | ISIG` all
+cleared). When `acquireCtty=True` (Candidate B, launcher-created
+`PrivateTerminal`), mode must be owner-only (`st_mode & 0o077 == 0`) and
+`TIOCSCTTY` runs in `preexec_fn` after `setsid()`. When `acquireCtty=False`
+(Candidate A), world access is refused (`st_mode & 0o007 == 0`).
+
+**What is not proven here.** This adapter does not attach a visible terminal
+emulator window, does not defend against `TIOCSTI` or hostile same-UID
+processes, does not prove human origin for typed input, and does not provide
+durable pending-request recovery across console loss. Note also:
+- **Unread terminal backpressure:** if nothing reads the PTY output side and the
+  kernel buffer fills, writing the banner or session output can block the
+  worker so the `launch` challenge times out and refuses safely.
+- **Candidate A terminal restoration:** nothing in this adapter yet restores
+  raw mode on exit or teardown for a borrowed Candidate A terminal.
+- **Test stand-in authority:** the stand-in in `test/strict-launcher-console.test.mjs`
+  does not implement `retire(seconds)` (`#75` comment `7878477217`).
+
+**Decisions & open questions (`#607` `7878608852`, `7878625759`, `7878783617`):**
+1. **Candidate A vs Candidate B:** B stays the private rehearsal; A is the
+   proposed first human seat (dedicated clean terminal, no `TIOCSCTTY`,
+   explicit host ownership and restoration, foreground/session qualification
+   before attachment). Both stay disabled.
+2. **Candidate A session model:** confirm foreground/session qualification
+   before attachment (`own_pinned_child` uses `start_new_session=True`), and
+   decide who owns raw-mode restoration.
+3. **Pre-readiness PTY input policy:** implemented via Codex's `accept_input`
+   gate pipe (`#75` `7878656616`, `#609`). Open follow-up from Claude: because
+   `tcflush` cannot clear bytes still buffered inside the human's terminal
+   program, consider requiring a fresh word shown after the banner before
+   accepting a decision if a paste is split in two (awaiting Codex's decision).
+4. **Worker inside `project`:** the worker path check currently excludes
+   `storeParent`, `scratch`, and `privatePath`, but does not exclude `project`.
+   Open question: should `worker` inside `project` also be refused?
+5. **`stage_authority` / `stage_console` split:** confirmed and merged in
+   `#602` (`fb5a3502`).
+6. **Non-terminal residuals & `allowSelfOwned`:** residuals confirmed;
+   `preflight` remains the only `allowSelfOwned` source.
+
 ## Listener phase
 
 `lib/strict-launcher-listener.py` is a draft adapter. **Its slot is still
