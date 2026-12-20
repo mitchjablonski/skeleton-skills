@@ -886,6 +886,24 @@ for killed, code in ((True, "step-failed"), (False, "prerequisite-unavailable"))
     assert run_with({"listener": leaves_one, "browser": browser(killed), "agent": agent}) == refusal("agent", code, "stopped")
     assert ("ran" in seen) is not killed and not os.path.exists("/proc/%d" % seen["descendant"]), seen
 
+from types import SimpleNamespace
+# A wrap that raises leaves its child owned by nobody, so it is stopped and reaped first.
+def wraps(fails):
+    def listener(c):
+        def wrap(process, stop, exited):
+            seen.append(process)
+            if fails:
+                raise KeyboardInterrupt()
+            return SimpleNamespace(stop=lambda: stop(process), exited=lambda: exited(process))
+        own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "setInterval(() => {}, 1000)"], allow_self_owned=True, wrap=wrap)
+        assert seen[0].returncode is None  # Still running once it is owned.
+        return ok(c)
+    return listener
+for fails, expected in ((True, refusal("listener", "step-failed", "unproven")), (False, refusal("agent", "prerequisite-unavailable", "stopped"))):
+    seen = []
+    assert run_with({"listener": wraps(fails), "browser": ok, "agent": lambda c: {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}}) == expected
+    assert seen[0].returncode == -signal.SIGKILL, seen[0].returncode
+
 names = exec_mod["_make_group_controls"].__globals__
 def dead_leader():
     child = subprocess.Popen(["/bin/true"], start_new_session=True)
