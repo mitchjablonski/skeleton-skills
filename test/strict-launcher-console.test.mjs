@@ -138,83 +138,8 @@ SELECTION = {
 }
 SELECTION["authorityInstanceId"] = "c" * 64
 
-USES_REAL_STAGE = "stage_console" in gen_mod and "stage_authority" in gen_mod
-if os.environ.get("REQUIRE_REAL_STAGE_CONSOLE") == "1" and not USES_REAL_STAGE:
-    raise AssertionError("expected real stage_console in lib/strict-protected-generation.py")
-if USES_REAL_STAGE:
-    stage_authority = gen_mod["stage_authority"]
-    stage_console = gen_mod["stage_console"]
-else:
-    # Exact test shim of #75 comment 7877138852 / 53b67cc reusing real Generation, _Challenge, _pipe.
-    _Generation = gen_mod["Generation"]
-    _Challenge = gen_mod["_Challenge"]
-    _pipe = gen_mod["_pipe"]
-
-    class _AuthorityStage:
-        def __init__(self, enrollment, authority, reconcile_history, console_end, descriptors):
-            self.enrollment, self.authority, self.reconcile_history = enrollment, authority, reconcile_history
-            self.descriptors = frozenset(descriptors)
-            self._console_end = console_end
-
-        def _take(self):
-            console_end, self._console_end = self._console_end, None
-            if console_end is None:
-                raise RuntimeError("console already staged or stage closed")
-            return console_end
-
-        def close(self):
-            console_end, self._console_end = self._console_end, None
-            if console_end is not None:
-                console_end.close()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            self.close()
-
-    def stage_authority(enrollment, launch_authority, *, reconcile_history):
-        if enrollment is None or not callable(reconcile_history) or reconcile_history(enrollment) is not True:
-            raise RuntimeError("store-outcome-unknown")
-        with ExitStack() as peers:
-            left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-            peers.enter_context(left)
-            peers.enter_context(right)
-            descriptors = {os.readlink(f"/proc/self/fd/{left.fileno()}")}
-            authority = launch_authority(left.fileno())
-            left.close()
-            stage = _AuthorityStage(enrollment, authority, reconcile_history, right, descriptors)
-            peers.pop_all()
-            return stage
-
-    def stage_console(stage, launch_console, *, refresh=False, launch_check=False):
-        take = getattr(stage, "_take", None)
-        if take is None:
-            raise RuntimeError("authority stage unavailable")
-        with ExitStack() as peers, ExitStack() as reports:
-            right = peers.enter_context(take())
-            descriptors = set(stage.descriptors)
-            reader, write = _pipe(peers, reports, parent_reads=True)
-            console_fds = (right.fileno(), write)
-
-            def challenge():
-                nonlocal console_fds
-                request, signal_read = _pipe(peers, reports, parent_reads=False)
-                response, response_write = _pipe(peers, reports, parent_reads=True)
-                console_fds += (signal_read, response_write)
-                return _Challenge(request, response)
-
-            restart = challenge() if refresh else None
-            launch = challenge() if launch_check else None
-            descriptors.update(os.readlink(f"/proc/self/fd/{fd}") for fd in console_fds)
-            console = launch_console(console_fds)
-            generation = _Generation(
-                stage.enrollment, stage.authority, console, reader, frozenset(descriptors),
-                reconcile_history=stage.reconcile_history, launch=launch, restart=restart,
-            )
-            peers.close()
-            reports.pop_all()
-            return generation
+stage_authority = gen_mod["stage_authority"]
+stage_console = gen_mod["stage_console"]
 
 def held_fds():
     return {fd: os.readlink("/proc/self/fd/" + fd) for fd in os.listdir("/proc/self/fd")
@@ -421,7 +346,7 @@ function runPy(code, node, storeBase) {
     cwd: ROOT,
     input: payload,
     encoding: "utf8",
-    env: process.env.REQUIRE_REAL_STAGE_CONSOLE === "1" ? { REQUIRE_REAL_STAGE_CONSOLE: "1" } : {},
+    env: {},
     timeout: 45_000,
     killSignal: "SIGKILL",
   });
@@ -438,7 +363,7 @@ const t = (name, fn) => storeTest(name, linux, async (tCtx) => {
   fn(node, base);
 });
 
-t("console slot stays empty, default adapter refuses, and missing stage_console refuses", (node, base) => {
+t("console slot stays empty, default adapter refuses, and console never calls poll()", (node, base) => {
   runPy(String.raw`
 import pathlib
 assert launcher["_ADAPTERS"]["console"] is None
@@ -454,22 +379,14 @@ for top in ("bin", "lib", "hooks", "skills", "agents", ".claude-plugin"):
         text = p.read_text(encoding="utf-8", errors="replace")
         assert "strict-launcher-console" not in text, rel
 
+# Non-reaping contract: lib/strict-launcher-console.py must never call .poll().
+assert ".poll(" not in pathlib.Path("lib/strict-launcher-console.py").read_text(encoding="utf-8")
+
 base, sp, pj, sc, pr = make_dirs()
 # Default console refuses prerequisite-unavailable.
 ad = make_adapters(base, console_fn=console_mod["console"])
 res = rehearse(ad)
 assert (res["phase"], res["code"], res["cleanup"]) == ("console", "prerequisite-unavailable", "stopped"), res
-
-# Explicit None stage_console when library lacks it refuses prerequisite-unavailable.
-fake_gen = {}
-old_gen = console_mod["make_console"].__globals__["_GENERATION"]
-console_mod["make_console"].__globals__["_GENERATION"] = fake_gen
-try:
-    ad = make_adapters(base, console_fn=make_console(lambda c: (_ for _ in ()).throw(AssertionError("should not call select"))))
-    res = rehearse(ad)
-    assert (res["phase"], res["code"], res["cleanup"]) == ("console", "prerequisite-unavailable", "stopped"), res
-finally:
-    console_mod["make_console"].__globals__["_GENERATION"] = old_gen
 
 # Non-callable select and non-callable stage_console refuse evidence-invalid.
 ad = make_adapters(base, console_fn=make_console("not-callable"))
@@ -613,31 +530,7 @@ with open(child_script, "w", encoding="utf-8") as fh:
         "gen_mod = runpy.run_path('lib/strict-protected-generation.py')\n"
         "seccomp_mod = runpy.run_path('lib/strict-desktop-seccomp.py')\n"
         "runtime_mod = runpy.run_path('lib/strict-runtime-policy.py')\n"
-        "if 'stage_console' in gen_mod:\n"
-        "    stage_authority, stage_console = gen_mod['stage_authority'], gen_mod['stage_console']\n"
-        "else:\n"
-        "    _G, _C, _P = gen_mod['Generation'], gen_mod['_Challenge'], gen_mod['_pipe']\n"
-        "    class _S:\n"
-        "        def __init__(self, e, a, r, c, d): self.enrollment, self.authority, self.reconcile_history, self._c, self.descriptors = e, a, r, c, frozenset(d)\n"
-        "        def _take(self): c, self._c = self._c, None; assert c is not None; return c\n"
-        "        def close(self): c, self._c = self._c, None; c and c.close()\n"
-        "    def stage_authority(e, la, *, reconcile_history):\n"
-        "        l, r = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-        "        d = {os.readlink(f'/proc/self/fd/{l.fileno()}')}\n"
-        "        a = la(l.fileno()); l.close()\n"
-        "        return _S(e, a, reconcile_history, r, d)\n"
-        "    def stage_console(s, lc, *, refresh=False, launch_check=False):\n"
-        "        with ExitStack() as p, ExitStack() as rp:\n"
-        "            r = p.enter_context(s._take()); d = set(s.descriptors)\n"
-        "            rd, wr = _P(p, rp, parent_reads=True); fds = (r.fileno(), wr)\n"
-        "            def ch():\n"
-        "                nonlocal fds\n"
-        "                rq, sr = _P(p, rp, parent_reads=False); rs, rw = _P(p, rp, parent_reads=True)\n"
-        "                fds += (sr, rw); return _C(rq, rs)\n"
-        "            rst = ch() if refresh else None; ln = ch() if launch_check else None\n"
-        "            d.update(os.readlink(f'/proc/self/fd/{fd}') for fd in fds)\n"
-        "            co = lc(fds); g = _G(s.enrollment, s.authority, co, rd, frozenset(d), reconcile_history=s.reconcile_history, launch=ln, restart=rst)\n"
-        "            p.close(); rp.pop_all(); return g\n"
+        "stage_authority, stage_console = gen_mod['stage_authority'], gen_mod['stage_console']\n"
         "STATE = {'protocolVersion':2,'projectId':'p','sessionId':'s','reviewRoundId':'r','phase':'skeleton','reviewVersion':'a'*64,'captureVersion':'b'*64,'approvedVersion':None,'approvedCaptureVersion':None,'revision':0}\n"
         "SEL = {k: STATE[k] for k in ('projectId','sessionId','reviewRoundId','phase','reviewVersion','captureVersion','revision')}; SEL['authorityInstanceId'] = 'c'*64\n"
         "obs = {'platform':'Linux','kernel_release':'6.6.0-test','machine':'x86_64','uid':str(os.geteuid()),'gid':str(os.getegid()),'client_role':'pinned-cli','client_entrypoint_sha256':'1'*64,'client_sha256':'2'*64,'client_version':'1.0.0','node_sha256':DATA['nodeSha'],'node_version':DATA['nodeVersion'],'bwrap_sha256':'3'*64,'bwrap_version':'0.9.0','filesystem_type':'ext4','filesystem_source_sha256':'4'*64,'mount_options_sha256':'5'*64,'namespace_types':'user,mnt,pid,net,ipc,uts','userns_max':'1000','unprivileged_userns_clone':'1'}\n"
@@ -725,12 +618,23 @@ assert res["phase"] == "browser" and res["code"] == "step-failed" and res["clean
 
 t("stage/select/terminal boundary single-cause refusals", (node, base) => {
   runPy(String.raw`
-# Positive control helper
+before = held_fds()
+
+# Positive control helper (also exercises callable terminal factory form)
 def ok_run():
     base, sp, pj, sc, pr = make_dirs()
     assert rehearse(make_adapters(base)) is None
 
 ok_run()
+base, sp, pj, sc, pr = make_dirs()
+assert rehearse(make_adapters(base, select_fn=lambda c: {"stage": c.published("authority")["stage"], "terminal": PrivateTerminal.open})) is None
+
+# Callable terminal factory raising OSError -> prerequisite-unavailable with zero leaks
+base, sp, pj, sc, pr = make_dirs()
+def failing_open():
+    raise OSError("no ptys")
+r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": c.published("authority")["stage"], "terminal": failing_open}))
+assert (r["phase"], r["code"], r["cleanup"]) == ("console", "prerequisite-unavailable", "stopped"), r
 
 # Missing preflight / directories
 base, sp, pj, sc, pr = make_dirs()
@@ -749,6 +653,16 @@ for bad in (None, [], {"stage": None}, {"stage": object(), "terminal": object(),
     r = rehearse(make_adapters(base, select_fn=lambda c, b=bad: b))
     assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), (bad, r)
 
+# Pre-opened terminal with release is closed by launcher even when chosen has an extra key
+base, sp, pj, sc, pr = make_dirs()
+_t_extra = PrivateTerminal.open()
+try:
+    r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": c.published("authority")["stage"], "terminal": _t_extra.descriptor(), "extra": 1}))
+    assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+    assert _t_extra.slave.closed and _t_extra.master.closed, "terminal not closed on extra-key refusal"
+finally:
+    _t_extra.close()
+
 base, sp, pj, sc, pr = make_dirs()
 r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": None, "terminal": None}))
 assert (r["phase"], r["code"]) == ("console", "prerequisite-unavailable"), r
@@ -757,16 +671,17 @@ base, sp, pj, sc, pr = make_dirs()
 r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": c.published("authority")["stage"], "terminal": None}))
 assert (r["phase"], r["code"]) == ("console", "prerequisite-unavailable"), r
 
-# Bad stage object
+# Bad stage object (verify console owns and closes terminal before test cleanup)
 base, sp, pj, sc, pr = make_dirs()
 _t_bad_stage = PrivateTerminal.open()
 try:
     r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": object(), "terminal": _t_bad_stage.descriptor()}))
     assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+    assert _t_bad_stage.slave.closed and _t_bad_stage.master.closed, "terminal not closed on bad stage"
 finally:
     _t_bad_stage.close()
 
-# Already-used/closed stage
+# Already-used/closed stage (verify console owns and closes terminal before test cleanup)
 base, sp, pj, sc, pr = make_dirs()
 _terms = []
 def closed_stage_select(c):
@@ -778,29 +693,94 @@ def closed_stage_select(c):
 try:
     r = rehearse(make_adapters(base, select_fn=closed_stage_select))
     assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+    assert _terms[0].slave.closed and _terms[0].master.closed, "terminal not closed on closed stage"
 finally:
     for _t in _terms:
         _t.close()
 
-# Dead authority before console launch
+# Helper: stand-in authority owned via own_pinned_child so external .poll() flips cleanup to "unproven"
+def make_pinned_authority_adapter(enr, *, rc_seen):
+    def pinned_auth(c):
+        stage = c.own(
+            lambda: stage_authority(
+                enr,
+                lambda fd: exec_mod["own_pinned_child"](
+                    c, DATA["nodeBin"], DATA["nodeSha"],
+                    ["--input-type=module", "-e", DATA["authorityJs"], str(fd), json.dumps(AUTH_STATE), "", ""],
+                    excluded_roots=(), allow_self_owned=True, pass_fds=(fd,), cwd=os.getcwd(), lasting=True,
+                ),
+                reconcile_history=lambda e: e is enr,
+            ),
+            lambda s: (s.close(), True)[1],
+        )
+        # Spy on own_pinned_child's registered exited callback to prove returncode is still None before teardown.
+        child_rec = c._supervisor.children[-1]
+        orig_exited = child_rec.exited
+        def spy_exited(h):
+            if not rc_seen:
+                rc_seen.append(h.returncode)
+            return orig_exited(h)
+        child_rec.exited = spy_exited
+        c.publish({
+            "schema": "strict-launcher-authority/v1",
+            "process": stage.authority,
+            "stage": stage,
+            "binding": dict(STATE),
+            "updates": None,
+        })
+        return {"phase": "authority", "ok": True}
+    return pinned_auth
+
+# Dead authority BEFORE console launch (unreaped! Must NOT be reaped by console)
 base, sp, pj, sc, pr = make_dirs()
-_terms = []
+_terms, _rc_pre = [], []
+_enr_pre = object()
 def dead_auth_select(c):
     s = c.published("authority")["stage"]
-    s.authority.kill()
-    s.authority.wait(5)
+    os.kill(s.authority.pid, signal.SIGKILL)
+    assert wait_for_waitable_child(s.authority.pid, timeout=5.0)
     t = PrivateTerminal.open()
     _terms.append(t)
     return {"stage": s, "terminal": t.descriptor()}
 try:
-    r = rehearse(make_adapters(base, select_fn=dead_auth_select))
-    assert (r["phase"], r["code"]) == ("console", "step-failed"), r
+    ad = make_adapters(base, enrollment=_enr_pre, select_fn=dead_auth_select)
+    ad["authority"] = make_pinned_authority_adapter(_enr_pre, rc_seen=_rc_pre)
+    r = rehearse(ad)
+    assert (r["phase"], r["code"], r["cleanup"]) == ("console", "step-failed", "stopped"), r
+    assert _rc_pre and _rc_pre[0] is None, f"console reaped authority before teardown: {_rc_pre}"
+    assert _terms[0].slave.closed and _terms[0].master.closed, "terminal not closed on dead authority"
 finally:
     for _t in _terms:
         _t.close()
 
+# Authority exits DURING staging (unreaped! Must NOT be reaped by console)
+base, sp, pj, sc, pr = make_dirs()
+_terms_mid, _rc_mid = [], []
+_enr_mid = object()
+def mid_stage_kill(stage, launch_console, *, refresh=False, launch_check=False):
+    def wrap(fds):
+        p = launch_console(fds)
+        os.kill(stage.authority.pid, signal.SIGKILL)
+        assert wait_for_waitable_child(stage.authority.pid, timeout=5.0)
+        return p
+    return stage_console(stage, wrap, refresh=refresh, launch_check=launch_check)
+def mid_select(c):
+    t = PrivateTerminal.open()
+    _terms_mid.append(t)
+    return {"stage": c.published("authority")["stage"], "terminal": t.descriptor()}
+try:
+    ad = make_adapters(base, enrollment=_enr_mid, select_fn=mid_select, stage_fn=mid_stage_kill)
+    ad["authority"] = make_pinned_authority_adapter(_enr_mid, rc_seen=_rc_mid)
+    r = rehearse(ad)
+    assert (r["phase"], r["code"], r["cleanup"]) == ("console", "step-failed", "stopped"), r
+    assert _rc_mid and _rc_mid[0] is None, f"console reaped authority during staging: {_rc_mid}"
+    assert _terms_mid[0].slave.closed and _terms_mid[0].master.closed, "terminal not closed on mid-staging authority exit"
+finally:
+    for _t in _terms_mid:
+        _t.close()
+
 # Terminal descriptor shape & type checks
-def bad_term(mutate, expected="evidence-invalid"):
+def bad_term(mutate, expected="evidence-invalid", expect_closed=True):
     base, sp, pj, sc, pr = make_dirs()
     terms = []
     def sel(c):
@@ -811,16 +791,18 @@ def bad_term(mutate, expected="evidence-invalid"):
     try:
         r = rehearse(make_adapters(base, select_fn=sel))
         assert (r["phase"], r["code"]) == ("console", expected), r
+        if expect_closed:
+            assert terms[0].slave.closed and terms[0].master.closed, "terminal not closed before test cleanup"
     finally:
         for t in terms:
             t.close()
 
-bad_term(lambda t: None, expected="prerequisite-unavailable")
-bad_term(lambda t: [])
+bad_term(lambda t: None, expected="prerequisite-unavailable", expect_closed=False)
+bad_term(lambda t: [], expect_closed=False)
 bad_term(lambda t: {**t.descriptor(), "extra": 1})
 bad_term(lambda t: {**t.descriptor(), "acquireCtty": 1})
 bad_term(lambda t: {**t.descriptor(), "closeAfterSpawn": "yes"})
-bad_term(lambda t: {**t.descriptor(), "release": "nope"})
+bad_term(lambda t: {**t.descriptor(), "release": "nope"}, expect_closed=False)
 bad_term(lambda t: {**t.descriptor(), "tty": t.slave.fileno()})  # raw int, not FileIO
 bad_term(lambda t: (t.slave.close(), t.descriptor())[1])  # closed FileIO
 
@@ -927,6 +909,7 @@ finally:
     holder.wait(5)
     holder_sf.close()
     holder_mf.close()
+assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
 });
 

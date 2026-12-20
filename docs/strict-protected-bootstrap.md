@@ -373,30 +373,39 @@ has `None` in its `console` slot**, nothing in `skel` imports them, and
 strict status remains `unverified`.
 
 **What it does.** It validates the published `preflight` Node pin, `directories`
-excluded roots, the staged `AuthorityStage` (`#75` comment `7877138852`,
-`stage_console` on `claude/75-generation-split` at `53b67cc`), and a host-supplied raw PTY
-descriptor. It then calls `stage_console(stage, launch_console, refresh=True,
-launch_check=True)` and starts `strict-launcher-console-worker.mjs` through
-`own_pinned_child(..., lasting=True)` with `make_pdeathsig_preexec()` (`PR_SET_PDEATHSIG`
-= `SIGKILL`), empty environment, `cwd="/"`, and only the six staging descriptors
-plus the terminal descriptor inherited.
+excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
+`stage_console` from `#602` in `lib/strict-protected-generation.py`), and a
+host-supplied raw PTY (either a callable factory owned via `context.own` from
+acquisition, or a pre-opened descriptor dict whose callable `release` is
+registered immediately on return from `select(context)` before validating
+`stage`, `authority`, or `tty`, so refusal paths also close it). It then calls
+`stage_console(stage, launch_console, refresh=True, launch_check=True)` and
+starts `strict-launcher-console-worker.mjs` through `own_pinned_child(...,
+lasting=True)` with `make_pdeathsig_preexec()` (`PR_SET_PDEATHSIG` = `SIGKILL`),
+pre-spawn `termios.tcflush(TCIFLUSH)`, empty environment, `cwd="/"`, and only
+the six staging descriptors plus the terminal descriptor inherited.
 - **Published value:** the `Generation` returned by `stage_console`, with its
   initial report unread and both `restart` (readiness) and `launch` (agent
   admission) challenge pipes open. `generation.close_reports()` is owned on the
   launcher's teardown stack before validation finishes.
-- **Non-destructive liveness check:** checks console survival with
-  `os.waitid(WEXITED | WNOHANG | WNOWAIT)` rather than `proc.poll()`, so
-  `own_pinned_child`'s exit-proof latch is preserved and teardown reports
-  `stopped` (not `unproven`) when an already-exited console is proven gone.
+- **Non-destructive liveness check:** checks both `authority` and `console`
+  survival with `os.waitid(WEXITED | WNOHANG | WNOWAIT)` rather than `poll()`, so
+  neither `stage.authority` nor `console` is reaped externally and
+  `own_pinned_child`'s exit-proof latch stays intact (teardown reports
+  `stopped`, not `unproven`, when an exited child is proven gone).
 - **Parent-death cascade (`#75` comment `7860463153`):** if the launcher dies
   (even while the console is `SIGSTOP`ped), `PR_SET_PDEATHSIG` kills the
   console, closing the unnamed socketpair so the authority reads EOF and exits.
-- **Bootstrap gating:** the console worker sends its single bootstrap `state()`
-  report on `initialReportFd` and immediately drains and discards any terminal
-  bytes until the readiness challenge (`restartSignalFd`) finishes after a live
-  initial report. Only then does it print `CONTROL_BANNER` and pass terminal
-  bytes into `createControlSession`. Authority EOF or terminal hangup (`SIGHUP`
-  or EOF) ends the console and closes remaining report descriptors.
+- **Bootstrap gating:** the console worker starts draining `terminalFd` before
+  its single bootstrap `state()` call and `closeInitial()`, discarding any
+  terminal bytes until the readiness challenge (`restartSignalFd`) finishes
+  after a live initial report. Only then does it print `CONTROL_BANNER` and pass
+  terminal bytes into `createControlSession`. Authority EOF or terminal hangup
+  (`SIGHUP` or EOF) ends the console and closes remaining report descriptors.
+  *Open delta (item 4, `#607` `7878608852` / `7878625759`):* once Codex posts the
+  readiness-side admission signal contract on `#75`, input reads and the banner
+  will wait for that explicit launcher-to-console signal rather than flipping on
+  `observe` return (leaving the `launch` challenge unused for `#604`).
 
 **Terminal boundary checks.** The adapter requires an open, unbuffered
 `io.FileIO` wrapping a character device under `/dev/pts/<N>` (fd `> 2`,
@@ -412,23 +421,20 @@ emulator window, does not defend against `TIOCSTI` or hostile same-UID
 processes, does not prove human origin for typed input, and does not provide
 durable pending-request recovery across console loss.
 
-**Open questions for Codex review:**
-1. **Candidate A vs Candidate B:** which control window mechanism is adopted,
-   and under Candidate B how does a human attach to the launcher-created PTY?
-2. **Candidate A session model:** `own_pinned_child` always uses
-   `start_new_session=True`, which detaches from the parent shell's controlling
-   terminal; confirm whether Candidate A should keep `acquireCtty=False` on an
-   inherited `0620` TTY or pass a different session arrangement.
-3. **Pre-readiness PTY input policy:** the worker silently discards terminal
-   bytes received before readiness completes (so pre-submitted bytes cannot
-   execute later). Confirm whether discarding is preferred over refusing the
-   session on premature input.
-4. **`stage_authority` / `stage_console` split:** confirm the interface in `#75`
-   comment `7877138852` (and cross-copy `_take` acceptance in `53b67cc`) before
-   attaching either slot.
-5. **Non-terminal residuals:** confirm the list of unproven items above and
-   whether `console` should keep `allowSelfOwned` gated strictly by
-   `preflight["node"]["allowSelfOwned"]`.
+**Decisions & open questions (`#607` `7878608852`, `7878625759`):**
+1. **Candidate A vs Candidate B:** B stays the private rehearsal; A is the
+   proposed first human seat (dedicated clean terminal, no `TIOCSCTTY`,
+   explicit host ownership and restoration, foreground/session qualification
+   before attachment). Both stay disabled.
+2. **Candidate A session model:** confirm foreground/session qualification
+   before attachment (`own_pinned_child` uses `start_new_session=True`).
+3. **Pre-readiness PTY input policy:** discard early bytes only at a proven
+   boundary, otherwise refuse; awaiting Codex's readiness-side admission signal
+   contract on `#75` (must not consume the `launch` challenge).
+4. **`stage_authority` / `stage_console` split:** confirmed and merged in
+   `#602` (`fb5a3502`).
+5. **Non-terminal residuals & `allowSelfOwned`:** residuals confirmed;
+   `preflight` remains the only `allowSelfOwned` source.
 
 ## Listener phase
 

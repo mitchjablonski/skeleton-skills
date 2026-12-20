@@ -33,6 +33,7 @@ _is_canonical_abs = _EXEC["is_canonical_abs"]
 _is_digest = _EXEC["is_digest"]
 _overlaps = _EXEC["overlaps"]
 _PinnedExecError = _EXEC["PinnedExecError"]
+_stage_console = _GENERATION["stage_console"]
 
 _WORKER = _LIB / "strict-launcher-console-worker.mjs"
 _PTS_RE = re.compile(r"^/dev/pts/[0-9]+$")
@@ -120,6 +121,16 @@ def _call_release(release_fn):
     return release_fn() is True
 
 
+def _release_terminal(spec):
+    if isinstance(spec, PrivateTerminal):
+        return spec.close() is True
+    if type(spec) is dict:
+        rel = spec.get("release")
+        if callable(rel):
+            return rel() is True
+    return True
+
+
 def _close_reports(generation):
     generation.close_reports()
     return True
@@ -146,6 +157,9 @@ def _validate_stage(stage):
         return False
     authority = getattr(stage, "authority", None)
     if authority is None or not callable(getattr(authority, "poll", None)):
+        return False
+    pid = getattr(authority, "pid", None)
+    if type(pid) is not int or pid <= 0:
         return False
     if type(getattr(stage, "descriptors", None)) is not frozenset:
         return False
@@ -237,8 +251,13 @@ def _validate_generation(generation, stage, spawned_proc):
 
 def _child_exited_non_destructive(proc):
     """True if `proc` has exited (or been externally reaped) without reaping it."""
+    if getattr(proc, "returncode", None) is not None:
+        return True
+    pid = getattr(proc, "pid", None)
+    if type(pid) is not int or pid <= 0:
+        return True
     try:
-        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:
         return True
 
@@ -246,9 +265,13 @@ def _child_exited_non_destructive(proc):
 def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
     """Build a console phase adapter.
 
-    `select(context)` returns exactly `{"stage": AuthorityStage, "terminal": {...}}`.
-    `stage_console` defaults to `strict-protected-generation.py`'s `stage_console`
-    when available (#75 comment 7877138852).
+    `select(context)` returns exactly `{"stage": AuthorityStage, "terminal": ...}`,
+    where `terminal` is either a callable factory returning a `PrivateTerminal`
+    (or descriptor dict), a pre-opened descriptor dict `{"tty", "acquireCtty",
+    "closeAfterSpawn", "release"}`, or `None`. Pre-opened dicts with a callable
+    `release` are owned immediately on return from `select(context)`, including
+    on validation refusal paths. `stage_console` defaults to the merged
+    `strict-protected-generation.py` implementation (#602).
     """
 
     def adapter(context):
@@ -257,9 +280,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
         if not callable(select):
             return _refuse("evidence-invalid")
 
-        stage_fn = stage_console if stage_console is not None else _GENERATION.get("stage_console")
-        if stage_fn is None:
-            return _refuse("prerequisite-unavailable")
+        stage_fn = _stage_console if stage_console is None else stage_console
         if not callable(stage_fn):
             return _refuse("evidence-invalid")
 
@@ -319,16 +340,40 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
                 pinned.close()
 
         chosen = select(context)
+        # Single owner from the moment a pre-opened terminal descriptor is returned,
+        # including every validation refusal path below.
+        if type(chosen) is dict and type(chosen.get("terminal")) is dict:
+            early_release = chosen["terminal"].get("release")
+            if callable(early_release):
+                context.own(lambda: early_release, _call_release)
+
         if type(chosen) is not dict or frozenset(chosen) != _CHOSEN_KEYS:
             return _refuse("evidence-invalid")
         stage = chosen["stage"]
-        terminal = chosen["terminal"]
-        if stage is None or terminal is None:
+        terminal_spec = chosen["terminal"]
+        if stage is None or terminal_spec is None:
             return _refuse("prerequisite-unavailable")
         if not _validate_stage(stage):
             return _refuse("evidence-invalid")
-        if stage.authority.poll() is not None:
+        if _child_exited_non_destructive(stage.authority):
             return _refuse("step-failed")
+
+        if callable(terminal_spec):
+            def acquire_terminal():
+                try:
+                    return terminal_spec()
+                except OSError as err:
+                    raise context.NotAcquired("terminal-unavailable") from err
+
+            try:
+                acquired = context.own(acquire_terminal, _release_terminal)
+            except context.NotAcquired:
+                return _refuse("prerequisite-unavailable")
+            terminal = acquired.descriptor() if isinstance(acquired, PrivateTerminal) else acquired
+        elif type(terminal_spec) is dict:
+            terminal = terminal_spec
+        else:
+            return _refuse("evidence-invalid")
 
         if type(terminal) is not dict or frozenset(terminal) != _TERMINAL_KEYS:
             return _refuse("evidence-invalid")
@@ -348,9 +393,6 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
         )
         if terminal_fd is None:
             return _refuse("evidence-invalid")
-
-        if release is not None:
-            context.own(lambda: release, _call_release)
 
         spawned = False
         spawned_proc = None
@@ -412,7 +454,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
 
         if not _validate_generation(generation, stage, spawned_proc):
             return _refuse("evidence-invalid")
-        if stage.authority.poll() is not None:
+        if _child_exited_non_destructive(stage.authority):
             return _refuse("step-failed")
         if _child_exited_non_destructive(spawned_proc):
             return _refuse("step-failed")
