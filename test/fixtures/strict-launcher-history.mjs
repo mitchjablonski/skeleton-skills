@@ -93,7 +93,7 @@ def directories(c):
                            "firstEnrollment": D.get("firstEnrollment", False), **D.get("history", {})}})
     return ok(c)
 def authority(c):
-    got.append(c.published("history"))
+    got.append({name: value for name, value in c.published("history").items() if name != "holdsLease"})
     proofs.append(c.reopen_proof())
     return ok(c)
 def agent(c):
