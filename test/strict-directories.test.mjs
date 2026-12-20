@@ -384,7 +384,7 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
     const server = serveSelectedAuthority(right, plan, selected, observeProject, writer);
     assert.ok(Object.isFrozen(server) && Object.isFrozen(server.binding));
     assert.deepEqual(Object.keys(server).sort(), ["binding", "close", "uncertain"]);
-    return { binding: server.binding, uncertain: server.uncertain, client: createHumanCommandClient(left), close() {
+    return { binding: server.binding, client: createHumanCommandClient(left), uncertain: server.uncertain, close() {
       server.close();
       assert.equal(right.destroyed, true);
       left.destroy();
