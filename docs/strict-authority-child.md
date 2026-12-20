@@ -1,5 +1,25 @@
 # Authority-child adapter fixture (#186)
 
+## Prepare a new host enrollment (#75)
+
+After explicit first-enrollment approval and capture storage, the trusted host
+can call `preparePinnedHumanAuthorityStore(directory, enrollment, dependencies)`.
+It validates the initial capture and prepares the original record in memory
+without creating an authority directory. Keep the returned object private.
+
+1. Store its `authorityInstanceId` independently with the selected project and
+   session in a durable **enrolling** record. Require exclusive ownership and
+   a successful sync before continuing.
+2. Call `install()` once. It rechecks capture availability, creates the store
+   and returns a pinned four-method command handle after lock release.
+3. Only a successful install and host verification can advance the enrollment.
+   A throw, lost reply or interrupted setup leaves it unresolved. Retain the
+   evidence for reconciliation. Never retry by preparing another key.
+
+This API does not persist the host record, check the operator's approval or
+activate a launcher slot. The instance pin identifies the original epoch and
+key. It does not establish the current policy or the latest revision.
+
 ## Reopen an existing selection (#75)
 
 The host can call `reopenSelectedHistory(plan, selection)` during the
@@ -22,7 +42,17 @@ The server checks the instance again at open and on every locked read.
 Keep other writers excluded throughout startup. The observer must be
 synchronous and must independently establish that the observed workspace
 is quiescent. Reopening and reading state do not call it. A rejected
-startup closes the endpoint. A returned handle owns transport close only.
+startup closes the endpoint. The handle exposes `close` and a frozen
+`binding` from the attachment check. Only the binding may be forwarded
+to the listener. It contains the protocol version, project, session,
+review round, phase, review and capture versions, both approved versions
+and revision. The host keeps the enrollment pin and paths private.
+
+This snapshot describes startup only. Match it to a fresh report from the
+same console generation before starting a listener. A later commit needs a
+fresh binding on a separate, protected one-way channel. An old page cannot
+continue issuing decisions while an update is missing. The update channel
+and code issuance are still unwired.
 
 These host adapters do not establish peer identity or settle a lost write.
 The supervisor still owns prior-write reconciliation, runtime and descriptor

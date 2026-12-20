@@ -11,7 +11,6 @@ import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import path from "node:path";
 import { Duplex } from "node:stream";
 import { serveSelectedAuthority } from "../lib/strict-authority-child.mjs";
-import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { createHumanCommandClient } from "../lib/strict-human-channel.mjs";
 import { prepareDurableHistory, prepareProtectedHistoryV1, createScratch, FILESYSTEM_TYPES } from "../lib/strict-directories.mjs";
 import { lockMountApproval } from "../lib/strict-mount-approval.mjs";
@@ -29,7 +28,7 @@ import { preflightRealSeat } from "./live/strict-real-seat-preflight.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore, openCaptureStore } from "../lib/strict-capture-store.mjs";
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
-import { createHumanAuthorityStore, openHumanAuthorityStore, openPinnedHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
+import { createHumanAuthorityStore, openHumanAuthorityStore, openPinnedHumanAuthorityStore, preparePinnedHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
 
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
 const refusal = (code) => (e) => e?.name === "DirectoryRefusal" && e.code === code;
@@ -339,10 +338,10 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
     captureStore.put(capture);
     authority = layout.authority;
     blob = path.join(layout.captures, pin.captureVersion + ".json");
-    createHumanAuthorityStore(authority, { state, policy }, { captureStore,
+    const prepared = preparePinnedHumanAuthorityStore(authority, { state, policy }, { captureStore,
       observeUnderLock: observe, keyBytes: () => key });
-    pin.authorityInstanceId = humanRecordInstanceId(JSON.parse(
-      fs.readFileSync(path.join(authority, "human-authority.json"))));
+    pin.authorityInstanceId = prepared.authorityInstanceId;
+    prepared.install();
     return true;
   }), "history-checked");
   assert.equal(open().status, "history-checked");
@@ -383,22 +382,26 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
     const left = new Duplex({ read() {}, write(b, _, done) { right.push(b); done(); } });
     const right = new Duplex({ read() {}, write(b, _, done) { left.push(b); done(); } });
     const server = serveSelectedAuthority(right, plan, selected, observer);
-    return { client: createHumanCommandClient(left), close() {
+    assert.ok(Object.isFrozen(server) && Object.isFrozen(server.binding));
+    assert.deepEqual(Object.keys(server).sort(), ["binding", "close"]);
+    return { binding: server.binding, client: createHumanCommandClient(left), close() {
       server.close();
       assert.equal(right.destroyed, true);
       left.destroy();
     } };
   };
   const before = connect(pin);
+  assert.deepEqual(before.binding, state);
   assert.equal((await before.client.state()).phase, "skeleton");
   // A fresh enrollment can have identical public state and capture. Replace
   // just the record so directory identity checks cannot mask the mismatch.
   const other = path.join(plan.storeParent, "other-authority");
-  createHumanAuthorityStore(other, { state, policy }, { captureStore, observeUnderLock: observe });
+  const next = preparePinnedHumanAuthorityStore(other, { state, policy }, { captureStore, observeUnderLock: observe });
+  next.install();
   const record = path.join(authority, "human-authority.json");
   const first = fs.readFileSync(record);
   const second = fs.readFileSync(path.join(other, "human-authority.json"));
-  const replacement = { ...pin, authorityInstanceId: humanRecordInstanceId(JSON.parse(second)) };
+  const replacement = { ...pin, authorityInstanceId: next.authorityInstanceId };
   assert.notEqual(replacement.authorityInstanceId, authorityInstanceId);
   fs.writeFileSync(record, second);
   try {
@@ -420,11 +423,16 @@ linux("F5 binds the authority endpoint to a freshly checked skeleton or approved
   const result = await before.client.verifyAndCommit({ action: "approve", requestId: "approve",
     code: deriveHumanCode(state, "approve", key) });
   assert.equal(result.kind, "committed");
+  assert.deepEqual(before.binding, state, "startup snapshot never becomes a live grant");
   before.close();
   refuses(pin);
   fs.unlinkSync(source);
   const fill = { ...pin, phase: "fill", revision: 1 };
   const after = connect(fill);
+  assert.deepEqual(after.binding, {
+    ...state, phase: "fill", revision: 1, approvedVersion: pin.reviewVersion,
+    approvedCaptureVersion: pin.captureVersion,
+  });
   assert.equal((await after.client.state()).phase, "fill");
   assert.equal((await after.client.endSession({ requestId: "end" })).kind, "admissions-revoked");
   after.close();
