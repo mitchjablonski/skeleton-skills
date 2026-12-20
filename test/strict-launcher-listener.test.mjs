@@ -591,8 +591,8 @@ launch(browser, deadlines={"browser": 60})`), { cwd: ROOT, env: {}, stdio: ["ign
   await once(child, "exit");
   // Its new parent may reap it late, so a zombie counts as dead.
   const running = () => { try { return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
-  const deadline = Date.now() + 5000;
-  while (running() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  const deadline = performance.now() + 5000;
+  while (running() && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
   const left = running();
   if (left) process.kill(pid, "SIGKILL"); // started by this test
   assert.equal(left, false);
