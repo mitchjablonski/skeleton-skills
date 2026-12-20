@@ -177,13 +177,23 @@ once-only selected-view observation, the discriminating phrase and the
 human's observation. What XRes returns here can only be learned inside the
 real-desktop mode, because querying it means connecting to `:0`.
 
-**Where `:0` lives.** WSLg's X server listens in WSLg's own network
-namespace. Its abstract socket `@/tmp/.X11-unix/X0` doesn't appear in this
-distribution's `/proc/net/unix` (the #235 and #232 reads show no X0 entry
-there). From the user distribution, `:0` is reached through the filesystem
-socket `/tmp/.X11-unix/X0` and `DISPLAY`, which the N4 sandbox removes
-(unmounted, `--clearenv`). The strict agent's `--unshare-net` also covers
-abstract sockets in general.
+**Where `:0` lives.** This can differ between WSLg versions:
+- **Recorded on 22 November 2026:** the #235 and #232 reads of this distribution's
+  `/proc/net/unix` showed no X0 entry, and we took that to mean that WSLg's X server
+  had its own network namespace.
+- **On 20 December 2026** the same file lists the listening socket for
+  `/tmp/.X11-unix/X0`. It shows only its reader's own network namespace, so WSLg's
+  server shares ours here. There is still no abstract socket
+  `@/tmp/.X11-unix/X0`.
+
+From the user distribution, `:0` is reached through the filesystem socket
+`/tmp/.X11-unix/X0` and `DISPLAY`. If that socket can't be connected to, libxcb
+tries TCP `localhost:6000`.
+
+What keeps the strict agent out doesn't depend on where the server runs. The N4
+sandbox doesn't mount the socket and clears the environment (`--clearenv`). Its
+own network namespace (`--unshare-net`) covers abstract sockets and that TCP
+fallback.
 
 ## 3. Protected control surface
 
