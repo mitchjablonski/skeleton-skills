@@ -93,6 +93,7 @@ def pf_ok():
     return make_preflight(
         expected_receipt=r, observe_runtime=lambda p, c: r, observe_seccomp=lambda c: valid_seccomp(),
         observe_isolation=lambda c: valid_isolation(), node_path=DATA["nodeBin"], allow_self_owned_node=True,
+        browser_path=DATA["nodeBin"], allow_self_owned_browser=True,
     )
 
 def refusal(phase, code, cleanup):

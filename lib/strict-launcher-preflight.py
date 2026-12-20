@@ -6,12 +6,16 @@ with `prerequisite-unavailable` and `cleanup: "not-started"`.
 
 Publishes `strict-launcher-preflight/v1` only after X13 seccomp evaluation,
 all required desktop-isolation checks (`interop`, `mnt`, `session_bus`,
-`browser_opener`), runtime receipt selection against a fresh observation, and
-pinned-descriptor verification of the Node binary all succeed. Strict remains
+`browser_opener`), runtime receipt selection against a fresh observation,
+pinned-descriptor verification of the Node binary, and the ownership check of
+the browser binary all succeed. Strict remains
 unverified.
 """
+import hashlib
+import os
 from pathlib import Path
 import runpy
+import stat
 
 _LIB = Path(__file__).resolve().parent
 _SECCOMP = runpy.run_path(str(_LIB / "strict-desktop-seccomp.py"))
@@ -25,6 +29,7 @@ _select_runtime = _RUNTIME["select_runtime"]
 _canonical_receipt = _RUNTIME["canonical_receipt"]
 _is_canonical_abs = _EXEC["is_canonical_abs"]
 _open_pinned_executable = _EXEC["open_pinned_executable"]
+_open_pinned_browser = _EXEC["open_pinned_browser"]
 _PinnedExecError = _EXEC["PinnedExecError"]
 
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
@@ -57,6 +62,38 @@ def _evaluate_isolation(observation):
     return None
 
 
+def _digest_now(path):
+    """The file's SHA-256 as it is now. Judges nothing: a file that can't be read gets
+    a digest that matches nothing, and open_pinned_browser() then says why."""
+    digest = hashlib.sha256()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return "0" * 64
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "0" * 64
+        while chunk := os.read(fd, 1 << 20):
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _check_browser(path, excluded_roots, allow_self_owned):
+    """Return the browser record, or raise PinnedExecError. Trust comes from ownership:
+    a root-owned file that only root can write, with such directories above it. The
+    digest isn't compared with an approved one. It ties later phases to this file."""
+    if not _is_canonical_abs(path):
+        raise _PinnedExecError("evidence-invalid", "invalid browser path")
+    sha256 = _digest_now(path)
+    pinned = _open_pinned_browser(path, sha256, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned)
+    pinned.close()
+    if not pinned.is_elf:  # A wrapper script runs a shell and chooses the real program itself.
+        raise _PinnedExecError("evidence-invalid", "the browser must be ELF")
+    return {"path": path, "sha256": sha256, "allowSelfOwned": allow_self_owned}
+
+
 def make_preflight(
     *,
     expected_receipt=None,
@@ -67,6 +104,8 @@ def make_preflight(
     node_path=None,
     excluded_roots=(),
     allow_self_owned_node=False,
+    browser_path=None,
+    allow_self_owned_browser=False,
 ):
     """Build a preflight phase adapter from host-owned configuration and observers."""
 
@@ -74,6 +113,7 @@ def make_preflight(
         if (
             expected_receipt is None
             or node_path is None
+            or browser_path is None
             or not callable(observe_runtime)
             or not callable(observe_seccomp)
             or not callable(observe_isolation)
@@ -81,7 +121,7 @@ def make_preflight(
             return _refuse("prerequisite-unavailable")
         if type(excluded_roots) not in (tuple, list) or any(not _is_canonical_abs(r) for r in excluded_roots):
             return _refuse("evidence-invalid")
-        if type(allow_self_owned_node) is not bool:
+        if type(allow_self_owned_node) is not bool or type(allow_self_owned_browser) is not bool:
             return _refuse("evidence-invalid")
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
@@ -167,6 +207,14 @@ def make_preflight(
             if pinned is not None:
                 pinned.close()
 
+        # 5. Check the browser binary, and tie it to this launch.
+        if context.remaining() <= 0:
+            return _refuse("deadline-exceeded")
+        try:
+            browser = _check_browser(browser_path, excluded_roots, allow_self_owned_browser)
+        except _PinnedExecError as err:
+            return _refuse(err.code if err.code in _REFUSAL_CODES else "evidence-invalid")
+
         context.publish({
             "schema": SCHEMA,
             "runtimeFingerprintSha256": receipt["fingerprint_sha256"],
@@ -177,6 +225,7 @@ def make_preflight(
                 "version": desc["node_version"],
                 "allowSelfOwned": allow_self_owned_node is True,
             },
+            "browser": browser,
             "pins": {
                 "clientSha256": desc["client_sha256"],
                 "clientEntrypointSha256": desc["client_entrypoint_sha256"],

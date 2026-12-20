@@ -188,6 +188,28 @@ def open_pinned_executable(exe_path, expected_sha256, *, excluded_roots=(), allo
                 pass
 
 
+def open_pinned_browser(path, expected_sha256, *, excluded_roots=(), allow_self_owned=False):
+    """open_pinned_executable(), with two more rules. A browser loads files from its own
+    folder, so no folder above it may be writable by others, sticky or not. With
+    allow_self_owned, for tests, only its own folder has to be. A missing folder counts
+    as a missing browser."""
+    if is_canonical_abs(path) and not path.startswith("/mnt/"):
+        own = folder = os.path.dirname(path)
+        try:
+            os.lstat(path)
+            while True:
+                if os.lstat(folder).st_mode & 0o022 and (folder == own or allow_self_owned is not True):
+                    raise PinnedExecError("evidence-invalid", "others can write to a folder above the browser")
+                if folder == "/":
+                    break
+                folder = os.path.dirname(folder)
+        except FileNotFoundError:
+            raise PinnedExecError("prerequisite-unavailable", "browser missing")
+        except OSError:
+            pass  # The check below says why.
+    return open_pinned_executable(path, expected_sha256, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned)
+
+
 def make_pdeathsig_preexec(sig=signal.SIGKILL):
     """Return a `preexec_fn` that kills the child when the launcher dies.
 

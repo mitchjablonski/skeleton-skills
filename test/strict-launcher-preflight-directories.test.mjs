@@ -114,6 +114,8 @@ def make_ok_preflight(**overrides):
         "observe_isolation": lambda c: valid_isolation(),
         "node_path": DATA["nodeBin"],
         "allow_self_owned_node": True,
+        "browser_path": DATA["nodeBin"],  # Any ELF file will do.
+        "allow_self_owned_browser": True,
     }
     kwargs.update(overrides)
     return make_preflight(**kwargs)
@@ -277,6 +279,103 @@ if os.geteuid() != 0:
         if os.path.exists(tmp_node):
             os.unlink(tmp_node)
 
+# The browser binary: each refusal, then the same launch with only its cause put right.
+assert run_with({"preflight": make_ok_preflight(browser_path=None)}) == refusal("preflight", "prerequisite-unavailable", "not-started")
+for bad_bool in ("no", 1, None):
+    assert run_with({"preflight": make_ok_preflight(allow_self_owned_browser=bad_bool)}) == refusal("preflight", "evidence-invalid", "not-started"), bad_bool
+browser_dir = tempfile.mkdtemp(prefix="strict-browser-")
+__import__("atexit").register(__import__("shutil").rmtree, browser_dir, ignore_errors=True)
+elf, inner = browser_dir + "/chrome", browser_dir + "/inner"
+with open(elf, "wb") as f:
+    f.write(b"\x7fELF and the rest")  # Never run.
+os.chmod(elf, 0o755)
+def browser_pf(path=elf, **extra):
+    published.clear()
+    result = run_with({"preflight": make_ok_preflight(browser_path=path, **extra), "directories": look})
+    return (result["code"], result["cleanup"]) if result["phase"] == "preflight" else published[0]
+published = []
+def look(c):
+    published.append(c.published("preflight")["browser"])
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+def accepted():
+    with open(elf, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    assert browser_pf() == {"path": elf, "sha256": sha, "allowSelfOwned": True}
+INVALID, MISSING = ("evidence-invalid", "not-started"), ("prerequisite-unavailable", "not-started")
+accepted()
+os.symlink(elf, browser_dir + "/link")
+os.symlink(browser_dir, inner)
+os.mkfifo(browser_dir + "/pipe")
+with open(browser_dir + "/wrapper", "w") as f:
+    f.write("#!/bin/bash\nexec " + elf + "\n")
+os.chmod(browser_dir + "/wrapper", 0o755)
+for name, expected in (("link", INVALID), ("inner/chrome", INVALID), ("wrapper", INVALID), ("pipe", INVALID), ("missing", MISSING), ("no/folder", MISSING), ("../x", INVALID)):
+    assert browser_pf(browser_dir + "/" + name) == expected, name
+for path in ("/" + elf, "chrome", 3, browser_dir, "/mnt/c/chrome"):
+    assert browser_pf(path) == INVALID, path
+for target, bad, good in ((elf, 0o775, 0o755), (elf, 0o757, 0o755), (elf, 0o644, 0o755), (browser_dir, 0o770, 0o700), (browser_dir, 0o1777, 0o755), (browser_dir, 0o1770, 0o700), (browser_dir, 0o1757, 0o755), (browser_dir, 0o702, 0o700)):
+    os.chmod(target, bad)
+    assert browser_pf() == INVALID, (target, oct(bad))
+    os.chmod(target, good)
+    accepted()
+for roots in ((browser_dir,), (elf,)):
+    assert browser_pf(excluded_roots=roots) == INVALID, roots
+assert type(browser_pf(excluded_roots=(browser_dir + "/other",))) is dict
+with open(elf, "ab") as f:  # An update is accepted at the next launch, with a new digest.
+    f.write(b" updated")
+accepted()
+# Only root's file in root's directories will do by default. Python's own binary is one.
+if os.geteuid() != 0:
+    assert browser_pf(allow_self_owned_browser=False) == INVALID
+    system = os.path.realpath("/usr/bin/python3")
+    found = browser_pf(system, allow_self_owned_browser=False)
+    assert found["path"] == system and found["allowSelfOwned"] is False, found
+    # The same file, if others could write to a folder further up. A sticky bit doesn't help.
+    real_lstat = os.lstat
+    for folder in ("/usr", "/"):
+        def open_to_others(path):
+            info = real_lstat(path)
+            return os.stat_result((info.st_mode | 0o1777, *info[1:])) if path == folder else info
+        os.lstat = open_to_others
+        try:
+            assert browser_pf(system, allow_self_owned_browser=False) == INVALID, folder
+            accepted()  # A test's browser may sit somewhere under /tmp.
+        finally:
+            os.lstat = real_lstat
+    assert browser_pf(system, allow_self_owned_browser=False) == found
+# A file that changes between the digest and the check is refused.
+check = preflight_mod["make_preflight"].__globals__
+digest_now = check["_digest_now"]
+def then_changed(path):
+    before = digest_now(path)
+    with open(path, "ab") as f:
+        f.write(b"!")
+    return before
+check["_digest_now"] = then_changed
+assert browser_pf() == INVALID
+# No time left after Node: the browser isn't even read.
+looked, open_node = [], check["_open_pinned_executable"]
+check["_digest_now"] = lambda path: (looked.append(path), digest_now(path))[1]
+class Late:  # The launcher's context, with the time gone as soon as Node is checked.
+    def __init__(self, context, left):
+        self.context, self.left, self.node_done = context, left, False
+    def __getattr__(self, name):
+        return getattr(self.context, name)
+    def remaining(self):
+        return self.left if self.node_done else self.context.remaining()
+for left, expected in ((0, []), (5, [elf])):
+    def late(c):
+        context = Late(c, left)
+        def node_checked(*args, **kwargs):
+            context.node_done = True
+            return open_node(*args, **kwargs)
+        check["_open_pinned_executable"] = node_checked
+        return make_ok_preflight(browser_path=elf)(context)
+    result = run_with({"preflight": late, "directories": look})
+    assert looked == expected and (result["phase"], result["code"]) == (("preflight", "deadline-exceeded") if left == 0 else ("directories", "prerequisite-unavailable")), (looked, result)
+check["_open_pinned_executable"], check["_digest_now"] = open_node, digest_now
+accepted()
+
 # Happy path publishes exact strict-launcher-preflight/v1 record with isolation checks.
 seen = {}
 expected_r = valid_receipt()
@@ -291,6 +390,7 @@ assert pub["schema"] == "strict-launcher-preflight/v1"
 assert pub["runtimeFingerprintSha256"] == expected_r["fingerprint_sha256"]
 assert pub["runtimeReceipt"] == expected_r
 assert pub["node"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "version": DATA["nodeVersion"], "allowSelfOwned": True}
+assert pub["browser"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}
 assert pub["isolation"] == {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}
 assert pub["seccomp"] == {"check": "x13-seccomp", "arch": "x86_64", "programSha256": EXPECTED_BPF_SHA}
 `, { writableNode, writableSha, symNode, missingNode, projDir, projNode, projNodeSha, groupDirNode, groupDirNodeSha });
