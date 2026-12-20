@@ -374,7 +374,8 @@ test("Node runs only as the pinned file", t => {
 });
 
 test("the real directories adapter feeds history, and history feeds the real readiness adapter", t => {
-  const f = fixture(t), scratch = path.join(f.places.scratch, "launch"), home = path.join(f.places.private, "launch");
+  const f = fixture(t), scratch = path.join(f.places.scratch, "launch"), home = path.join(fs.mkdtempSync("/tmp/skh-"), "p"); // 50 bytes at most.
+  t.after(() => fs.rmSync(path.dirname(home), { recursive: true, force: true }));
   // The console stand-in answers over the pipes of a real stage_generation.
   const answer = f.python(String.raw`
 r = runpy.run_path("lib/strict-launcher-readiness.py")

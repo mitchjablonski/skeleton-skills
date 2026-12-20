@@ -262,6 +262,20 @@ and carries on can't be stopped from here. It also can't interrupt an
 `acquire` or `start` in progress, a system call the kernel won't interrupt, or C
 code that doesn't return. Those refuse once they finish, so keep them short.
 
+**The whole launch** has no deadline of its own. These limits bound it:
+- **Startup:** the nine phase limits add up to 200 seconds.
+- **Human waits** are extra, at most 600 seconds each. Nothing limits how many a phase makes.
+- **The session** has no limit.
+- **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
+- **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
+  for each admission closed, each child forced to stop and each thing released. There
+  is no overall limit, because nothing limits how many of those there are.
+
+These aren't hard limits. The launcher stops a call by raising in it, which can't
+interrupt an `acquire()`, a system call the kernel won't interrupt, C code that doesn't
+return, or an adapter that catches `BaseException`. Cleanup that a call runs while it
+is being interrupted isn't timed either.
+
 **Teardown.** Every refusal, exception and signal takes the same route: close
 admission, stop children newest first, prove every exit, then release the rest
 newest first. All exit proofs share one deadline. Every unproven child still gets
@@ -340,6 +354,8 @@ Blocks `restart`:
 
 Blocks the `authority` and `console` slots:
 - **9.** `stage_generation` starts the authority and the console in one call. Which phase owns it?
+  **Answered:** one call for each phase, `stage_authority` then `stage_console`, once
+  ([#75 comment](https://github.com/mitchjablonski/skeleton-skills/issues/75#issuecomment-7878017115)).
 
 Can wait:
 - **2.** `withProtectedHistory` answers `history-reconciliation-required` for both a definite
@@ -534,11 +550,67 @@ unless the private directory:
 ever has a `readOnlyBinds` list, an overlap with that refuses too. So does a plan
 with any field this phase doesn't know, so a list under another name can't be missed.
 
+**Real Chrome.** This opt-in probe runs the phase with headless Chrome and the real
+listener. It uses loopback and disposable directories only:
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
+  test/live/strict-launcher-browser-probe.py <absolute node path>
+```
+
+On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
+- the startup page opened with `Sec-Fetch-Site: none` and `Sec-Fetch-Mode: navigate`,
+  the tab connected, and the phase published;
+- the same unused URL opened from another page was `same-site` and refused, and then
+  worked when opened directly. A second browser given the spent URL was refused;
+- no readable command line or environment held the token, sampled about every 50 ms;
+- no process or profile was left after a normal stop or a killed launcher;
+- with the scope killed first, cleanup was `unproven`, no Chrome process ran on, and
+  no file left in the profile held the token as plain bytes;
+- every temporary file that Chrome was seen to open or map was in the profile, not
+  elsewhere in `/tmp` or in `/dev/shm`.
+
+**What it can't show:**
+- The environments and open sockets of some helper processes couldn't be read, so
+  the token, outside-connection and temporary-file checks don't fully cover those.
+- It doesn't test a person pressing reload. The page has dropped the token by then.
+
 **Before the slot is filled:**
 - Chrome must start from the pinned descriptor, not a path. `_start_browser()` is
   the one place to change.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
+
+## Offline rehearsal
+
+`test/strict-launcher-rehearsal.test.mjs` runs every real phase in one launch, in the
+real order: `preflight`, `directories`, `history`, `readiness`, `listener` and
+`browser`. Each select in it only picks published fields, so a phase that doesn't fit
+the one before it fails there. It covers a clean run and a restart, a refusal in each
+real phase, a child lost before the next phase, a listener that is stopped, phases that
+run out of time, and teardown in reverse order. After every launch it looks in `/proc`
+for any process left behind. The launcher's own slots are unchanged, and it still
+refuses without the injected phases.
+
+**It doesn't prove** that a launch works, and strict stays `unverified`:
+- The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
+  sandbox starts, no real authority opens the store, and no stop is saved.
+- The authority and console stand-ins go through the real `stage_authority` and
+  `stage_console`, but nothing checks that history is settled: their callback always
+  says yes.
+- The browser is a script, not Chrome. Preflight's observations are made up, and so is
+  the operator metadata that history checks: its mount policy and the mount table.
+- The authority's binding comes from the host's pins, not from a store it opened. It
+  never sends an update, so nothing crosses the update pipe.
+- A restart reuses the same selection, so a session that moved on isn't covered.
+
+**What doesn't fit yet:**
+- The directory paths are fixed by the host. After a launch that keeps its files
+  (`retained` or `unproven`), the next one refuses at `directories`. Nothing clears
+  them or picks new names. New names for each launch are in progress (`sts-w55t`).
+- Preflight publishes a path and digest for Node but nothing for the browser, so the
+  browser phase takes a path that no phase has checked. The check is built and in
+  review (`sts-ilrg`).
 
 ## Connection lifetime
 

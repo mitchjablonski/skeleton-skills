@@ -65,6 +65,13 @@ class ListenerReadinessTimeout(AssertionError):
         self.progress = progress
 
 
+class FinalizationReportTimeout(RuntimeError):
+    def __init__(self, role, progress):
+        super().__init__('finalization-report-timeout')
+        self.role = role
+        self.progress = progress
+
+
 class WindowReadinessRefused(RuntimeRefused):
     def __init__(self, code, phase, *, unavailable):
         super().__init__(code)
@@ -497,13 +504,16 @@ class NamespaceLauncher(CaptureLauncher):
                 return None
         if workspace is not None and not workspace.capture_ready():
             return None
-        namespace = lifecycle['start_namespace'](self.run, label, stage=stage,
-                                                 stage_check=workspace.capture_ready if workspace is not None else None,
-                                                 stop_mode=self.stop_mode if stage is not None else None,
-                                                 desktop_policy=self.desktop_policy,
-                                                 interactive=self.interactive_client(stage))
+        namespace = self.launch_namespace(label, stage, workspace)
         self.supervisor.own(namespace, namespace['process'], finalization=enrollment)
         return namespace
+
+    def launch_namespace(self, label, stage, workspace):
+        return lifecycle['start_namespace'](self.run, label, stage=stage,
+                                            stage_check=workspace.capture_ready if workspace is not None else None,
+                                            stop_mode=self.stop_mode if stage is not None else None,
+                                            desktop_policy=self.desktop_policy,
+                                            interactive=self.interactive_client(stage))
 
     def interactive_client(self, stage):
         return None
@@ -585,6 +595,7 @@ class NamespaceLauncher(CaptureLauncher):
 
     def finalization_worker(self, generation, role, value, *, owned_fds=()):
         selected = generation.enrollment
+        started = time.monotonic()
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, 'rb', buffering=0) as report:
             with os.fdopen(write_fd, 'wb', buffering=0):
@@ -592,8 +603,19 @@ class NamespaceLauncher(CaptureLauncher):
                                     selected.identity, str(value), str(write_fd)], (*owned_fds, write_fd))
             original = None
             try:
+                reading = time.monotonic()
                 try:
                     result = capture['read_json'](report)
+                except ReportTimeout as exc:
+                    now = time.monotonic()
+                    raise FinalizationReportTimeout(role, {
+                        'workerAgeMs': round((now - started) * 1000),
+                        'workerExitStatus': child.poll(),
+                        'reportReadMs': round((now - reading) * 1000),
+                        'reportBudgetMs': capture['TIMEOUT'] * 1000,
+                        'reportBytesRead': exc.bytes_read,
+                        'reportEof': exc.eof,
+                    }) from exc
                 except (ValueError, RuntimeError, OSError) as exc:
                     raise RuntimeError(f'{role} did not return a report') from exc
                 try:
@@ -1294,6 +1316,13 @@ def main():
     try:
         for case in cases:
             exercise(node, scratch, case, check_runtime, protected=args.protected_launcher, chrome_pin=chrome_pin)
+    except FinalizationReportTimeout as exc:
+        print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
+        if hasattr(exc, 'cleanup_error'):
+            raise
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.role, **exc.progress}))
+        raise SystemExit(1)
     except ListenerReadinessTimeout as exc:
         print('Fixture refused. Retained scratch at ' + str(scratch), file=sys.stderr)
         print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
