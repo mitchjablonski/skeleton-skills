@@ -494,6 +494,14 @@ assert os.path.exists(profile() + "/data/Default/Preferences")
 assert os.listdir(base + "/moved") == [], "the launch's own directory is emptied wherever it went"
 shutil.rmtree(profile())
 passes()
+def swapped(c):  # An empty one could be removed by mistake.
+    path = profile()
+    os.rename(path, base + "/moved-too")
+    os.mkdir(path)
+    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+check(launch(swapped), "agent", "prerequisite-unavailable", "retained")
+os.rmdir(profile())
+passes()
 mode("exits")
 code = """
 import runpy, sys
@@ -593,6 +601,16 @@ def agent(c):
     return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
 check(launch(agent, exit_seconds=3), "agent", "prerequisite-unavailable", "unproven")
 assert len(calls) == 2 and os.listdir(profile()) == []
+shutil.rmtree(profile())
+for answer in (None, 1):  # Only exactly True says that nothing is left.
+    b["_Profile"].forget = lambda self: forget(self) and answer
+    check(launch(), "agent", "prerequisite-unavailable", reviewUrl="may-remain")
+def fails(self):
+    raise OSError("every time")
+b["_Profile"].forget = fails
+check(launch(), "agent", "prerequisite-unavailable", reviewUrl="may-remain")
+b["_Profile"].forget = forget
+passes()
 `);
 });
 
