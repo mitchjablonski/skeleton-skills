@@ -272,7 +272,15 @@ accepts it.
   remount or write to that filesystem by another route, such as a disk image it owns or
   a Windows drive. Only paths under `/mnt` are refused.
 
-**Long-lived pinned spawn (`sts-wump`, `sts-cg84`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, validate every descriptor in `pass_fds` with `os.fstat(fd)` before opening the executable (so a closed descriptor cannot collide with the executable fd), set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `own_pinned_child` always starts a new session (`start_new_session=True`). `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables and transfers stdio without reaping the leader early. Process-group `stop`/`exited` callbacks keep the leader unreaped via `os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)` until no other member belongs to the process group or session, send `SIGKILL` to the group and rescan before reaping (blocking forking descendants from slipping past the scan), and latch the handle so a later `stop` never signals a reused PGID. When other code calls `poll()` or `wait()` on the handle first, `exited()` returns `None` (so `lost_child()` detects the dead child and stops before the next phase), `stop()` skips signaling, and teardown reports `unproven`. Descendants that call `setpgid()` stay visible via session ID (`exited()` stays `False`, though `os.killpg` only signals the leader's process group); descendants that call `setsid()` escape group and session tracking.
+**Long-lived pinned spawn (`sts-wump`, `sts-cg84`).** `lib/strict-pinned-exec.py` provides `spawn_pinned_executable`, `own_pinned_child`, and `make_pdeathsig_preexec` alongside `run_pinned_helper`. Long-lived spawns require an ELF binary, validate every descriptor in `pass_fds` with `os.fstat(fd)` before opening the executable (so a closed descriptor cannot collide with the executable fd), set `FD_CLOEXEC` on the verified binary descriptor in `preexec_fn` so the child never inherits its own executable descriptor (while keeping explicit `pass_fds` such as the listener update pipe inherited), close the parent's descriptor in `finally`, and map pin/spawn refusals to `not_acquired` (e.g., `context.NotAcquired`) when provided. `own_pinned_child` always starts a new session (`start_new_session=True`). `run_pinned_helper` also sets `FD_CLOEXEC` for ELF executables and transfers stdio without reaping the leader early. Process-group `stop`/`exited` callbacks keep the leader unreaped via `os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)` until no other member belongs to the process group or session, send `SIGKILL` to the group and rescan before reaping (blocking forking descendants from slipping past the scan), and latch the handle so a later `stop` never signals a reused PGID. `exited()` returns `False` only while the leader runs. After that it returns `None` until every other member is gone, so a leader that dies while a descendant lives is lost at the next check, and `stop()` can still prove the exit. When other code calls `poll()` or `wait()` on the handle first, `exited()` also returns `None` (so `lost_child()` detects the dead child and stops before the next phase), `stop()` skips signaling, and teardown reports `unproven`. Descendants that call `setpgid()` stay visible via session ID (`exited()` never returns `True`, though `os.killpg` only signals the leader's process group); descendants that call `setsid()` escape group and session tracking.
+
+Two limits on that proof:
+- A descendant that calls `setpgid()` and keeps forking can be missed, because its next
+  child may start behind the scan.
+- On a machine that mounts `/proc` with `hidepid`, every helper refuses with
+  `step-failed`. Other users' processes are listed there but can't be read, and each
+  counts as a possible member. Nothing checks for this mount, so the refusal doesn't
+  name it.
 
 **Lifecycle.** The first nine phases of `PHASES` are the startup trace. When an
 owned lasting child exits, or a signal arrives once the session is running, the
@@ -536,7 +544,7 @@ state answer against the selected binding, and revokes that tab.
 
 | From | Value | Why |
 | --- | --- | --- |
-| `preflight` or host configuration | Verified absolute Node path | Required: if it is absent or the file is missing, the phase refuses with `prerequisite-unavailable`. Any other failure to start is `step-failed`, including a file in a directory the launcher can't search. Never looked up in `PATH` |
+| `preflight` | Its `node` record: path, digest and `allowSelfOwned` | The worker runs from the open file that was checked against the digest, through `own_pinned_child`. No record, or a missing or unreadable file, is `prerequisite-unavailable`. Any other difference is `evidence-invalid`. Never looked up in `PATH` |
 | `history` | Absolute capture store directory | The capture is read by digest |
 | `authority` | The ten-field `binding` its attachment returns: protocol version, ids, round, phase, selected pair, approved pair and revision, from one locked read | `state()` omits the ids, round and approved pair |
 | `console` | The `Generation` object | `StopHandoff.bind_reopen` requires the listener to carry the same one |
@@ -599,6 +607,10 @@ other browser or profile to fall back to, and the URL is never printed.
   `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
   of the same user can read that file until cleanup. A command line would be readable
   by every user on the machine. The token works once.
+- **What runs:** the phase opens Chrome once, checks that open file, and passes the
+  descriptor to the scope, which starts Chrome from it. The scope itself is the system's
+  Python, root-owned and started through `own_pinned_child`. No digest was approved for
+  it: it is hashed just before. This file and the listener's worker are still read by path.
 - **Processes:** the scope process starts Chrome and adopts every helper it leaves
   behind. When the launcher hangs up or dies, or Chrome exits, it kills and reaps
   them all and then removes the profile. Its exit status 0 is the only exit proof.
@@ -622,7 +634,9 @@ launcher kills it and every process it recorded:
 - The launcher opens the profile when it makes it. The launcher and the scope write and
   clean up through that open directory, so swapping the path, or a link above it, can't
   send them elsewhere. Chrome can only be given the path. It isn't started if that leads
-  to another directory, but a swap just after that check isn't seen.
+  to another directory, but a later swap isn't seen, whether just after that check or
+  while Chrome runs. What Chrome then writes to the replacement, which can include the
+  URL, isn't cleaned up or reported. Only a process of the same user could swap it.
 - A process that survived could write to the profile again. So the directory is made
   read-only before the last look inside it, and writing there by path then fails. A
   process of the same user could undo that, but Chrome isn't known to.
@@ -679,9 +693,11 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
 - It doesn't test a person pressing reload. The page has dropped the token by then.
 
 **Before the slot is filled:**
-- Chrome must start from the pinned descriptor. It is checked just before, but then
-  starts by path, so a change in between isn't seen. `_start_browser()` is
-  the one place to change.
+- Not everything in Chrome runs from the checked descriptor. In one run of Chrome 143,
+  the first process did, and the network helper started from `/proc/self/exe`, which is
+  the same file. The zygotes, which the page's processes come from, and the crash
+  handler were started by path. Libraries and resources are found by path too. So an
+  update while it starts can mix versions. Ownership still keeps the agent out.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
 
