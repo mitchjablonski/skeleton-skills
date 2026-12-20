@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -107,6 +108,15 @@ class _Owned:
     restart: _RestartBinding | None = None
 
 
+def _peer_live(process):
+    """Observe only. The registered owner needs the unreaped leader to prove exit."""
+    try:
+        return (process is not None and process.returncode is None
+                and os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None)
+    except OSError:
+        return False
+
+
 class StopHandoff:
     """Use trusted host callbacks for signaling and independent teardown proof.
 
@@ -142,7 +152,7 @@ class StopHandoff:
             raise StopUnproven('restart-binding-unavailable')
         peers = (generation.authority, generation.console, listener.process)
         if (len({id(p) for p in (*peers, owned.wrapper)}) != 4
-                or any(p is None or p.poll() is not None for p in peers)):
+                or not all(_peer_live(p) for p in peers)):
             raise StopUnproven('restart-peer-unavailable')
         for entry in self._owned.values():
             previous = entry.restart
@@ -172,7 +182,7 @@ class StopHandoff:
             if old.admission.close_for_stop(generation) is not True:
                 raise StopUnproven('restart-admission-unproven')
             if (generation.authority is not old.authority or generation.console is not old.console
-                    or any(p.poll() is not None for p in (old.authority, old.console, old.listener))):
+                    or not all(_peer_live(p) for p in (old.authority, old.console, old.listener))):
                 raise StopUnproven('restart-peer-unavailable')
             deadline, path = self._request_planned_stop(owned, request_stop)
             proved_at, _ = self._observe_stop(owned, deadline)
@@ -193,7 +203,7 @@ class StopHandoff:
         self._unacknowledged_callbacks.add(pending)
         generation.close_reports()
         if (retire(generation) is not True
-                or any(type(p.poll()) is not int for p in (old.authority, old.console, old.listener))):
+                or any(type(p.returncode) is not int for p in (old.authority, old.console, old.listener))):
             raise StopUnproven('restart-retirement-unproven')
         self._unacknowledged_callbacks.remove(pending)
         # Never give a caller or the next generation a reusable receipt.
@@ -207,7 +217,7 @@ class StopHandoff:
         successor = stage(operation='reopen', decision_mode='H3')
         if (successor is None or successor is generation or successor.authority is successor.console
                 or successor.enrollment is generation.enrollment
-                or any(p is old.authority or p is old.console or p is old.listener or p.poll() is not None
+                or any(p is old.authority or p is old.console or p is old.listener or not _peer_live(p)
                        for p in (successor.authority, successor.console))):
             raise StopUnproven('restart-generation-unavailable')
         return successor
