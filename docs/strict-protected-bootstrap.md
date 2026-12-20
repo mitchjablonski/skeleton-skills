@@ -306,6 +306,7 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Admission | `context.own_admission(close)`, registered before it opens. `close` invalidates local admission synchronously and returns exactly `True`. It must not wait on a durable `endSession`. After any other answer, error or timeout the launcher skips `stop` and `restart`, forces teardown and keeps scratch as `unproven`. |
 | Stop | The `stop` adapter starts the physical stop itself, and never waits for revocation to do it. |
 | Scratch, mounts, descriptors | `context.own(acquire, release)`. `release` returns exactly `True` once the resource is gone; anything else is `retained`. |
+| Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
@@ -530,9 +531,19 @@ launcher kills it and every process it recorded:
 - A forced stop is always `unproven`. If the scope dies, nothing records new processes
   after it. A helper started at any time from just before that until teardown isn't
   stopped, and keeps running.
-- `Preferences` and Chrome's saved tabs (`Sessions`) are removed in every case. The
-  saved tabs sometimes held the whole URL, though its token was spent by then. The
-  rest of the profile stays unless exit is proven. A helper that survived could still write to it.
+- The profile is emptied in every case. Chrome copies the whole URL into its history,
+  top sites and saved tabs, some of it only after several seconds, and the list changes
+  with its version. Nothing in the profile is needed as evidence, so nothing is kept.
+  Links are removed and never followed. The empty directory stays unless exit is proven.
+- A process that survived could write to the profile again. So the directory is made
+  read-only before the last look inside it, and writing there by path then fails. A
+  process of the same user could undo that, but Chrome isn't known to.
+- If anything can't be removed, the operator is told that the review address may remain,
+  whatever it is: a search for the token would miss a compressed copy. The report gets
+  `"reviewUrl": "may-remain"`. The directory is then read-only, so `chmod 700` it before
+  deleting it. The address works once, and only while its listener runs.
+- If the launcher itself is killed, the scope empties the profile, but nobody is left to
+  report a failure.
 
 **Inputs:** the listener phase's published value, the `browser` record from `preflight`,
 and `privatePath` and `storePlan` from `directories`. The phase checks the binary again
@@ -564,8 +575,9 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
   worked when opened directly. A second browser given the spent URL was refused;
 - no readable command line or environment held the token, sampled about every 50 ms;
 - no process or profile was left after a normal stop or a killed launcher;
-- with the scope killed first, cleanup was `unproven`, no Chrome process ran on, and
-  no file left in the profile held the token as plain bytes;
+- with the scope killed first, after 30 seconds, cleanup was `unproven`, no Chrome
+  process ran on, and the profile was empty. The earlier cleanup, which removed only
+  `Preferences` and `Sessions`, left the token in a copy of the same profile;
 - every temporary file that Chrome was seen to open or map was in the profile, not
   elsewhere in `/tmp` or in `/dev/shm`.
 

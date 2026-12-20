@@ -354,21 +354,32 @@ def main(node, *rest):
 
         def lose_scope(context):
             scope = context.published("browser").process
-            time.sleep(1)  # Let Chrome settle, and the scope report it.
+            time.sleep(30)  # Chrome copies the URL into its history after several seconds.
             forced.extend(family(scope.pid) - {scope.pid})
             scope.kill()
             scope.wait()
+            time.sleep(0.5)  # For the browser itself to end.
+            # The control: the cleanup this had before, on a copy. It removed two names.
+            old = base + "/old"
+            subprocess.run(["/bin/cp", "-a", probe.private, old], check=True, stderr=subprocess.DEVNULL)
+            (name,) = os.listdir(old)
+            shutil.rmtree(f"{old}/{name}/data/Default/Sessions", ignore_errors=True)
+            os.unlink(f"{old}/{name}/data/Default/Preferences")
+            out["oldCleanupLeft"] = files_with(old, probe.nonce)[0]
             return {"phase": context.phase, "ok": False, "code": "prerequisite-unavailable"}
         out["scopeKilled"] = {**probe.run(probe.phase(), lose_scope), "processes": len(forced)}
         until = time.monotonic() + 5
         while (running := set(forced) & set(processes())) and time.monotonic() < until:
             time.sleep(0.05)
-        kept = [p for p in Path(probe.private).rglob("*") if p.is_file() and not p.is_symlink()]
+        checks["the old cleanup left the token"] = bool(out.get("oldCleanupLeft"))
         held, unread = files_with(probe.private, probe.nonce)
+        (profile,) = os.listdir(probe.private)  # Kept, so the launch can be seen to have kept it.
+        empty = os.listdir(Path(probe.private, profile)) == []
         out["scopeKilled"].update(filesWithToken=held, unreadableFiles=unread)
         checks["lost scope: no file left holds the token"] = bool(probe.nonce) and held == unread == []
-        # The control: the same search finds the token once it is planted beside Chrome's own files.
-        (profile,) = os.listdir(probe.private)
+        # The control: the same search finds the token once it is planted there.
+        os.chmod(Path(probe.private, profile), 0o700)
+        os.makedirs(Path(probe.private, profile, "data/Default"), exist_ok=True)
         planted = f"{profile}/data/Default/planted"
         Path(probe.private, planted).write_bytes(b"before" + probe.nonce + b"after")
         checks["the file search finds a planted token"] = files_with(probe.private, probe.nonce) == ([planted], [])
@@ -376,9 +387,9 @@ def main(node, *rest):
         os.mkdir(Path(probe.private, hidden), 0)
         checks["the file search reports an unreadable directory"] = files_with(probe.private, probe.nonce) == ([planted], [hidden])
         os.rmdir(Path(probe.private, hidden))
-        checks["lost scope: unproven, nothing runs on, URL file gone"] = (
-            out["scopeKilled"]["cleanup"] == "unproven" and len(forced) > 2 and not running and bool(kept)
-            and not any(p.name == "Preferences" for p in kept))
+        checks["lost scope: unproven, nothing runs on, profile empty"] = (
+            out["scopeKilled"]["cleanup"] == "unproven" and len(forced) > 2 and not running and empty
+            and "reviewUrl" not in out["scopeKilled"])
         out["scans"].append(probe.scans)
 
         # 4. A killed launcher.

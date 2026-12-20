@@ -42,31 +42,46 @@ _RECORD_SECONDS = 0.2
 # The launcher stops waiting for a stop call after 2 seconds.
 _ASK_SECONDS, _FORCE_SECONDS = 1.3, 0.3
 _URL_FILE = "data/Default/Preferences"
-_TABS = "data/Default/Sessions"  # Chrome saves its open tabs here, sometimes with the whole URL.
+_EMPTY_SECONDS = 0.3
 _PLAN_KEYS = {"storeParent", "project", "scratch", "agentHome", "writableBinds", "readOnlyBinds"}
 
 
 # --- Both sides ---
 
-def _remove(root, made):
+def _open_root(root):
+    """The profile itself. Cleanup works from this, so no path to it can be swapped for a link."""
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def _forget(folder):
+    """Empty the profile, and say whether nothing is left in it. Chrome copies the URL into
+    its history, its saved tabs and other files that change with its version, so none are
+    kept. A process that survived could write them again by path, so the directory is left
+    read-only, and only a look after that counts. Links are removed and never followed."""
+    until = time.monotonic() + _EMPTY_SECONDS
+    while True:
+        os.fchmod(folder, 0o700)
+        for name in os.listdir(folder):
+            try:
+                if stat.S_ISDIR(os.lstat(name, dir_fd=folder).st_mode):
+                    shutil.rmtree(name, ignore_errors=True, dir_fd=folder)
+                else:
+                    os.unlink(name, dir_fd=folder)
+            except OSError:
+                pass  # Still there, or it has just gone. The look below says which.
+        os.fchmod(folder, 0o500)
+        if not os.listdir(folder):
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.01)
+
+
+def _remove(root, folder):
     """Whether the profile is gone. Never removes a directory this launch didn't make."""
-    if os.path.lexists(root) and os.path.samestat(made, os.lstat(root)):
-        shutil.rmtree(root)
+    if _forget(folder) and os.path.lexists(root) and os.path.samestat(os.fstat(folder), os.lstat(root)):
+        os.rmdir(root)
     return not os.path.lexists(root)
-
-
-def _forget(root, made):
-    """Remove the files with the URL, even if the rest of the profile has to stay."""
-    try:
-        if not os.path.samestat(made, os.lstat(root)):
-            return
-    except OSError:
-        return  # Already gone.
-    shutil.rmtree(os.path.join(root, _TABS), ignore_errors=True)
-    try:
-        os.unlink(os.path.join(root, _URL_FILE))
-    except OSError:
-        pass  # Never written, or already gone.
 
 
 def _ended(pidfd):
@@ -173,7 +188,7 @@ def _watch(child):
 
 def _scope(browser, root):
     """Exit status 0 only if no process the browser started is left."""
-    made = os.lstat(root)
+    folder = _open_root(root)
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         return 0  # Nothing started.
@@ -186,11 +201,11 @@ def _scope(browser, root):
         pass  # It didn't start, or can't be watched. Either way, clear and report that.
     finally:
         cleared = _clear()
-        _forget(root, made)
+        _forget(folder)
     if not cleared:
-        return 1  # Something may still use the profile, so it stays.
+        return 1  # Something may still use the profile, so its directory stays.
     try:
-        _remove(root, made)
+        _remove(root, folder)
     except OSError:
         pass  # The launcher tries again, and reports what is left.
     return 0
@@ -211,10 +226,13 @@ class _Profile:
 
     def __init__(self, root):
         self.root = root
-        self.made = os.lstat(self.root)
+        self.folder = _open_root(root)  # Open until the launcher exits. Each launch makes one.
 
     def remove(self):
-        return _remove(self.root, self.made)
+        return _remove(self.root, self.folder)
+
+    def forget(self):
+        return _forget(self.folder)
 
 
 def _overlaps(a, b):
@@ -280,7 +298,7 @@ class _Scope:
         return None if gone and self.process.returncode != 0 else gone
 
     def stop(self):
-        """Ask, then force. Whatever happens, the file with the URL goes."""
+        """Ask, then force. Whatever happens, try to empty the profile."""
         try:
             if self._exited(self.process) is False:  # Not reaped, so the pid is still its own.
                 os.kill(self.process.pid, signal.SIGCONT)
@@ -294,7 +312,7 @@ class _Scope:
             if self.exited() is not True:
                 self._force()
         finally:
-            _forget(self.profile.root, self.profile.made)
+            self.profile.forget()
 
     def _force(self):
         self.receive()
@@ -370,6 +388,7 @@ def make_adapter():
             return _Profile(acquire(lambda: tempfile.mkdtemp(prefix="b-", dir=private)))  # Mode 0700.
 
         profile = context.own(make_profile, _Profile.remove)
+        context.holds_review_url(profile.forget)
         scope = _own_scope(context, browser, profile)
         scope.open(listener.mint(context.remaining()))
         # Only the scope and this profile ever held the URL, so the tab that used it is this browser's.
