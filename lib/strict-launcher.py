@@ -50,7 +50,8 @@ _DEADLINES = {"preflight": 30, "directories": 30, "history": 30, "authority": 15
 _HUMAN_SECONDS = 600
 _URL_REMAINS = ("The browser's files could not all be removed. They may still hold this session's review address. "
                 "Once shutdown is verified, delete the browser's private directory by hand.")
-_CALL_SECONDS = 2  # At most, for each admission, stop, proof or release call.
+_CALL_SECONDS = 2  # Each admission, stop, proof or ordinary release call.
+_HISTORY_RELEASE_SECONDS = 10  # Opt-in for the locked, synced history helper only.
 _EXIT_SECONDS = 10  # One teardown, from its first exit proof to its last.
 _POLL_SECONDS = 0.05
 # Not PATH: that could run a program from the workspace with the launcher's rights.
@@ -120,6 +121,16 @@ class _Context:
             raise RuntimeError("preflight only observes")
         supervisor.admissions.append(close)
 
+    def accept_input(self, send):
+        """A command can commit as soon as the console gets the signal."""
+        supervisor = self._live()
+        if self.phase != "readiness" or supervisor.input_exposed or not callable(send):
+            raise RuntimeError("input admission unavailable")
+        supervisor.check()
+        # Arm before calling out. Even an exception can mean delivery.
+        supervisor.input_exposed = True
+        return send()
+
     def own_child(self, start, stop, exited, *, lasting=True):
         """start() returns a handle. exited(handle) is True only for proven exit,
         descendants included, and False while it runs. stop(handle) must not rely
@@ -130,13 +141,29 @@ class _Context:
         return supervisor.acquire(start, lambda handle: supervisor.children.append(
             _Child(self.phase, handle, stop, exited, lasting)))
 
-    def own(self, acquire, release):
+    def own(self, acquire, release, *, on_retain=None, release_seconds=None):
         """Scratch, mounts, descriptors. release(value) runs only after every exit
-        is proven, and returns exactly True once it is gone."""
+        is proven, and returns exactly True once it is gone. When retaining
+        evidence, on_retain may close its descriptors without removing files.
+        Only history may opt into a longer release, never a longer on_retain."""
+        if release_seconds is not None and (
+                self.phase != "history" or type(release_seconds) is not int
+                or not 1 <= release_seconds <= _HISTORY_RELEASE_SECONDS):
+            raise ValueError("invalid history release limit")
+        return self._own(acquire, release, on_retain, retain=True, release_seconds=release_seconds)
+
+    def own_stream(self, acquire, release):
+        """Close transient communication handles after proven exits even when
+        private files must survive. Never use for scratch, locks or evidence."""
+        return self._own(acquire, release, None, retain=False)
+
+    def _own(self, acquire, release, on_retain, *, retain, release_seconds=None):
         supervisor = self._live()
         if self.phase == "preflight":
             raise RuntimeError("preflight only observes")
-        return supervisor.acquire(acquire, lambda value: supervisor.held.append((value, release)))
+        release_options = {} if release_seconds is None else {"seconds": release_seconds}
+        return supervisor.acquire(acquire, lambda value: supervisor.held.append(
+            (value, release, on_retain, retain, release_options)))
 
     def holds_review_url(self, forget):
         """Call this before the URL reaches any file. After teardown, forget() has one more
@@ -182,7 +209,7 @@ class _Supervisor:
 
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
-        self.unproven = False
+        self.unproven = self.input_exposed = False
 
     # --- Deadlines and signals ---
 
@@ -275,10 +302,14 @@ class _Supervisor:
 
     def refuse(self, code, cleanup=None):
         phase = self.phase
+        if self.input_exposed:
+            code = "store-outcome-unknown"
         # A failed stop or an unsettled write keeps the files whatever exited.
         keep = phase == "stop" or code == "store-outcome-unknown"
         refusal = {"version": 1, "strictState": "unverified", "phase": phase, "code": code,
                    "cleanup": _cleanup(lambda _phase: cleanup or self.teardown(keep), phase, code)}
+        if self.input_exposed and refusal["cleanup"] == "stopped":
+            refusal["cleanup"] = "unproven"  # No retained scratch to account for.
         if [forget for forget in self.url_holders if self.attempt(forget) is not True]:
             refusal["reviewUrl"] = "may-remain"
         return refusal
@@ -299,7 +330,12 @@ class _Supervisor:
             return self.refuse(code)
         # The adapter's word isn't enough: every owned exit is proven here too.
         cleanup = self.teardown(False)
-        return None if cleanup == "stopped" else self.refuse("step-failed", cleanup)
+        if cleanup != "stopped":
+            # Normal teardown attempted every release. A handle may remain
+            # even though the scratch it referred to has already been removed.
+            return self.refuse("step-failed", "unproven")
+        self.input_exposed = False  # Stop settled the writers and every exit was proven.
+        return None
 
     def run(self, restarts=0):
         signals = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -365,10 +401,16 @@ class _Supervisor:
             return "unproven"
         if not self.held and not any(child.lasting for child in self.children):
             return "not-started"
-        if not keep:
-            kept = [entry for entry in reversed(self.held) if self.attempt(entry[1], entry[0]) is not True]
-            self.held = kept[::-1]
-            return "retained" if kept else "stopped"
+        kept = []
+        for entry in reversed(self.held):
+            value, release, on_retain, retain, release_options = entry
+            if keep and retain:
+                if on_retain is not None:
+                    self.attempt(on_retain, value)
+                kept.append(entry)
+            elif self.attempt(release, value, **release_options) is not True:
+                kept.append(entry)
+        self.held = kept[::-1]
         return "retained" if self.held else "stopped"
 
 

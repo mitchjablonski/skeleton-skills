@@ -342,8 +342,13 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **The session** has no limit.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
-  for each admission closed, each child forced to stop and each thing released. There
-  is no overall limit, because nothing limits how many of those there are.
+  for each admission closed, each child forced to stop and each ordinary release.
+  Only the history phase can request a different release limit with
+  `context.own(acquire, release, release_seconds=10)` (whole seconds from 1 to 10).
+  This allows for the pinned helper's locked history check and synced enrollment
+  write after proven exits. A timeout retains the resource without retry.
+  Stream releases and `on_retain` still have 2 seconds. There is no overall
+  limit because there is no limit on the number of resources.
 
 These aren't hard limits. The launcher stops a call by raising in it, which can't
 interrupt an `acquire()`, a system call the kernel won't interrupt, C code that doesn't
@@ -438,6 +443,94 @@ Can wait:
   show up here as a missing policy or `evidence-invalid`. Can the library tell them apart?
 - **8.** `bind_stop_reconciliation` runs Node by path, not through `run_pinned_helper`. Should it change?
 - **10.** Should the project identity leave out the device number, as the mount approval does?
+
+## Authority phase
+
+`lib/strict-launcher-authority.py` is an unattached adapter. **Its slot is still empty**, and
+by default it only refuses, because no host supplies its inputs.
+
+**What it does.** It creates the update pipe, then uses `stage_authority` to start
+`lib/strict-launcher-authority-worker.mjs` as an owned lasting child with no console. The
+worker calls `serveSelectedAuthority`. The phase passes only if the worker opened exactly
+the selection that `history` published.
+
+**Blockers before the slot can be attached:**
+- **A2, quiet workspace.** Approvals capture the workspace, and nothing proves that it is
+  quiet while they do. A descriptor for the right directory isn't that proof.
+- **A3, history lease and stop proof.** Nothing keeps other writers out between the history
+  check and the worker's open, or carries the earlier stop proof through admission.
+
+**Host inputs.** `host(context)` returns exactly these:
+
+| Input | Value |
+| --- | --- |
+| `stage` | The host's open descriptor for the workspace directory that approvals capture. Never a path or a module: the capture code is our own. The host closes it |
+| `reconcileHistory` | The callback `stage_authority` takes |
+
+**Published:** `schema` (`strict-launcher-authority/v1`), `stage` (the `AuthorityStage`, for
+`stage_console`), `process`, `binding` (as opened), `updates` (the read end of the pipe) and
+`retire`.
+
+**What the process holds:** its console channel, a private link to the launcher, the pipe's
+only write end and `stage`. It has no environment, terminal or identifying argument. It
+starts no other process, so its own exit is the whole proof.
+
+### Retiring the authority
+
+`retire(seconds)` asks the worker to finish, and waits for the proof. It never signals the
+worker. It returns exactly:
+
+| Field | Value |
+| --- | --- |
+| `schema` | `strict-launcher-authority-retirement/v1` |
+| `settled` | `True` only if everything below was proven |
+| `binding` | The final ten fields if settled, otherwise `None` |
+| `code` | `None` if settled, otherwise a code below |
+
+1. The launcher half-closes the link. The worker finishes the command in progress, then
+   closes the console's channel and the update pipe.
+2. It reopens the selected history under the lock, syncs it, and compares it with the last
+   binding it knows. A commit whose outcome it never learned is another revision, so it fails.
+3. It sends one last reply and exits with status 0.
+
+| Code | Meaning |
+| --- | --- |
+| `late` | No full proof in time. The worker may still be running |
+| `link-failed` | The link broke, or the reply wasn't valid |
+| `updates-close-failed` | Closing the update pipe failed. The worker remembers it and reports it here, so it is known even when the listener is dead. If that report fails too, the code is `exit-failed` |
+| `history-unsettled` | The history isn't live at the last known binding, or the store answered a command `unavailable` |
+| `exit-failed` | The worker exited with another status, or was killed |
+
+- **The first answer is final.** A later call returns it again, including `late`.
+- **It ends the console's channel,** so call it only once the agent's exit is proven.
+- **One owner decides that the worker is gone.** `retire` and teardown use the same exit
+  check and the same final answer. `retire` returns `settled` only once the exit status, 0, is
+  cached in `process.returncode`.
+- **An ended session is never settled.** A failed reopen can't tell it from a failed read.
+- **Nothing settles after the store answered a command `unavailable`.** Its write may have
+  failed halfway, and the binding needn't show it: a counted wrong code doesn't change it. No
+  later success clears this. A failed observation counts too, though it wrote nothing. A command
+  refused because the updates were already closed never reached the store, so it doesn't count.
+- **A reshape during the fill doesn't count as settled for `stop` either.** `retire` reports the
+  new binding, and `stop` refuses it because it isn't the one it admitted.
+- **Future work:** one "changed or ended state" contract for both. An ended outcome needs the
+  matching terminal record read under the lock, its sync, the worker's exit and no pending
+  writes, and must itself refuse a restart.
+
+**When the worker ends otherwise:**
+- **Teardown** retires it the same way, with 1.5 seconds, and kills it after that. If the
+  history wasn't settled, cleanup is `unproven`, never `stopped`.
+- **It retires itself** when the console's channel or the link closes.
+- **The kernel kills it** when the launcher dies, even if it is stopped or the console lives on.
+- A kill during a commit can leave the store's lock. Nothing here clears it. `history` then
+  refuses until an operator has reconciled it.
+
+| Refusal | Cause |
+| --- | --- |
+| `prerequisite-unavailable` | No host inputs, an earlier phase's record is missing, or no Node |
+| `evidence-invalid` | Malformed host inputs, another Node file, or Node inside the workspace or store |
+| `step-failed` | Node didn't start |
+| `store-outcome-unknown` | History wasn't shown to be settled, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
 
 ## Console phase
 
@@ -583,8 +676,7 @@ declaration can't change that yet: it appears only beside an approve code, and
 it is never sent to the listener. Code issuance has to settle this.
 
 **Updates.** The listener reads a one-way pipe, and the authority side has to
-write it. That writer doesn't exist yet, so the slot stays empty. Proposed rules
-for the writer:
+write it. The unattached adapter in "Authority phase" follows these rules:
 - **Message:** one JSON line holding the same ten fields as the startup `binding`,
   sent after every durable commit. A commit that changed nothing may repeat the
   last binding.
@@ -605,7 +697,7 @@ What the listener does:
   gap. Only closing the pipe reveals that.
 
 **Not built yet:**
-- **Update writer:** the authority side, above.
+- **Update writer:** written, but not attached. See "Authority phase".
 - **Code issuance:** Codex owns it, and Claude owns the page side. The first version
   is read-only.
 

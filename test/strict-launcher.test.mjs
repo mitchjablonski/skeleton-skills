@@ -262,6 +262,112 @@ check(rehearse(steps(console=budget, readiness=None)), "readiness", "prerequisit
 `);
 });
 
+test("only history release can opt into more time, after proof and without retries", linux, () => {
+  python(String.raw`
+limits = []
+supervisor = m["_Supervisor"]
+bounded = supervisor.bounded
+def measure(self, seconds, call, *, hold):
+    self.measured_limit = seconds
+    return bounded(self, seconds, call, hold=hold)
+supervisor.bounded = measure
+
+def history(c):
+    def release(name):
+        limits.append((name, c._supervisor.measured_limit))
+        if name == "index" and expire:
+            raise m["_Expired"]()
+        return True
+    c.own(lambda: "index", release, release_seconds=10, on_retain=lambda _: release("kept"))
+    c.own(lambda: "other", release)
+    c.own_stream(lambda: "stream", release)
+    return ok(c)
+for expire in (False, True):
+    limits.clear()
+    check(rehearse(steps(history=history, authority=fail)), "authority", "step-failed",
+          "retained" if expire else "stopped")
+    assert limits == [("stream", 2), ("other", 2), ("index", 10)], limits
+limits.clear()
+def exposed(c):
+    c.accept_input(lambda: True)
+    return fail(c)
+check(rehearse(steps(history=history, readiness=exposed)), "readiness", "store-outcome-unknown", "retained")
+assert limits == [("stream", 2), ("kept", 2)], limits
+
+def invalid(c):
+    c.own(lambda: log.append("acquired"), lambda _: True, release_seconds=limit)
+    return ok(c)
+for phase, limit in [("directories", 10), *(("history", n) for n in (0, -1, True, 1.5, 11, "10"))]:
+    check(rehearse(steps(**{phase: invalid})), phase, "step-failed",
+          "not-started" if phase == "directories" else "stopped")
+assert "acquired" not in log
+`);
+});
+
+test("input can commit before the launcher hears back, until a proven stop", linux, () => {
+  python(String.raw`
+def open_gate(c):
+    assert c.accept_input(lambda: True) is True
+    return ok(c)
+def streams(c):
+    close = lambda name: log.append("close:" + name) or True
+    c.own_stream(lambda: "link", close)
+    keep(c, "evidence")
+    c.own_stream(lambda: "gate", close)
+    return ok(c)
+for phase in ("listener", "browser", "agent"):
+    log.clear()
+    result = rehearse(steps(console=streams, readiness=open_gate, **{phase: fail}))
+    check(result, phase, "store-outcome-unknown", "retained")
+    assert not any(event.startswith("remove:") for event in log)
+    assert log.index("exit:authority") < log.index("close:gate") < log.index("close:link")
+
+def failed_release(c):
+    c.own_stream(lambda: "link", lambda _: 1)
+    return fail(c)
+check(rehearse(steps(console=failed_release)), "console", "step-failed", "retained")
+
+def profile_remains(c):
+    c.holds_review_url(lambda: False)
+    return fail(c)
+result = rehearse(steps(readiness=open_gate, browser=profile_remains))
+assert result == {**refusal("browser", "store-outcome-unknown", "retained"), "reviewUrl": "may-remain"}, result
+warning = m["_render"](result, [])
+assert "A write may have completed." in warning and m["_URL_REMAINS"] in warning
+
+def interrupted(c):
+    c.accept_input(signal_self)
+    return ok(c)
+check(rehearse(steps(readiness=interrupted)), "readiness", "store-outcome-unknown", "retained")
+def duplicate(c):
+    open_gate(c)
+    return open_gate(c)
+check(rehearse(steps(readiness=duplicate)), "readiness", "store-outcome-unknown", "retained")
+check(rehearse(steps(listener=open_gate)), "listener", "step-failed", "stopped")
+
+def ending(c):
+    start(c, "agent").kill()
+    return ok(c)
+def bad_close(c):
+    c.own_admission(lambda: False)
+    return ending(c)
+log.clear()
+check(rehearse(steps(console=streams, readiness=open_gate, agent=bad_close)), "stop", "store-outcome-unknown", "unproven")
+assert not any(event.startswith(("remove:", "close:")) for event in log)
+check(rehearse(steps(readiness=open_gate, agent=ending, stop=fail)), "stop", "store-outcome-unknown", "retained")
+def partial_release(c):
+    c.own_stream(lambda: "link", lambda _: False)
+    return ending(c)
+for gate, code in ((ok, "step-failed"), (open_gate, "store-outcome-unknown")):
+    log.clear()
+    result = rehearse(steps(readiness=gate, agent=partial_release), restarts=1)
+    check(result, "stop", code, "unproven")
+    assert "remove:scratch" in log and "restart" not in log
+check(rehearse(steps(readiness=open_gate, agent=ending, restart=fail), restarts=1),
+      "restart", "step-failed", "stopped")
+`);
+});
+
 test("exceptions, bad replies, a lost peer and signals refuse and tear down", linux, () => {
   python(String.raw`
 for adapter, code in ((fail, "step-failed"), (lambda c: sys.exit(0), "step-failed"), (lambda c: None, "evidence-invalid"),

@@ -294,7 +294,7 @@ class NamespaceLauncher(CaptureLauncher):
         self.desktop_policy = desktop_policy
         self.terminal = None
         self.listener = None
-        self.listener_refusal = self.launch_refusal = None
+        self.listener_refusal = None
         self.listener_timeout = None
         self.listener_scopes = []
         self.peer_fault = False
@@ -305,7 +305,13 @@ class NamespaceLauncher(CaptureLauncher):
         self.supervisor = StopHandoff(lifecycle['stop_namespace'], self.prove_stopped, lifecycle['STOP_BOUND'])
 
     def reconcile_history(self, enrollment):
-        return not self.supervisor.stop_outcome_unknown() and super().reconcile_history(enrollment)
+        if self.supervisor.stop_outcome_unknown():
+            self.refuse('history: the outcome of a stop is unknown')
+            return False
+        settled = super().reconcile_history(enrollment)
+        if settled is not True:
+            self.refuse('history: not settled')
+        return settled
 
     def stage(self, enrollment, directory=None, *, approved=False):
         self.initial = None
@@ -472,12 +478,14 @@ class NamespaceLauncher(CaptureLauncher):
             raise AssertionError(self.listener_refusal)
 
     def admit_capture(self, selected, report, stage, stop=None):
+        self.launch_refusal = None
         if self.peer_fault or self.finalization_closed or report is None:
-            return None
+            return self.refuse('an earlier peer fault' if self.peer_fault
+                               else 'finalization has closed' if self.finalization_closed else 'no report')
         if self.protected and (self.current is None or self.current.enrollment is not selected):
-            return None
+            return self.refuse('another enrollment is staged')
         if not self.listener_ready(self.current):
-            return None
+            return self.refuse(self.listener_refusal)
         if self.protected and self.active is None:
             # The console's first report preceded listener/window readiness.
             # Consume it here, then require a new observation on its private
@@ -487,23 +495,63 @@ class NamespaceLauncher(CaptureLauncher):
             if (report is not initial or report.origin is not generation or stop is not None
                     or not self.peers_live(generation)):
                 self.admission.invalidate()
-                return None
+                return self.refuse('initial report: not the current one'
+                                   if report is not initial or report.origin is not generation
+                                   else 'stop receipt with nothing running' if stop is not None
+                                   else 'a peer exited')
+            notes = self.console_notes(selected)
+            asked = time.monotonic()
             try:
                 report = generation.launch_report()
             except (OSError, RuntimeError, ValueError, RecursionError) as exc:
                 self.launch_refusal = f'launch report: {type(exc).__name__}: {exc}'
                 self.admission.invalidate()
                 return None
+            answered = time.monotonic() - asked
+            reason = self.console_notes(selected)[len(notes):].strip().removeprefix('state read failed: ')
             # A failed first launch cannot leave the admission gate usable
             # via a direct call or a later report on the restart pipe.
             result = None
             try:
-                result = super().admit_capture(selected, report, stage, stop)
+                result = self.admit_named(selected, report, stage, stop,
+                                          f' after {answered * 1000:.0f} ms' + (f', {reason}' if reason else ''))
                 return result
             finally:
                 if result is None:
                     self.admission.invalidate()
-        return super().admit_capture(selected, report, stage, stop)
+        return self.admit_named(selected, report, stage, stop)
+
+    @staticmethod
+    def console_notes(selected):
+        """What the console worker has said on stderr: its reply has no room for why a state read failed."""
+        try:
+            return (selected.directory.parent / 'console.err').read_text(errors='replace')
+        except OSError:
+            return ''
+
+    def admit_named(self, selected, report, stage, stop, answered=''):
+        """The gate and the peer checks only say no. Work out which check it was, in the
+        gate's own order, for the message alone."""
+        gate = self.admission  # The call uses up its sequence and can close it, so look first.
+        open_gate = gate is not None and gate.bound_to(self.current)
+        sequence = gate._next_sequence if open_gate else None
+        result = super().admit_capture(selected, report, stage, stop)
+        if result is not None or self.launch_refusal is not None:
+            return result
+        if not open_gate:
+            self.refuse('admission gate: already closed')
+        elif selected is not self.current.enrollment:
+            self.refuse('another enrollment is staged')
+        elif getattr(report, 'origin', None) is not self.current:
+            self.refuse('launch report: from another generation')
+        elif report.sequence != sequence:
+            self.refuse('launch report: out of sequence')
+        elif capture['live_state'](report.state) != capture['live_state'](selected.expected):
+            self.refuse(f'launch state{answered}: {json.dumps(report.state)}')
+        elif not self.peers_live(self.current):
+            self.refuse('a peer exited')
+        else:
+            self.refuse(self.listener_refusal or 'admission gate: closed during the admission')
 
     @staticmethod
     def prove_stopped(namespace, deadline):
@@ -535,7 +583,7 @@ class NamespaceLauncher(CaptureLauncher):
             if not self.peers_live(generation) or not self.listener_ready(generation):
                 return None
         if workspace is not None and not workspace.capture_ready():
-            return None
+            return self.refuse('staged bytes changed before the launch')
         namespace = self.launch_namespace(label, stage, workspace)
         self.supervisor.own(namespace, namespace['process'], finalization=enrollment)
         return namespace
@@ -552,7 +600,7 @@ class NamespaceLauncher(CaptureLauncher):
 
     def start_fill(self, generation, workspace):
         if not workspace.ready():
-            return None
+            return self.refuse('stage folder changed before the launch')
         stage = workspace.path
         with ExitStack() as pending:
             stage_fd = None

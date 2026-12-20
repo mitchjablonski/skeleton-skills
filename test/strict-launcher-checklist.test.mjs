@@ -12,7 +12,7 @@ import {
   BOOTSTRAP_CLEANUP,
   BOOTSTRAP_CODES,
   BOOTSTRAP_PHASES,
-  STORE_MUTATION_PHASES,
+  STORE_MUTATION_PHASES, STORE_OUTCOME_PHASES,
   buildSupervisorReport,
 } from "../lib/strict-supervisor-report.mjs";
 
@@ -41,7 +41,7 @@ function loadPythonContract() {
   const script = [
     "import json, runpy",
     'm = runpy.run_path("lib/strict-bootstrap-plan.py")',
-    'print(json.dumps({"phases": list(m["PHASES"]), "codes": list(m["_CODES"]), "store": list(m["_STORE_PHASES"]), '
+    'print(json.dumps({"phases": list(m["PHASES"]), "codes": list(m["_CODES"]), "store": list(m["_STORE_PHASES"]), "storeOutcome": list(m["_STORE_OUTCOME_PHASES"]), '
       + '"fbStop": m["render_host_fallback"]("stop"), "fbPre": m["render_host_fallback"]("preflight"), '
       + '"fbUnk": m["render_host_fallback"]("bogus")}))',
   ].join("; ");
@@ -107,7 +107,7 @@ test("Section 2 refusal codes match JS BOOTSTRAP_CODES, renderBootstrapRefusal r
 
     if (code === "store-outcome-unknown") {
       const listedPhases = [...row[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]);
-      assert.deepEqual(listedPhases, STORE_MUTATION_PHASES);
+      assert.deepEqual(listedPhases, STORE_OUTCOME_PHASES);
     } else {
       assert.equal(row[3], "all 11 phases");
       if (code === "prerequisite-unavailable" || code === "evidence-invalid") {
@@ -145,7 +145,7 @@ test("Section 3 cleanup states, Allowed phases, unreadable copy, and recovery no
   for (const cleanup of BOOTSTRAP_CLEANUP) {
     for (const phase of BOOTSTRAP_PHASES) {
       for (const code of BOOTSTRAP_CODES) {
-        const allowCode = code !== "store-outcome-unknown" || STORE_MUTATION_PHASES.includes(phase);
+        const allowCode = code !== "store-outcome-unknown" || (STORE_OUTCOME_PHASES.includes(phase) && (!["readiness", "listener", "browser", "agent"].includes(phase) || cleanup !== "stopped"));
         const allowStopRetained = !(phase === "stop" && cleanup === "retained" && code !== "store-outcome-unknown");
         const want = expectedByCleanup[cleanup].has(phase) && allowCode && allowStopRetained;
         const parsed = parseBootstrapRefusal({ version: 1, strictState: "unverified", phase, code, cleanup });
@@ -175,7 +175,7 @@ test("Section 3 cleanup states, Allowed phases, unreadable copy, and recovery no
 
   const fbRow = byCondition.get("Host fallback (`render_host_fallback`)");
   assert.ok(fbRow, "missing Host fallback row");
-  assert.deepEqual([...fbRow[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]), STORE_MUTATION_PHASES);
+  assert.deepEqual([...fbRow[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]), STORE_OUTCOME_PHASES);
 });
 
 test(
@@ -185,6 +185,7 @@ test(
     const py = loadPythonContract();
     assert.deepEqual(py.phases, BOOTSTRAP_PHASES);
     assert.deepEqual(py.store, STORE_MUTATION_PHASES);
+    assert.deepEqual(py.storeOutcome, STORE_OUTCOME_PHASES);
     assert.deepEqual(py.codes, BOOTSTRAP_CODES.filter((c) => c !== "store-outcome-unknown"));
 
     const rows = parseSectionTable("## 3. Cleanup states, fallback, and read-only inspection");
@@ -198,7 +199,7 @@ test(
     assert.ok(fbRow[2].includes(fbPreLines[1]));
     assert.ok(fbRow[2].includes(fbPreLines[2]));
     assert.ok(fbRow[3].includes(fbStopLines[3]), "missing store-phase fallback reconciliation line");
-    assert.deepEqual([...fbRow[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]), STORE_MUTATION_PHASES);
+    assert.deepEqual([...fbRow[3].matchAll(/`([a-z]+)`/g)].map((m) => m[1]), STORE_OUTCOME_PHASES);
     assert.equal(fbUnkLines[3], fbStopLines[3]);
   },
 );

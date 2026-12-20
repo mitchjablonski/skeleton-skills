@@ -195,7 +195,7 @@ def make_adapter(select):
             return refuse("evidence-invalid")
         pipe = updates.fileno()  # The worker's copy has the same number.
 
-        link = context.own(_Link, _Link.close)
+        link = context.own_stream(_Link, _Link.close)
         try:
             child = _start(context, node, link, updates)
         except context.NotAcquired as error:
