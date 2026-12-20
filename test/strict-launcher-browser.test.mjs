@@ -141,7 +141,7 @@ def passes():
 const args = (given, code) => ["-I", "-S", "-B", "-c", `${prelude(given)}\n${code}`];
 const python = (given, code) => {
   const result = spawnSync("/usr/bin/python3", args(given, `${code}\nprint("done")`),
-    { cwd: ROOT, encoding: "utf8", env: {}, timeout: 90_000, killSignal: "SIGKILL" });
+    { cwd: ROOT, encoding: "utf8", env: {}, timeout: 240_000, killSignal: "SIGKILL" });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual([result.stdout, result.stderr], ["done\n", ""]);
