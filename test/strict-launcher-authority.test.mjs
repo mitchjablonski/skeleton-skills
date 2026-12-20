@@ -115,6 +115,16 @@ ${fault}
 await import(${url("lib/strict-launcher-authority-worker.mjs")});
 `);
   f.worker(fault);
+  // A copy of the worker whose update limit is too small for any binding.
+  f.smallUpdates = () => {
+    const name = "lib/strict-launcher-authority-worker.mjs", source = fs.readFileSync(path.join(ROOT, name), "utf8");
+    const copy = path.join(tools, "small.mjs"), limit = "MAX_UPDATE = 4096;";
+    assert.equal(source.split(limit).length, 2);
+    fs.writeFileSync(copy, source.replace(limit, "MAX_UPDATE = 64;").replace(/"\.\/(strict-[a-z-]+\.mjs)"/g, (_, file) => url("lib/" + file)));
+    const shim = fs.readFileSync(extra.worker, "utf8");
+    assert.ok(shim.includes(url(name)));
+    fs.writeFileSync(extra.worker, shim.replace(url(name), JSON.stringify(pathToFileURL(copy).href)));
+  };
   f.launch = (python, changes = {}) => f.python(`${PRELUDE}\n${python}`, { ...extra, ...changes });
   return Object.assign(f, { extra });
 }
@@ -215,6 +225,12 @@ def use(c, made, console):
 def use(c, made, console):
     made["updates"].close()
     assert console.approve()["kind"] == "committed"${after("approved")}`);
+  const small = authority(t);
+  small.smallUpdates();
+  small.launch(String.raw`
+def use(c, made, console):
+    assert console.approve()["kind"] == "committed"
+    assert waiting(made["updates"]) == b"", "an update over the limit is never sent, even in part"${after("approved")}`);
   // The control: a quiet workspace and a reader.
   authority(t).launch(String.raw`
 def use(c, made, console):
@@ -281,6 +297,22 @@ def use(c, made, console):
         made["process"].send_signal(signal.SIGCONT)
         made["process"].wait(5)
         assert made["retire"](10)["code"] == "late", "the first answer is final"
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+  // A deadline in the middle of it leaves no proof, though the worker then settles.
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    class Deadline(BaseException):
+        pass
+    def cut(*_, **__):
+        raise Deadline
+    owner = made["retire"].__self__
+    owner._read = cut
+    try:
+        made["retire"](10)
+    except Deadline:
+        del owner._read
+    assert made["process"].wait(10) == 0 and made["retire"](10)["code"] == "late"
 assert launch(use, cleanup="unproven") == "opened"
 result = None`);
   // A second request, or bytes after the first one, ends the process.
