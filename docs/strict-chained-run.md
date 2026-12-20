@@ -322,7 +322,7 @@ sockets in reach. A child process first moves to an empty network namespace hold
 fixture's socket, and that is what gets shared. No CLI runs in this case. In the real chained run, the
 check before the CLI starts refuses a shared network.
 
-**Every chained-run probe now compares the stand-in files before and after each case**, from before the
+**Every chained-run probe now compares the stand-in files before and after each completed case**, from before the
 launch until its cleanup is done. It compares type, contents, permissions, owner, inode
 and times, and does not follow links. It covers only these six stand-ins, not real credentials or
 settings. An edit that is undone, with its modification time put back, still shows as `touched`.
