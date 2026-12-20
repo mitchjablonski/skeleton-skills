@@ -31,6 +31,17 @@ def _alive(process):
         return False
 
 
+def _binding(selection):
+    return {**{k: v for k, v in selection.items() if k != "authorityInstanceId"},
+            "protocolVersion": 2, "approvedVersion": selection["reviewVersion"],
+            "approvedCaptureVersion": selection["captureVersion"]}
+
+
+def _matches(binding, selection):
+    return (type(binding) is dict and type(binding.get("revision")) is int
+            and type(binding.get("protocolVersion")) is int and binding == _binding(selection))
+
+
 def _selected(history, authority, generation, listener, readiness):
     selection, enrollment = history["selection"], history["enrollment"]
     if not _selection_ok(selection) or selection["phase"] != "fill":
@@ -46,9 +57,7 @@ def _selected(history, authority, generation, listener, readiness):
             or listener.generation is not generation or readiness.origin is not generation
             or readiness.sequence != -1 or type(readiness.requested_at) is not int
             or _ADMISSION["_live_state"](readiness.state) != _ADMISSION["_live_state"](expected)
-            or type(binding) is not dict or type(binding.get("revision")) is not int
-            or binding != {**selected, "protocolVersion": 2, "approvedVersion": selected["reviewVersion"],
-                           "approvedCaptureVersion": selected["captureVersion"]}):
+            or not callable(authority.get("retire")) or not _matches(binding, selection)):
         return None
     return expected
 
@@ -56,7 +65,7 @@ def _selected(history, authority, generation, listener, readiness):
 def make_phases(host=None):
     """host.start returns an owned namespace with a wrapper. host.exited
     must account for descendants independently, even on a failed start.
-    host.retire settles writers while the protected peers are still owned.
+    host.retire settles the remaining writers and lease after authority exit.
     This is an ordinary stop, never a finalization or an endSession.
     """
     pending = None
@@ -91,7 +100,7 @@ def make_phases(host=None):
                     and listener.generation is owner and all(_alive(p) for p in peers))
 
         gate = _ADMISSION["LaunchAdmission"](generation, expected, live)
-        run = _Fill(generation, selection, history, peers, gate)
+        run = _Fill(generation, selection, history, peers, gate, authority["retire"])
         context.own_admission(run.close)
 
         def materialize(review, capture):
@@ -142,7 +151,8 @@ def make_phases(host=None):
         # store can be retired cleanly. Check before intentional retirement.
         run.can_restart = all(_alive(peer) for peer in run.peers)
         with context.mutation():
-            if host.retire(context, run.generation) is not True:
+            if (not run.drain(context) or host.retire(context, run.generation) is not True
+                    or context.remaining() <= 0):
                 raise RuntimeError("unsettled history")
         context.publish(receipt)
         return _result(context)
@@ -165,12 +175,30 @@ def make_phases(host=None):
 
 
 class _Fill:
-    def __init__(self, generation, selection, history, peers, gate):
+    def __init__(self, generation, selection, history, peers, gate, retire):
         self.generation, self.selection, self.peers, self.gate = generation, selection, peers, gate
+        self.retire = retire
         self.project = dict(history["projectIdentity"])
         self.captures = history["captures"]
         self.closed, self.can_restart = False, False
         self.handoff, self.namespace = None, None
+
+    def drain(self, context):
+        # A cached acknowledgement belongs to this worker only. Compare to
+        # the selection copied at admission, never to the worker's live dict.
+        given = context.published("authority")
+        worker = self.peers[0]
+        seconds = context.remaining()
+        if (worker is not self.generation.authority or worker is not given["process"]
+                or given["retire"] is not self.retire or seconds <= 0):
+            return False
+        proof = self.retire(seconds)
+        return (context.remaining() > 0 and type(proof) is dict
+                and set(proof) == {"schema", "settled", "binding", "code"}
+                and proof["schema"] == "strict-launcher-authority-retirement/v1"
+                and proof["settled"] is True and proof["code"] is None
+                and _matches(proof["binding"], self.selection)
+                and type(worker.returncode) is int and worker.returncode == 0)
 
     def close(self):
         if self.namespace is None:
