@@ -495,13 +495,16 @@ export function makeTestEnv(execPath, baseEnv = process.env) {
  */
 export function parseTapOutput(stdout) {
   const lines = String(stdout ?? "").split(/\r?\n/);
-  const summary = { tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0 };
+  const summary = { tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0, todo: 0 };
+  const seenSummary = new Set();
   for (const line of lines) {
-    const m = /^# (tests|pass|fail|skipped|cancelled) (\d+)$/.exec(line);
+    const m = /^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$/.exec(line);
     if (m) {
       summary[m[1]] = Number(m[2]);
+      seenSummary.add(m[1]);
     }
   }
+  const summaryComplete = ["tests", "pass", "fail", "skipped", "cancelled"].every((k) => seenSummary.has(k));
 
   const assertionFailures = [];
   const otherFailures = [];
@@ -514,10 +517,13 @@ export function parseTapOutput(stdout) {
     const name = rawName.replace(/\s+#\s+.*$/, "").trim() || rawName;
     let yamlText = "";
     let j = i + 1;
-    if (j < lines.length && /^\s+---$/.test(lines[j])) {
+    const openYaml = j < lines.length ? /^(\s+)---$/.exec(lines[j]) : null;
+    if (openYaml) {
+      const yamlIndent = openYaml[1];
+      const closeYaml = `${yamlIndent}...`;
       const yamlLines = [];
       j++;
-      while (j < lines.length && !/^\s+\.\.\.$/.test(lines[j])) {
+      while (j < lines.length && lines[j] !== closeYaml) {
         yamlLines.push(lines[j]);
         j++;
       }
@@ -546,7 +552,15 @@ export function parseTapOutput(stdout) {
     }
   }
 
-  return { summary, assertionFailures, otherFailures };
+  const summaryTotal = summary.pass + summary.fail + summary.skipped + summary.cancelled + summary.todo;
+  const summaryCoherent =
+    summaryComplete &&
+    summary.tests > 0 &&
+    summary.fail > 0 &&
+    summary.cancelled === 0 &&
+    summaryTotal === summary.tests;
+
+  return { summary, summaryComplete, summaryCoherent, assertionFailures, otherFailures };
 }
 
 function summarizeStderr(stderr) {
@@ -556,8 +570,19 @@ function summarizeStderr(stderr) {
   return firstMeaningful.slice(0, 200);
 }
 
+const pendingKills = new WeakMap();
+
+function isProcessGroupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== "ESRCH";
+  }
+}
+
 function sendSignalToGroup(child, sig) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child) return;
   if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
     try {
       process.kill(-child.pid, sig);
@@ -566,35 +591,90 @@ function sendSignalToGroup(child, sig) {
       if (err && err.code === "ESRCH") return;
     }
   }
-  try {
-    child.kill(sig);
-  } catch {
-    // Already exited.
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(sig);
+    } catch {
+      // Already exited.
+    }
   }
 }
 
+function destroyChildPipes(child) {
+  try { child?.stdout?.destroy(); } catch {}
+  try { child?.stderr?.destroy(); } catch {}
+}
+
 function killChildGroup(child) {
-  return new Promise((resolve) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
+  if (!child) return Promise.resolve();
+  const existing = pendingKills.get(child);
+  if (existing) return existing;
+
+  const isPosixGroup = process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0;
+  const promise = new Promise((resolve) => {
+    if (!isPosixGroup) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        destroyChildPipes(child);
+        resolve();
+        return;
+      }
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(escalate);
+        clearTimeout(cap);
+        destroyChildPipes(child);
+        resolve();
+      };
+      child.once("close", finish);
+      sendSignalToGroup(child, "SIGTERM");
+      const escalate = setTimeout(() => sendSignalToGroup(child, "SIGKILL"), KILL_GRACE_MS);
+      const cap = setTimeout(finish, KILL_GRACE_MS + 1500);
+      return;
+    }
+
+    const pgid = child.pid;
+    if (!isProcessGroupAlive(pgid) && (child.exitCode !== null || child.signalCode !== null)) {
+      destroyChildPipes(child);
       resolve();
       return;
     }
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(escalate);
-      clearTimeout(cap);
-      resolve();
-    };
-    child.once("close", finish);
+
     sendSignalToGroup(child, "SIGTERM");
-    const escalate = setTimeout(() => sendSignalToGroup(child, "SIGKILL"), KILL_GRACE_MS);
-    const cap = setTimeout(finish, KILL_GRACE_MS + 1500);
+    let killed = false;
+    const graceDeadline = performance.now() + KILL_GRACE_MS;
+    const capDeadline = graceDeadline + 1500;
+
+    const poll = () => {
+      const groupAlive = isProcessGroupAlive(pgid);
+      const leaderDone = child.exitCode !== null || child.signalCode !== null;
+      if (!groupAlive && leaderDone) {
+        destroyChildPipes(child);
+        resolve();
+        return;
+      }
+      const now = performance.now();
+      if (!killed && now >= graceDeadline) {
+        killed = true;
+        sendSignalToGroup(child, "SIGKILL");
+      }
+      if (now >= capDeadline) {
+        if (!killed) sendSignalToGroup(child, "SIGKILL");
+        destroyChildPipes(child);
+        resolve();
+        return;
+      }
+      setTimeout(poll, 25);
+    };
+    setTimeout(poll, 25);
   });
+
+  pendingKills.set(child, promise);
+  return promise;
 }
 
-function runNodeTestProcess(execPath, testFile, { cwd, env, timeoutMs, activeChildren, shouldAbort }) {
+function runNodeTestProcess(execPath, testFile, { cwd, env, timeoutMs, activeChildren, stoppingPromises, shouldAbort }) {
   return new Promise((resolve) => {
     if (shouldAbort()) {
       resolve({ aborted: true, exitCode: null, signal: null, timedOut: false, error: null, stdout: "", stderr: "" });
@@ -618,23 +698,34 @@ function runNodeTestProcess(execPath, testFile, { cwd, env, timeoutMs, activeChi
 
     const timer = setTimeout(() => {
       timedOut = true;
-      void killChildGroup(child);
+      const stopPromise = killChildGroup(child);
+      stoppingPromises.add(stopPromise);
     }, timeoutMs);
 
     const finish = (exitCode, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      activeChildren.delete(child);
-      resolve({
-        aborted: shouldAbort(),
-        exitCode,
-        signal,
-        timedOut,
-        error: spawnError,
-        stdout,
-        stderr,
-      });
+      const mustStop = timedOut || shouldAbort();
+      const finalize = () => {
+        activeChildren.delete(child);
+        resolve({
+          aborted: shouldAbort(),
+          exitCode,
+          signal,
+          timedOut,
+          error: spawnError,
+          stdout,
+          stderr,
+        });
+      };
+      if (mustStop) {
+        const stopPromise = killChildGroup(child);
+        stoppingPromises.add(stopPromise);
+        void stopPromise.then(finalize);
+      } else {
+        finalize();
+      }
     };
 
     child.stdout?.on("data", (chunk) => {
@@ -680,13 +771,14 @@ export async function runMutantSmoke(
   const results = [];
   const baselines = new Map();
   const activeChildren = new Set();
+  const stoppingPromises = new Set();
 
   let interruptedSignal = null;
   const onSignal = (sig) => {
     if (interruptedSignal) return;
     interruptedSignal = sig;
     for (const child of [...activeChildren]) {
-      void killChildGroup(child);
+      stoppingPromises.add(killChildGroup(child));
     }
   };
   if (handleSignals) {
@@ -711,6 +803,7 @@ export async function runMutantSmoke(
         env: runEnv,
         timeoutMs,
         activeChildren,
+        stoppingPromises,
         shouldAbort: () => interruptedSignal !== null,
       });
       const durationMs = Math.round(performance.now() - start);
@@ -818,6 +911,7 @@ export async function runMutantSmoke(
           env: runEnv,
           timeoutMs,
           activeChildren,
+          stoppingPromises,
           shouldAbort: () => interruptedSignal !== null,
         });
         const durationMs = Math.round(performance.now() - start);
@@ -833,7 +927,13 @@ export async function runMutantSmoke(
         } else {
           const parsed = parseTapOutput(proc.stdout);
           const hasSyntaxInStderr = SYNTAX_OR_IMPORT_RE.test(proc.stderr);
-          if (parsed.assertionFailures.length > 0 && !hasSyntaxInStderr) {
+          if (
+            parsed.summaryComplete &&
+            parsed.summaryCoherent &&
+            parsed.otherFailures.length === 0 &&
+            parsed.assertionFailures.length > 0 &&
+            !hasSyntaxInStderr
+          ) {
             results.push({
               id: m.id,
               group: m.group,
@@ -844,11 +944,21 @@ export async function runMutantSmoke(
             });
           } else {
             const firstOther = parsed.otherFailures[0];
-            const detail =
-              (hasSyntaxInStderr ? summarizeStderr(proc.stderr) : "") ||
-              firstOther?.detail ||
-              summarizeStderr(proc.stderr) ||
-              `nonzero exit (${proc.exitCode}) without assertion failure`;
+            let detail;
+            if (firstOther) {
+              const prefix = parsed.assertionFailures.length > 0 ? "mixed failure — " : "";
+              detail = `${prefix}non-assertion failure in "${firstOther.name}"${firstOther.detail ? `: ${firstOther.detail}` : ""}`;
+            } else if (!parsed.summaryComplete) {
+              detail = `incomplete TAP summary (exit ${proc.exitCode})`;
+            } else if (!parsed.summaryCoherent) {
+              const s = parsed.summary;
+              detail = `incoherent TAP summary (tests=${s.tests}, fail=${s.fail}, cancelled=${s.cancelled})`;
+            } else {
+              detail =
+                (hasSyntaxInStderr ? summarizeStderr(proc.stderr) : "") ||
+                summarizeStderr(proc.stderr) ||
+                `nonzero exit (${proc.exitCode}) without assertion failure`;
+            }
             results.push({
               id: m.id,
               group: m.group,
@@ -866,8 +976,11 @@ export async function runMutantSmoke(
       }
     }
   } finally {
-    if (activeChildren.size > 0) {
-      await Promise.all([...activeChildren].map((child) => killChildGroup(child)));
+    for (const child of [...activeChildren]) {
+      stoppingPromises.add(killChildGroup(child));
+    }
+    if (stoppingPromises.size > 0) {
+      await Promise.all([...stoppingPromises]);
     }
     if (handleSignals) {
       process.removeListener("SIGINT", onSignal);

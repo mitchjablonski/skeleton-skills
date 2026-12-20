@@ -238,6 +238,63 @@ test("syntax errors, missing imports, process.exit(3), and timeouts report error
   assert.equal(timedOut.results[0].reason, "timeout");
 });
 
+test("mixed assertion + runtime error and incomplete TAP summary report error instead of killed", async (t) => {
+  const libSrc = "export const MODE = 'ok';\n";
+  const testSrc = [
+    'import { test } from "node:test";',
+    'import assert from "node:assert/strict";',
+    'import { MODE } from "../lib/guard.mjs";',
+    'test("checks allow", () => {',
+    '  assert.equal(MODE, "ok");',
+    "});",
+    'test("checks helper", () => {',
+    '  if (MODE === "mixed") throw new Error("plain boom");',
+    '  if (MODE === "exit") process.exit(3);',
+    '  assert.equal(true, true);',
+    "});",
+    "",
+  ].join("\n");
+  const repo = makeSyntheticRepo(t, { libSrc, testSrc });
+
+  const mixed = await runMutantSmoke(repo, {
+    handleSignals: false,
+    mutants: [{
+      id: "m-mixed",
+      group: "synthetic",
+      file: "lib/guard.mjs",
+      old: "MODE = 'ok'",
+      replacement: "MODE = 'mixed'",
+      matchCount: 1,
+      testFile: "test/guard.test.mjs",
+      linuxOnly: false,
+    }],
+  });
+  assert.equal(mixed.ok, false);
+  assert.equal(mixed.killed, 0);
+  assert.equal(mixed.errors, 1);
+  assert.equal(mixed.results[0].status, "error");
+  assert.match(mixed.results[0].reason, /mixed failure/);
+
+  const incomplete = await runMutantSmoke(repo, {
+    handleSignals: false,
+    mutants: [{
+      id: "m-incomplete",
+      group: "synthetic",
+      file: "lib/guard.mjs",
+      old: "MODE = 'ok'",
+      replacement: "MODE = 'exit'",
+      matchCount: 1,
+      testFile: "test/guard.test.mjs",
+      linuxOnly: false,
+    }],
+  });
+  assert.equal(incomplete.ok, false);
+  assert.equal(incomplete.killed, 0);
+  assert.equal(incomplete.errors, 1);
+  assert.equal(incomplete.results[0].status, "error");
+  assert.match(incomplete.results[0].reason, /non-assertion failure|incomplete TAP summary|incoherent TAP summary|nonzero exit/);
+});
+
 test("refuses symlinked target without reading or modifying the external file", async (t) => {
   const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "smoke-outside-"));
   t.after(() => fs.rmSync(outsideDir, { recursive: true, force: true }));
@@ -377,20 +434,22 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
     fs.mkdirSync(sibling);
     const pidFile = path.join(privTmp, "child.pid");
 
+    const testSrc = [
+      'import { test } from "node:test";',
+      'import fs from "node:fs";',
+      'import { SLOW } from "../lib/guard.mjs";',
+      'test("slow", async () => {',
+      "  if (SLOW) {",
+      ...(sig === "SIGTERM" ? ['    process.on("SIGTERM", () => {});'] : []),
+      `    fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");`,
+      `    await new Promise((r) => setTimeout(r, ${sig === "SIGTERM" ? 3500 : 30000}));`,
+      "  }",
+      "});",
+      "",
+    ].join("\n");
     const repo = makeSyntheticRepo(t, {
       libSrc: "export const SLOW = false;\n",
-      testSrc: [
-        'import { test } from "node:test";',
-        'import fs from "node:fs";',
-        'import { SLOW } from "../lib/guard.mjs";',
-        'test("slow", async () => {',
-        "  if (SLOW) {",
-        `    fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");`,
-        "    await new Promise((r) => setTimeout(r, 30000));",
-        "  }",
-        "});",
-        "",
-      ].join("\n"),
+      testSrc,
     });
 
     const driver = path.join(privTmp, "driver.mjs");
@@ -429,7 +488,7 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
     const exitCode = await new Promise((resolve) => proc.once("close", (code) => resolve(code)));
     assert.equal(exitCode, sig === "SIGINT" ? 130 : 143);
 
-    const waitDead = performance.now() + 5_000;
+    const waitDead = performance.now() + 1_000;
     while (isPidAlive(childPid) && performance.now() < waitDead) {
       await new Promise((r) => setTimeout(r, 25));
     }
