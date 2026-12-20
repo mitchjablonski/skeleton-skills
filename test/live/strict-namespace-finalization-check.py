@@ -380,6 +380,20 @@ def check_chained_run_timeout():
     _, out = failed(late('verify-finalization-receipt', progress))
     assert json.loads(out) == {'ok': False, 'strictState': 'unverified', 'code': 'finalization-report-timeout',
                                'case': 'finalize-exterior', 'phase': 'verify-finalization-receipt', **progress}
+    terminal_error = chained['terminal_host']['TerminalReadFailure']
+    for code, phase, status, read in (
+        ('console-state-client-timeout', 'initial-console-report', None, {}),
+        ('terminal-console-exited', 'initial-banner', 1,
+         {'terminalReadMs': 45, 'terminalBudgetMs': 5000, 'terminalBytesRead': 7}),
+    ):
+        error = terminal_error(code, phase, 1044, status, read)
+        _, out = failed(error)
+        assert json.loads(out) == {'ok': False, 'strictState': 'unverified', 'case': 'finalize-exterior',
+                                   'code': code, 'phase': phase, 'consoleAgeMs': 1044,
+                                   'consoleExitStatus': status, **read}
+        error.cleanup_error = OSError('wait failed')
+        raised, out = failed(error)
+        assert raised is error and not out
     unproven = late('verify-finalization-receipt', progress)
     unproven.cleanup_error = OSError('wait failed')
     raised, out = failed(unproven)

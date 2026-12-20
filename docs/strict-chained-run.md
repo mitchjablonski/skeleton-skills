@@ -28,6 +28,15 @@ A finalization worker that misses its report deadline is a failure, never a refu
 so it also fails a case that expects one. The output names the case and the worker's
 role, as in the [admission probe](strict-namespace-admission.md).
 
+Console failures also exit 1 and retain scratch. When cleanup is proven,
+the JSON report identifies
+the case, phase, failure code, console age and exit status at the time of
+failure. A terminal read also reports its elapsed time, budget and byte count.
+For example, `console-state-client-timeout` in `initial-console-report` means
+the first state request timed out before the client started. It says nothing
+about the publication deadline. No terminal text is included. A cleanup
+error propagates instead of producing a normal failure report.
+
 ## What happens
 
 1. The host stores the capture, then commits a mock approval of that exact capture.
