@@ -925,5 +925,30 @@ try:
 finally:
     os.mkdir = orig_mkdir
 assert not os.path.exists(p_mode) and not os.path.exists(DATA["scratch"])
+
+# 5. Multi-byte UTF-8 privatePath checks (50 bytes < 50 chars passes; 51 bytes < 50 chars refuses).
+prefix_mb = DATA["base"] + "/"
+rem50 = 50 - len(prefix_mb.encode("utf-8"))
+assert rem50 >= 4
+if rem50 % 2 == 0:
+    mb50 = prefix_mb + ("é" * (rem50 // 2))
+    mb51 = prefix_mb + ("é" * ((rem50 - 2) // 2)) + "éa"
+else:
+    mb50 = prefix_mb + ("é" * ((rem50 - 1) // 2)) + "a"
+    mb51 = prefix_mb + ("é" * ((rem50 + 1) // 2))
+assert len(mb50.encode("utf-8")) == 50 and len(mb50) < 50
+assert len(mb51.encode("utf-8")) == 51 and len(mb51) < 50
+d_mb51 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=mb51, check_history=record_hist)
+assert run_with({"preflight": pf_ok, "directories": d_mb51}) == refusal("directories", "evidence-invalid", "not-started")
+assert hist_calls == [] and not os.path.exists(DATA["scratch"]) and not os.path.exists(mb51)
+d_mb50 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=mb50, check_history=lambda *a: None)
+assert run_with({"preflight": pf_ok, "directories": d_mb50, "history": populate_and_fail}) == refusal("history", "step-failed", "stopped")
+assert not os.path.exists(mb50) and not os.path.exists(DATA["scratch"])
+
+# 6. Invalid UTF-8 (lone surrogate) privatePath refuses evidence-invalid/not-started without raising UnicodeEncodeError.
+bad_utf8 = "/tmp/bad-\udcff"
+d_bad_utf8 = make_directories(store_parent=DATA["storeParent"], project=DATA["project"], scratch_path=DATA["scratch"], private_path=bad_utf8, check_history=record_hist)
+assert run_with({"preflight": pf_ok, "directories": d_bad_utf8}) == refusal("directories", "evidence-invalid", "not-started")
+assert hist_calls == [] and not os.path.exists(DATA["scratch"])
 `, { base, storeParent, project, scratch, extDir, extFile, p50, p51 });
 });

@@ -571,7 +571,7 @@ decoy = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=
 orig_pid = ext_proc.pid
 try:
     ext_proc.pid = decoy.pid
-    assert ext_exited(ext_proc) is False, "externally reaped handle must fail closed"
+    assert ext_exited(ext_proc) is None, "externally reaped handle must return None"
     ext_stop(ext_proc)
     time.sleep(0.05)
     assert decoy.poll() is None, "stop() must not signal decoy for externally reaped handle"
@@ -668,6 +668,191 @@ if p_chk == 0:
     os._exit(0)
 _, st_chk = os.waitpid(p_chk, 0)
 assert os.WIFEXITED(st_chk) and os.WEXITSTATUS(st_chk) == 127, st_chk
+
+# 9. Blocker 1: killing + polling a lasting child in listener stops launch before browser/agent run, cleanup: "unproven".
+next_ran = []
+def listener_kill_and_poll(c):
+    proc = own_pinned_child(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "setInterval(() => {}, 1000)"], allow_self_owned=True, lasting=True)
+    os.kill(proc.pid, signal.SIGKILL)
+    deadline = time.monotonic() + 2
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert proc.poll() is not None
+    return ok(c)
+def browser_must_not_run(c):
+    next_ran.append("browser")
+    return ok(c)
+def agent_must_not_run(c):
+    next_ran.append("agent")
+    return ok(c)
+res_polled = run_with({"listener": listener_kill_and_poll, "browser": browser_must_not_run, "agent": agent_must_not_run}, exit_seconds=0.3)
+assert res_polled == refusal("browser", "step-failed", "unproven"), res_polled
+assert next_ran == [], next_ran
+
+# 10. Blocker 2: forking descendants cannot escape pre-reap SIGKILL + rescan across repeated runs.
+fork_script = (
+    "const { spawn } = require('node:child_process');"
+    "const inner = \"const { spawn } = require('node:child_process'); function go() { const c = spawn('/bin/true', [], { stdio: 'ignore' }); c.on('exit', go); } go(); setTimeout(() => {}, 5000);\";"
+    "spawn(process.execPath, ['-e', inner], { stdio: 'ignore' });"
+    "setTimeout(() => process.exit(0), 20);"
+)
+for i in range(6):
+    fork_cap = {}
+    def fork_agent(c):
+        cc = CaptureCtx(c)
+        fork_cap["cc"] = cc
+        proc = own_pinned_child(cc, DATA["nodeBin"], DATA["nodeSha"], ["-e", fork_script], allow_self_owned=True, lasting=True)
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        stop, exited = cc.calls[0][1], cc.calls[0][2]
+        assert exited(proc) is False, f"iter {i}: exited() returned True while forking group active"
+        stop(proc)
+        assert exited(proc) is True, f"iter {i}: exited() failed to prove exit after stop()"
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError(f"iter {i}: process group survived stop()")
+        return {"phase": "agent", "ok": False, "code": "prerequisite-unavailable"}
+    assert run_with({"agent": fork_agent}) == refusal("agent", "prerequisite-unavailable", "stopped"), i
+
+# 11. _io_without_reap coverage: multi-chunk stdout, large stdin, stderr, I/O timeout, and post-EOF waitid timeout.
+big_in = os.urandom(256 * 1024 + 137)
+big_in_hex = hashlib.sha256(big_in).hexdigest()
+big_err_len = 192 * 1024 + 55
+io_script = (
+    "const fs = require('node:fs');"
+    "const crypto = require('node:crypto');"
+    "const chunks = [];"
+    "process.stdin.on('data', (d) => chunks.push(d));"
+    "process.stdin.on('end', () => {"
+    "  const buf = Buffer.concat(chunks);"
+    "  process.stderr.write(Buffer.alloc(" + str(big_err_len) + ", 0x65), () => {"
+    "    process.stdout.write(buf, () => process.exit(0));"
+    "  });"
+    "});"
+)
+def check_helper_io(c):
+    rc, out, err = run_pinned_helper(
+        c, DATA["nodeBin"], DATA["nodeSha"], ["-e", io_script],
+        stdin_bytes=big_in, allow_self_owned=True, timeout_s=10,
+    )
+    assert rc == 0, (rc, len(out), len(err))
+    assert hashlib.sha256(out).hexdigest() == big_in_hex, len(out)
+    assert len(err) == big_err_len and err == b"e" * big_err_len, len(err)
+    # I/O timeout: child holds stdout open and sleeps.
+    t0 = time.monotonic()
+    try:
+        run_pinned_helper(c, DATA["nodeBin"], DATA["nodeSha"], ["-e", "setTimeout(() => {}, 10000)"], allow_self_owned=True, timeout_s=0.35)
+    except PinnedExecError as e:
+        assert e.code == "deadline-exceeded", e.code
+    else:
+        raise AssertionError("expected I/O deadline-exceeded")
+    assert time.monotonic() - t0 < 3.0
+    # Post-EOF waitid timeout: child closes stdout and stderr immediately, then sleeps.
+    t1 = time.monotonic()
+    try:
+        run_pinned_helper(
+            c, DATA["nodeBin"], DATA["nodeSha"],
+            ["-e", "const fs=require('node:fs'); fs.closeSync(1); fs.closeSync(2); setTimeout(() => {}, 10000);"],
+            allow_self_owned=True, timeout_s=0.35,
+        )
+    except PinnedExecError as e:
+        assert e.code == "deadline-exceeded", e.code
+    else:
+        raise AssertionError("expected post-EOF waitid deadline-exceeded")
+    assert time.monotonic() - t1 < 3.0
+    return {"phase": "directories", "ok": False, "code": "prerequisite-unavailable"}
+assert run_with({"directories": check_helper_io}) == refusal("directories", "prerequisite-unavailable", "not-started")
+
+# 12. Extra mutant-killing unit tests: failed /proc listdir, post-reap killpg(0) check, and setpgid() descendant.
+orig_listdir = os.listdir
+def fail_proc(path):
+    if path == "/proc":
+        raise OSError("permission denied")
+    return orig_listdir(path)
+os.listdir = fail_proc
+try:
+    assert exec_mod["_other_pgid_members_exist"](os.getpid(), os.getpid()) is True
+finally:
+    os.listdir = orig_listdir
+
+orig_killpg = os.killpg
+p_fake = subprocess.Popen(["/bin/true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+os.waitid(os.P_PID, p_fake.pid, os.WEXITED | os.WNOWAIT)
+_s_fake, e_fake = exec_mod["_make_group_controls"]()
+def fake_alive_killpg(pgid, sig):
+    if pgid == p_fake.pid and sig == 0:
+        return None
+    return orig_killpg(pgid, sig)
+os.killpg = fake_alive_killpg
+try:
+    assert e_fake(p_fake) is False, "exited() must not latch when post-reap killpg(0) succeeds"
+finally:
+    os.killpg = orig_killpg
+assert e_fake(p_fake) is None and p_fake.returncode == 0
+
+# setpgid() descendant stays visible via session ID so exited() returns False rather than lying.
+setpgid_script = (
+    "import os, subprocess, sys, time\n"
+    "p = subprocess.Popen(['/usr/bin/python3', '-c', 'import os, time; os.setpgid(0, 0); time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "print(p.pid, flush=True)\n"
+    "os._exit(0)\n"
+)
+p_spg = subprocess.Popen(["/usr/bin/python3", "-c", setpgid_script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+spg_child = int(p_spg.stdout.read().strip())
+p_spg.stdout.close()
+os.waitid(os.P_PID, p_spg.pid, os.WEXITED | os.WNOWAIT)
+spg_deadline = time.monotonic() + 2
+child_pgrp = p_spg.pid
+child_sid = -1
+while time.monotonic() < spg_deadline:
+    try:
+        raw_spg = open(f"/proc/{spg_child}/stat", "rb").read()
+        f_spg = raw_spg[raw_spg.rfind(b")") + 2 :].split()
+        child_pgrp, child_sid = int(f_spg[2]), int(f_spg[3])
+        if child_pgrp != p_spg.pid and child_sid == p_spg.pid:
+            break
+    except (OSError, ValueError):
+        pass
+    time.sleep(0.01)
+assert child_pgrp != p_spg.pid and child_sid == p_spg.pid, (p_spg.pid, child_pgrp, child_sid)
+_s_spg, e_spg = exec_mod["_make_group_controls"]()
+try:
+    assert e_spg(p_spg) is False, "setpgid() descendant must keep exited() False via session ID"
+finally:
+    try: os.kill(spg_child, signal.SIGKILL)
+    except ProcessLookupError: pass
+    try: os.killpg(p_spg.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    try: p_spg.wait(timeout=5)
+    except Exception: pass
+
+# Deterministic M2 check: exited() sends SIGKILL to the group and rescans before reaping.
+p_rescan = subprocess.Popen(["/bin/true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+os.waitid(os.P_PID, p_rescan.pid, os.WEXITED | os.WNOWAIT)
+_s_rescan, e_rescan = exec_mod["_make_group_controls"]()
+g_exec = exec_mod["_make_group_controls"].__globals__
+orig_other = g_exec["_other_pgid_members_exist"]
+scan_calls = [0]
+sig_calls = []
+def two_scan(pgid, leader_pid):
+    scan_calls[0] += 1
+    return scan_calls[0] >= 2
+def rec_killpg(pgid, sig):
+    if pgid == p_rescan.pid:
+        sig_calls.append((pgid, sig))
+    return orig_killpg(pgid, sig)
+g_exec["_other_pgid_members_exist"] = two_scan
+os.killpg = rec_killpg
+try:
+    assert e_rescan(p_rescan) is False, "rescan finding a new member must keep exited() False"
+    assert p_rescan.returncode is None, "leader must remain unreaped when rescan finds a member"
+    assert (p_rescan.pid, signal.SIGKILL) in sig_calls and scan_calls[0] == 2, (sig_calls, scan_calls)
+finally:
+    g_exec["_other_pgid_members_exist"] = orig_other
+    os.killpg = orig_killpg
+assert e_rescan(p_rescan) is True and p_rescan.returncode == 0
 `, { tmp, shExe, shSha, projDir, projNode });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

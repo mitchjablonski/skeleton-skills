@@ -329,7 +329,11 @@ def make_directories(
             or not _safe_stage_name(stage_name)
         ):
             return _refuse("evidence-invalid")
-        if len(private_path.encode("utf-8")) > _PRIVATE_PATH_MAX_BYTES:
+        try:
+            private_bytes = private_path.encode("utf-8")
+        except UnicodeEncodeError:
+            return _refuse("evidence-invalid")
+        if len(private_bytes) > _PRIVATE_PATH_MAX_BYTES:
             return _refuse("evidence-invalid")
         history_root = os.path.join(store_parent, "history-v1")
         if (
