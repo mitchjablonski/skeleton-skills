@@ -478,6 +478,7 @@ class NamespaceLauncher(CaptureLauncher):
                                    if report is not initial or report.origin is not generation
                                    else 'stop receipt with nothing running' if stop is not None
                                    else 'a peer exited')
+            notes = self.console_notes(selected)
             asked = time.monotonic()
             try:
                 report = generation.launch_report()
@@ -486,16 +487,26 @@ class NamespaceLauncher(CaptureLauncher):
                 self.admission.invalidate()
                 return None
             answered = time.monotonic() - asked
+            reason = self.console_notes(selected)[len(notes):].strip().removeprefix('state read failed: ')
             # A failed first launch cannot leave the admission gate usable
             # via a direct call or a later report on the restart pipe.
             result = None
             try:
-                result = self.admit_named(selected, report, stage, stop, f' after {answered * 1000:.0f} ms')
+                result = self.admit_named(selected, report, stage, stop,
+                                          f' after {answered * 1000:.0f} ms' + (f', {reason}' if reason else ''))
                 return result
             finally:
                 if result is None:
                     self.admission.invalidate()
         return self.admit_named(selected, report, stage, stop)
+
+    @staticmethod
+    def console_notes(selected):
+        """What the console worker has said on stderr: its reply has no room for why a state read failed."""
+        try:
+            return (selected.directory.parent / 'console.err').read_text(errors='replace')
+        except OSError:
+            return ''
 
     def admit_named(self, selected, report, stage, stop, answered=''):
         """The gate and the peer checks only say no. Work out which check it was, in the

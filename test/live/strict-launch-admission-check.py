@@ -5,9 +5,11 @@ from io import StringIO
 from pathlib import Path
 import os
 import runpy
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -889,8 +891,66 @@ def check_refusal_names():
             assert launched.call_count == (fault is None), fault
 
 
+def check_console_reason(node):
+    """The real console worker on a terminal, with a stand-in authority that fails only the launch-time read."""
+    stage = admission['capture']['binding']['stage_generation']
+    for fault, shown in ((None, None), ('silent', 'client-timeout'), ('closed', 'channel-closed'),
+                         ('refuses', 'authority-unavailable'), ('gone', 'not-sent|channel-closed')):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            launcher = NamespaceLauncher(node, root, None, protected=True)
+            stack.callback(launcher.cleanup)
+            selected = binding['Enrollment'](root / 'history', 'selected', state)
+            terminal = launcher.terminal = admission['terminal_host']['FixtureTerminal']()
+            stack.callback(terminal.close)
+            ends = []
+
+            def answer(result=None):  # None hangs up instead
+                size = int.from_bytes(ends[0].recv(4, socket.MSG_WAITALL), 'big')
+                asked = json.loads(ends[0].recv(size, socket.MSG_WAITALL))
+                assert asked['operation'] == 'state'
+                if result is None:
+                    return ends[0].close()
+                body = json.dumps({'version': 1, 'sequence': asked['sequence'], 'result': result}, separators=(',', ':'))
+                ends[0].sendall(len(body).to_bytes(4, 'big') + body.encode())
+
+            def authority(fd):
+                ends.append(stack.enter_context(socket.socket(fileno=os.dup(fd))))
+                ends[0].settimeout(6)
+                return SimpleNamespace(poll=lambda: None)
+
+            def console(fds):
+                return launcher.spawn([node, admission['capture']['WORKER'], 'restart-console', selected.directory,
+                                       selected.identity, *map(str, fds)], fds)
+
+            generation = launcher.current = stage(selected, authority, console, refresh=True, launch_check=True,
+                                                  reconcile_history=launcher.reconcile_history)
+            stack.callback(generation.close_reports)
+            launcher.admission = LaunchAdmission(generation, state, launcher.peers_live)
+            launcher.listener_ready = lambda _: True
+            answer(state)
+            initial = launcher.initial_report(generation)
+            later = {None: lambda: answer(state), 'silent': lambda: None, 'closed': answer, 'gone': lambda: None,
+                     'refuses': lambda: answer({'kind': 'rejected', 'code': 'unavailable'})}[fault]
+            if fault == 'gone':  # The console can notice before it asks, or only as it asks.
+                ends[0].close()
+            worker = threading.Thread(target=later)
+            worker.start()
+            with patch.object(admission['capture']['WorkspaceStage'], 'prepare', lambda _: False):
+                assert launcher.admit_capture(selected, initial, root / 'stage') is None
+            worker.join()
+            if fault is None:
+                assert launcher.launch_refusal == 'stage location', launcher.launch_refusal
+                assert (root / 'console.err').read_bytes() == b''
+                continue
+            said, _, answered = launcher.launch_refusal.partition(': ')
+            assert said.startswith('launch state after ') and said.partition(' ms, ')[2] in shown.split('|'), (fault, launcher.launch_refusal)
+            assert json.loads(answered) == {'kind': 'rejected', 'code': 'unavailable'}, 'the reply format changed'
+
+
 def check():
     check_refusal_names()
+    check_console_reason(sys.argv[1])
     check_history_reconciliation()
     check_challenge_pipes()
     check_protected_launch_observation()
