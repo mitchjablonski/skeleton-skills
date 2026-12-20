@@ -313,7 +313,7 @@ for name, expected in (("link", INVALID), ("inner/chrome", INVALID), ("wrapper",
     assert browser_pf(browser_dir + "/" + name) == expected, name
 for path in ("/" + elf, "chrome", 3, browser_dir, "/mnt/c/chrome"):
     assert browser_pf(path) == INVALID, path
-for target, bad, good in ((elf, 0o775, 0o755), (elf, 0o757, 0o755), (elf, 0o644, 0o755), (browser_dir, 0o770, 0o700), (browser_dir, 0o1777, 0o755), (browser_dir, 0o1770, 0o700)):
+for target, bad, good in ((elf, 0o775, 0o755), (elf, 0o757, 0o755), (elf, 0o644, 0o755), (browser_dir, 0o770, 0o700), (browser_dir, 0o1777, 0o755), (browser_dir, 0o1770, 0o700), (browser_dir, 0o1757, 0o755), (browser_dir, 0o702, 0o700)):
     os.chmod(target, bad)
     assert browser_pf() == INVALID, (target, oct(bad))
     os.chmod(target, good)
