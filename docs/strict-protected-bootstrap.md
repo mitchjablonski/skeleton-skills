@@ -572,8 +572,9 @@ refuses without the injected phases.
 **It doesn't prove** that a launch works, and strict stays `unverified`:
 - The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
   sandbox starts, no real authority opens the store, and no stop is saved.
-- The browser is a small ELF program that runs a script, not Chrome. Preflight's observations are made up, and so is
-  the operator metadata that history checks: its mount policy and the mount table.
+- The browser is a small ELF program that runs a script, not Chrome. Preflight's
+  observations are made up, and so is the operator metadata that history checks: its
+  mount policy and the mount table.
 - The authority's binding comes from the host's pins, not from a store it opened. It
   never sends an update, so nothing crosses the update pipe.
 - A restart reuses the same selection, so a session that moved on isn't covered.
