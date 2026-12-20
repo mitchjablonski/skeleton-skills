@@ -165,8 +165,49 @@ fail.
   cannot end one whose event loop is blocked, because then no timer runs.
 - The authority exits because the console does. A console that outlives the launcher,
   such as one in the human's terminal, is untested and belongs to #75.
-- These are process kills, not power loss. Kills inside a store write, and during
-  finalization and publication, are not covered yet.
+- These are process kills, not power loss.
+
+## Killing the finalization worker
+
+`test/live/strict-finalization-kill-probe.py` takes the same arguments. It makes one
+real chained run, kills its launcher once the stop receipt is stored, and gives each
+case below its own copy of that finished session. So the CLI and the namespace run
+once, not once per case.
+
+A host worker (`strict-finalization-kill-worker.mjs`) then runs the real finalization
+and publication steps. It reports the named point and waits there, and the probe
+kills it with SIGKILL through its pidfd. Two points are inside a store write: the
+worker wraps its own `fs.renameSync`, so no library code changes. A fresh process
+continues with the same intent, which the first worker saved before its first step.
+
+| Killed | Left on disk | A fresh worker |
+| --- | --- | --- |
+| `output-installed`: before the authority records | an unselected output | `begin` is refused and nothing is selected, until the authority records; then publishes |
+| `authority-recorded`: before the publication intent | final output recorded | the exact `record` is accepted again, then publishes |
+| `intent-pending`: before the pointer | pending intent, no pointer | `resolve` is refused; `recover` selects it |
+| `output-missing`: the same, with the output moved away | the same | `recover` is refused and writes no pointer; with the output back, it selects it |
+| `pointer-replaced`: inside `recover`, before completion | new pointer, publication lock | refused while the lock is there; afterwards `recover` completes without replacing the pointer again |
+| `completion-stored`: before the reply | completed | the exact `begin` returns `completed` |
+| `authority-before-rename`: inside the authority's write | the old record, byte for byte, and its lock | refused while the lock is there; afterwards records and publishes |
+| `authority-after-rename`: the same write, one step later | the complete new record, and its lock | the same |
+
+Every case ended with one output, at sequence 1, with the same version as the
+uninterrupted control, and an exact retry changed nothing.
+
+**A lock left by a killed worker is never cleared by the library.** For these three
+cases the probe first checks that each refused operation hit that lock and wrote
+nothing. It then checks that the lock's holder file names the killed worker, by PID,
+boot ID and start time, and that the worker's pidfd reports its exit. Only then does
+it remove the lock, in this disposable copy. Removing only the lock was enough to
+continue, so nothing else was refusing. **This is not a recovery procedure.** A real
+host must leave the lock for an operator.
+
+Observed on 2026-12-18 with the versions above: three runs passed, in 8.1 to 8.2 seconds.
+Nine deliberate breaks each made the run fail, as did giving the control a different
+output version, tried for each of the other eight cases.
+
+These are process kills, not power loss: a killed process loses no data the kernel
+already has. The first publication of one session is covered, not replacing an earlier one.
 
 ## What it does not show
 
@@ -177,5 +218,5 @@ fail.
   moment.
 - The stop was forced. This run has no graceful stop or recapture. Recapture has its
   own [live fixture](strict-recapture-coordinator.md#recapture-over-a-live-stopped-stage-99).
-- Stores, pins and request custody are disposable. Crashes after the receipt, rollback
-  protection and the real launcher are not exercised.
+- Stores, pins and request custody are disposable. Power loss, rollback protection
+  and the real launcher are not exercised.
