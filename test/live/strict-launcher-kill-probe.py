@@ -21,6 +21,7 @@ chained = runpy.run_path(str(HERE / 'strict-chained-run-probe.py'))
 check, lifecycle, admission = (chained[name] for name in ('check', 'lifecycle', 'admission'))
 EXIT_BOUND = 2.0  # seconds on the monotonic clock, from the kill to each exit
 CLEANUP_BOUND = 10.0  # seconds to kill and reap whatever a failed case left
+MAX_LINE = 65536
 swept, control = set(), {}  # PIDs that cleanup had to kill, and the uninterrupted run's output
 PEERS = {'authority', 'console', 'listener-scope', 'listener'}
 NAMESPACE = {'wrapper', 'init', 'worker'}
@@ -153,6 +154,19 @@ def sweep():
         time.sleep(0.01)
 
 
+def read_line(reader, seconds, missing):
+    """One line from an unbuffered pipe, empty at end of file. A line left unfinished at the deadline fails the check."""
+    line, deadline = b'', time.monotonic() + seconds
+    while not line.endswith(b'\n'):
+        check(select.select([reader], [], [], max(deadline - time.monotonic(), 0))[0], missing)
+        part = reader.read(1)
+        if not part:
+            break
+        line += part
+        check(len(line) <= MAX_LINE, 'report too long')
+    return line
+
+
 def run_launcher(client, node, root, case):
     """Run the launcher to the named point, kill it there, and leave nothing running, even if a check fails."""
     read_fd, write_fd = os.pipe()
@@ -163,8 +177,7 @@ def run_launcher(client, node, root, case):
         finally:
             os.close(write_fd)
         try:
-            check(select.select([report], [], [], 50)[0], 'launcher did not report')
-            reached = json.loads(report.readline() or '{}')
+            reached = json.loads(read_line(report, 50, 'launcher did not report') or '{}')
             check(reached.get('point') == case, f'launcher stopped before {case}')
             exits = None
             if case != 'uninterrupted':

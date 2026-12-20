@@ -26,11 +26,14 @@ PHASES, _outcome, _cleanup = _PLAN["PHASES"], _PLAN["_outcome"], _PLAN["_cleanup
 _STORE_PHASES, render_host_fallback = _PLAN["_STORE_PHASES"], _PLAN["render_host_fallback"]
 STARTUP = PHASES[:PHASES.index("stop")]
 
+_PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))["preflight"]
+_DIRECTORIES = runpy.run_path(str(_LIB / "strict-launcher-directories.py"))["directories"]
+
 # The only place an adapter can come from. Attach one by editing this table in a
 # reviewed change; None refuses. Never fill it from argv, env, a project or a file.
 _ADAPTERS = {
-    "preflight": None,
-    "directories": None,
+    "preflight": _PREFLIGHT,
+    "directories": _DIRECTORIES,
     "history": None,
     "authority": None,
     "console": None,
@@ -45,6 +48,8 @@ _ADAPTERS = {
 _DEADLINES = {"preflight": 30, "directories": 30, "history": 30, "authority": 15, "console": 15,
               "readiness": 5, "listener": 15, "browser": 30, "agent": 30, "stop": 30, "restart": 15}
 _HUMAN_SECONDS = 600
+_URL_REMAINS = ("The browser's files could not all be removed. They may still hold this session's review address. "
+                "Once shutdown is verified, delete the browser's private directory by hand.")
 _CALL_SECONDS = 2  # At most, for each admission, stop, proof or release call.
 _EXIT_SECONDS = 10  # One teardown, from its first exit proof to its last.
 _POLL_SECONDS = 0.05
@@ -133,6 +138,12 @@ class _Context:
             raise RuntimeError("preflight only observes")
         return supervisor.acquire(acquire, lambda value: supervisor.held.append((value, release)))
 
+    def holds_review_url(self, forget):
+        """Call this before the URL reaches any file. After teardown, forget() has one more
+        go at removing it, and returns exactly True if no file can hold it. After any
+        other answer, the operator is told that it may remain."""
+        self._live().url_holders.append(forget)
+
     @contextmanager
     def mutation(self):
         """Wrap a durable write up to its acknowledgement. Leaving any other way
@@ -170,7 +181,7 @@ class _Supervisor:
         self.reset()
 
     def reset(self):
-        self.published, self.admissions, self.children, self.held = {}, [], [], []
+        self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
         self.unproven = False
 
     # --- Deadlines and signals ---
@@ -266,8 +277,11 @@ class _Supervisor:
         phase = self.phase
         # A failed stop or an unsettled write keeps the files whatever exited.
         keep = phase == "stop" or code == "store-outcome-unknown"
-        return {"version": 1, "strictState": "unverified", "phase": phase, "code": code,
-                "cleanup": _cleanup(lambda _phase: cleanup or self.teardown(keep), phase, code)}
+        refusal = {"version": 1, "strictState": "unverified", "phase": phase, "code": code,
+                   "cleanup": _cleanup(lambda _phase: cleanup or self.teardown(keep), phase, code)}
+        if [forget for forget in self.url_holders if self.attempt(forget) is not True]:
+            refusal["reviewUrl"] = "may-remain"
+        return refusal
 
     def generation(self):
         """Startup, session, stop. Returns a refusal, or None after a proven stop."""
@@ -359,6 +373,13 @@ class _Supervisor:
 
 
 def _render(refusal, nodes):
+    """The text for the operator. The renderers don't know about the URL, so it is added here."""
+    refusal = dict(refusal)
+    url = refusal.pop("reviewUrl", None)
+    return _render_report(refusal, nodes) + ("" if url is None else "\n" + _URL_REMAINS)
+
+
+def _render_report(refusal, nodes):
     """The Node renderer's text, or the fixed fallback if it can't be had."""
     for node in nodes:
         try:

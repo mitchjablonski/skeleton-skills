@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import select
 import shutil
 import signal
 import subprocess
@@ -44,7 +43,7 @@ def finished_stop(client, node, root):
 
 
 def files(directory):
-    """Every file and directory below, with its identity and times, so any write shows."""
+    """Every regular file below, with its identity and times, so any write to one shows. Not directories or links."""
     return {str(item.relative_to(directory)): (info.st_ino, info.st_size, info.st_mtime_ns) for item in sorted(directory.rglob('*'))
             for info in [item.lstat()] if item.is_file()}
 
@@ -68,8 +67,7 @@ def exercise(client, node, scratch, case, check_pins):
     process = subprocess.Popen([*worker, 'run', point], env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0)
     worker_fd = os.pidfd_open(process.pid)
     try:
-        check(select.select([process.stdout], [], [], 20)[0], 'worker did not report')
-        line = process.stdout.readline().decode().strip()
+        line = kills['read_line'](process.stdout, 20, 'worker did not report').decode().strip()
         check(line == ('finished' if point == 'none' else point), f'worker reported {line!r}, not {point}')
         started = lifecycle['started_at'](process.pid) if point != 'none' else None
         if point != 'none':

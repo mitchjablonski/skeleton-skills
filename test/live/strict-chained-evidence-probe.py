@@ -153,7 +153,7 @@ def pidfds(root):
             check(chunk, label + ' ended early')
         return json.loads(info)['child-pid'], control / 'ready'
 
-    def verdict(label, mode='none', held=(), wrap=lambda checker: checker):
+    def verdict(label, mode='none', held=(), wrap=lambda checker: checker, samples=2):
         init, ready = sandbox(label, '/usr/bin/python3', '-I', '-c', HOLDER, mode, held=held)
         until = time.monotonic() + 10
         while not ready.exists():
@@ -163,7 +163,8 @@ def pidfds(root):
         inside = [int(pid) for pid in os.listdir('/proc') if pid.isdigit() and namespace_of(pid) == namespace]
         checker = wrap(Descriptors(python, namespace))
         try:
-            for _ in range(2):
+            for turn in range(samples):
+                checker.turn, checker.init = turn, init
                 checker.sample(inside)
         except RuntimeError as exc:
             check(str(exc).startswith('unexpected client descriptors: '), f'{label}: {exc}')
@@ -178,6 +179,36 @@ def pidfds(root):
         def target(pid, name):
             calls.append(name)
             return real(pid, name) + (len(calls) % 2 == 0)
+        checker.pidfd_target = target
+        return checker
+
+    def apart(checker):
+        # In the second of three samples, that number holds a pidfd for a process in the sandbox.
+        real = checker.pidfd_target
+        checker.pidfd_target = lambda pid, name: checker.init if checker.turn == 1 else real(pid, name)
+        return checker
+
+    def exited_at(turn):
+        def wrap(checker):
+            # In that one sample the target has exited. In the other it is the real one, running.
+            real = checker.pidfd_target
+            checker.pidfd_target = lambda pid, name: -1 if checker.turn == turn else real(pid, name)
+            return checker
+        return wrap
+
+    def replaced(checker):
+        # The number is listed as a pidfd, then read as standard input: no longer one.
+        real = checker.pidfd_target
+        checker.pidfd_target = lambda pid, name: real(pid, '0')
+        return checker
+
+    def exits(checker):
+        # Each sample finds a running target that is gone by the second read.
+        real, calls = checker.pidfd_target, []
+
+        def target(pid, name):
+            calls.append(name)
+            return -1 if len(calls) % 2 == 0 else real(pid, name)
         checker.pidfd_target = target
         return checker
 
@@ -197,6 +228,16 @@ def pidfds(root):
         handles.append(os.pidfd_open(sandbox('other', '/usr/bin/sleep', '30')[0]))
         verdict('other-sandbox', held=handles[-1:])
         verdict('exited-child', 'exited')
+        verdict('exited-apart', 'exited', wrap=apart, samples=3)
+        verdict('host-apart', held=handles[:1], wrap=apart, samples=3)
+        verdict('exits-once', 'own', wrap=exits, samples=1)
+        verdict('exits-twice', 'own', wrap=exits)
+        for label, turn in (('live-then-exited', 1), ('exited-then-live', 0)):
+            verdict('host-' + label, held=handles[:1], wrap=exited_at(turn))
+            verdict('own-' + label, 'own', wrap=exited_at(turn))
+        verdict('replaced', 'own', wrap=replaced)
+        verdict('replaced-apart', 'own', wrap=lambda checker: apart(replaced(checker)), samples=3)
+        verdict('host-exits-apart', held=handles[:1], wrap=lambda checker: apart(exits(checker)), samples=3)
         verdict('target-changes', 'own', wrap=swapped)
         verdict('target-unreadable', 'own', wrap=unreadable)
         handles.extend(os.pipe())
@@ -213,8 +254,12 @@ def pidfds(root):
     check(type(pipe) is list and len(pipe) == 1 and pipe[0].startswith('pipe:['), f'pipe: {pipe}')
     refused = ['anon_inode:[pidfd]']
     check(found == {'nothing-extra': 'passed', 'own-child': 'passed', 'host-process': refused, 'other-sandbox': refused,
-                    'exited-child': refused, 'target-changes': refused, 'target-unreadable': refused}, f'pidfds: {found}')
-    return {'passed': ['nothing-extra', 'own-child'], 'refused': [*list(found)[2:], 'pipe']}
+                    'exited-child': refused, 'exited-apart': 'passed', 'host-apart': refused, 'exits-once': 'passed',
+                    'exits-twice': refused, 'host-live-then-exited': refused, 'own-live-then-exited': 'passed',
+                    'host-exited-then-live': refused, 'own-exited-then-live': 'passed', 'replaced': refused, 'replaced-apart': refused,
+                    'host-exits-apart': refused, 'target-changes': refused, 'target-unreadable': refused}, f'pidfds: {found}')
+    return {'passed': [label for label in found if found[label] == 'passed'],
+            'refused': [*(label for label in found if found[label] != 'passed'), 'pipe']}
 
 
 def namespace_of(pid):

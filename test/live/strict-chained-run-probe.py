@@ -120,17 +120,24 @@ class ClientDescriptors:
     The report covers one process, the fill itself: the first CLI process run with -p.
     The earlier --version process and any CLI helper are checked but not counted.
     The CLI holds a pidfd for each shell it runs. One passes only with proof that its target is in this sandbox.
+    Once the shell exits there is no proof, until the CLI closes the pidfd. Every exited one looks the same, so
+    two such samples count only if the process held one under the same number each of two times in a row. One
+    such sample counts with any sample, before or after, that found something unexplained under that number.
     """
+
+    EXITED = 'pidfd for an exited process'
 
     def __init__(self, client, namespace):
         self.namespace = namespace  # the sandbox init's PID namespace, as the host reads it
         self.client, self.main, self.seen, self.unexplained, self.samples = os.stat(client), None, set(), set(), 0
+        self.exited = {}  # by process: its pidfds without a target, when last sampled
+        self.ever_exited = set()
 
     @staticmethod
     def pidfd_target(pid, name):
-        """The target's PID as the host sees it, 0 or less if it has exited or is out of sight."""
+        """The target's PID as the host sees it, 0 or less if it has exited or is out of sight. None if this is no pidfd now."""
         rows = [line.split() for line in Path(f'/proc/{pid}/fdinfo/{name}').read_text().splitlines()]
-        return next(int(row[1]) for row in rows if row[0] == 'Pid:')
+        return next((int(row[1]) for row in rows if row[0] == 'Pid:'), None)
 
     def explain(self, pid, name, link):
         path = f'/proc/{pid}/fd/{name}'
@@ -138,11 +145,17 @@ class ClientDescriptors:
             return link
         if link == 'anon_inode:[pidfd]':
             # A pidfd shows -1 once its target is gone, so the same PID before and after means it was not reused.
-            target = self.pidfd_target(pid, name)
-            if (target > 0 and os.readlink(f'/proc/{target}/ns/pid') == self.namespace
-                    and self.pidfd_target(pid, name) == target):
-                return 'pidfd for a process in this sandbox'
-            return None
+            target, home = self.pidfd_target(pid, name), None
+            if target is not None and target > 0:
+                try:
+                    home = os.readlink(f'/proc/{target}/ns/pid')
+                except FileNotFoundError:
+                    pass  # exited since
+                again = self.pidfd_target(pid, name)
+                if home == self.namespace and again == target:
+                    return 'pidfd for a process in this sandbox'
+                target = again
+            return self.EXITED if target == -1 and home in (None, self.namespace) else None
         if link.startswith('socket:['):
             # A socket from the host's network namespace is missing from these lists.
             for table, column in {'unix': 6, 'tcp': 9, 'tcp6': 9, 'udp': 9, 'udp6': 9, 'netlink': 9}.items():
@@ -155,7 +168,7 @@ class ClientDescriptors:
 
     def sample(self, pids):
         for pid in pids:
-            proc, unexplained = Path('/proc') / str(pid), set()
+            proc, unexplained, exited = Path('/proc') / str(pid), set(), set()
             try:
                 if not os.path.samestat(os.stat(proc / 'exe'), self.client):
                     continue
@@ -176,10 +189,16 @@ class ClientDescriptors:
                     kind = None
                 if kind is None:
                     unexplained.add((pid, name, link))
+                elif kind == self.EXITED:
+                    exited.add((pid, name, link))
                 elif pid == self.main:
                     self.seen.add((int(name), kind))
-            check(not unexplained & self.unexplained, 'unexpected client descriptors: ' + json.dumps(sorted(unexplained)))
+            refused = (unexplained & (self.unexplained | self.ever_exited)
+                       | exited & (self.unexplained | self.exited.get(pid, set())))
+            check(not refused, 'unexpected client descriptors: ' + json.dumps(sorted(refused)))
             self.unexplained |= unexplained
+            self.exited[pid] = exited
+            self.ever_exited |= exited
             self.samples += pid == self.main
 
     def report(self):
@@ -290,7 +309,12 @@ def admit(launcher, selected, stage):
     terminal_host['read_console_status'](terminal.master, selected.expected, terminal=terminal, phase='initial-status')
     launcher.stage_listener(selected)
     launcher.require_listener(generation)
-    return launcher.admit_capture(selected, initial, stage)
+    admitted = launcher.admit_capture(selected, initial, stage)
+    if admitted is None:  # A slow check refuses as well, so say which one it was.
+        raise RuntimeError('not admitted: ' + str(
+            launcher.launch_refusal or launcher.listener_refusal
+            or ('a peer exited' if not launcher.peers_live(generation) else 'launch state, history or stage')))
+    return admitted
 
 
 def exercise(client, node, scratch, case, check_pins):
@@ -345,6 +369,26 @@ def exercise(client, node, scratch, case, check_pins):
         launcher.cleanup()
 
 
+def run_cases(scratch, run, cases=CASES):
+    """Run every case. A late finalization worker is reported as it is in the admission probe:
+    it is never a refusal, so a case that expects one fails too."""
+    runs = []
+    try:
+        for case in cases:
+            runs.append(run(case))
+    except admission['FinalizationReportTimeout'] as exc:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        if hasattr(exc, 'cleanup_error'):
+            raise
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.role, **exc.progress}))
+        raise SystemExit(1)
+    except BaseException:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        raise
+    return runs
+
+
 def main(description=__doc__, prefix='strict-chained-run-', exercise=exercise, cases=CASES):
     parser = argparse.ArgumentParser(description=description)
     for name in ('client', 'node'):
@@ -377,17 +421,18 @@ def main(description=__doc__, prefix='strict-chained-run-', exercise=exercise, c
         parser.error(str(exc))
     scratch = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     started = time.monotonic()
-    try:
-        assets, runs = host_assets['create'](scratch / 'host-assets'), []
-        before = host_assets['snapshot'](assets)
-        for case in cases:
-            runs.append(exercise(executables['client'], executables['node'], scratch, case, check_pins))
-            # The run is over and cleaned up. Nothing in it had any business near these.
-            changes = host_assets['compare'](before, host_assets['snapshot'](assets))
-            check(not changes, f'{case} changed host assets: {changes}')
-    except BaseException:
-        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
-        raise
+    before = {}
+
+    def run(case):
+        if not before:
+            before.update(host_assets['snapshot'](host_assets['create'](scratch / 'host-assets')))
+        result = exercise(executables['client'], executables['node'], scratch, case, check_pins)
+        # The run is over and cleaned up. Nothing in it had any business near these.
+        changes = host_assets['compare'](before, host_assets['snapshot'](scratch / 'host-assets'))
+        check(not changes, f'{case} changed host assets: {changes}')
+        return result
+
+    runs = run_cases(scratch, run, cases)
     shutil.rmtree(scratch)
     print(json.dumps({'ok': True, 'strictState': 'unverified', 'approval': 'mock', 'runs': runs, 'hostAssetsUnchanged': len(before), 'scratchRemoved': not scratch.exists(),
                       'seconds': round(time.monotonic() - started, 1), 'kernel': platform.release(),

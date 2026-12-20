@@ -287,7 +287,11 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
   } finally {
     fs.closeSync(stage);
   }
-} else if (role === 'verify-finalization-receipt') {
+} else if (role === 'verify-finalization-receipt' || role === 'check-finalization-retries') {
+  // The live worker publishes once. Exercise refusals and exact retries in
+  // the offline integration suite, on its own fresh history and real stores.
+  const checkRetries = role === 'check-finalization-retries';
+  const retries = {};
   const {paths, record, state, stopDirectory, stopContext} = finalizationResources();
   assert.equal(record.current.admissions, 'revoked');
   const {generationSequence, finalCaptureVersion, stopEvidenceVersion} = JSON.parse(fd);
@@ -327,24 +331,36 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
     lookupEnrollment: binding => binding.projectId === context.projectId && binding.sessionId === context.sessionId
       ? {authorityDirectory: paths.authority, captureDirectory: paths.captures} : null};
   const publication = enrollStrictProtectedPublicationStore(publicationDirectory, publicationOptions);
-  assert.deepEqual(publication.begin(intent), {kind: 'unavailable'});
-  assert.deepEqual(publication.resolve(), {kind: 'selection', current: null});
+  if (checkRetries) {
+    retries.beforeRecord = publication.begin(intent);
+    retries.beforeSelection = publication.resolve();
+    assert.deepEqual(retries.beforeRecord, {kind: 'unavailable'});
+    assert.deepEqual(retries.beforeSelection, {kind: 'selection', current: null});
+  }
 
   assert.equal(host.record(intent), true);
-  const authority = openHumanFinalOutputAuthority(paths.authority, context, {captureDirectory: paths.captures});
-  assert.equal(authority.readFinalCapture(intent).captureVersion, finalCaptureVersion);
-  assert.equal(host.record(intent), true);
+  if (checkRetries) {
+    const authority = openHumanFinalOutputAuthority(paths.authority, context, {captureDirectory: paths.captures});
+    retries.reopenedCapture = authority.readFinalCapture(intent).captureVersion;
+    retries.recordedAgain = host.record(intent);
+    assert.equal(retries.reopenedCapture, finalCaptureVersion);
+    assert.equal(retries.recordedAgain, true);
+  }
   assert.deepEqual(publication.begin(intent), {kind: 'pending', next: intent.next});
   const reopenPublication = () => openStrictProtectedPublicationStore(publicationDirectory, publicationOptions);
   const selection = {kind: 'selection', current: intent.next};
   assert.deepEqual(reopenPublication().recover(), selection);
   const reopened = reopenPublication();
   assert.deepEqual(reopened.resolve(), selection);
-  assert.deepEqual(reopened.begin(intent), {kind: 'completed', next: intent.next});
+  if (checkRetries) {
+    const repeated = reopened.begin(intent);
+    assert.deepEqual(repeated, {kind: 'completed', next: intent.next});
+    retries.repeatedBegin = repeated.kind;
+  }
   const selected = openStrictOutputStore(outputDirectory).get(intent.next.outputVersion);
   assert.equal(selected.outputVersion, intent.next.outputVersion);
   assert.equal(fs.readFileSync(path.join(outputDirectory, selected.outputVersion, 'plan.js'), 'utf8'), plan.text);
-  writeReport(reportFd, {finalCaptureVersion, stopEvidenceVersion});
+  writeReport(reportFd, {finalCaptureVersion, stopEvidenceVersion, ...(checkRetries ? {retries} : {})});
 } else if (['decision-listener', 'listener-missing-selected-view',
             'protected-window-listener', 'protected-window-missing-view', 'protected-window-seat-startup-loss',
             'protected-window-seat-prelaunch-loss'].includes(role)) {

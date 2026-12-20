@@ -11,12 +11,15 @@ import { createStrictOutputStore, openStrictOutputStore } from '../../lib/strict
 import { createStrictOutputManifest, verifyStrictOutputTree } from '../../lib/strict-output-manifest.mjs';
 import { STRICT_ENUMERATION_POLICY_IDENTITY as policy } from '../../lib/strict-enumeration.mjs';
 import { openPublicationPointerFile } from '../../lib/strict-authority-file.mjs';
+import { createStrictPublicationJournal } from '../../lib/strict-publication-journal.mjs';
+import { createStrictPublicationStore, openStrictPublicationStore } from '../../lib/strict-publication-store.mjs';
 
 export const matrix = {
   capture: ['write', 'file', 'link', 'unlink', 'installed-file', 'directory', 'parent'],
   authority: ['write', 'file', 'rename', 'directory', 'unlock-directory', 'parent'],
   version: ['write', 'file', 'stage', 'rename', 'directory', 'parent'],
   current: ['write', 'file', 'rename', 'installed-file', 'directory', 'parent'],
+  journal: ['write', 'file', 'rename', 'directory', 'parent', 'unlock-directory', 'unlock-parent'],
 };
 
 const initial = { projectId: 'p', sessionId: 's', reviewRoundId: 'round1', phase: 'skeleton',
@@ -26,6 +29,14 @@ const request = { protocolVersion: 1, requestId: 'req1', action: 'approve', proj
 const facts = { contentVersion: 'v1', nextReviewRoundId: null, completionVerified: false };
 const pointer = sequence => ({ projectId: 'p', publicationId: 'pub-' + sequence,
   sequence, outputVersion: String(sequence).repeat(64) });
+const journalKey = Buffer.alloc(32, 42);
+const journalOptions = { projectId: 'p', projectKey: journalKey, verifyVersion: () => true, verifyIntent: () => true };
+const journalIntent = {
+  requestId: 'req-1', sessionId: 's', reviewRoundId: 'round1',
+  approvedVersion: '1'.repeat(64), approvedCaptureVersion: '2'.repeat(64),
+  finalCaptureVersion: '3'.repeat(64), coveragePolicyVersion: '4'.repeat(64),
+  completionEvidenceVersion: '5'.repeat(64), previous: null, next: pointer(1),
+};
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 function withDirectory(dir, fn) {
   const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -49,6 +60,13 @@ export function setup(root, kind) {
     store.sync(pointer(1));
     return {};
   }
+  if (kind === 'journal') {
+    createStrictPublicationStore(dir, journalOptions);
+    const oldBytes = fs.readFileSync(path.join(dir, 'publication-journal'));
+    const next = createStrictPublicationJournal('p', journalKey).begin(oldBytes, journalIntent);
+    assert.equal(next.kind, 'created');
+    return { oldHex: oldBytes.toString('hex'), nextHex: next.bytes.toString('hex'), intent: journalIntent };
+  }
   const source = path.join(root, 'source');
   fs.mkdirSync(source, { mode: 0o700 });
   fs.writeFileSync(path.join(source, 'sample.txt'), 'controlled output\n', { mode: 0o600 });
@@ -71,6 +89,10 @@ export function write(dir, kind, seed, io) {
       store.sync(pointer(2));
       return;
     }
+    case 'journal':
+      assert.deepEqual(openStrictPublicationStore(dir, journalOptions, io).begin(seed.intent),
+        { kind: 'pending', next: seed.intent.next });
+      return;
     default: throw Error('unknown store');
   }
 }
@@ -87,6 +109,21 @@ export function reopen(dir, kind, seed, point, killed = false) {
   if (kind === 'current') {
     if (temp) assert.deepEqual(json(temp), pointer(2));
     assert.deepEqual(openPublicationPointerFile(dir, 'p').read(), pointer(before ? 1 : 2));
+  } else if (kind === 'journal') {
+    const locked = !['unlock-directory', 'unlock-parent', 'done'].includes(point);
+    if (temp) assert.equal(fs.readFileSync(temp).toString('hex'), seed.nextHex);
+    assert.equal(fs.readFileSync(path.join(dir, 'publication-journal')).toString('hex'), before ? seed.oldHex : seed.nextHex);
+    assert.equal(fs.existsSync(path.join(dir, '.publication-lock')), locked);
+    const store = openStrictPublicationStore(dir, journalOptions);
+    if (locked) {
+      assert.deepEqual(store.begin(seed.intent), { kind: 'unavailable' });
+      assert.deepEqual(store.resolve(), { kind: 'unavailable' });
+      assert.deepEqual(store.recover(), { kind: 'unavailable' });
+    } else if (finished) {
+      assert.deepEqual(store.begin(seed.intent), { kind: 'pending', next: seed.intent.next });
+      assert.deepEqual(store.recover(), { kind: 'selection', current: seed.intent.next });
+      assert.deepEqual(store.begin(seed.intent), { kind: 'completed', next: seed.intent.next });
+    }
   } else if (kind === 'authority') {
     const locked = !['unlock-directory', 'parent', 'done'].includes(point);
     if (temp) assert.deepEqual(json(temp), seed.next.record);
