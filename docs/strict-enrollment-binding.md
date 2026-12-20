@@ -127,8 +127,8 @@ peers over the real channel, with no terminal, store or client.
 ## Staging in two calls
 
 The launcher has one phase for the authority and one for the console. So
-`lib/strict-protected-generation.py` stages them separately (provisional, for Codex to
-confirm). `stage_generation` is still both in one call.
+`lib/strict-protected-generation.py` stages them separately. `stage_generation` is still
+both in one call.
 
 1. `stage_authority(enrollment, launch_authority, *, reconcile_history)` requires settled
    history, creates the socket pair and starts the authority. It returns an `AuthorityStage`.
