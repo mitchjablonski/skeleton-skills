@@ -200,10 +200,11 @@ def stage_console(stage, launch_console, *, refresh=False, launch_check=False):
     Uses the stage up even on failure: a second console must never join an
     authority that the first one may have reached.
     """
-    if type(stage) is not AuthorityStage:
+    take = getattr(stage, '_take', None)  # Not its type: each phase adapter loads its own copy of this file.
+    if take is None:
         raise RuntimeError('authority stage unavailable')
     with ExitStack() as peers, ExitStack() as reports:
-        right = peers.enter_context(stage._take())
+        right = peers.enter_context(take())
         descriptors = set(stage.descriptors)
         reader, write = _pipe(peers, reports, parent_reads=True)
         console_fds = (right.fileno(), write)

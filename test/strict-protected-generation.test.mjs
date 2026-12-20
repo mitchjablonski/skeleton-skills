@@ -132,6 +132,11 @@ for answer in (False, None, 1, "yes"):
         assert refuses(RuntimeError, call, lambda e: answer) == "store-outcome-unknown"
 assert refuses(RuntimeError, stage_authority, None, never, reconcile_history=lambda e: True) == "store-outcome-unknown"
 assert refuses(RuntimeError, stage_authority, enrollment, never, reconcile_history=True) == "store-outcome-unknown"
+# Each launcher phase adapter loads its own copy of the library.
+other = runpy.run_path("lib/strict-protected-generation.py")
+made = stage_console(other["stage_authority"](enrollment, authority, reconcile_history=settled), console)
+made.close_reports()
+assert held() == before
 asked = []
 def check(e):
     asked.append(held() == before and e is enrollment)
