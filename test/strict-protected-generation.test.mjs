@@ -209,6 +209,7 @@ for name in ("enrollment", "authority", "reconcile_history", "descriptors"):
 test("in the real launcher, each adapter's own copy of the library shares one stage, once", linux, () => {
   python(String.raw`
 launcher = runpy.run_path("lib/strict-launcher.py")
+before = held()  # Loading it imports ctypes, whose libffi can keep its own library file open.
 def load():
     return runpy.run_path("lib/strict-protected-generation.py")
 def own(c, stdin):
