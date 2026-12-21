@@ -802,6 +802,96 @@ function initialSkeleton(plan, enrollmentIndex) {
   } finally { fs.closeSync(projectFd); }
 }
 
+const opening = String.raw`
+${tabHelpers}
+module = runpy.run_path("lib/strict-launcher-listener.py")
+pending_notes = False
+def select_listener(c):
+    made = c.published("authority")
+    return {"node": D["node"], "captures": c.published("directories")["history"]["captures"],
+            "state": made["binding"], "updates": made["updates"], "generation": c.published("console"),
+            "approval": {"pipe": made["approvalPipe"], "state": made["binding"],
+                         "pendingNotes": pending_notes, "uncertain": False}}
+phase = a["make_authority"]("skeleton", worker=D["worker"], known_outcome=lambda selected: selected == FIRST)
+listener = module["make_adapter"](select_listener)
+def open_tab(current):
+    status, bound = bind(current.mint(5))
+    assert status == 200
+    status, shown = view(current.port, bound["tab"])
+    assert status == 200
+    if pending_notes:
+        assert shown["codes"] == {} and shown["view"]["binding"]["pendingNotes"] is True
+        return bound, None
+    assert set(shown["codes"]) == {"approve"}
+    entry = shown["codes"]["approve"]
+    assert all(entry[k] == FIRST[k] for k in ("revision", "reviewVersion", "captureVersion"))
+    return bound, entry
+`;
+
+test("a fresh skeleton survives terminal close and reopens for approval through the live console gate", t => {
+  const f = approval(t, undefined, undefined, initialSkeleton);
+  f.approval(String.raw`
+${opening}
+console = runpy.run_path("lib/strict-launcher-console.py")
+readiness = runpy.run_path("lib/strict-launcher-readiness.py")
+def select_ready(c):
+    history, made = c.published("history"), c.published("authority")
+    return {"selection": history["selection"], "enrollment": history["enrollment"],
+            "authority": made["process"], "state": made["binding"], "generation": c.published("console")}
+def read_until(master, marker):
+    data = b""
+    until = time.monotonic() + 5
+    while marker not in data:
+        left = until - time.monotonic()
+        assert left > 0 and len(data) < 16384 and select.select([master], [], [], left)[0]
+        part = master.read(4096)
+        assert part
+        data += part
+    return data
+def attempt(commit):
+    before, terminals, visited = held(), [], []
+    def acquire():
+        terminal = console["PrivateTerminal"].open()
+        terminals.append(terminal)
+        return terminal
+    def select_console(c):
+        return {"stage": c.published("authority")["stage"], "terminal": acquire}
+    def browser(c):
+        terminal, generation = terminals[0], c.published("console")
+        assert terminal.owns_foreground(generation.console)
+        assert c.published("readiness").origin is generation
+        master = terminal.master
+        read_until(master, b"SKELETON STRICT CONTROL\r\n")
+        assert master.write(b"help\r") == 5
+        help_text = read_until(master, b"without approving.")
+        assert b"reshape" not in help_text and b" end" not in help_text
+        _, entry = open_tab(c.published("listener"))
+        if commit:
+            # Use only the fresh tab's offer. The final stop proof, not console
+            # output, determines whether this command actually committed.
+            data = b"approve " + entry["code"].encode("ascii") + b"\r"
+            assert master.write(data) == len(data)
+        else:
+            master.close()
+        visited.append(True)
+        return ok(c)
+    steps = {"preflight": preflight, "directories": directories, "history": adapter, "authority": phase,
+             "console": console["make_console"](select_console), "readiness": readiness["make_adapter"](select_ready),
+             "listener": listener, "browser": browser, "stop": stop}
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        code = m["launch"]([], "usage", steps, PHASES, command["report"])
+    expected = APPROVED if commit else FIRST
+    assert code == (0 if commit else 3), (code, len(visited))
+    assert said.getvalue().strip() == command["report"]({"selection": expected})[1]
+    assert visited == [True] and terminals[0].master.closed and terminals[0].slave.closed
+    assert held().items() <= before.items() and children() == []
+    assert record()["status"] == "closed" and record()["selection"] == expected
+attempt(False)
+attempt(True)
+assert ordinary(APPROVED) == "opened" and record()["selection"] == APPROVED
+result = None`);
+});
+
 for (const [mode, name] of [
   ["commit", "the launcher delivers approval from the authority worker to the bound tab and reopens the fill"],
   ["miss", "the launcher retires the displayed offer on a same-revision miss"],
@@ -809,28 +899,14 @@ for (const [mode, name] of [
 ]) test(name, t => {
   const f = approval(t, undefined, undefined, initialSkeleton);
   f.approval(String.raw`
-${tabHelpers}
-module = runpy.run_path("lib/strict-launcher-listener.py")
+${opening}
 mode = "${mode}"
-def select_listener(c):
-    made = c.published("authority")
-    return {"node": D["node"], "captures": c.published("directories")["history"]["captures"],
-            "state": made["binding"], "updates": made["updates"], "generation": c.published("console"),
-            "approval": {"pipe": made["approvalPipe"], "state": made["binding"],
-                         "pendingNotes": mode == "pending", "uncertain": False}}
-phase = a["make_authority"]("skeleton", worker=D["worker"], known_outcome=lambda selected: selected == FIRST)
-listener = module["make_adapter"](select_listener)
+pending_notes = mode == "pending"
 def use(c, made, console):
     current = c.published("listener")
-    status, bound = bind(current.mint(5))
-    assert status == 200
-    status, shown = view(current.port, bound["tab"])
+    bound, entry = open_tab(current)
     if mode == "pending":
-        assert status == 200 and shown["codes"] == {} and shown["view"]["binding"]["pendingNotes"] is True
         return
-    assert status == 200 and set(shown["codes"]) == {"approve"}
-    entry = shown["codes"]["approve"]
-    assert all(entry[k] == FIRST[k] for k in ("revision", "reviewVersion", "captureVersion"))
     if mode == "miss":
         assert approve(console, "00000000" if entry["code"] != "0000-0000" else "11111111")["kind"] == "mismatch"
         until = time.monotonic() + 4
