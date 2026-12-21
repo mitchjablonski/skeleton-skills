@@ -10,6 +10,8 @@ import { preparePinnedHumanAuthorityStore } from '../lib/strict-human-authority-
 import { authorityBinding } from '../lib/strict-authority-binding.mjs';
 import { HUMAN_AUTHORITY_POLICY } from '../lib/strict-human-authority.mjs';
 import { deriveHumanCode } from '../lib/strict-human-command.mjs';
+import { args as listenerArgs } from './fixtures/launcher-listener-harness.mjs';
+import { pinnedNode } from './fixtures/pinned-node.mjs';
 import { openApprovalOffer } from '../lib/strict-approval-offer.mjs';
 const test = (name, fn) => storeTest(name, { skip: process.platform !== 'linux' }, fn);
 function fixture(t) {
@@ -90,4 +92,49 @@ test('opening approval never writes to a regular file or invalid descriptor',t=>
  try{assert.equal(writeOpeningApproval(fd,f.enrollment,false),false);}finally{fs.closeSync(fd);}
  assert.equal(fs.readFileSync(file,'utf8'),'sentinel');
  assert.equal(writeOpeningApproval(-1,f.enrollment,false),false);
+});
+
+// Python passes the unread anonymous pipe directly to the real listener.
+test('real authority opening reaches the launcher view and commits at its original store', t => {
+ const f=fixture(t);
+ const chosen={node:pinnedNode(),captures:f.enrollment.captureDirectory,state:f.enrollment.binding,second:{}};
+ const code=String.raw`
+r,w=os.pipe()
+os.set_blocking(w,False)
+v={"fd":w,"enrollment":json.loads(${JSON.stringify(JSON.stringify(f.enrollment))}),"uncertain":False}
+writer=subprocess.run([${JSON.stringify(process.execPath)},"--input-type=module","-e",${JSON.stringify(worker)}],
+    input=json.dumps(v),pass_fds=(w,),capture_output=True,text=True,timeout=10)
+os.close(w)
+assert writer.returncode == 0 and writer.stdout == "true" and writer.stderr == ""
+approval={"pipe":os.fdopen(r,"rb",buffering=0),"state":chosen["state"],"pendingNotes":False,"uncertain":False}
+result=None
+def browser(c):
+    global result
+    listener=c.published("listener")
+    assert approval["pipe"].closed
+    status,bound=bind(listener.mint(5))
+    assert status == 200
+    status,body=view(listener.port,bound["tab"])
+    assert status == 200
+    assert body["view"]["binding"] == {**page,"pendingNotes":False}
+    result=body["codes"].get("approve")
+    assert result is not None
+    return ok(c)
+check(launch(browser,approval=approval),"agent","prerequisite-unavailable")
+gone()
+with os.fdopen(3,"wb") as reply:
+    reply.write(json.dumps(result).encode())
+`;
+ const child=spawnSync('/usr/bin/python3',listenerArgs(chosen,code),{
+   cwd:new URL('../',import.meta.url),encoding:'utf8',env:{},timeout:60000,
+   stdio:['ignore','pipe','pipe','pipe'],
+ });
+ assert.ifError(child.error);
+ assert.equal(child.status,0,'offline launcher integration failed');
+ assert.ok(!child.stderr && !child.stdout,'offline launcher emitted unexpected diagnostics');
+ const offered=JSON.parse(child.output[3]);
+ assert.equal(offered.revision,f.enrollment.binding.revision);
+ assert.equal(offered.reviewVersion,f.enrollment.binding.reviewVersion);
+ assert.equal(offered.captureVersion,f.enrollment.binding.captureVersion);
+ assert.equal(f.store.verifyAndCommit({action:'approve',requestId:'listener-approval',code:offered.code}).kind,'committed');
 });
