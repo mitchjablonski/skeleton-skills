@@ -36,6 +36,29 @@ function endpoint() {
   return new net.Socket({fd: Number(fd), readable: true, writable: true});
 }
 
+// The chained mock alone gives us a nonblocking progress pipe. Record the
+// first incoming bytes and the first seven store barriers, without inspecting
+// the request or sending any state, timestamps or filenames.
+function initialStateProgress(stream, pipe) {
+  let emitting = true, left = 7;
+  function mark(byte) {
+    if (!emitting) return;
+    try { emitting = fs.writeSync(pipe, byte) === 1; }
+    catch { emitting = false; } // Losing diagnostics cannot change a store result.
+  }
+  stream.once('data', () => mark('R'));
+  return {
+    fsyncSync(file) {
+      if (!emitting || !left) return fs.fsyncSync(file);
+      --left;
+      mark('[');
+      try { fs.fsyncSync(file); }
+      catch (error) { emitting = false; throw error; }
+      mark(']');
+    },
+  };
+}
+
 function boundFixtureLifetime(stream) {
   // An endpoint closing must not end both child processes in a lost-peer case.
   setTimeout(() => { stream.destroy(); process.exitCode = 1; }, 12000);
@@ -464,7 +487,9 @@ if (role === 'prepare-approved' || role === 'prepare-finalization') {
       const paths = reopenFixtureHistory(directory);
       selected = {authorityDirectory: paths.authority, captureDirectory: paths.captures, expectedContext: context};
     }
-    serveHumanAuthorityChild(stream, selected, {observeUnderLock: forbidden});
+    const storageOperations = role === 'managed-authority' && extraFd !== undefined
+      ? initialStateProgress(stream, Number(extraFd)) : undefined;
+    serveHumanAuthorityChild(stream, selected, {observeUnderLock: forbidden, storageOperations});
     if (reportFd !== undefined) writeReport(reportFd, {kind: 'authority-ready'});
   } catch {
     process.exit(23);
