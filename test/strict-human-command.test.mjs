@@ -123,6 +123,7 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
   'strict-human-channel.mjs',
   'strict-authority-child.mjs',
   'strict-launcher-authority-worker.mjs',
+  'strict-launcher-first-enrollment.mjs',
   'strict-launcher-console-worker.mjs',
   'strict-protected-publication.mjs',
   'strict-output-store.mjs',
@@ -138,6 +139,7 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
    // The unattached phase starts its own worker. Nothing may name the phase itself.
    if (file === 'strict-launcher-authority.py') source = source.replace('"strict-launcher-authority-worker.mjs"', '');
    assert.doesNotMatch(source, candidateImport, `${directory}/${file}`);
+   assert.doesNotMatch(source, /strict-launcher-first-enrollment/, `${directory}/${file}`);
   }
  }
 });
