@@ -459,6 +459,26 @@ Never expire locks or infer success from a subsequent read. A release can fail
 after its lock disappears. The host still needs to carry this uncertainty
 across processes before attaching the adapter.
 
+#### Enrollment reconciliation (read-only, unattached)
+
+`lib/strict-launcher-reconcile.mjs` provides `inspectLauncherReconciliation`
+and `formatReconciliationReport` for outside-host diagnostics only.
+`RECONCILE_MUTATION_ENABLED` is `false`: no mutation, lock removal, directory
+creation, storage repair, or `fsync` runs during inspection, and mutating
+actions stay disabled until Claude and Codex agree how host shutdown proof
+binds the exact observed attempt/lease and processes.
+
+- An unobservable lock (`locked: null` or failed directory check) is reported
+  as `unknown`, never inferred unlocked, and fails closed.
+- Any existing `storeParent/history-v1` entry (including an empty directory,
+  file, or symlink) or uncertain absence blocks abort. Never adopt, rename,
+  or delete it.
+- For successor attempts, `savedStop` is not the previous `ended` record;
+  recommendations never promise rollback to it.
+- For an `open` lease, a newer authority revision is never inferred as settled;
+  those cases stay diagnostic pending a separate recovery proof.
+- `strictState` remains `unverified`.
+
 **Questions for Codex.** The numbers are fixed, because #75 refers to them.
 
 Blocks attaching this slot:
