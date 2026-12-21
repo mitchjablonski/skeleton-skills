@@ -470,9 +470,22 @@ binds the exact observed attempt/lease and processes.
 
 - An unobservable lock (`locked: null` or failed directory check) is reported
   as `unknown`, never inferred unlocked, and fails closed.
+- Matching `closed` and pinned `enrolling` states are factual observations
+  only (`observed-closed-match`, `observed-pinned-enrollment-match`). An
+  unlocked exact match never proves the last write or lock release was
+  acknowledged and does not verify mount approval, capture bytes, or
+  predecessor stop receipts; launch still requires independent host
+  confirmation and locked protected-history verification.
 - Any existing `storeParent/history-v1` entry (including an empty directory,
-  file, or symlink) or uncertain absence blocks abort. Never adopt, rename,
-  or delete it.
+  file, or symlink) or uncertain absence blocks abort while the enrolling
+  record continues to block new enrollment. Preserve the index and history
+  untouched and seek outside-host recovery; never adopt, move, rename, or
+  delete them.
+- `ended` states remain diagnostic (`observed-ended-revoked-match`,
+  `diagnostic-ended-authority-mismatch`, `diagnostic-ended-mismatch`).
+  Mismatched revoked authority identity or selection context is distinguished,
+  and successor enrollment still requires independent verification of durable
+  stop evidence against `stopPins`.
 - For successor attempts, `savedStop` is not the previous `ended` record;
   recommendations never promise rollback to it.
 - For an `open` lease, a newer authority revision is never inferred as settled;

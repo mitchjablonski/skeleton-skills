@@ -8,6 +8,7 @@ import { storeRoot, storeTest } from "./ext4-store-root.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { enroll, key } from "./fixtures/strict-launcher-history.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
+import { createHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
 import { openLauncherEnrollment } from "../lib/strict-launcher-enrollment.mjs";
 import * as reconcile from "../lib/strict-launcher-reconcile.mjs";
 
@@ -169,7 +170,7 @@ test("validates input strictly and rejects proxies, extra keys, and bad paths", 
   }
 });
 
-test("reports absent enrollment as ready-first-enrollment without mutating", (t) => {
+test("reports absent enrollment as observed-absent-enrollment without mutating", (t) => {
   const f = makeDirs(t);
   const res = assertReadOnly(f, () =>
     inspectLauncherReconciliation({
@@ -182,7 +183,7 @@ test("reports absent enrollment as ready-first-enrollment without mutating", (t)
   assert.equal(res.mutationEnabled, false);
   assert.equal(res.enrollmentStatus, "absent");
   assert.equal(res.locks.enrollment, "absent");
-  assert.equal(res.recommendedAction, "ready-first-enrollment");
+  assert.equal(res.recommendedAction, "observed-absent-enrollment");
   assert.equal(res.abortBlocked, false);
   assert.equal(Object.isFrozen(res), true);
   assert.equal(Object.isFrozen(res.locks), true);
@@ -312,6 +313,9 @@ test("unpinned enrolling handles absent history, successor savedStop warning, an
   assert.equal(rEmpty.historyEntry, "present");
   assert.equal(rEmpty.abortBlocked, true);
   assert.equal(rEmpty.recommendedAction, "block-abort-unpinned-history");
+  assert.match(rEmpty.operatorCopy, /enrolling record still blocks new enrollment/);
+  assert.match(rEmpty.operatorCopy, /Preserve the index and history untouched/);
+  assert.doesNotMatch(rEmpty.operatorCopy, /quarantine|new storeParent/i);
 
   // (b) Partial history-v1 dir blocks abort
   fs.writeFileSync(path.join(historyPath, "partial"), "x");
@@ -436,7 +440,9 @@ test("pinned enrolling covers absent history, successor warning, exact match, lo
   assert.equal(rMatch.authorityState, "live");
   assert.equal(rMatch.selectionMatch, "exact");
   assert.equal(rMatch.projectIdentityState, "matched");
-  assert.equal(rMatch.recommendedAction, "eligible-complete-pinned-enrollment");
+  assert.equal(rMatch.recommendedAction, "observed-pinned-enrollment-match");
+  assert.match(rMatch.operatorCopy, /does not prove earlier writes were acknowledged/);
+  assert.match(rMatch.operatorCopy, /mount approval, capture bytes, or predecessor stop receipts/);
   assert.equal(rMatch.abortBlocked, true);
 
   // .authority-lock present
@@ -559,14 +565,16 @@ test("closed, open (unchanged and newer revision), and ended states classify str
   const pinned = f.store.pinEnrollment(a, real.pin);
   f.store.finishEnrollment(pinned, real.pin);
 
-  // closed clean -> ready-to-launch
+  // closed clean -> factual observation only (never clears lost release uncertainty)
   const rClosed = assertReadOnly(f, () =>
     inspectLauncherReconciliation({
       enrollmentDirectory: f.enrollmentDirectory,
       projectId: f.projectId,
     }),
   );
-  assert.equal(rClosed.recommendedAction, "ready-to-launch");
+  assert.equal(rClosed.recommendedAction, "observed-closed-match");
+  assert.match(rClosed.operatorCopy, /does not prove the last write or lock release was acknowledged/);
+  assert.match(rClosed.operatorCopy, /mount approval, capture bytes, or predecessor stop receipts/);
   assert.equal(rClosed.abortBlocked, true);
 
   // closed with missing project -> diagnostic-closed-drift
@@ -630,7 +638,7 @@ test("closed, open (unchanged and newer revision), and ended states classify str
   assert.equal(rNewer.recommendedAction, "diagnostic-open-lease-diverged");
   assert.match(rNewer.operatorCopy, /newer revision alone/);
 
-  // Close lease to new revision, verify closed clean, then revoke and end
+  // Close lease to new revision, verify closed factual observation, then revoke and end
   const sel1 = { ...real.pin, phase: "fill", revision: 1 };
   f.store.close(lease, sel1);
   assert.equal(
@@ -638,7 +646,7 @@ test("closed, open (unchanged and newer revision), and ended states classify str
       enrollmentDirectory: f.enrollmentDirectory,
       projectId: f.projectId,
     }).recommendedAction,
-    "ready-to-launch",
+    "observed-closed-match",
   );
 
   const lease2 = f.store.take({
@@ -656,7 +664,7 @@ test("closed, open (unchanged and newer revision), and ended states classify str
   assert.equal(rEndedLive.authorityState, "live");
   assert.equal(rEndedLive.recommendedAction, "diagnostic-ended-mismatch");
 
-  // Revoke authority -> ready-successor-enrollment
+  // Revoke authority -> observed-ended-revoked-match (still diagnostic, stopPins unverified)
   assert.equal(real.authority.endSession({ requestId: "end" }).kind, "admissions-revoked");
   const rEndedOk = assertReadOnly(f, () =>
     inspectLauncherReconciliation({
@@ -665,8 +673,105 @@ test("closed, open (unchanged and newer revision), and ended states classify str
     }),
   );
   assert.equal(rEndedOk.authorityState, "revoked");
-  assert.equal(rEndedOk.recommendedAction, "ready-successor-enrollment");
+  assert.equal(rEndedOk.selectionMatch, "exact");
+  assert.equal(rEndedOk.recommendedAction, "observed-ended-revoked-match");
+  assert.match(rEndedOk.operatorCopy, /does not verify stopPins against retained durable stop evidence/);
   assert.equal(rEndedOk.abortBlocked, true);
+
+  // ended with revoked authority whose authorityInstanceId mismatches -> diagnostic-ended-authority-mismatch
+  const fIdMis = makeDirs(t);
+  const realIdMis = enrollReal(t, fIdMis, "session");
+  const aIdMis = fIdMis.store.beginEnrollment({
+    sessionId: "session",
+    projectIdentity: fIdMis.projectIdentity,
+    storeParent: fIdMis.storeParent,
+    predecessor: null,
+  });
+  fIdMis.store.finishEnrollment(fIdMis.store.pinEnrollment(aIdMis, realIdMis.pin), realIdMis.pin);
+  const lIdMis = fIdMis.store.take({
+    storeParent: fIdMis.storeParent,
+    projectIdentity: fIdMis.projectIdentity,
+    selection: realIdMis.pin,
+  });
+  fIdMis.store.end(lIdMis, makeStopPins(fIdMis, "session"));
+  const otherAuthDir = path.join(fIdMis.base, "other-authority");
+  const primaryRecordPath = path.join(realIdMis.root, "authority-v1", "human-authority.json");
+  const { authorityInstanceId: _unusedId, ...baseState } = realIdMis.pin;
+  const otherAuthority = createHumanAuthorityStore(
+    otherAuthDir,
+    {
+      state: {
+        ...baseState,
+        protocolVersion: 2,
+        approvedVersion: null,
+        approvedCaptureVersion: null,
+      },
+      policy: JSON.parse(fs.readFileSync(primaryRecordPath, "utf8")).policy,
+    },
+    { captureStore: realIdMis.captures, observeUnderLock: () => realIdMis.capture, keyBytes: () => key },
+  );
+  assert.equal(otherAuthority.endSession({ requestId: "end-other" }).kind, "admissions-revoked");
+  fs.writeFileSync(
+    primaryRecordPath,
+    fs.readFileSync(path.join(otherAuthDir, "human-authority.json")),
+  );
+  const rEndedIdMis = inspectLauncherReconciliation({
+    enrollmentDirectory: fIdMis.enrollmentDirectory,
+    projectId: fIdMis.projectId,
+  });
+  assert.equal(rEndedIdMis.authorityState, "revoked");
+  assert.equal(rEndedIdMis.selectionMatch, "mismatched");
+  assert.equal(rEndedIdMis.recommendedAction, "diagnostic-ended-authority-mismatch");
+  assert.equal(rEndedIdMis.abortBlocked, true);
+
+  // ended with revoked authority at a newer revision/phase -> diagnostic-ended-authority-mismatch
+  const fRevMis = makeDirs(t);
+  const realRevMis = enrollReal(t, fRevMis, "session");
+  const aRevMis = fRevMis.store.beginEnrollment({
+    sessionId: "session",
+    projectIdentity: fRevMis.projectIdentity,
+    storeParent: fRevMis.storeParent,
+    predecessor: null,
+  });
+  fRevMis.store.finishEnrollment(fRevMis.store.pinEnrollment(aRevMis, realRevMis.pin), realRevMis.pin);
+  const lRevMis = fRevMis.store.take({
+    storeParent: fRevMis.storeParent,
+    projectIdentity: fRevMis.projectIdentity,
+    selection: realRevMis.pin,
+  });
+  fRevMis.store.end(lRevMis, makeStopPins(fRevMis, "session"));
+  assert.equal(
+    realRevMis.authority.verifyAndCommit({
+      action: "approve",
+      requestId: "approve-after-end",
+      code: deriveHumanCode(
+        {
+          projectId: realRevMis.pin.projectId,
+          sessionId: realRevMis.pin.sessionId,
+          reviewRoundId: realRevMis.pin.reviewRoundId,
+          phase: realRevMis.pin.phase,
+          revision: realRevMis.pin.revision,
+          reviewVersion: realRevMis.pin.reviewVersion,
+          captureVersion: realRevMis.pin.captureVersion,
+          protocolVersion: 2,
+          approvedVersion: null,
+          approvedCaptureVersion: null,
+        },
+        "approve",
+        key,
+      ),
+    }).kind,
+    "committed",
+  );
+  assert.equal(realRevMis.authority.endSession({ requestId: "end-rev1" }).kind, "admissions-revoked");
+  const rEndedRevMis = inspectLauncherReconciliation({
+    enrollmentDirectory: fRevMis.enrollmentDirectory,
+    projectId: fRevMis.projectId,
+  });
+  assert.equal(rEndedRevMis.authorityState, "revoked");
+  assert.equal(rEndedRevMis.selectionMatch, "newer-revision");
+  assert.equal(rEndedRevMis.recommendedAction, "diagnostic-ended-authority-mismatch");
+  assert.equal(rEndedRevMis.abortBlocked, true);
 });
 
 test("formatReconciliationReport produces printable ASCII and rejects tampered objects", (t) => {
@@ -678,7 +783,7 @@ test("formatReconciliationReport produces printable ASCII and rejects tampered o
   const text = formatReconciliationReport(res);
   assert.match(text, /strictState: "unverified"/);
   assert.match(text, /mutationEnabled: false/);
-  assert.match(text, /recommendedAction: "ready-first-enrollment"/);
+  assert.match(text, /recommendedAction: "observed-absent-enrollment"/);
   assert.equal(/^[\x20-\x7e\n]+$/.test(text), true);
 
   // Escapes non-ASCII/control characters in display fields
