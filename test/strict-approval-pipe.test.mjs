@@ -5,8 +5,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { writeOpeningApproval } from '../lib/strict-authority-child.mjs';
 import { captureStrictManifest } from '../lib/strict-capture.mjs';
-import { createCaptureStore } from '../lib/strict-capture-store.mjs';
-import { preparePinnedHumanAuthorityStore } from '../lib/strict-human-authority-store.mjs';
+import { createCaptureStore, openCaptureStore } from '../lib/strict-capture-store.mjs';
+import { preparePinnedHumanAuthorityStore, openPinnedHumanAuthorityStore } from '../lib/strict-human-authority-store.mjs';
+import { enumerateStrictManifest } from '../lib/strict-enumeration.mjs';
+import { enrollFirstSkeleton } from '../lib/strict-launcher-first-enrollment.mjs';
+import { openLauncherEnrollment } from '../lib/strict-launcher-enrollment.mjs';
+import { reopenSelectedHistory } from '../lib/strict-protected-history.mjs';
+import { mockOperatorMetadata } from './fixtures/strict-operator-metadata.mjs';
 import { authorityBinding } from '../lib/strict-authority-binding.mjs';
 import { HUMAN_AUTHORITY_POLICY } from '../lib/strict-human-authority.mjs';
 import { deriveHumanCode } from '../lib/strict-human-command.mjs';
@@ -95,8 +100,7 @@ test('opening approval never writes to a regular file or invalid descriptor',t=>
 });
 
 // Python passes the unread anonymous pipe directly to the real listener.
-test('real authority opening reaches the launcher view and commits at its original store', t => {
- const f=fixture(t);
+function approveThroughListener(f) {
  const chosen={node:pinnedNode(),captures:f.enrollment.captureDirectory,state:f.enrollment.binding,second:{}};
  const code=String.raw`
 r,w=os.pipe()
@@ -137,4 +141,47 @@ with os.fdopen(3,"wb") as reply:
  assert.equal(offered.reviewVersion,f.enrollment.binding.reviewVersion);
  assert.equal(offered.captureVersion,f.enrollment.binding.captureVersion);
  assert.equal(f.store.verifyAndCommit({action:'approve',requestId:'listener-approval',code:offered.code}).kind,'committed');
+}
+
+test('real authority opening reaches the launcher view and commits at its original store', t => {
+ approveThroughListener(fixture(t));
+});
+
+// Staged #644 + #645 + #646 check. No live terminal, browser, agent or host policy.
+test('a first enrollment reaches the listener, approves once and reopens as the exact fill', t => {
+ if (!process.geteuid() || !process.getegid()) return t.skip('requires an ordinary operator');
+ const root=fs.mkdtempSync(path.join(storeRoot(),'first-approval-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const dir=name=>{const p=path.join(root,name);fs.mkdirSync(p,{mode:0o700});return p;};
+ const project=dir('project'),storeParent=dir('store'),scratch=dir('scratch'),enrollmentIndex=dir('index');
+ const plan={project,storeParent,scratch,agentHome:'fresh-tmpfs',writableBinds:[scratch]};
+ const operator=mockOperatorMetadata(t.mock,storeParent);
+ t.after(operator.check);
+ fs.writeFileSync(path.join(project,'plan.js'),'// SKEL[1] step\nreturn 1;\n// /SKEL[1]\n');
+ const projectFd=fs.openSync(project,fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
+ t.after(()=>fs.closeSync(projectFd));
+ const input={plan,projectFd,enrollmentIndex,projectId:'project',sessionId:'session',reviewRoundId:'round',
+   policy:{policyVersion:HUMAN_AUTHORITY_POLICY,roundMismatchCap:2,sessionMismatchCap:4,commandCap:20,authorityCap:10}};
+ assert.equal(enrollFirstSkeleton(input,text=>/Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1]),'enrolled');
+ const index=openLauncherEnrollment(enrollmentIndex,input.projectId);
+ const {selection,projectIdentity}=index.read().record;
+ const lease=index.take({selection,projectIdentity,storeParent});
+ assert.equal(index.check(lease),true);
+ const {enrollment}=reopenSelectedHistory(plan,selection);
+ const store=openPinnedHumanAuthorityStore(enrollment.authorityDirectory,enrollment.expectedContext,{
+   captureStore:openCaptureStore(enrollment.captureDirectory),
+   observeUnderLock:()=>captureStrictManifest(projectFd,enumerateStrictManifest(projectFd).manifest),
+ },selection.authorityInstanceId);
+ approveThroughListener({store,enrollment});
+ const {admissions,...next}=store.state();
+ assert.equal(admissions,'live');
+ assert.deepEqual(next,{phase:'fill',revision:1,reviewVersion:selection.reviewVersion,captureVersion:selection.captureVersion});
+ const fill={...selection,...next};
+ assert.equal(reopenSelectedHistory(plan,fill).status,'history-checked');
+ assert.equal(index.close(lease,fill),true);
+ const saved=openLauncherEnrollment(enrollmentIndex,input.projectId).read();
+ assert.equal(saved.status,'closed');
+ assert.deepEqual(saved.record.selection,fill);
+ assert.equal(reopenSelectedHistory(plan,saved.record.selection).status,'history-checked');
+ assert.deepEqual(pipe(enrollment),{sent:false,data:''});
 });
