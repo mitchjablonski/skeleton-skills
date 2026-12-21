@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { writeOpeningApproval } from '../lib/strict-approval-pipe.mjs';
+import { writeOpeningApproval } from '../lib/strict-authority-child.mjs';
 import { captureStrictManifest } from '../lib/strict-capture.mjs';
 import { createCaptureStore } from '../lib/strict-capture-store.mjs';
 import { preparePinnedHumanAuthorityStore } from '../lib/strict-human-authority-store.mjs';
@@ -31,7 +31,7 @@ function fixture(t) {
   expectedContext:{projectId:'p',sessionId:'s'}},code:deriveHumanCode(state,'approve',Buffer.alloc(32,7))};
 }
 const worker=`import fs from 'node:fs';
-import {writeOpeningApproval} from ${JSON.stringify(new URL('../lib/strict-approval-pipe.mjs',import.meta.url).href)};
+import {writeOpeningApproval} from ${JSON.stringify(new URL('../lib/strict-authority-child.mjs',import.meta.url).href)};
 const v=JSON.parse(fs.readFileSync(0,'utf8'));
 if(v.syncFailure)fs.fsyncSync=()=>{throw Error('sync failure');};
 process.stdout.write(JSON.stringify(writeOpeningApproval(v.fd,v.enrollment,v.uncertain)));`;

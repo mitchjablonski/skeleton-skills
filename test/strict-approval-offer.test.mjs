@@ -42,7 +42,10 @@ test("uncertainty or a different state permanently withdraws an offer", () => {
     assert.equal(offer.read(changed, page, false), null, key);
     assert.equal(offer.read(state, page, false), null, key);
   }
-  for (const bad of [{ ...page, phase: "fill" }, { ...page, pendingNotes: 0 },
+  let invoked = false;
+  const accessor = { ...page, get pendingNotes() { invoked = true; return false; } };
+  for (const bad of [accessor, new Proxy(page, {}), { ...page, [Symbol()]: true },
+    { ...page, phase: "fill" }, { ...page, pendingNotes: 0 },
     { ...page, projectId: "other" }, { ...page, sessionId: "other" }, { ...page, reviewRoundId: "other" },
     { ...page, captureVersion: "d".repeat(64) }, { ...page, reviewVersion: "d".repeat(64) },
     { ...page, revision }, null]) {
@@ -50,6 +53,7 @@ test("uncertainty or a different state permanently withdraws an offer", () => {
     assert.equal(offer.read(state, bad, false), null);
     assert.equal(offer.read(state, page, false), null);
   }
+  assert.equal(invoked, false);
 });
 
 test("only one complete bounded frame in the private format can open an offer", () => {
