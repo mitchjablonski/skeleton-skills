@@ -12,6 +12,7 @@ import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { pinnedNode } from "./fixtures/pinned-node.mjs";
 import { parseDecisionCodes } from "../lib/strict-decision-codes.mjs";
+import { openingFrame } from "../lib/strict-approval-offer.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const WORKER = path.join(ROOT, "lib/strict-launcher-listener-worker.mjs");
@@ -142,12 +143,12 @@ test("the listener slot is empty and nothing else in the product names the adapt
     }
   }
   const worker = read(own[1]);
-  const allowed = ["./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "node:net"];
+  const allowed = ["./strict-approval-offer.mjs", "./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "node:net"];
   assert.deepEqual(staticImports(worker), allowed);
   assert.doesNotMatch(worker.replace(/^\s*\/\/.*$/gm, ""), INDIRECT); // Comments may say "process".
   // The pin itself: each of these would load something without the text check above it noticing.
   for (const line of ['import "./x.mjs";', "import x from './x.mjs';", 'import {\n  x,\n} from "./x.mjs";', 'export * from "./x.mjs";', 'export { x } from "./x.mjs";'])
-    assert.deepEqual(staticImports(`${worker}\n${line}\n`), ["./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "./x.mjs", "node:net"], line);
+    assert.deepEqual(staticImports(`${worker}\n${line}\n`), [...allowed, "./x.mjs"].sort(), line);
   for (const line of ['await import("./x.mjs")', "import /* x */ ('./x.mjs')", 'process.getBuiltinModule("fs")', 'process["getBuiltinModule"]("fs")',
     "const { getBuiltinModule } = process;", "globalThis.process", 'require("fs")', 'eval("1")', 'new Function("1")', 'console.error("x")', "import.meta.resolve"]) assert.match(line, INDIRECT, line);
 });
@@ -180,6 +181,71 @@ def browser(c):
 check(launch(browser), "agent", "prerequisite-unavailable")
 assert len(seen) == 1 and seen[0].process.returncode == -signal.SIGKILL
 assert seen[0]._link.parent.fileno() == -1
+`);
+});
+
+test("a separate approval pipe serves only the matching view until the first commit, even at the same revision", linux, (t) => {
+  const chosen = selection(t);
+  const frame = openingFrame(chosen.state, "ABCD-1234");
+  python(chosen, String.raw`
+frame = bytes.fromhex("${frame.toString("hex")}")
+def opening(data=frame, **changes):
+    read, write = os.pipe()
+    with os.fdopen(write, "wb") as writer:
+        writer.write(data)
+    return {"pipe": os.fdopen(read, "rb", buffering=0), "state": chosen["state"],
+            "uncertain": False, "pendingNotes": False, **changes}
+def browser(c):
+    listener = c.published("listener")
+    assert approval["pipe"].closed
+    def opened():
+        status, bound = bind(listener.mint(5))
+        assert status == 200
+        tab = bound["tab"]
+        status, shown = view(listener.port, tab)
+        assert status == 200
+        assert http_call(listener.port, "GET", "/api/state", x_skel_tab=tab, x_skel_req="S" * 43) == (
+            200, {"binding": shown["view"]["binding"]})
+        return tab, shown
+    tab, shown = opened()
+    assert shown["view"]["binding"] == {**page, "pendingNotes": pending}
+    assert shown["codes"] == ({} if pending else {"approve": {
+        "code": "ABCD-1234", "revision": 0, "reviewVersion": page["reviewVersion"], "captureVersion": page["captureVersion"]}})
+    commit(next_state)
+    deadline = time.monotonic() + 5
+    while view(listener.port, tab)[0] != 403:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert listener.viewed(5) is False
+    _, after = opened()
+    assert after["codes"] == {} and after["view"]["binding"]["pendingNotes"] is True
+    assert after["view"]["binding"]["captureVersion"] == next_state["captureVersion"]
+    return ok(c)
+for pending, next_state in ((False, chosen["state"]), (True, chosen["state"]),
+                            (False, {**chosen["state"], **second, "revision": 1})):
+    approval = opening(pendingNotes=pending)
+    check(launch(browser, approval=approval), "agent", "prerequisite-unavailable")
+    gone()
+    pids.clear()
+# These refusals happen before acquiring anything in this listener-only
+# rehearsal, so the launcher cannot report a proven stop at this phase.
+for changes in ({"uncertain": True}, {"uncertain": 0}, {"pendingNotes": 0}, {"extra": False},
+                {"state": {**chosen["state"], "revision": 1}}, {"data": b""}):
+    approval = opening(**changes)
+    with approval["pipe"]:
+        check(launch(approval=approval), "listener", "evidence-invalid", "unproven")
+    assert pids == []
+approval = opening()
+with approval["pipe"]:
+    commit(chosen["state"])
+    check(launch(approval=approval), "listener", "evidence-invalid", "unproven")
+    assert pids == []
+os.read(chosen["updates"].fileno(), 4096)
+for bad in (frame[:-1], frame + frame, frame.replace(b'"revision":0', b'"revision":1'), b'x' * 4097):
+    approval = opening(bad)
+    check(launch(approval=approval), "listener", "step-failed")
+    assert approval["pipe"].closed
+    gone()
 `);
 });
 

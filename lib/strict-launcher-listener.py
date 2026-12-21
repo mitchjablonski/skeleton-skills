@@ -2,7 +2,9 @@
 
 `lib/strict-launcher.py` still has None in its listener slot. make_adapter()
 needs a select(context) that reads what the earlier phases publish. Those phases
-aren't attached yet (docs/strict-protected-bootstrap.md, "Listener phase"). The page is read-only: no code issuance exists, so none is offered.
+aren't attached yet (docs/strict-protected-bootstrap.md, "Listener phase").
+The ordinary selection carries no approval. An optional private startup pipe
+is for an approval-only skeleton with independent notes and outcome evidence.
 
 Linux only. The worker starts no processes, so its own exit is the whole proof.
 """
@@ -18,6 +20,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import select as polling
 import socket
 import stat
 import time
@@ -92,14 +95,14 @@ class Listener:
         return self._link.ask({"op": "viewed"}, seconds)["viewed"] is True
 
 
-def _start(context, node, link, updates):
+def _start(context, node, link, updates, *opening):
     """Run the worker with the Node file that preflight checked, from its open descriptor.
     It gets its own session, so no controlling terminal and no terminal signals, and only
-    the link and the update pipe. Ids and paths go over the link, not through argv. A
+    the link, update pipe and optional approval pipe. Ids and paths go over the link, not through argv. A
     stopped or busy worker can't notice its link closing, so it dies with the launcher."""
     return _EXEC["own_pinned_child"](context, node["path"], node["sha256"], [str(_WORKER)],
                                      allow_self_owned=node["allowSelfOwned"], stdin=link.child,
-                                     pass_fds=(updates.fileno(),), preexec_fn=_EXEC["make_pdeathsig_preexec"]())
+                                     pass_fds=(updates.fileno(), *opening), preexec_fn=_EXEC["make_pdeathsig_preexec"]())
 
 
 def _decode(value):
@@ -171,21 +174,42 @@ def _one_way(updates):
         return False
 
 
+def _opening(approval, state, updates):
+    """The host must supply a completed, separate anonymous pipe from the
+    pinned authority. Never drain it into Python or wait for another write."""
+    if (type(approval) is not dict or set(approval) != {"pipe", "state", "pendingNotes", "uncertain"}
+            or state["phase"] != "skeleton" or _page_binding(approval["state"]) is None
+            or approval["state"] != state or type(approval["pendingNotes"]) is not bool
+            or approval["uncertain"] is not False or not _one_way(approval["pipe"])):
+        return False
+    fd = approval["pipe"].fileno()
+    if not os.readlink(f"/proc/self/fd/{fd}").startswith("pipe:[") or os.path.samestat(os.fstat(fd), os.fstat(updates.fileno())):
+        return False
+    poll = polling.poll()
+    poll.register(fd, polling.POLLIN)
+    poll.register(updates.fileno(), polling.POLLIN)
+    # A queued commit, even at the same revision, invalidates this opening.
+    return poll.poll(0) == [(fd, polling.POLLIN | polling.POLLHUP)]
+
+
 def make_adapter(select):
-    """select(context) returns exactly node, captures, state, generation and
+    """select(context) returns node, captures, state, generation and
     updates: the `node` record that preflight published, the absolute capture store directory, the
     binding the authority attachment returned, the console's generation, and the read end of the
     pipe on which the authority sends its full binding after each commit. That is an
     unbuffered file object, not a number: this phase closes it once the worker has its
     copy, and the phase that made it can still close it safely. Only the authority may
     hold the write end: the listener takes end of file as a lost authority.
-    The console's report isn't selected: it is always the one `readiness` published."""
+    The console's report isn't selected: it is always the one `readiness` published.
+    Optional approval carries a separate one-shot pipe and the host's notes
+    and outcome evidence for this exact state. The page still requires C5."""
     def adapter(context):
         def refuse(code):
             return {"phase": context.phase, "ok": False, "code": code}
 
         chosen = select(context)
-        if type(chosen) is not dict or set(chosen) != {"node", "captures", "state", "generation", "updates"}:
+        required = {"node", "captures", "state", "generation", "updates"}
+        if type(chosen) is not dict or set(chosen) not in (required, required | {"approval"}):
             return refuse("evidence-invalid")
         node, captures, binding = chosen["node"], chosen["captures"], _page_binding(chosen["state"])
         updates = chosen["updates"]
@@ -196,10 +220,20 @@ def make_adapter(select):
                 or not _one_way(updates)):
             return refuse("evidence-invalid")
         pipe = updates.fileno()  # The worker's copy has the same number.
+        request = {"op": "open", "captures": captures, "state": chosen["state"], "updates": pipe}
+        opening = ()
+        if "approval" in chosen:
+            approval = chosen["approval"]
+            if not _opening(approval, chosen["state"], updates):
+                return refuse("evidence-invalid")
+            opening = (approval["pipe"].fileno(),)
+            binding["pendingNotes"] = approval["pendingNotes"]
+            request["approval"] = {"fd": opening[0], "pendingNotes": approval["pendingNotes"],
+                                   "uncertain": approval["uncertain"]}
 
         link = context.own_stream(_Link, _Link.close)
         try:
-            child = _start(context, node, link, updates)
+            child = _start(context, node, link, updates, *opening)
         except context.NotAcquired as error:
             if str(error) in ("evidence-invalid", "prerequisite-unavailable"):  # Not the file preflight saw.
                 return refuse(str(error))
@@ -208,8 +242,9 @@ def make_adapter(select):
         # read end, so the authority sees a dead listener at once.
         link.child.close()
         updates.close()
-        port = link.ask({"op": "open", "captures": captures, "state": chosen["state"], "updates": pipe},
-                        context.remaining())["port"]
+        if opening:
+            approval["pipe"].close()
+        port = link.ask(request, context.remaining())["port"]
         if type(port) is not int or not 1 <= port <= 65535:
             return refuse("evidence-invalid")
         listener = Listener(child, chosen["generation"], port, link)
