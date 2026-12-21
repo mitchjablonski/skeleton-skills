@@ -60,8 +60,9 @@ def evaluate_x13_preflight(observation):
       verify who collected it.
     - ``{"check": "x13-seccomp", "ok": True}`` is one check-level result only,
       NOT a launch grant and NOT the complete #517 ``preflight`` phase reply: the
-      supervisor must combine it with interop, ``/mnt/*``, session-bus, and
-      browser-opener checks before reporting ``{"phase": "preflight", "ok": True}``.
+      supervisor must combine it with interop, ``/mnt/*``, session-bus,
+      browser-opener, and display checks before reporting
+      ``{"phase": "preflight", "ok": True}``.
     - A passing probe does not prove the real session runs under this filter (no
       field binds the probe process to ``filter_bytes`` or to the live session).
     - Requiring ``probe_filters > parent_filters`` (matching the fault probe's

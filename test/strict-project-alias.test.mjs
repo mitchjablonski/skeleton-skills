@@ -83,6 +83,15 @@ def valid_seccomp():
 def valid_isolation():
     return {k: {"ok": True} for k in ("interop", "mnt", "session_bus", "browser_opener")}
 
+def valid_display():
+    return {
+        "platform": "Linux",
+        "display_vars": {"sandbox": [], "control": {"injected": ["DISPLAY", "WAYLAND_DISPLAY"], "observed": ["DISPLAY", "WAYLAND_DISPLAY"]}},
+        "display_paths": {"checked": ["/tmp/.X11-unix", "/mnt/wslg"], "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "control_present": True},
+        "abstract_probe": {"status": "ok", "sandbox_errno": 111, "control_result": "connected"},
+        "cleanup": "stopped",
+    }
+
 def make_dirs(store_parent, project, scratch_path, private_path=None):
     paths = {"s": scratch_path, "p": private_path or DATA["privateDir"]}
     return make_directories(store_parent=store_parent, project=project, scratch_parent=os.path.dirname(paths["s"]),
@@ -92,7 +101,8 @@ def pf_ok():
     r = valid_receipt()
     return make_preflight(
         expected_receipt=r, observe_runtime=lambda p, c: r, observe_seccomp=lambda c: valid_seccomp(),
-        observe_isolation=lambda c: valid_isolation(), node_path=DATA["nodeBin"], allow_self_owned_node=True,
+        observe_isolation=lambda c: valid_isolation(), observe_display=lambda c: valid_display(),
+        node_path=DATA["nodeBin"], allow_self_owned_node=True,
         browser_path=DATA["nodeBin"], allow_self_owned_browser=True,
     )
 
