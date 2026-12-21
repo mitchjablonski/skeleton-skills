@@ -648,10 +648,10 @@ lasting child in the host network namespace. The worker loads one capture by
 digest and serves the [decision listener](strict-decision-listener.md) on
 127.0.0.1. Before publishing, the adapter binds a tab, checks the authenticated
 state answer against the selected binding, and revokes that tab.
-- **Link:** requests and one-time URLs use a private socketpair. The worker gets
-  no environment, no terminal and no other inherited descriptor except the
-  read end of the update pipe, and nothing
-  identifying appears in its arguments.
+- **Link:** requests and one-time URLs use a private socketpair. Alongside it
+  the worker inherits only the read end of the update pipe and, for an optional
+  approval opening, a second read end. It gets no environment or terminal.
+  Nothing identifying appears in its arguments.
 - **Parent death:** the kernel kills the worker when the launcher dies, even if
   the worker is stopped or busy. It also exits when its link closes.
 - **Published:** `process`, `generation`, `port`, `mint(seconds, phrase)` for the
@@ -680,10 +680,22 @@ starts, and updates (below) cover the page.
 The authority publishes its own phase names. The adapter maps `skeleton` to the
 page's `scaffold` and `finalized` to `done`, and refuses any other name.
 
-**Pending notes** don't come from the authority. The adapter starts them at
-`true`, the value under which no approve code can be offered. The page's C5
-declaration can't change that yet: it appears only beside an approve code, and
-it is never sent to the listener. Code issuance has to settle this.
+**Approval opening.** The default selection keeps `pendingNotes` true and
+offers no code. A host can additionally supply `approval` with these fields.
+
+- `pipe` is the read end of a separate, completed anonymous pipe from the
+  pinned authority. The launcher must first verify that the writer succeeded
+  and closed its copy. It passes the descriptor without reading the code.
+  The worker reads one canonical frame through EOF before it starts listening.
+- `state` must match the full startup skeleton, including revision. The host
+  must independently establish `uncertain: false` and a boolean `pendingNotes`
+  for that exact state. An unknown outcome refuses the opening. Pending notes
+  withhold the code. The offer itself proves neither input.
+
+Only the authenticated view can carry the code. The state response remains
+binding-only. The page still asks the human about unsent notes before displaying
+the code. This local choice never clears a host hold. No production selector
+supplies an opening yet.
 
 **Updates.** The listener reads a one-way pipe, and the authority side has to
 write it. The unattached adapter in "Authority phase" follows these rules:
@@ -698,6 +710,9 @@ write it. The unattached adapter in "Authority phase" follows these rules:
   fields only, so revoking admissions doesn't change it.
 
 What the listener does:
+- **On the first commit with an opening** it permanently withdraws the offer,
+  restores the notes hold and revokes navigation even if the revision did not
+  change. An unsuccessful decision can consume the remaining attempts.
 - **On a change** it loads the new capture and revokes the live tab and any unused
   URL. A new page needs a new `mint()`. The old page stays on screen until its
   next request, which is refused. It doesn't notice by itself yet.
@@ -708,8 +723,8 @@ What the listener does:
 
 **Not built yet:**
 - **Update writer:** written, but not attached. See "Authority phase".
-- **Code issuance:** Codex owns it, and Claude owns the page side. The first version
-  is read-only.
+- **Attachment:** the host must provide notes and outcome evidence, connect the
+  authority writer and ensure that a withdrawn page is no longer visible.
 
 ## Browser phase
 
