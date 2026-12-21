@@ -122,13 +122,17 @@ def browser(c):
     return ok(c)
 check(launch(browser,approval=approval),"agent","prerequisite-unavailable")
 gone()
-print(json.dumps(result))
+with os.fdopen(3,"wb") as reply:
+    reply.write(json.dumps(result).encode())
 `;
- const child=spawnSync('/usr/bin/python3',listenerArgs(chosen,code),{encoding:'utf8',env:{},timeout:60000});
+ const child=spawnSync('/usr/bin/python3',listenerArgs(chosen,code),{
+   cwd:new URL('../',import.meta.url),encoding:'utf8',env:{},timeout:60000,
+   stdio:['ignore','pipe','pipe','pipe'],
+ });
  assert.ifError(child.error);
  assert.equal(child.status,0,'offline launcher integration failed');
- assert.equal(child.stderr,'','offline launcher emitted unexpected diagnostics');
- const offered=JSON.parse(child.stdout);
+ assert.ok(!child.stderr && !child.stdout,'offline launcher emitted unexpected diagnostics');
+ const offered=JSON.parse(child.output[3]);
  assert.equal(offered.revision,f.enrollment.binding.revision);
  assert.equal(offered.reviewVersion,f.enrollment.binding.reviewVersion);
  assert.equal(offered.captureVersion,f.enrollment.binding.captureVersion);
