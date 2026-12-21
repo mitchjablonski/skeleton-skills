@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -365,6 +366,25 @@ def check_chained_run_timeout():
     run_cases, late = chained['run_cases'], chained['admission']['FinalizationReportTimeout']
     progress = {'workerAgeMs': 6500, 'reportEof': False}
 
+    def observed(data):
+        reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            if data:
+                os.write(writer, data)
+            return chained['initial_progress'](reader)
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    sequence = b'R' + b'[]' * 7
+    for n in range(len(sequence) + 1):
+        prefix = sequence[:n]
+        assert observed(prefix) == {'authorityInputObserved': n > 0,
+                                    'authoritySyncsStarted': prefix.count(b'['),
+                                    'authoritySyncsFinished': prefix.count(b']')}
+    for data in (b'[]', b'R[[', b'R]secret', sequence + b'['):
+        assert observed(data) == {}
+
     def failed(error):
         def run(case):
             if case == 'finalize-exterior':  # A case that expects a refusal.
@@ -382,7 +402,7 @@ def check_chained_run_timeout():
                                'case': 'finalize-exterior', 'phase': 'verify-finalization-receipt', **progress}
     terminal_error = chained['terminal_host']['TerminalReadFailure']
     for code, phase, status, read in (
-        ('console-state-client-timeout', 'initial-console-report', None, {}),
+        ('console-state-client-timeout', 'initial-console-report', None, observed(b'R[][][][')),
         ('terminal-console-exited', 'initial-banner', 1,
          {'terminalReadMs': 45, 'terminalBudgetMs': 5000, 'terminalBytesRead': 7}),
     ):
