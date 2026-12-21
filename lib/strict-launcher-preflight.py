@@ -6,21 +6,23 @@ with `prerequisite-unavailable` and `cleanup: "not-started"`.
 
 Publishes `strict-launcher-preflight/v1` only after X13 seccomp evaluation,
 all required desktop-isolation checks (`interop`, `mnt`, `session_bus`,
-`browser_opener`), runtime receipt selection against a fresh observation,
-pinned-descriptor verification of the Node binary, and the ownership check of
-the browser binary all succeed. Strict remains
-unverified.
+`browser_opener`, `display`), display-isolation preflight evaluation,
+runtime receipt selection against a fresh observation, pinned-descriptor
+verification of the Node binary, and the ownership check of the browser
+binary all succeed. Strict remains unverified.
 """
 from pathlib import Path
 import runpy
 
 _LIB = Path(__file__).resolve().parent
 _SECCOMP = runpy.run_path(str(_LIB / "strict-desktop-seccomp.py"))
+_DISPLAY = runpy.run_path(str(_LIB / "strict-desktop-display.py"))
 _RUNTIME = runpy.run_path(str(_LIB / "strict-runtime-policy.py"))
 _EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
 
 _evaluate_x13 = _SECCOMP["evaluate_x13_preflight"]
 _PROGRAM_SHA256 = _SECCOMP["EXPECTED_PROGRAM_SHA256"]
+_evaluate_display = _DISPLAY["evaluate_display_preflight"]
 _parse_runtime_selection = _RUNTIME["parse_runtime_selection"]
 _select_runtime = _RUNTIME["select_runtime"]
 _canonical_receipt = _RUNTIME["canonical_receipt"]
@@ -32,7 +34,8 @@ _digest_now = _EXEC["digest_now"]
 _PinnedExecError = _EXEC["PinnedExecError"]
 
 _REFUSAL_CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
-DESKTOP_ISOLATION_CHECKS = ("interop", "mnt", "session_bus", "browser_opener")
+HOST_ISOLATION_CHECKS = ("interop", "mnt", "session_bus", "browser_opener")
+DESKTOP_ISOLATION_CHECKS = ("interop", "mnt", "session_bus", "browser_opener", "display")
 SCHEMA = "strict-launcher-preflight/v1"
 
 
@@ -46,9 +49,9 @@ def _fail_unproven():
 
 def _evaluate_isolation(observation):
     """Validate the four required host desktop-isolation checks."""
-    if type(observation) is not dict or set(observation) != set(DESKTOP_ISOLATION_CHECKS):
+    if type(observation) is not dict or set(observation) != set(HOST_ISOLATION_CHECKS):
         return "evidence-invalid"
-    for key in DESKTOP_ISOLATION_CHECKS:
+    for key in HOST_ISOLATION_CHECKS:
         entry = observation[key]
         if type(entry) is not dict or any(type(k) is not str for k in entry):
             return "evidence-invalid"
@@ -82,6 +85,7 @@ def make_preflight(
     observe_runtime=None,
     observe_seccomp=None,
     observe_isolation=None,
+    observe_display=None,
     node_path=None,
     excluded_roots=(),
     allow_self_owned_node=False,
@@ -98,6 +102,7 @@ def make_preflight(
             or not callable(observe_runtime)
             or not callable(observe_seccomp)
             or not callable(observe_isolation)
+            or not callable(observe_display)
         ):
             return _refuse("prerequisite-unavailable")
         if type(excluded_roots) not in (tuple, list) or any(not _is_canonical_abs(r) for r in excluded_roots):
@@ -131,6 +136,24 @@ def make_preflight(
         iso_err = _evaluate_isolation(isolation_obs)
         if iso_err is not None:
             return _refuse(iso_err)
+        if context.remaining() <= 0:
+            return _refuse("deadline-exceeded")
+
+        # 2b. N4 display-isolation check (#231 slice 4; stat-only, never connects to live sockets).
+        try:
+            display_obs = observe_display(context)
+        except TimeoutError:
+            return _refuse("deadline-exceeded")
+        except Exception:
+            return _refuse("step-failed")
+        if type(display_obs) is dict and display_obs.get("cleanup") == "unproven":
+            # Poison teardown cleanup state to "unproven" without catching BaseException.
+            context.own_child(_fail_unproven, lambda _h: None, lambda _h: False, lasting=False)
+            return _refuse("step-failed")
+        disp = _evaluate_display(display_obs)
+        if type(disp) is not dict or disp.get("ok") is not True:
+            code = disp.get("code") if type(disp) is dict else None
+            return _refuse(code if code in _REFUSAL_CODES else "evidence-invalid")
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
 
@@ -219,6 +242,9 @@ def make_preflight(
                 "check": x13["check"],
                 "arch": seccomp_obs["arch"],
                 "programSha256": _PROGRAM_SHA256,
+            },
+            "display": {
+                "check": disp["check"],
             },
             "isolation": {key: True for key in DESKTOP_ISOLATION_CHECKS},
         })
