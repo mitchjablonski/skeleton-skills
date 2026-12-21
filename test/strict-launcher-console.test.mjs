@@ -756,20 +756,18 @@ r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": object(), "termin
 assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
 assert _bad_stage_called == [], "factory must not run on bad stage"
 
-# Already-used/closed stage owns and closes any factory-acquired terminal before test cleanup.
+# Close at handoff, after the live-authority check and terminal acquisition.
+# Closing during selection also sends EOF to the authority, letting its exit
+# preempt the closed-stage refusal. The dead-authority case is tested below.
 base, sp, pj, sc, pr = make_dirs()
 _terms = []
-def closed_stage_select(c):
-    s = c.published("authority")["stage"]
-    s.close()
-    def open_t():
-        t = PrivateTerminal.open()
-        _terms.append(t)
-        return t
-    return {"stage": s, "terminal": open_t}
+def close_at_handoff(stage, launch_console, **options):
+    stage.close()
+    return stage_console(stage, launch_console, **options)
 try:
-    r = rehearse(make_adapters(base, select_fn=closed_stage_select))
-    assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+    r = rehearse(make_adapters(base, stage_fn=close_at_handoff, ptys=_terms))
+    assert (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), r
+    assert len(_terms) == 1
     assert _terms[0].slave.closed and _terms[0].master.closed, "terminal not closed on closed stage"
 finally:
     for _t in _terms:
