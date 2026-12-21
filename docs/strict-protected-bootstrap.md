@@ -549,6 +549,26 @@ are provisional adapters (**`sts-r6in`**). **`lib/strict-launcher.py` still
 has `None` in its `console` slot**, nothing in `skel` imports them, and
 strict status remains `unverified`.
 
+- **Borrowed terminal (`#231` slice 3).** `lib/strict-borrowed-terminal.py`
+  implements Candidate A (borrowing the human's dedicated `/dev/pts/<N>` tab)
+  without attaching any slot:
+  - `check_clean_terminal_session(tty_fd)` scans `/proc` read-only (`stat` with
+    `errors="replace"`) and refuses if any other live process shares the
+    session or controlling TTY, or if same-UID metadata is unreadable.
+  - `run_preconsole_prompts(tty_fd, ...)` runs the 7 cooked-mode operator
+    attestations (`yes\n` / `yes\r\n` only, matching
+    `docs/strict-real-desktop-launcher.md` section 4) and prints the window
+    title, capture prefix, and CSPRNG discriminating phrase from
+    `generate_discriminating_phrase()` before raw mode or worker spawn.
+  - `BorrowedTerminal.open()` keeps a private `O_CLOEXEC` duplicate FD solely
+    to restore and verify original `termios` attributes in `release()` — even
+    after `closeAfterSpawn` closes the child-facing stream — and returns the
+    exact descriptor dict `make_console()` expects (`acquireCtty: False`,
+    `closeAfterSpawn: True`, idempotent `release`). On any setup error it
+    restores `termios` and closes every FD before re-raising.
+  - Operator attestations are the operator's word, not independent proof.
+    Strict status remains `unverified`.
+
 **What it does.** It validates the published `preflight` Node pin, `directories`
 excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
 `stage_console` from `#602` in `lib/strict-protected-generation.py`), and a
