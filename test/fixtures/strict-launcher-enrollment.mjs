@@ -9,8 +9,17 @@ export const lockName = projectId => `.enrollment-${createHash("sha256").update(
 export function enrollProject(directory, { selection, projectIdentity, storeParent }, earlier) {
   const index = openLauncherEnrollment(directory, selection.projectId);
   const plain = value => JSON.parse(JSON.stringify(value));
-  const add = (one, predecessor) => index.finishEnrollment(plain(index.beginEnrollment({
-    sessionId: one.selection.sessionId, projectIdentity, storeParent: one.storeParent, predecessor })), one.selection);
+  const add = (one, predecessor) => {
+    const { storeParent, selection } = one;
+    const initial = { ...selection, phase: "skeleton", revision: 0 };
+    const attempt = index.beginEnrollment({ sessionId: selection.sessionId, projectIdentity, storeParent, predecessor });
+    const pinned = index.pinEnrollment(plain(attempt), initial);
+    index.finishEnrollment(plain(pinned), initial);
+    if (selection.phase !== "skeleton" || selection.revision !== 0) {
+      const lease = index.take({ selection: initial, projectIdentity, storeParent });
+      index.close(plain(lease), selection);
+    }
+  };
   let predecessor = null;
   if (earlier) {
     add(earlier, null);
