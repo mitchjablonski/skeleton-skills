@@ -21,7 +21,7 @@ function fixture(t) {
   const begin = (predecessor = null, sessionId = selection.sessionId, parent = storeParent) =>
     store.beginEnrollment({ sessionId, projectIdentity, storeParent: parent, predecessor });
   const take = (selected = selection, parent = storeParent) => store.take({ selection: selected, projectIdentity, storeParent: parent });
-  const finish = () => { const attempt = begin(); assert.equal(store.finishEnrollment(clone(attempt), clone(selection)), true); };
+  const finish = () => { const attempt = begin(); assert.equal(store.finishEnrollment(store.pinEnrollment(clone(attempt), clone(selection)), clone(selection)), true); };
   return { root, mkdir, directory, project, storeParent, projectIdentity, selection, store, begin, take, finish };
 }
 
@@ -63,7 +63,7 @@ test('ending preserves exact stop pins and requires an explicit predecessor for 
   const parent = f.mkdir('successor-store');
   const selection = { ...f.selection, sessionId: 'successor' };
   const attempt = f.begin(ended, selection.sessionId, parent);
-  assert.equal(f.store.finishEnrollment(clone(attempt), selection), true);
+  assert.equal(f.store.finishEnrollment(f.store.pinEnrollment(clone(attempt), selection), selection), true);
   const next = f.take(selection, parent);
   assert.deepEqual(next.savedStop, { storeParent: f.storeParent, pins });
   assert.equal(f.store.close(next, selection), true);
@@ -99,7 +99,16 @@ test('only an explicit first enrollment and its own attempt can establish the fi
   bad(() => f.store.finishEnrollment({ ...attempt, attemptId: 'f'.repeat(64) }, f.selection));
   bad(() => f.store.finishEnrollment(attempt, { ...f.selection, sessionId: 'other' }));
   assert.deepEqual(f.store.read(), { status: 'enrolling', record: attempt, locked: false });
-  f.store.finishEnrollment(attempt, f.selection);
+  bad(() => f.store.finishEnrollment(attempt, f.selection));
+  for (const change of [{ phase: 'fill' }, { revision: 1 }, { revision: -1 }, { sessionId: 'other' }, { extra: true }])
+    bad(() => f.store.pinEnrollment(attempt, { ...f.selection, ...change }));
+  const pinned = f.store.pinEnrollment(attempt, f.selection);
+  bad(() => f.store.pinEnrollment(attempt, f.selection));
+  bad(() => f.store.pinEnrollment(pinned, f.selection));
+  assert.deepEqual(openLauncherEnrollment(f.directory, 'project').read().record, pinned);
+  bad(() => f.store.finishEnrollment(pinned, { ...f.selection, reviewRoundId: 'other' }));
+  f.store.finishEnrollment(pinned, f.selection);
+  assert.equal(Object.hasOwn(f.store.read().record, 'pinnedSelection'), false);
   bad(() => f.take(f.selection, f.mkdir('copy')));
   const lease = f.take();
   bad(() => f.store.close(lease, { ...f.selection, phase: 'fill' }));

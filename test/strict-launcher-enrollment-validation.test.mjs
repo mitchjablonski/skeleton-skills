@@ -23,7 +23,7 @@ function fixture(t) {
   const store = openLauncherEnrollment(directory, 'project');
   const begin = (predecessor = null, overrides = {}) => store.beginEnrollment({ sessionId: 'session',
     projectIdentity, storeParent, predecessor, ...overrides });
-  store.finishEnrollment(begin(), selection);
+  store.finishEnrollment(store.pinEnrollment(begin(), selection), selection);
   const take = overrides => store.take({ selection, projectIdentity, storeParent, ...overrides });
   const file = path.join(directory, fs.readdirSync(directory).find(name => name.endsWith('.json')));
   return { directory, store, selection, pins, begin, take, mkdir, identity, projectIdentity, file };

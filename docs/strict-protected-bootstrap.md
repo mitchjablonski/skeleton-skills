@@ -428,7 +428,11 @@ The index is neither a rollback anchor nor proof of the contents of a history.
    enrollment with explicit `predecessor: null`. A successor needs the exact
    ended predecessor after independent stop verification. The host calls
    `beginEnrollment({sessionId, storeParent, projectIdentity, predecessor})`
-   before creating history, then `finishEnrollment(attempt, selection)` with the
+   before creating history, then `pinEnrollment(attempt, initialSkeleton)` before
+   `install()`. The one-time CAS pins the exact eight-field skeleton selection at
+   revision 0 (the initial authority contract) and returns the pinned enrolling
+   record. Call `finishEnrollment(pinnedAttempt, selection)` with that record and
+   the exact pinned selection; finishing removes `pinnedSelection`. Continue with the
    returned attempt and first verified selection. An interrupted enrollment
    stays unavailable to launch.
 2. `take({selection, projectIdentity, storeParent})` changes closed to open and
