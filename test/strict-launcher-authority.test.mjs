@@ -407,7 +407,8 @@ def publishes(phase, key, **changes):
   const refused = (code, cleanup = "stopped") => ["authority", code, cleanup];
   const unknown = refused("store-outcome-unknown", "unproven");
   const invalid = refused("evidence-invalid"), unsettled = refused("store-outcome-unknown", "retained");
-  // Three launchers, because one has a minute for all its launches.
+  // Each Python process has one minute for all its launches. Check recovery
+  // after each group so unrelated slow refusals don't share the same budget.
   assert.deepEqual(f.launch(common + String.raw`
 result = {
     "no lease check": answers(None),
@@ -431,6 +432,9 @@ result = found`), { "another answer": unsettled, "a truthy answer": unsettled, "
 found = {}
 found["another selection"] = publishes("history", "selection", revision=2)
 found["another instance"] = publishes("history", "selection", authorityInstanceId="0" * 64)
+result = [found, launch()]`), [{ "another selection": unknown, "another instance": unknown }, "opened"]);
+  assert.deepEqual(f.launch(common + String.raw`
+found = {}
 found["a lock left since history"] = launch(between=lambda c: os.mkdir(D["lock"], 0o700))
 assert os.path.isdir(D["lock"])
 os.rmdir(D["lock"])
@@ -439,8 +443,7 @@ real = Worker.open
 Worker.open = lambda self, request, seconds: real(self, {**request, "op": "other"}, seconds)
 found["another operation"] = launch()
 Worker.open = real
-result = [found, launch()]`), [{ "another selection": unknown, "another instance": unknown,
-    "a lock left since history": unknown, "another operation": unknown }, "opened"]);
+result = [found, launch()]`), [{ "a lock left since history": unknown, "another operation": unknown }, "opened"]);
   const reply = binding => `fs.writeSync(0, ${JSON.stringify(JSON.stringify({ binding }) + "\n")}); await new Promise(() => setInterval(() => {}, 1000));`;
   for (const [name, fault, seconds] of [["exits", "process.exit(0);"], ["never answers", "await new Promise(() => setInterval(() => {}, 1000));", 2],
     ["another answer", reply({})], ["another state", reply({ ...f.extra.binding, revision: 2 })]]) {
