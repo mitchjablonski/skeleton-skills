@@ -100,13 +100,16 @@ test('only an explicit first enrollment and its own attempt can establish the fi
   bad(() => f.store.finishEnrollment(attempt, { ...f.selection, sessionId: 'other' }));
   assert.deepEqual(f.store.read(), { status: 'enrolling', record: attempt, locked: false });
   bad(() => f.store.finishEnrollment(attempt, f.selection));
-  for (const change of [{ phase: 'fill' }, { revision: 1 }, { revision: -1 }, { sessionId: 'other' }, { extra: true }])
+  for (const change of [{ phase: 'fill' }, { revision: 1 }, { revision: -1 }, { revision: -0 },
+    { sessionId: 'other' }, { extra: true }])
     bad(() => f.store.pinEnrollment(attempt, { ...f.selection, ...change }));
+  bad(() => f.store.pinEnrollment({ ...attempt, attemptId: 'f'.repeat(64) }, f.selection));
   const pinned = f.store.pinEnrollment(attempt, f.selection);
   bad(() => f.store.pinEnrollment(attempt, f.selection));
   bad(() => f.store.pinEnrollment(pinned, f.selection));
   assert.deepEqual(openLauncherEnrollment(f.directory, 'project').read().record, pinned);
   bad(() => f.store.finishEnrollment(pinned, { ...f.selection, reviewRoundId: 'other' }));
+  bad(() => f.store.finishEnrollment(pinned, { ...f.selection, authorityInstanceId: 'f'.repeat(64) }));
   f.store.finishEnrollment(pinned, f.selection);
   assert.equal(Object.hasOwn(f.store.read().record, 'pinnedSelection'), false);
   bad(() => f.take(f.selection, f.mkdir('copy')));
