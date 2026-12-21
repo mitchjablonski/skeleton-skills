@@ -138,19 +138,22 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
 `);
   }
   shim();
-  const f = { ...enroll(plan, "session", options), plan, prelude: PRELUDE, places, shim, operator: operator.state, helper };
+  const session = options.firstEnrollment ? options.firstEnrollment(plan, places.index) : enroll(plan, "session", options);
+  const f = { ...session, plan, prelude: PRELUDE, places, shim, operator: operator.state, helper };
   const { dev, ino } = fs.statSync(places.project);
   const enrolled = { path: places.project, dev, ino };
-  // A new index, its record file, and that file as enrolled.
-  const enrollAgain = earlier => {
-    for (const name of fs.readdirSync(places.index)) fs.rmSync(path.join(places.index, name), { recursive: true });
-    f.index = enrollProject(places.index, { selection: f.pin, projectIdentity: enrolled, storeParent: places.store }, earlier);
+  const savedRecord = () => {
     const [name, ...more] = fs.readdirSync(places.index);
     assert.ok(name.endsWith(".json") && more.length === 0);
     const record = path.join(places.index, name);
     return { record, enrolled: fs.readFileSync(record, "utf8") };
   };
-  const data = { ...enrollAgain(), opens: f.pin.phase, plan, privatePath: places.private, helper, identity: { dev, ino },
+  const enrollAgain = earlier => {
+    for (const name of fs.readdirSync(places.index)) fs.rmSync(path.join(places.index, name), { recursive: true });
+    f.index = enrollProject(places.index, { selection: f.pin, projectIdentity: enrolled, storeParent: places.store }, earlier);
+    return savedRecord();
+  };
+  const data = { ...(options.firstEnrollment ? savedRecord() : enrollAgain()), opens: f.pin.phase, plan, privatePath: places.private, helper, identity: { dev, ino },
     node: { path: node, sha256: sha256(fs.readFileSync(node)), allowSelfOwned: true },
     pins: { selection: f.pin, projectIdentity: enrolled, enrollmentIndex: places.index } };
   f.python = (code, changes = {}) => {

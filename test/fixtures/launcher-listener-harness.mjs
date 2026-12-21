@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 export const prelude = (chosen) => String.raw`
-import http.client, json, os, runpy, signal, subprocess, sys, threading, time, traceback
+import json, os, runpy, signal, subprocess, sys, threading, time, traceback
 m = runpy.run_path("lib/strict-launcher.py")
 a = runpy.run_path("lib/strict-launcher-listener.py")
 chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
@@ -66,6 +66,10 @@ def ended(process):
         assert time.monotonic() < until, "still running"
         time.sleep(0.01)
     return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+${tabHelpers}
+`;
+export const tabHelpers = String.raw`
+import http.client
 def http_call(port, method, path, body=None, **headers):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     c.request(method, path, body, {"Sec-Fetch-Site": "same-origin", **{k.replace("_", "-"): v for k, v in headers.items()}})

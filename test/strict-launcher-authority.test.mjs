@@ -9,6 +9,10 @@ import { pathToFileURL } from "node:url";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { readPinnedApproval } from "../lib/strict-human-authority-store.mjs";
 import { ROOT, fixture, key, temporary, test } from "./fixtures/strict-launcher-history.mjs";
+import { tabHelpers } from "./fixtures/launcher-listener-harness.mjs";
+import { enrollFirstSkeleton } from "../lib/strict-launcher-first-enrollment.mjs";
+import { openLauncherEnrollment } from "../lib/strict-launcher-enrollment.mjs";
+import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
 
 const url = name => JSON.stringify(pathToFileURL(path.join(ROOT, name)).href);
 const PRELUDE = String.raw`
@@ -107,13 +111,14 @@ def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup=
 `;
 
 // The launcher runs `python` and returns its `result`.
-function authority(t, fault, approved = true) {
-  const f = fixture(t, { approved }), { tools, store } = f.places;
+function authority(t, fault, approved = true, firstEnrollment) {
+  const f = fixture(t, { approved, firstEnrollment }), { tools, store } = f.places;
   const { authorityInstanceId, ...state } = f.pin;
   const extra = { worker: path.join(tools, "worker.mjs"), lock: path.join(store, "history-v1/authority-v1/.authority-lock"),
     binding: { ...state, protocolVersion: 2, approvedVersion: approved ? state.reviewVersion : null,
       approvedCaptureVersion: approved ? state.captureVersion : null } };
-  extra.code = approved ? deriveHumanCode(extra.binding, "reshape", key) :
+  if (firstEnrollment) extra.fresh = true;
+  else extra.code = approved ? deriveHumanCode(extra.binding, "reshape", key) :
     readPinnedApproval(path.dirname(f.record), { projectId: state.projectId, sessionId: state.sessionId },
       { captureStore: f.captures }, authorityInstanceId, extra.binding).code;
   extra.approved = { ...extra.binding, phase: "fill", revision: state.revision + 1,
@@ -691,11 +696,12 @@ make_directories = runpy.run_path("lib/strict-launcher-directories.py")["make_di
 stop = runpy.run_path("lib/strict-launcher-approval-stop.py")["stop"]
 approving = a["make_authority"]("skeleton", worker=D["worker"])
 FIRST = D["pins"]["selection"]
-def approval(use=None, between=None, phase=approving, stop=stop, whole=False, directories=directories, fails=None):
+def approval(use=None, between=None, phase=approving, stop=stop, whole=False, directories=directories, fails=None, listener=None):
     """The refusal, the state that stop published, the record's status, and how the authority
     ended by itself. With whole, the command's exit code and line instead of the refusal.
     The phase that fails names does its work first, and then refuses."""
-    settle()
+    if not D.get("fresh"):
+        settle()
     before, consoles, seen = held(), [], {}
     launcher = m["rehearse_launcher"].__globals__
     launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
@@ -708,8 +714,14 @@ def approval(use=None, between=None, phase=approving, stop=stop, whole=False, di
     def console(c):
         c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
                                            refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+        if listener is not None:
+            c.publish(consoles[0])
         return ok(c)
     def readiness(c):
+        if listener is not None:
+            report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
+            requested = time.monotonic_ns()
+            c.publish(report(consoles[0], consoles[0].call("state"), sequence=-1, requested_at=requested))
         c.accept_input(lambda: True)
         return ok(c)
     def browser(c):
@@ -737,6 +749,8 @@ def approval(use=None, between=None, phase=approving, stop=stop, whole=False, di
         return ok(c)
     table = {**{p: ok for p in PHASES}, "preflight": pinned, "directories": directories, "history": adapter,
         "authority": opening, "console": console, "readiness": readiness, "browser": browser, "stop": stopping}
+    if listener is not None:
+        table["listener"] = listener
     if fails:
         work = table[fails]
         def failing(c):
@@ -765,13 +779,113 @@ def ordinary(selection):
     """An ordinary launch's history, with these pins and the record as it is."""
     return run(h["make_history"](lambda c: {**D["pins"], "selection": selection}, helper=D["helper"]))
 `;
-const approval = (t, python, fault) => {
-  const f = authority(t, fault, false);
+const approval = (t, python, fault, firstEnrollment) => {
+  const f = authority(t, fault, false, firstEnrollment);
   f.source = path.join(f.places.project, "plan.js");
   f.approval = code => f.launch(`${APPROVAL}\n${code}`);
   if (python) f.approval(`${python}\nresult = None`);
   return f;
 };
+
+// No test key, direct approval read, record rewrite or pre-issued code.
+function initialSkeleton(plan, enrollmentIndex) {
+  fs.writeFileSync(path.join(plan.project, "plan.js"), "// SKEL[1] step\nreturn 1;\n// /SKEL[1]\n");
+  const projectFd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const input = { plan, projectFd, enrollmentIndex, projectId: "project", sessionId: "session", reviewRoundId: "round",
+      policy: { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10 } };
+    assert.equal(enrollFirstSkeleton(input, text => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1]), "enrolled");
+    const index = openLauncherEnrollment(enrollmentIndex, input.projectId);
+    const saved = index.read();
+    assert.equal(saved.status, "closed");
+    return { index, pin: saved.record.selection };
+  } finally { fs.closeSync(projectFd); }
+}
+
+for (const [mode, name] of [
+  ["commit", "the launcher delivers approval from the authority worker to the bound tab and reopens the fill"],
+  ["miss", "the launcher retires the displayed offer on a same-revision miss"],
+  ["pending", "the launcher withholds the authority offer while notes are pending"],
+]) test(name, t => {
+  const f = approval(t, undefined, undefined, initialSkeleton);
+  f.approval(String.raw`
+${tabHelpers}
+module = runpy.run_path("lib/strict-launcher-listener.py")
+mode = "${mode}"
+def select_listener(c):
+    made = c.published("authority")
+    return {"node": D["node"], "captures": c.published("directories")["history"]["captures"],
+            "state": made["binding"], "updates": made["updates"], "generation": c.published("console"),
+            "approval": {"pipe": made["approvalPipe"], "state": made["binding"],
+                         "pendingNotes": mode == "pending", "uncertain": False}}
+phase = a["make_authority"]("skeleton", worker=D["worker"], known_outcome=lambda selected: selected == FIRST)
+listener = module["make_adapter"](select_listener)
+def use(c, made, console):
+    current = c.published("listener")
+    status, bound = bind(current.mint(5))
+    assert status == 200
+    status, shown = view(current.port, bound["tab"])
+    if mode == "pending":
+        assert status == 200 and shown["codes"] == {} and shown["view"]["binding"]["pendingNotes"] is True
+        return
+    assert status == 200 and set(shown["codes"]) == {"approve"}
+    entry = shown["codes"]["approve"]
+    assert all(entry[k] == FIRST[k] for k in ("revision", "reviewVersion", "captureVersion"))
+    if mode == "miss":
+        assert approve(console, "00000000" if entry["code"] != "0000-0000" else "11111111")["kind"] == "mismatch"
+        until = time.monotonic() + 4
+        while view(current.port, bound["tab"])[0] != 403:
+            assert time.monotonic() < until
+            time.sleep(0.01)
+        status, fresh = bind(current.mint(5))
+        assert status == 200
+        status, reopened = view(current.port, fresh["tab"])
+        assert status == 200 and reopened["codes"] == {} and console.call("state")["revision"] == FIRST["revision"]
+    else:
+        assert approve(console, entry["code"])["kind"] == "committed"
+found = approval(use, phase=phase, listener=listener)
+if mode != "commit":
+    assert found == [None, FIRST, "closed", None], found
+else:
+    assert found == COMMITTED, found
+    assert ordinary(APPROVED) == "opened" and record()["selection"] == APPROVED
+result = None`);
+});
+
+test("a failed opening write or writer close stops startup before a listener can inherit the offer", t => {
+  for (const operation of ["write", "close"]) {
+    const f = approval(t, undefined, `
+let opening;
+const write = fs.writeSync, close = fs.closeSync;
+mock.method(fs, "writeSync", (fd, data, ...args) => {
+  if (Buffer.isBuffer(data) && data.includes("strict-approval-offer/v1")) {
+    opening = fd;
+    if ("${operation}" === "write") throw Error("opening write");
+  }
+  return write(fd, data, ...args);
+});
+mock.method(fs, "closeSync", fd => {
+  close(fd);
+  if (fd === opening) throw Error("opening close");
+});`, initialSkeleton);
+    f.approval(String.raw`
+phase = a["make_authority"]("skeleton", worker=D["worker"], known_outcome=lambda selected: selected == FIRST)
+started = []
+found = approval(phase=phase, listener=lambda c: started.append(True))
+assert not started and found == [["authority", "store-outcome-unknown", "unproven"], None, "open", None], found
+assert record()["selection"] == FIRST
+result = None`);
+  }
+});
+
+test("the launcher refuses opening approval without an affirmative outcome check", t => {
+  approval(t, String.raw`
+for answer in (False, None, 1):
+    phase = a["make_authority"]("skeleton", worker=D["worker"], known_outcome=lambda selected: answer)
+    found = approval(phase=phase)
+    assert found == [["authority", "evidence-invalid", "stopped"], None, "closed", None], found
+    assert record()["selection"] == FIRST`);
+});
 
 test("an approval ends the run by itself, and the stop phase proves the fill", t => {
   approval(t, String.raw`

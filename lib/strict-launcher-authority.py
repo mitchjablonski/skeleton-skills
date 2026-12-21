@@ -158,9 +158,11 @@ def _close_both(files):
     return True
 
 
-def make_authority(opens="fill", *, worker=_WORKER):
+def make_authority(opens="fill", *, worker=_WORKER, known_outcome=None):
     """`opens` is the only phase a selection may be in: "fill" for an ordinary launch,
     "skeleton" for the approval command. Each command's table fixes it, never an input.
+    An optional trusted host check may authorize an opening pipe only for
+    the exact selected skeleton. It supplies no notes declaration.
     Everything else comes from the earlier phases. `worker` is for tests."""
     def adapter(context):
         def refuse(code):
@@ -197,6 +199,14 @@ def make_authority(opens="fill", *, worker=_WORKER):
             if not project.enrolled:
                 return refuse("evidence-invalid")
         inherited = () if project is None else (project.fd,)
+        opening = None
+        if known_outcome is not None:
+            if (project is None or not callable(known_outcome)
+                    or known_outcome(dict(selection)) is not True):
+                return refuse("evidence-invalid")
+            opening, sender = context.own_stream(_open_pipe, _close_both)
+            opening_fd = sender.fileno()
+            inherited += (opening_fd,)
 
         # Made first, so no commit can fall between the binding and the first update.
         updates, writer = context.own_stream(_open_pipe, _close_both)
@@ -230,6 +240,9 @@ def make_authority(opens="fill", *, worker=_WORKER):
         writer.close()  # The worker has the only copy now, so its death ends the updates.
         owned.theirs.close()
         request = {"op": "open", "plan": plan, "selection": selection, "control": controls[0], "updates": pipe}
+        if opening is not None:
+            sender.close()
+            request["opening"] = {"fd": opening_fd, "uncertain": False}
         if project is not None:
             request["project"] = project.fd
             project.close()  # Only the worker's copy is left, under the same number.
@@ -242,8 +255,11 @@ def make_authority(opens="fill", *, worker=_WORKER):
                     raise RuntimeError("the authority opened another state")
         except Exception:
             return refuse("store-outcome-unknown")
-        context.publish({"schema": SCHEMA, "process": owned.process, "stage": staged, "binding": binding,
-                         "updates": updates, "retire": owned.retire})
+        result = {"schema": SCHEMA, "process": owned.process, "stage": staged, "binding": binding,
+                  "updates": updates, "retire": owned.retire}
+        if opening is not None:
+            result["approvalPipe"] = opening
+        context.publish(result)
         return {"phase": "authority", "ok": True}
 
     return adapter
