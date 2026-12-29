@@ -7,7 +7,7 @@ test("waiting init requires one live pidfd, a matching nested PID 1, filter, cle
   skip: process.platform !== "linux",
 }, () => {
   const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", String.raw`
-import os, runpy, subprocess
+import os, runpy, signal, subprocess, sys
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -17,8 +17,16 @@ observe = runpy.run_path("lib/strict-launcher-init.py")["waiting_init"]
 @contextmanager
 def child(**options):
     args = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={})
-    with subprocess.Popen(["/usr/bin/sleep", "20"], **{**args, **options}) as proc:
+    # Like the real init, acknowledge readiness from inside the final image.
+    # Popen alone can return before /proc exposes its inherited environment.
+    ready = "import os, signal; os.kill(os.getpid(), signal.SIGSTOP)"
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", ready], **{**args, **options}) as proc:
         try:
+            child_pid, status = os.waitpid(proc.pid, os.WUNTRACED)
+            assert child_pid == proc.pid and os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP
+            expected_env = (args | options)["env"]
+            assert Path(f"/proc/{proc.pid}/environ").read_bytes() == b"".join(
+                f"{k}={v}\0".encode() for k,v in expected_env.items())
             fd = os.pidfd_open(proc.pid)
             try:
                 yield proc, fd
