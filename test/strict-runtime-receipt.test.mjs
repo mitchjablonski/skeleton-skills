@@ -329,7 +329,7 @@ with tempfile.TemporaryDirectory() as tmp:
 test('host launch admission binds and consumes ready state before spawning', { skip: process.platform !== 'linux' }, () => {
   const run = runPythonCheck(
     'strict-launch-admission-check',
-    [fileURLToPath(new URL('./live/strict-launch-admission-check.py', import.meta.url))],
+    [fileURLToPath(new URL('./live/strict-launch-admission-check.py', import.meta.url)), process.execPath],
     { maxBuffer: 16384 },
   );
   assert.match(run.stdout, /strict launch admission checks passed/);

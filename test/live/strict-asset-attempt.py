@@ -33,6 +33,6 @@ for step in steps:
         STEPS[step]()
         found[step] = 'done'
     except OSError as exc:
-        found[step] = errno.errorcode[exc.errno]
+        found[step] = errno.errorcode.get(exc.errno, type(exc).__name__)
 with open(here + '/result.json', 'w') as result:
     json.dump(found, result)

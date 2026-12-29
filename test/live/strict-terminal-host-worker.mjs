@@ -41,10 +41,20 @@ const reject = async () => {
   decisionCalls++;
   return {kind: 'rejected', code: 'unavailable'};
 };
+// The launch and refresh replies carry no reason for a failed read. Say it on stderr,
+// which the host keeps in console.err, before the reply goes out.
+async function readState() {
+  stateCalls++;
+  const state = await client.state();
+  if (state.kind === 'rejected') {
+    try { fs.writeSync(2, `state read failed: ${stateReadFailure(state) ?? 'not-sent'}\n`); } catch { /* only a note */ }
+  }
+  return state;
+}
 const session = createControlSession({
   write: text => fs.writeSync(terminalFd, text),
   authority: {
-    state: () => { stateCalls++; return client.state(); },
+    state: readState,
     verifyAndCommit: mode === 'decision' ? (request) => client.verifyAndCommit(request) : reject,
     recapture: reject, endSession: reject,
   },
