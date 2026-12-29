@@ -475,6 +475,14 @@ def listener_check(c):
     st_out = read_until(term.master.fileno(), b"Phase skeleton")
     assert b"revision 0." in st_out, st_out
 
+    # A skeleton launch cannot permanently revoke the session before fill.
+    write_all(term.master.fileno(), b"help\r")
+    help_text = read_until(term.master.fileno(), b"without approving.")
+    assert b"reshape" not in help_text and b" end" not in help_text, help_text
+    for line in (b"end\r", b"yes\r", b"reshape K7M2-QX9D\r"):
+        write_all(term.master.fileno(), line)
+        assert b"Unknown command" in read_until(term.master.fileno(), b"Unknown command")
+
     # Multi-line bracketed paste is refused atomically without committing.
     write_all(term.master.fileno(), b"\x1b[200~approve K7M2-QX9D\rstatus\x1b[201~\r")
     rej = read_until(term.master.fileno(), b"Input refused:")
@@ -1364,6 +1372,11 @@ assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 
 t("launch_report reflects revoked admissions after end -> yes", (node, base) => {
   runPy(String.raw`
+# Ending a session requires the ordinary, already approved fill path.
+STATE.update(phase="fill", revision=1, approvedVersion=STATE["reviewVersion"],
+             approvedCaptureVersion=STATE["captureVersion"])
+AUTH_STATE.update(STATE)
+SELECTION.update(phase="fill", revision=1)
 before = held_fds()
 base, sp, pj, sc, pr = make_dirs()
 ptys, seen = [], {}
