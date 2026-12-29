@@ -27,6 +27,14 @@ the installed filter. The host still has to pin the program it supplies,
 verify ancestry, mounts and isolation, keep the client gated and account
 for the entire namespace through exit.
 
+`lib/strict-launcher-mounts.py` separately checks the kernel mount list
+against the [chained run layout](strict-chained-run.md). The host provides
+the eight trusted bind sources. Destinations and access modes are fixed.
+The function `waiting_mounts(pid, pidfd, binds)` returns the checked table
+or `None`. It checks the live pidfd on each side of the comparison. The
+caller must keep the gate closed, retain ownership of each source and
+prevent changes throughout admission. A snapshot cannot do that for it.
+
 ### Handing off to the agent
 
 The adapters consume the history selection and enrollment, the authority's
