@@ -6,9 +6,18 @@ is the text layer of the launcher control window from
 into fixed-copy output lines, against an injected authority.
 
 `lib/strict-control-session.mjs` combines the parser and console for one
-generation. Only the live test worker uses it. A new session generates
-random request IDs by default. The fixture keeps its own fixed test ID.
-It still restricts decisions to the isolated decision exercise.
+generation. Both the live test worker and the unattached launcher console use
+it. A new session generates random request IDs by default. The fixture keeps
+its own fixed test ID.
+
+The launcher console fixes its command set from its initial authority state
+before opening terminal input. A skeleton gets only approval, recapture,
+retry, status and help. Close the terminal to leave without approving. A
+changed recapture requires running the approval step again to see the new
+review. Recapture cannot reset the attempt limit. The operator must handle
+lockout outside this run. A later state change never enables `end` or
+`reshape` on that same console. The authority must enforce this restriction
+independently before the launcher is attached.
 
 Terminal commands and launch observations share one private channel.
 The host supplies a 32-byte challenge after EOF and owns the synchronous
