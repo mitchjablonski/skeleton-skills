@@ -69,9 +69,6 @@ m = runpy.run_path("lib/strict-launcher.py")
 h = runpy.run_path("lib/strict-launcher-history.py")
 D = json.loads(sys.stdin.read())
 got, proofs, pids = [], [], []
-# A busy disk can hold the syncs of a release for longer than the launcher's 2 s.
-m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-h["make_history"].__globals__["_RELEASE_SECONDS"] = 7.5
 def record():
     """The project's enrollment record, as it is on disk."""
     with open(D["record"]) as file:

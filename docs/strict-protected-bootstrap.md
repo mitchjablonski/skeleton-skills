@@ -395,7 +395,7 @@ is proven would let another launcher in too early.
 - **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
 - **A history that moved on.** The close accepts only the selection this launch opened. So an
   approval-only step needs its own close with the new selection.
-- **A close that fails** or takes more than 1.8 seconds. It is never retried. After a failed
+- **A close that fails** or takes more than 9.8 seconds. It is never retried. After a failed
   startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
   `unproven` cleanup.
 
