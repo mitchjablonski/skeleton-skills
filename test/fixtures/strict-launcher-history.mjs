@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { enrollProject, useStandIn } from "./strict-launcher-enrollment.mjs";
+import { enrollProject } from "./strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
@@ -69,9 +69,6 @@ m = runpy.run_path("lib/strict-launcher.py")
 h = runpy.run_path("lib/strict-launcher-history.py")
 D = json.loads(sys.stdin.read())
 got, proofs, pids = [], [], []
-# A busy disk can hold the syncs of a release for longer than the launcher's 2 s.
-m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-h["make_history"].__globals__["_RELEASE_SECONDS"] = 7.5
 def record():
     """The project's enrollment record, as it is on disk."""
     with open(D["record"]) as file:
@@ -130,7 +127,7 @@ export function fixture(t, options = {}) {
   fs.chmodSync(node, 0o755);
   // The real helper, after the same synthetic operator metadata and at most one fault.
   function shim(fault = "") {
-    fs.writeFileSync(helper, `${useStandIn}import fs from "node:fs";
+    fs.writeFileSync(helper, `import fs from "node:fs";
 import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
 const { state } = mockOperatorMetadata(mock, ${JSON.stringify(places.store)});

@@ -31,7 +31,8 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
 _IDS = ("projectId", "sessionId", "reviewRoundId")
 _DIGESTS = ("reviewVersion", "captureVersion", "authorityInstanceId")
 _MAX_INT = 2 ** 53 - 1
-_RELEASE_SECONDS = 1.8  # The launcher stops waiting for a release after 2.
+_LAUNCHER_SECONDS = 10  # How long the release asks the launcher to wait: the most it allows.
+_RELEASE_SECONDS = 9.8  # Its own limit, so that it ends before the launcher stops waiting.
 _CHECK_SECONDS = 5
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 # Refusals known before anything is written. Any other word is an unknown outcome.
@@ -259,7 +260,7 @@ def make_history(pins=None, *, opens="fill", helper=_HELPER):
                     if not _exact(opened, ("lease",)) or not valid_lease(opened["lease"]):
                         raise _Unknown("lease")
                     # Owned before the write counts as done, so it can't be lost in between.
-                    context.own(lambda: opened["lease"], give_back)
+                    context.own(lambda: opened["lease"], give_back, release_seconds=_LAUNCHER_SECONDS)
                 elif opened not in _NOT_TAKEN:
                     raise _Unknown(opened)
         except Exception:

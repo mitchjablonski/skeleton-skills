@@ -9,7 +9,8 @@ import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/stric
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { retainProtectedStopRequest } from "../lib/strict-protected-history.mjs";
 import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
-import { lockName, openLauncherEnrollment } from "./fixtures/strict-launcher-enrollment.mjs";
+import { openLauncherEnrollment } from "../lib/strict-launcher-enrollment.mjs";
+import { lockName } from "./fixtures/strict-launcher-enrollment.mjs";
 import { ROOT, enroll, fixture, key, sha256, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
 const EVIDENCE = "history evidence-invalid", UNAVAILABLE = "history prerequisite-unavailable";
@@ -355,8 +356,7 @@ result = [result, record()["status"], subprocess.run(["/usr/bin/pgrep", "-P", st
     ["a false answer", `if (step === "close") { process.stdout.write('"history-refused"'); process.exit(0); }`],
     ["no answer", hangs], ["no answer within the launcher's own limit", hangs]]) {
     f.shim(fault);
-    assert.deepEqual(ends(`h["make_history"].__globals__["_RELEASE_SECONDS"] = ${name === "no answer" ? 1 : 7.5}
-    m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = ${name.endsWith("limit") ? 1 : 8}
+    assert.deepEqual(ends(`h["make_history"].__globals__["${name.endsWith("limit") ? "_LAUNCHER_SECONDS" : "_RELEASE_SECONDS"}"] = ${hangs === fault ? 1 : 9.8}
     ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "open", ""], name);
   }
   fs.writeFileSync(f.helper, good);

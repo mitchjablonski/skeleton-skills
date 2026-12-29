@@ -551,6 +551,32 @@ check(launch(browser), "agent", "step-failed")
 `);
 });
 
+test("the link closes after proven exits, even when a possible write keeps the files", linux, (t) => {
+  python(selection(t), String.raw`
+for opened in (False, True):
+    listeners, log = [], []
+    def directories(c):
+        c.own(lambda: "scratch", lambda _: log.append("removed") or True)
+        return ok(c)
+    def readiness(c):
+        c.publish(report())
+        if opened:
+            assert c.accept_input(lambda: True) is True
+        return ok(c)
+    def browser(c):
+        listeners.append(c.published("listener"))
+        assert listeners[0]._link.parent.fileno() > 2, "the link is open while the listener runs"
+        return {"phase": c.phase, "ok": False, "code": "step-failed"}
+    result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "directories": directories, "readiness": readiness,
+                                     "listener": a["make_adapter"](lambda c: chosen), "browser": browser})
+    check(result, "browser", *(("store-outcome-unknown", "retained") if opened else ("step-failed", "stopped")))
+    assert log == ([] if opened else ["removed"])
+    assert listeners[0]._link.parent.fileno() == -1, ("the link stayed open", opened)
+    os.close(commits)
+    fresh()
+`);
+});
+
 test("the listener dies with a killed launcher, even when it can't run", linux, async (t) => {
   const child = spawn("/usr/bin/python3", args(selection(t), String.raw`
 def browser(c):
@@ -565,8 +591,8 @@ launch(browser, deadlines={"browser": 60})`), { cwd: ROOT, env: {}, stdio: ["ign
   await once(child, "exit");
   // Its new parent may reap it late, so a zombie counts as dead.
   const running = () => { try { return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
-  const deadline = Date.now() + 5000;
-  while (running() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  const deadline = performance.now() + 5000;
+  while (running() && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
   const left = running();
   if (left) process.kill(pid, "SIGKILL"); // started by this test
   assert.equal(left, false);
