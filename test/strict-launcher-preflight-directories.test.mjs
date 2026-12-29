@@ -160,9 +160,12 @@ with tempfile.TemporaryDirectory() as root:
     identity = {"path": project, "dev": st.st_dev, "ino": st.st_ino}
     selection = dict(projectId="p", sessionId="s", reviewRoundId="r", authorityInstanceId="d"*64,
                      reviewVersion="a"*64, captureVersion="b"*64, phase="skeleton", revision=0)
+    # Use the resolved system interpreter like the pinned-executable tests below.
+    # A utility such as /usr/bin/true can be a symlink or a wrapper on CI.
+    elf = os.path.realpath(sys.executable)
     config = dict(projectIdentity=dict(identity), selection=dict(selection), enrollmentIndex=index,
                   storeParent=store, scratchParent=scratch, privateParent=scratch,
-                  nodePath=DATA["nodeBin"], browserPath="/usr/bin/true", runtimeReceipt=valid_receipt())
+                  nodePath=DATA["nodeBin"], browserPath=elf, runtimeReceipt=valid_receipt())
     options = dict(fingerprint=valid_receipt()["fingerprint_sha256"], opens="skeleton",
                    observe_runtime=observe, observe_seccomp=lambda c: valid_seccomp(),
                    observe_isolation=lambda c: valid_isolation())
@@ -184,8 +187,8 @@ with tempfile.TemporaryDirectory() as root:
     assert bind(dict(config, runtimeReceipt=other), **dict(options, fingerprint=other["fingerprint_sha256"])) is None
     assert bind(dict(config, selection=dict(selection, phase="fill")), **dict(options, opens="fill"))
     # Descriptor verification only. Neither stand-in executable is run.
-    elf = "/usr/bin/true"
-    approved = valid_receipt(hashlib.sha256(open(elf, "rb").read()).hexdigest())
+    with open(elf, "rb") as binary:
+        approved = valid_receipt(hashlib.sha256(binary.read()).hexdigest())
     observed = [approved, valid_receipt()]
     ready = bind(dict(config, nodePath=elf, runtimeReceipt=approved),
                  **dict(options, fingerprint=approved["fingerprint_sha256"],
@@ -196,8 +199,10 @@ with tempfile.TemporaryDirectory() as root:
         assert pf["runtimeFingerprintSha256"] == approved["fingerprint_sha256"]
         return {"phase":"directories", "ok":False, "code":"prerequisite-unavailable"}
     adapters = {"preflight":ready.preflight, "directories":next_phase}
-    assert run_with(adapters) == refusal("directories", "prerequisite-unavailable", "not-started")
-    assert run_with(adapters) == refusal("preflight", "evidence-invalid", "not-started")
+    first = run_with(adapters)
+    assert first == refusal("directories", "prerequisite-unavailable", "not-started"), first
+    second = run_with(adapters)
+    assert second == refusal("preflight", "evidence-invalid", "not-started"), second
     host = bind(config, **options)
     # Neither caller mutation nor a consumer of pins can change a later selection.
     config["selection"]["revision"] = 7
@@ -1076,7 +1081,7 @@ config = dict(projectIdentity=dict(d["projectIdentity"], path=DATA["project"]),
                              reviewVersion="a"*64, captureVersion="b"*64, phase="fill", revision=1),
               enrollmentIndex=index, storeParent=DATA["storeParent"], scratchParent=DATA["scratch"],
               privateParent=os.path.dirname(DATA["privateDir"]), nodePath=DATA["nodeBin"],
-              browserPath="/usr/bin/true", runtimeReceipt=valid_receipt())
+              browserPath=os.path.realpath(sys.executable), runtimeReceipt=valid_receipt())
 host = bind(config, fingerprint=valid_receipt()["fingerprint_sha256"], opens="fill",
             observe_runtime=lambda p,c: valid_receipt(), observe_seccomp=lambda c: valid_seccomp(),
             observe_isolation=lambda c: valid_isolation())
