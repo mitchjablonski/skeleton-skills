@@ -7,6 +7,28 @@ do not create a first enrollment, start a skeleton session or publish output.
 
 ## Admission
 
+### Checking the waiting namespace
+
+Before releasing a client, `lib/strict-launcher-init.py` can inspect the
+waiting init with `waiting_init(pid, pidfd)`. The host must keep the gate
+closed and own the same open pidfd throughout. Refuse on `None`. The
+chained mock run uses this check. No launcher slot is connected to it.
+
+The check requires a live handle for the reported PID before and after
+sampling, one nested PID namespace with that process as PID 1, one more
+seccomp filter than the host, an empty environment or just `PWD=/work`,
+and exactly descriptors 0, 1 and 2 on the null device. The returned
+evidence contains the number of additional filters, the environment
+verdict and the three descriptor labels. No environment values or names
+of unexpected open files are reported.
+
+This is one observation of a waiting process. The count cannot identify
+the installed filter. The host still has to pin the program it supplies,
+verify ancestry, mounts and isolation, keep the client gated and account
+for the entire namespace through exit.
+
+### Handing off to the agent
+
 The adapters consume the history selection and enrollment, the authority's
 startup binding, the console generation, the readiness report, the listener,
 the browser scope and the directory manager's reserved workspace. The

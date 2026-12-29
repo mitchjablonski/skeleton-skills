@@ -14,7 +14,6 @@ from pathlib import Path
 import platform
 import runpy
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +22,7 @@ from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+waiting_init = runpy.run_path(str(HERE.parent.parent / 'lib/strict-launcher-init.py'))['waiting_init']
 admission = runpy.run_path(str(HERE / 'strict-namespace-admission-probe.py'))
 actual = runpy.run_path(str(HERE / 'strict-actual-fill-probe.py'))
 checkpoint = actual['load']('chained_candidate', 'strict-candidate-probe.py').load_checkpoint()
@@ -100,18 +100,6 @@ def mounts(pid, binds):
         check(os.path.samestat(os.stat(f'/proc/{pid}/root{point}'), os.stat(source)), 'unexpected source at ' + point)
     check(found == expected, 'unexpected mounts: ' + json.dumps(sorted(set(found.items()) ^ set(expected.items()))))
     return {point: ' '.join(value) for point, value in sorted(found.items())}
-
-
-def descriptors(pid):
-    """The waiting init process holds only /dev/null."""
-    found = {}
-    for name in os.listdir(f'/proc/{pid}/fd'):
-        link = f'/proc/{pid}/fd/{name}'
-        info = os.stat(link)
-        null = stat.S_ISCHR(info.st_mode) and (os.major(info.st_rdev), os.minor(info.st_rdev)) == (1, 3)
-        found[name] = '/dev/null' if null else os.readlink(link)
-    check(found == dict.fromkeys('012', '/dev/null'), 'unexpected descriptors: ' + json.dumps(found))
-    return found
 
 
 class ClientDescriptors:
@@ -211,17 +199,18 @@ def isolation(fill, binds):
     pid = fill.init_pid
     proc = Path('/proc') / str(pid)
     interfaces = [line.split(':')[0].strip() for line in (proc / 'net/dev').read_text().splitlines()[2:]]
-    environ = {entry.split(b'=')[0].decode() for entry in (proc / 'environ').read_bytes().split(b'\0') if entry}
+    init = waiting_init(pid, fill.init_fd)
+    check(init is not None, 'waiting namespace init evidence unavailable')
     found = {
         'separateNetwork': os.readlink(proc / 'ns/net') != os.readlink('/proc/self/ns/net') and interfaces == ['lo'],
         'noDesktopReachable': not lifecycle['desktop_reachable'](pid),
-        'vsockFilterInstalled': lifecycle['seccomp_filter_count'](pid) > lifecycle['seccomp_filter_count']('self'),
-        'noInheritedEnvironment': environ <= {'PWD'},
+        'vsockFilterInstalled': init['addedFilters'] == 1,
+        'noInheritedEnvironment': init['noInheritedEnvironment'],
         'onlyDisposableHome': (os.listdir(proc / 'root/home') == ['agent'] and os.listdir(proc / 'root/home/agent') == ['.claude']
                                and os.listdir(proc / 'root/home/agent/.claude') == []),
     }
     check(all(found.values()), 'isolation unavailable: ' + json.dumps(found))
-    return {**found, 'mounts': mounts(pid, binds), 'descriptors': descriptors(pid)}
+    return {**found, 'mounts': mounts(pid, binds), 'descriptors': init['descriptors']}
 
 
 def initial_progress(fd):
