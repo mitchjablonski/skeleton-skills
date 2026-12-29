@@ -262,6 +262,48 @@ check(rehearse(steps(console=budget, readiness=None)), "readiness", "prerequisit
 `);
 });
 
+test("only history release can opt into more time, after proof and without retries", linux, () => {
+  python(String.raw`
+limits = []
+supervisor = m["_Supervisor"]
+bounded = supervisor.bounded
+def measure(self, seconds, call, *, hold):
+    self.measured_limit = seconds
+    return bounded(self, seconds, call, hold=hold)
+supervisor.bounded = measure
+
+def history(c):
+    def release(name):
+        limits.append((name, c._supervisor.measured_limit))
+        if name == "index" and expire:
+            raise m["_Expired"]()
+        return True
+    c.own(lambda: "index", release, release_seconds=10, on_retain=lambda _: release("kept"))
+    c.own(lambda: "other", release)
+    c.own_stream(lambda: "stream", release)
+    return ok(c)
+for expire in (False, True):
+    limits.clear()
+    check(rehearse(steps(history=history, authority=fail)), "authority", "step-failed",
+          "retained" if expire else "stopped")
+    assert limits == [("stream", 2), ("other", 2), ("index", 10)], limits
+limits.clear()
+def exposed(c):
+    c.accept_input(lambda: True)
+    return fail(c)
+check(rehearse(steps(history=history, readiness=exposed)), "readiness", "store-outcome-unknown", "retained")
+assert limits == [("stream", 2), ("kept", 2)], limits
+
+def invalid(c):
+    c.own(lambda: log.append("acquired"), lambda _: True, release_seconds=limit)
+    return ok(c)
+for phase, limit in [("directories", 10), *(("history", n) for n in (0, -1, True, 1.5, 11, "10"))]:
+    check(rehearse(steps(**{phase: invalid})), phase, "step-failed",
+          "not-started" if phase == "directories" else "stopped")
+assert "acquired" not in log
+`);
+});
+
 test("input can commit before the launcher hears back, until a proven stop", linux, () => {
   python(String.raw`
 def open_gate(c):
@@ -323,6 +365,27 @@ for gate, code in ((ok, "step-failed"), (open_gate, "store-outcome-unknown")):
     assert "remove:scratch" in log and "restart" not in log
 check(rehearse(steps(readiness=open_gate, agent=ending, restart=fail), restarts=1),
       "restart", "step-failed", "stopped")
+`);
+});
+
+test("a refusal before input is attempted stays a plain refusal", linux, () => {
+  python(String.raw`
+sent = []
+def hides(stopped):
+    """Swallow the launcher's interruption, then try to open input anyway."""
+    def adapter(c):
+        try:
+            stopped()
+            time.sleep(30)
+        except BaseException:
+            pass
+        c.accept_input(lambda: sent.append(c.phase) or True)
+        return ok(c)
+    return adapter
+check(rehearse(steps(readiness=hides(lambda: None)), {"readiness": 0.2}), "readiness", "deadline-exceeded", "stopped")
+check(rehearse(steps(readiness=hides(signal_self))), "readiness", "step-failed", "stopped")
+check(rehearse(steps(readiness=lambda c: c.accept_input(None))), "readiness", "step-failed", "stopped")
+assert not sent and log.count("remove:scratch") == 3, (sent, log)
 `);
 });
 
