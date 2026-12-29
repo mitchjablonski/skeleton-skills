@@ -17,6 +17,7 @@ binding = runpy.run_path(str(HERE / 'strict-launcher-binding-probe.py'))
 admission_types = runpy.run_path(str(HERE.parent.parent / 'lib' / 'strict-launch-admission.py'))
 LaunchAdmission = admission_types['LaunchAdmission']
 WorkspaceStage = admission_types['WorkspaceStage']
+live_state = admission_types['_live_state']
 Launcher, Enrollment, WORKER, TIMEOUT, UNAVAILABLE, read_json, snapshot, encode_request = (
     binding[name] for name in ('Launcher', 'Enrollment', 'WORKER', 'TIMEOUT',
                                'UNAVAILABLE', 'read_json', 'snapshot', 'encode_request'))
@@ -49,7 +50,11 @@ class CaptureLauncher(Launcher):
         self.active = None
         self.stopped = {}
         self.admission = None
+        self.launch_refusal = None  # Which check refused the last admission. Nothing decides on it.
         self.fills = []
+
+    def refuse(self, reason):
+        self.launch_refusal = reason
 
     def prepare_approved(self, case, identity, *, finalization=False):
         directory = self.scratch / case
@@ -84,23 +89,25 @@ class CaptureLauncher(Launcher):
         current = self.current
         previous = self.active
         if self.admission is None or (previous is None and stop is not None):
-            return None
+            return self.refuse('no admission gate' if self.admission is None else 'stop receipt with nothing running')
         if previous is not None and (previous.generation is not current
                                      or not self.restart_proved(previous, report, stop)):
-            return None
+            return self.refuse('the previous fill is not proven stopped')
         sequence = 0 if previous is None else 1
         workspace = WorkspaceStage(self.scratch, stage)
 
         def materialize(review, capture):
             if not workspace.prepare():
-                return False
+                return self.refuse('stage location')
             process = self.spawn([self.node, WORKER, 'materialize-approved', selected.directory,
                                   selected.identity, stage, review, capture])
             status = process.wait(TIMEOUT)
             if status == 23:
-                return False
+                return self.refuse('materialize worker')
             assert status == 0
-            return workspace.materialized() and workspace.bind_capture(MANIFEST, capture)
+            if not workspace.materialized():
+                return self.refuse('stage folder after materializing')
+            return workspace.bind_capture(MANIFEST, capture) or self.refuse('staged bytes do not match the capture')
 
         try:
             return self.admission.admit(selected, report, sequence, materialize,

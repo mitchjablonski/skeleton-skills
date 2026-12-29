@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
-import { enrollProject, useStandIn } from "./fixtures/strict-launcher-enrollment.mjs";
+import { enrollProject } from "./fixtures/strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -56,7 +56,7 @@ function setup(t) {
   fs.writeFileSync(at("tools/browser.py"), BROWSER, { mode: 0o755 });
   fs.writeFileSync(at("tools/browser"), elfFor(at("tools/browser.py")), { mode: 0o755 });
   // The real history helper, after the same synthetic operator metadata.
-  fs.writeFileSync(at("tools/helper.mjs"), `${useStandIn}import { mock } from "node:test";
+  fs.writeFileSync(at("tools/helper.mjs"), `import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
 mockOperatorMetadata(mock, ${JSON.stringify(at("store"))});
 await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
@@ -182,16 +182,11 @@ def real(**host):
             browser_path=host["browser"], allow_self_owned_browser=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
             scratch_parent=D["home"], private_parent=host["private"]),
-        "history": patient(load("launcher-history")["make_history"])(lambda c: host["pins"], helper=tools + "/helper.mjs"),
+        "history": load("launcher-history")["make_history"](lambda c: host["pins"], helper=tools + "/helper.mjs"),
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness, noninteractive=True),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
         "browser": load("launcher-browser")["make_adapter"]()}
 
-# A busy disk can hold the syncs that close the lease for longer than the launcher's 2 s.
-m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-def patient(make_history):
-    make_history.__globals__["_RELEASE_SECONDS"] = 7.5
-    return make_history
 def lease(status=None):
     """The project's enrollment record, after settling it as an operator would if it has this status."""
     name, = os.listdir(tools + "/index")

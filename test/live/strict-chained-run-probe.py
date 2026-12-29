@@ -311,9 +311,7 @@ def admit(launcher, selected, stage):
     launcher.require_listener(generation)
     admitted = launcher.admit_capture(selected, initial, stage)
     if admitted is None:  # A slow check refuses as well, so say which one it was.
-        raise RuntimeError('not admitted: ' + str(
-            launcher.launch_refusal or launcher.listener_refusal
-            or ('a peer exited' if not launcher.peers_live(generation) else 'launch state, history or stage')))
+        raise RuntimeError('not admitted: ' + str(launcher.launch_refusal))
     return admitted
 
 

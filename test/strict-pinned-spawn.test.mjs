@@ -363,8 +363,8 @@ rehearse({**{p: ok for p in PHASES}, "agent": agent}, deadlines={"agent": 60})
       try { return !/\) Z /.test(fs.readFileSync(`/proc/${targetPid}/stat`, "utf8")); }
       catch { return false; }
     };
-    const deadline = Date.now() + 5000;
-    while (running() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    const deadline = performance.now() + 5000;
+    while (running() && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
     assert.equal(running(), false, `child pid ${targetPid} survived launcher SIGKILL`);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
