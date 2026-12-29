@@ -189,7 +189,11 @@ with tempfile.TemporaryDirectory() as root:
                   nodePath=DATA["nodeBin"], browserPath=elf, runtimeReceipt=valid_receipt())
     options = dict(fingerprint=valid_receipt()["fingerprint_sha256"], opens="skeleton",
                    observe_runtime=observe, observe_seccomp=lambda c: valid_seccomp(),
-                   observe_isolation=lambda c: valid_isolation())
+                   observe_isolation=lambda c: valid_isolation(), observe_display=lambda c: valid_display())
+    assert bind(config, **dict(options, observe_display=None)) is None
+    invalid_display = bind(config, **dict(options, observe_display=lambda c: {}))
+    assert run_with({"preflight":invalid_display.preflight}) == refusal("preflight", "evidence-invalid", "not-started")
+    assert not calls
     for bad in (None, [], "{}", {}):
         assert bind(bad, **options) is None
     for key in config:
@@ -1120,7 +1124,7 @@ config = dict(projectIdentity=dict(d["projectIdentity"], path=DATA["project"]),
               browserPath=os.path.realpath(sys.executable), runtimeReceipt=valid_receipt())
 host = bind(config, fingerprint=valid_receipt()["fingerprint_sha256"], opens="fill",
             observe_runtime=lambda p,c: valid_receipt(), observe_seccomp=lambda c: valid_seccomp(),
-            observe_isolation=lambda c: valid_isolation())
+            observe_isolation=lambda c: valid_isolation(), observe_display=lambda c: valid_display())
 assert run_with({"preflight":pf_ok, "directories":host.directories, "history":inspect_dirs}) == refusal("history", "step-failed", "stopped")
 bound = seen["d"]
 assert bound["history"] == d["history"] and bound["storePlan"]["project"] == DATA["project"]

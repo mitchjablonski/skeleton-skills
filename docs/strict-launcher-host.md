@@ -7,7 +7,7 @@ unattached. No command reads this configuration yet. Strict remains unverified.
 ## What the host supplies
 
 Call `make_host(config, fingerprint=..., opens=..., observe_runtime=...,
-observe_seccomp=..., observe_isolation=...)` from trusted launcher code. Keep
+observe_seccomp=..., observe_isolation=..., observe_display=...)` from trusted launcher code. Keep
 the configuration and its source outside the project and every agent mount.
 Never infer these values from the environment, arguments or a store being
 checked. There is no path search or default selection.
@@ -27,9 +27,9 @@ The operator supplies one dictionary with exactly these fields.
 The caller separately supplies an independently approved fingerprint and the
 command's fixed `opens` value (`skeleton` for approval, `fill` for the ordinary
 launcher). Never compute the expected fingerprint from the supplied receipt.
-Keep the three observer functions in trusted code. Their signatures are
+Keep the four observer functions in trusted code. Their signatures are
 `observe_runtime(pins, context)`, `observe_seccomp(context)` and
-`observe_isolation(context)`.
+`observe_isolation(context)` and `observe_display(context)`.
 
 ## Using the bindings
 

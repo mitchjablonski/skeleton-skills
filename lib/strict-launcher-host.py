@@ -1,7 +1,7 @@
 """Bind one operator selection to the #75 launcher factories. No slots are attached.
 
 Trusted host code supplies the configuration, the independent receipt fingerprint,
-the command's phase and the three observers. No discovery from argv, env, a project,
+the command's phase and the four observers. No discovery from argv, env, a project,
 the history being checked or a previous observation. This does not enroll a project.
 """
 from collections import namedtuple
@@ -45,13 +45,13 @@ def _current(roots, identity):
     return True
 
 
-def make_host(config, *, fingerprint, opens, observe_runtime, observe_seccomp, observe_isolation):
+def make_host(config, *, fingerprint, opens, observe_runtime, observe_seccomp, observe_isolation, observe_display):
     """Return the three bindings, or None for invalid configuration. The caller must
     refuse a missing binding. Pass pins to the enrollment-index version of make_history.
     Build again from trusted inputs for each invocation, including a change of phase.
     """
     if (type(config) is not dict or set(config) != _KEYS
-            or not all(callable(f) for f in (observe_runtime, observe_seccomp, observe_isolation))
+            or not all(callable(f) for f in (observe_runtime, observe_seccomp, observe_isolation, observe_display))
             or not _HISTORY["_valid_identity"](config["projectIdentity"])
             or not _HISTORY["_valid_selection"](config["selection"])
             or opens not in ("skeleton", "fill") or config["selection"]["phase"] != opens):
@@ -73,7 +73,7 @@ def make_host(config, *, fingerprint, opens, observe_runtime, observe_seccomp, o
         return None
     check = _make_preflight(
         expected_receipt=receipt, required_role="pinned-cli", observe_runtime=observe_runtime,
-        observe_seccomp=observe_seccomp, observe_isolation=observe_isolation,
+        observe_seccomp=observe_seccomp, observe_isolation=observe_isolation, observe_display=observe_display,
         node_path=node, browser_path=browser, excluded_roots=roots)
     directories = _make_directories(
         project=project, store_parent=store, scratch_parent=scratch, private_parent=private)
