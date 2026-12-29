@@ -86,7 +86,7 @@ def session_pids(sid):
     for name in os.listdir("/proc"):
         if name.isdigit():
             try:
-                with open("/proc/%s/stat" % name) as f:
+                with open("/proc/%s/stat" % name, errors="replace") as f:
                     data = f.read(4096)
                 fields = data[data.rindex(")") + 2:].split()
                 if int(fields[3]) == sid and fields[0] != "Z":

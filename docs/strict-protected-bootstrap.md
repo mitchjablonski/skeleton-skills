@@ -354,8 +354,13 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **The session** has no limit.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
-  for each admission closed, each child forced to stop and each thing released. There
-  is no overall limit, because nothing limits how many of those there are.
+  for each admission closed, each child forced to stop and each ordinary release.
+  Only the history phase can request a different release limit with
+  `context.own(acquire, release, release_seconds=10)` (whole seconds from 1 to 10).
+  This allows for the pinned helper's locked history check and synced enrollment
+  write after proven exits. A timeout retains the resource without retry.
+  Stream releases and `on_retain` still have 2 seconds. There is no overall
+  limit because there is no limit on the number of resources.
 
 These aren't hard limits. The launcher stops a call by raising in it, which can't
 interrupt an `acquire()`, a system call the kernel won't interrupt, C code that doesn't
@@ -461,25 +466,37 @@ by default it only refuses, because no host supplies its inputs.
 worker calls `serveSelectedAuthority`. The phase passes only if the worker opened exactly
 the selection that `history` published.
 
-**Blockers before the slot can be attached:**
-- **A2, quiet workspace.** Approvals capture the workspace, and nothing proves that it is
-  quiet while they do. A descriptor for the right directory isn't that proof.
+**It never observes the workspace.** Nothing proves that the workspace is quiet while a
+launch runs, so nothing is captured then:
+- **Approved fills only.** A skeleton is refused before the worker starts. Approving one needs
+  a separate step with no agent, which isn't built. The refusal belongs to this phase, not to
+  the worker, so that step can have its own rules.
+- **A reshape is answered `unavailable`.** It changes nothing in the history, but it closes the
+  updates. After that this launch can only end the session, and its cleanup is `unproven`.
+
+**What the next launch does today:**
+- **After a refused reshape** it opens normally, because the history is unchanged. Nothing
+  records that the last launch ended `unproven`.
+- **After an ended session** `history` refuses with `evidence-invalid`, every time.
+- **No operator command exists for either case.** Refusing the next launch until the last one is
+  settled comes with A3, the enrollment record on #75.
+
+**Blocker before the slot can be attached:**
 - **A3, history lease and stop proof.** Nothing keeps other writers out between the history
   check and the worker's open, or carries the earlier stop proof through admission.
 
-**Host inputs.** `host(context)` returns exactly these:
+**Host input.** `host(context)` returns exactly this:
 
 | Input | Value |
 | --- | --- |
-| `stage` | The host's open descriptor for the workspace directory that approvals capture. Never a path or a module: the capture code is our own. The host closes it |
 | `reconcileHistory` | The callback `stage_authority` takes |
 
 **Published:** `schema` (`strict-launcher-authority/v1`), `stage` (the `AuthorityStage`, for
 `stage_console`), `process`, `binding` (as opened), `updates` (the read end of the pipe) and
 `retire`.
 
-**What the process holds:** its console channel, a private link to the launcher, the pipe's
-only write end and `stage`. It has no environment, terminal or identifying argument. It
+**What the process holds:** its console channel, a private link to the launcher and the
+pipe's only write end. It has no file or directory of the workspace open. It has no environment, terminal or identifying argument. It
 starts no other process, so its own exit is the whole proof.
 
 ### Retiring the authority
@@ -516,10 +533,8 @@ worker. It returns exactly:
 - **An ended session is never settled.** A failed reopen can't tell it from a failed read.
 - **Nothing settles after the store answered a command `unavailable`.** Its write may have
   failed halfway, and the binding needn't show it: a counted wrong code doesn't change it. No
-  later success clears this. A failed observation counts too, though it wrote nothing. A command
+  later success clears this. A refused reshape counts too, though it wrote nothing. A command
   refused because the updates were already closed never reached the store, so it doesn't count.
-- **A reshape during the fill doesn't count as settled for `stop` either.** `retire` reports the
-  new binding, and `stop` refuses it because it isn't the one it admitted.
 - **Future work:** one "changed or ended state" contract for both. An ended outcome needs the
   matching terminal record read under the lock, its sync, the worker's exit and no pending
   writes, and must itself refuse a restart.
@@ -535,7 +550,7 @@ worker. It returns exactly:
 | Refusal | Cause |
 | --- | --- |
 | `prerequisite-unavailable` | No host inputs, an earlier phase's record is missing, or no Node |
-| `evidence-invalid` | Malformed host inputs, another Node file, or Node inside the workspace or store |
+| `evidence-invalid` | A skeleton, malformed host inputs, another Node file, or Node inside the workspace or store |
 | `step-failed` | Node didn't start |
 | `store-outcome-unknown` | History wasn't shown to be settled, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
 
