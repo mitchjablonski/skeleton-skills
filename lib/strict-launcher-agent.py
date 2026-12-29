@@ -65,7 +65,8 @@ def _selected(history, authority, generation, listener, readiness):
 def make_phases(host=None):
     """host.start returns an owned namespace with a wrapper. host.exited
     must account for descendants independently, even on a failed start.
-    host.retire settles the remaining writers and lease after authority exit.
+    host.retire settles the remaining writers after authority exit.
+    Only history release closes the lease once every exit is proven.
     This is an ordinary stop, never a finalization or an endSession.
     """
     pending = None
