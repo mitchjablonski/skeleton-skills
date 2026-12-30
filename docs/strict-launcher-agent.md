@@ -42,6 +42,28 @@ descriptors. On a host with shared `/dev`, Bubblewrap's six device binds
 changes. The comparison expects slave propagation on those six binds in
 that case. The host must maintain the checked layout through use.
 
+### Copying the approved capture
+
+`lib/strict-launcher-capture-copy.py` provides `make_materialize(node)`,
+the host's `materialize`. No launcher slot uses it yet. It runs the fixed
+worker `lib/strict-launcher-capture-copy.mjs` with an empty environment and
+the phase's remaining time. The worker reads only the enrolled capture store.
+The stored copy must match the approved capture version, and its shape must
+match the review version.
+
+The worker creates the stage itself, so an existing name refuses. Folders
+are 0700. Files are new, keep their stored mode and are written without
+following links. Set-id and sticky modes refuse. Every created folder and
+file stays open until the end, and the worker then checks that the stage
+holds exactly what it wrote. It measures the copy again before it replies
+with the manifest, taken from the stored copy. Any refusal, including the
+deadline, returns None and leaves what was written. Never reuse that stage.
+`WorkspaceStage.bind_capture` measures the bytes again for admission.
+
+Interruptions are held from the worker's start until it is reaped. The
+phase's remaining time bounds the wait. Like the capture store, this does
+not defend against another process of the same user racing on the paths.
+
 ### Handing off to the agent
 
 The adapters consume the history selection and enrollment, the authority's
