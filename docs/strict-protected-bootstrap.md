@@ -852,6 +852,23 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
 
+## Phase selectors
+
+`lib/strict-launcher-selectors.py` builds the console, readiness and listener
+adapters with production `select` functions. It isn't attached. `make_selected(opens)`
+takes the command's fixed phase, the same `opens` its host gives `make_host`: `fill`
+for the launcher, `skeleton` for the approval command. Each select reads only what
+preflight, history, authority and console published. Nothing comes from argv, the
+environment or a project.
+
+- Readiness is always interactive. A generation without `accept_input` is refused.
+- Only the approval command passes the listener an opening. It needs the
+  authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
+  runs. A launcher refuses any published opening.
+- A missing published value refuses with `prerequisite-unavailable`. An extra,
+  absent or wrong-typed field refuses with `evidence-invalid` before the phase
+  starts anything.
+
 ## Offline rehearsal
 
 `test/strict-launcher-rehearsal.test.mjs` runs every real phase in one launch, in the
