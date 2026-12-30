@@ -45,7 +45,8 @@ def world(opens):
                           "node": {"path": "/usr/bin/node", "sha256": D, "version": "v22", "allowSelfOwned": False},
                           "browser": {}, "pins": {}, "seccomp": {}, "isolation": {}},
             "history": {"schema": "strict-launcher-history/v1", "enrollment": enrollment, "selection": selection,
-                        "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1"},
+                        "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1",
+                        "lease": {}, "enrollmentIndex": "/index"},
             "authority": authority, "console": generation}
 def code(choose, published):
     try:
