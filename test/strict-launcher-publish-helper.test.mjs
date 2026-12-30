@@ -35,7 +35,7 @@ function run(request, env = {}) {
 }
 
 /** One approved round, filled once, admissions revoked, and a finalization receipt for generation 1. */
-function fixture(t) {
+function fixture(t, { finalize = true } = {}) {
   const root = fs.mkdtempSync(path.join(storeRoot(), "skel-publish-helper-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = name => path.join(root, name);
@@ -60,15 +60,17 @@ function fixture(t) {
     code: deriveHumanCode(state, "approve", Buffer.from(key, "hex")) }).kind, "committed");
   fs.writeFileSync(file, body("return 2;"));
   const final = captures.put(validateStrictCaptureWithoutPlaceholders(capture()));
-  assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
+  if (finalize) assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
   const stops = createStrictStopReceiptStore(dir("stop"), context);
   stops.registerGeneration(1);
+  if (finalize) {
   const init = { pid: 1002, startTime: "12346" };
   stops.recordStopReceipt({ format: STOP_RECEIPT_FORMAT, ...context, generationSequence: 1,
     finalCaptureVersion: final.captureVersion, bootId: "12345678-1234-4234-8234-123456789abc", pidNs: "pid:[4026531836]",
     sinceTicks: 100, outer: { pid: 1001, startTime: "12345" }, init, members: [{ role: "init", ...init }, { role: "worker", pid: 1003, startTime: "12347" }],
     wrapperExit: { reaped: true, code: 0, signal: null }, provedMembersExited: ["init", "worker"], namespaceScanEmpty: true,
     provedAtBootNs: 987654322, stopKind: "finalization-graceful" });
+  }
   createStrictOutputStore(dir("output"));
   enrollStrictProtectedPublicationStore(dir("publication"), { projectId: context.projectId, outputDirectory: dir("output"),
     lookupEnrollment: () => ({ authorityDirectory: dir("authority"), captureDirectory: dir("captures") }) });
@@ -89,6 +91,8 @@ linux("publishes once, and an exact retry after completion returns the same resu
   assert.deepEqual(run(f.request).reply, f.published);
   const after = f.snapshot();
   assert.equal(fs.readFileSync(path.join(f.dir("output"), f.outputVersion, "file.js"), "utf8"), fs.readFileSync(f.file, "utf8"));
+  const current = () => JSON.parse(fs.readFileSync(path.join(f.dir("publication"), "current.json"), "utf8"));
+  assert.equal(current().sequence, 1);
   // The stop store is no longer needed: the authority and journal answer the exact retry.
   fs.rmSync(f.dir("stop"), { recursive: true });
   assert.deepEqual(run(f.request).reply, f.published);
@@ -98,6 +102,15 @@ linux("publishes once, and an exact retry after completion returns the same resu
     assert.notDeepEqual(run({ ...f.request, ...changed }).reply, f.published);
     assert.deepEqual(f.snapshot(), after);
   }
+  assert.equal(current().sequence, 1, "a retry after completion never advances twice");
+});
+
+linux("an ordinary stop, with admissions live and no finalization receipt, never publishes", t => {
+  const f = fixture(t, { finalize: false });
+  const before = f.snapshot();
+  assert.equal(run(f.request).reply, "not-final");
+  assert.deepEqual(f.snapshot(), before);
+  assert.deepEqual(fs.readdirSync(f.dir("output")).filter(name => !name.startsWith(".")), []);
 });
 
 /** A copy of a prepared fixture, so each kill case needn't rebuild the stores. */
@@ -120,7 +133,7 @@ linux("a kill before or after every rename settles to the same publication on th
   const probe = clone(t, base);
   const counted = path.join(probe.root, "count");
   assert.deepEqual(run(probe.request, { COUNT: counted }).reply, base.published);
-  // Authority record, version install, intent, pointer replacement, completion.
+  // Version install, authority record, intent, pointer replacement, completion.
   assert.equal(Number(fs.readFileSync(counted, "utf8")), 5);
   const settled = probe.snapshot();
   for (let at = 1; at <= 5; at++) {
@@ -130,6 +143,10 @@ linux("a kill before or after every rename settles to the same publication on th
       // Every rename happens under a store lock, which only an operator may clear.
       assert.equal(run(c.request).reply, "locked", label);
       assert.equal(c.clearLocks() > 0, true, label);
+      if (at === 1 && after === "1") {
+        // Died after the install, before the authority or journal changed: the retry rebuilds the same intent.
+        assert.deepEqual(c.snapshot(), clone(t, base).snapshot(), label);
+      }
       assert.deepEqual(run(c.request).reply, base.published, label);
       assert.deepEqual(c.snapshot(), settled, label);
       assert.deepEqual(run(c.request).reply, base.published, label);
@@ -153,8 +170,9 @@ linux("an unexpected current, a corrupt version or a different predecessor refus
 
   const h = fixture(t);
   const previous = { projectId: context.projectId, publicationId: "pub-0", sequence: 1, outputVersion: h.outputVersion };
-  assert.notDeepEqual(run({ ...h.request, previous }).reply, h.published);
-  assert.equal(h.snapshot()[2], null);
+  const untouched = h.snapshot();
+  assert.equal(run({ ...h.request, previous }).reply, "publication-refused");
+  assert.deepEqual(h.snapshot(), untouched, "a wrong predecessor never reaches the authority");
 });
 
 linux("strict request shapes: integers are not booleans, and replies never carry a path", t => {
@@ -167,7 +185,7 @@ linux("strict request shapes: integers are not booleans, and replies never carry
     { coveragePolicyVersion: "A".repeat(64) }, { context: { ...context, extra: "x" } }, { extra: 1 },
   ];
   for (const change of bad) assert.equal(run({ ...f.request, ...change }).reply, "invalid", JSON.stringify(change));
-  for (const raw of ["", "nope", "[]", "null", "\xff", " ".repeat(64 * 1024 + 1)]) assert.equal(run(raw).reply, "invalid");
+  for (const raw of ["", "nope", "[]", "null", "\xff", JSON.stringify(f.request) + " ".repeat(64 * 1024)]) assert.equal(run(raw).reply, "invalid");
   // The wrong generation has no receipt: refused before the authority records anything.
   const before = f.snapshot();
   assert.equal(run({ ...f.request, generationSequence: 2 }).reply, "not-final");
