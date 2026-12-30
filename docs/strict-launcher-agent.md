@@ -53,13 +53,23 @@ The following synchronous operations belong to the trusted host.
 | --- | --- |
 | `materialize(context, captures, review, capture, path)` | Copy the validated stored pair into a fresh private stage and return the immutable manifest as tuples of path and mode. Never read bytes from the working project. |
 | `current(context, generation)` | Return literal true only with current runtime, enrollment, window and listener evidence for this generation. Maintain writer exclusion and detect loss through spawn. |
-| `start(generation, workspace)` | Start a contained worker and return its namespace handle with an owned `wrapper`. Keep all pins through exec. The caller registers the handle as a lasting child. |
+| `start(generation, workspace)` | Spawn a wrapper with the client blocked and immediately return `GatedNamespace(wrapper, gate)`. Keep all pins through exec. If spawn raises, the host must close the gate and account for any child it created. |
+| `verify(context, namespace)` | After registration, pin the waiting init in `namespace.init`. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
 | `terminate(namespace)`, `exited(namespace)` | Force physical cleanup without cooperation and independently account for the wrapper and all descendants. An unknown outcome must never count as proven exit. |
 
-The host receives the phase deadline through `context.remaining()`. The
-adapter checks the materialized tree against the capture digest, repeats
-the measurement before spawn and watches peer processes without reaping
-them. A single startup report cannot establish continuing liveness.
+The launcher registers the wrapper before it waits for evidence. Until
+the wrapper start tick and init are pinned, `wrapper_started` and `init`
+can be `None`. The stop owner must handle partial startup and must refuse
+to certify exit if it cannot account for the namespace.
+
+The host receives the phase deadline through `context.remaining()`. After
+verification the adapter rechecks the lease, current window and runtime,
+workspace digest, wrapper identity and peer liveness. It marks the outcome
+uncertain **before** the one permitted `gate.release()` call. An interruption
+or any answer except literal true prevents restart and retains evidence.
+Only a proven stop can settle a possible release. The launcher calls
+`gate.close()` even after a failed check. Closing an unreleased gate must
+deny execution. Close must return literal true for cleanup to be proven.
 
 ## Stop and restart
 
@@ -108,7 +118,8 @@ authorize recovery after host death.
 
 `test/strict-launcher-agent.test.mjs` runs the actual supervisor, challenge
 pipes, admission gate, workspace measurement and stop handoff with disposable
-child processes. The authority stand-in exits on pipe EOF. The test supplies
+child processes. A child waits on a pipe before writing an execution marker
+and running its command. The authority stand-in exits on pipe EOF. The test supplies
 the approved file, peer behavior, namespace evidence and retirement reply.
 The real copier, runtime and window observer, namespace owner, durable lease
 and authority drain must be

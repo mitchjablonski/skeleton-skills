@@ -32,7 +32,7 @@ _IDS = ("projectId", "sessionId", "reviewRoundId")
 _DIGESTS = ("reviewVersion", "captureVersion", "authorityInstanceId")
 _MAX_INT = 2 ** 53 - 1
 _LAUNCHER_SECONDS = 10  # How long the release asks the launcher to wait: the most it allows.
-_RELEASE_SECONDS = 9.8  # Its own limit, so that it ends before the launcher stops waiting.
+_RELEASE_SECONDS = 8.5  # The helper's own limit. The rest is for stopping it and proving its exit.
 _CHECK_SECONDS = 5
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 # Refusals known before anything is written. Any other word is an unknown outcome.
@@ -105,7 +105,7 @@ def _valid_stop(value, private):
 
 class _OwnTime:
     """What run_pinned_helper needs of a context, outside the history phase: in a later phase
-    or in a release. The launcher doesn't own this child, so it is stopped here."""
+    or in a release. The launcher doesn't own this child, so it is stopped and proven gone here."""
 
     class NotAcquired(Exception):
         pass
@@ -127,10 +127,20 @@ class _OwnTime:
         return self._child[0]
 
     def finish(self):
-        if self._child:
+        """True only if no helper started or its exit is proven. Never interrupted."""
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            if not self._child:
+                return True
             process, stop, exited = self._child
-            if not exited(process):
-                stop(process)
+            if exited(process) is True:
+                return True
+            stop(process)
+            return exited(process) is True
+        except Exception:
+            return False
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def _advise(text):
@@ -212,12 +222,15 @@ def make_history(pins=None, *, opens="fill", helper=_HELPER):
                 raise RuntimeError("final selection refused")
             final.append(dict(settled))
 
+        stray = []  # Helpers of this launch that weren't proven gone.
+
         def ask_later(step, seconds, lease, **more):
             own_time = _OwnTime(seconds)
             try:
                 return ask(step, own_time, lease=lease, **more)
             finally:
-                own_time.finish()
+                if own_time.finish() is not True:
+                    stray.append(step)
 
         def holds_lease():
             """True only if the project's record holds this launch's lease right now. After any
@@ -236,7 +249,15 @@ def make_history(pins=None, *, opens="fill", helper=_HELPER):
         def give_back(lease):
             """The launcher calls this only if every exit is proven and no write is uncertain.
             Any answer but `closed` leaves the record open, or unknown. It is never retried."""
-            return not doubted and ask_later("close", _RELEASE_SECONDS, lease, final=final[-1]) == "closed"
+            closed = False
+            if not doubted:
+                try:
+                    closed = ask_later("close", _RELEASE_SECONDS, lease, final=final[-1]) == "closed"
+                except Exception:
+                    pass
+            # False tells the launcher that no helper of this launch is left. Any other answer
+            # that isn't True keeps everything older too, and the cleanup is unproven.
+            return closed if not stray else "unproven"
 
         try:
             found = ask("inspect")  # Reads only, so a failed run leaves nothing in doubt.

@@ -1049,25 +1049,30 @@ result = [approval(phase=a["approval_authority"])[0][:2], started]`), [refused, 
 result = [approval(phase=a["authority"])[0][:2], started]`), [refused, []], "a skeleton");
 });
 
-// A failed capture: today's behaviour, which #640 changes. Ending the session is refused (#637).
-test("a failed capture leaves an operator to settle it, and ending the session is refused", t => {
-  const unsettled = `[["stop", "store-outcome-unknown", "unproven"], None, "open", None]`;
+// A failed capture writes nothing and says so, and this command can't end a session.
+test("a failed capture and an attempt to end the session both leave the record closed and unchanged", t => {
+  const unchanged = `[None, FIRST, "closed", None]`;
   const f = approval(t);
   f.approval(String.raw`
 def unreadable(c, made, console):
     os.symlink("plan.js", ${JSON.stringify(path.join(f.places.project, "link"))})
     with open(${JSON.stringify(f.record)}) as file:
         before = file.read()
-    assert approve(console) == UNAVAILABLE
+    assert approve(console) == {"kind": "refused", "reason": "capture-failed", "requestId": "approve"}
     with open(${JSON.stringify(f.record)}) as file:
-        assert file.read() == before, "nothing was written, though the answer can't say so"
-    os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})
-    assert approve(console) == UNAVAILABLE, "and this run can't approve any more"
+        assert file.read() == before, "nothing was written"
+    os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})  # Repaired, but not retried in this run.
 found = approval(unreadable)
-assert found == ${unsettled}, found
+assert found == ${unchanged} and record()["selection"] == FIRST, ("left without trying again", found)
+def repaired(c, made, console):
+    os.symlink("plan.js", ${JSON.stringify(path.join(f.places.project, "link"))})
+    assert approve(console)["kind"] == "refused"
+    os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})
+    assert approve(console)["kind"] == "committed"
+assert approval(repaired) == COMMITTED, "a repaired project can be approved in the same run"
 def ends(c, made, console):
     assert console.call("endSession", requestId="end") == {"kind": "rejected", "code": "invalid-transition", "requestId": "end"}
 found = approval(ends)
-assert found == [None, FIRST, "closed", None] and record()["selection"] == FIRST, ("end refused", found)
+assert found == ${unchanged} and record()["selection"] == FIRST, ("end refused", found)
 result = None`);
 });
