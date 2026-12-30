@@ -207,3 +207,27 @@ print(json.dumps({'raised': raised, 'seen': seen, 'staged': sorted(os.listdir(st
   assert.equal(out.reaped, true);
   assert.equal(out.timed, null);
 });
+
+test('joins the real admission stage: prepare, copy, materialized, bind and capture_ready', t => {
+  const f = fixture(t);
+  const out = python(f, String.raw`
+from pathlib import Path
+admission = runpy.run_path(lib + 'strict-launch-admission.py')
+def admitted(stage_path, change):
+    stage = admission['WorkspaceStage'](Path(stage_path).parent, Path(stage_path))
+    try:
+        steps = [stage.prepare()]
+        manifest = make(node)(Context(10.0), captures, review, capture, stage.path)
+        steps += [type(manifest) is tuple, stage.materialized(), stage.bind_capture(manifest, capture)]
+        if change:
+            target = Path(stage_path) / 'src' / 'plan.js'
+            target.write_text(target.read_text().replace('body', 'other'))
+        steps.append(stage.capture_ready())
+        return steps
+    finally:
+        stage.close()
+print(json.dumps({'clean': admitted(stage, False), 'changed': admitted(stage + '2', True)}))
+`);
+  assert.deepEqual(out.clean, [true, true, true, true, true]);
+  assert.deepEqual(out.changed, [true, true, true, true, false]);
+});
