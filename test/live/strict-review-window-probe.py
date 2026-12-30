@@ -26,11 +26,13 @@ An unexpected error is reported by its type and frames (file:line), not its mess
 SIGTERM, SIGHUP and SIGINT stop it after the current launch, which the launcher tears
 down, and it then removes its display and folder. A SIGKILL can't be handled: its Xvfb
 and Chrome die with it (parent-death signal), but `/tmp/.X<n>-lock`,
-`/tmp/.X11-unix/X<n>` and its `skel-window-*` folder (cookie file, Xvfb log) stay.
+`/tmp/.X11-unix/X<n>` and its two `skel-window-*` folders stay: one on tmpfs (cookie
+file, Xvfb log, profiles), one in /var/tmp or /tmp (the stores, which must be on ext4).
 An Xvfb that is killed before the probe saw it listening can leave `/tmp/.X11-unix/X<n>`,
 and one killed while it creates its lock can leave `/tmp/.tX<n>-lock`. Neither can be
 proven to be the probe's, so it leaves them, and the operator may remove them.
 """
+import ctypes
 import hashlib
 import json
 import os
@@ -57,9 +59,11 @@ TITLE = "Skeleton decision (prototype)"
 # Present only on WSL. stat only: nothing here is ever opened or connected to.
 WSL_MARKERS = ("/mnt/wslg", "/run/WSL", "/proc/sys/fs/binfmt_misc/WSLInterop")
 TMPFS_BASES = ("/dev/shm", f"/run/user/{os.getuid()}")
+DISK_BASES = ("/var/tmp", "/tmp")  # The stores refuse anything but ext4 (lib/strict-storage-filesystem.mjs).
+_EXT4_MAGIC = 0xEF53
 FIRST, LAST = 100, 999  # Never :0, and away from any display a desktop would use.
 SECONDS = 15
-LAUNCHES = 5  # Each launch gets the folder <base>/<n>, its profile <base>/<n>/private.
+LAUNCHES = 5  # Launch n gets <disk>/<n> for its stores and <base>/<n>/private for its profile.
 _HEADER = b"Num RefCount Protocol Flags Type St Inode Path".split()
 
 
@@ -558,7 +562,7 @@ class OwnSeat:
 
 # --- The scenarios ---
 
-def scenarios(node, chrome, base, browser_probe, *, browser_phase=None, make_display=PrivateX,
+def scenarios(node, chrome, base, browser_probe, *, disk, browser_phase=None, make_display=PrivateX,
               signals=None, progress=None):
     """Each runs one launch with the real listener and browser phase in window mode.
     Offline tests pass stand-ins for the browser probe, the phase and the display.
@@ -570,13 +574,13 @@ def scenarios(node, chrome, base, browser_probe, *, browser_phase=None, make_dis
     signals = signals or types.SimpleNamespace(check=lambda: None, deferred=False)
     display = make_display(base)
     try:
-        return _scenarios(node, chrome, base, BP, B, display, out, checks, make_display, signals, progress)
+        return _scenarios(node, chrome, base, disk, BP, B, display, out, checks, make_display, signals, progress)
     finally:
         signals.deferred = True
         display.stop()  # Also if it never started.
 
 
-def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display, signals, progress):
+def _scenarios(node, chrome, base, disk, BP, B, display, out, checks, make_display, signals, progress):
     name = display.start()
     x = display.x
     shown = lambda: [w for w in inventory(x, display.resource) if w["shown"]]
@@ -591,9 +595,15 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display, si
         launches.append(label)
         if len(launches) > LAUNCHES:
             raise ValueError("more launches than LAUNCHES")  # Their paths were checked for that many.
-        folder = f"{base}/{len(launches)}"  # Short: see tmpfs_base.
+        # The browser probe's Probe keeps its stores and profile in one folder. Here the
+        # stores go on disk, which they require, and the profile on tmpfs, which the window
+        # mode requires: Probe's own private/ stays unused.
+        folder, private = f"{disk}/{len(launches)}", f"{base}/{len(launches)}"  # Short: see tmpfs_base.
         os.mkdir(folder, 0o700)
+        os.mkdir(private, 0o700)
         probe, seen = BP["Probe"](folder, node, chrome), {}
+        probe.private = private + "/private"
+        os.mkdir(probe.private, 0o700)
         adapter = B["_adapter"](f":{server.number}", PHRASE, OwnSeat(server))
 
         def agent(context):
@@ -716,6 +726,28 @@ def tmpfs_base(bases=TMPFS_BASES, on_tmpfs=None, limit=None):
     raise Refused("no tmpfs for the profile, or its path is too long")
 
 
+def _on_ext4(folder):
+    """Whether the open directory is on ext4, the only file system the stores accept."""
+    info = ctypes.create_string_buffer(256)  # struct statfs, which starts with a long f_type.
+    return (ctypes.CDLL(None, use_errno=True).fstatfs(folder, info) == 0
+            and ctypes.c_long.from_buffer(info).value == _EXT4_MAGIC)
+
+
+def disk_base(bases=DISK_BASES, on_ext4=_on_ext4):
+    """A new 0700 folder for the stores, on the first base that is ext4."""
+    for parent in bases:
+        try:
+            folder = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            continue
+        try:
+            if on_ext4(folder):
+                return tempfile.mkdtemp(prefix="skel-window-", dir=parent)
+        finally:
+            os.close(folder)
+    raise Refused("no ext4 folder for the stores")
+
+
 def main(node):
     """Stop signals are handled from the start, before anything is made."""
     try:
@@ -743,29 +775,38 @@ def _main(node, signals):
             record[label + "Version"] = (run.stdout + run.stderr).decode(errors="replace").strip().splitlines()[:2]
         except (OSError, subprocess.SubprocessError):
             record[label + "Version"] = None
-    base = None
+    base = disk = None
     try:
-        with blocked():  # The folder is recorded before a signal can end the run.
+        with blocked():  # The folders are recorded before a signal can end the run.
             base = tmpfs_base()
+            disk = disk_base()
     except Refused as error:
+        if base is not None:
+            shutil.rmtree(base, ignore_errors=True)
         print(json.dumps({"result": "unsupported", "reason": str(error)}))
         return 2
     finally:
-        if base is not None and signals.arrived:
-            shutil.rmtree(base, ignore_errors=True)
-    return run_probe(lambda signals, progress: scenarios(node, chrome, base, BP, signals=signals, progress=progress),
-                     base, record, lambda: sorted(BP["leftovers"]() - before), signals)
+        if signals.arrived:
+            for made in (base, disk):
+                if made is not None:
+                    shutil.rmtree(made, ignore_errors=True)
+    return run_probe(lambda signals, progress: scenarios(node, chrome, base, BP, disk=disk, signals=signals,
+                                                         progress=progress),
+                     (base, disk), record, lambda: sorted(BP["leftovers"]() - before), signals)
 
 
 def run_probe(run, base, record, new_in_tmp=lambda: [], signals=None):
-    """Run the scenarios with stop signals handled, remove `base`, print one JSON report and
-    return the exit code. A refusal is exit 2 only before the first launch."""
+    """Run the scenarios with stop signals handled, remove `base` (a folder or a tuple of
+    them), print one JSON report and return the exit code. A refusal is exit 2 only before
+    the first launch."""
+    folders = (base,) if isinstance(base, str) else tuple(base)
     if signals is None:
         try:
             with Signals() as own:
                 return run_probe(run, base, record, new_in_tmp, own)
         except Interrupted:
-            shutil.rmtree(base, ignore_errors=True)
+            for folder in folders:
+                shutil.rmtree(folder, ignore_errors=True)
             print(json.dumps({"result": "interrupted", **record}))
             return 1
     progress = {}
@@ -774,7 +815,8 @@ def run_probe(run, base, record, new_in_tmp=lambda: [], signals=None):
             out, checks = run(signals, progress)
         finally:
             signals.deferred = True
-            shutil.rmtree(base, ignore_errors=True)
+            for folder in folders:
+                shutil.rmtree(folder, ignore_errors=True)
     except Interrupted:
         print(json.dumps({"result": "interrupted", **record}))
         return 1

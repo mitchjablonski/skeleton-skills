@@ -1007,10 +1007,11 @@ env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
   directory, which it removes.
 - **Signals.** `SIGTERM`, `SIGHUP` or `SIGINT` ends the run after the current launch: during
   a launch the launcher handles it and tears the launch down, and the probe sees it
-  afterwards. It then stops its displays, removes its folder and exits 1 with
+  afterwards. It then stops its displays, removes its folders and exits 1 with
   `interrupted`. A `SIGKILL` can't be handled: Xvfb and Chrome still die with the probe
   (parent-death signal), but `/tmp/.X<n>-lock`, `/tmp/.X11-unix/X<n>` and the
-  `skel-window-*` folder, with the cookie file and the Xvfb log, stay behind. An Xvfb that is
+  two `skel-window-*` folders stay behind: one on tmpfs, with the cookie file, the Xvfb log
+  and the profiles, and one in `/var/tmp` or `/tmp` with the stores, which must be on ext4. An Xvfb that is
   killed before the probe saw it listening can leave `/tmp/.X11-unix/X<n>`, and one killed
   while it creates its lock can leave `/tmp/.tX<n>-lock`. Neither can be proven to be the
   probe's, so it leaves them, and the operator may remove them.

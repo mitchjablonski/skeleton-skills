@@ -27,10 +27,18 @@ ${code}`], { input: JSON.stringify(data), encoding: "utf8", env: ENV, timeout: 6
 }
 
 // A folder that stands in for /tmp, with the fake server installed as its Xvfb.
+const SHM = new Map();
+// Both folders a run removes: the profile's on tmpfs and the stores' on disk.
+const removed = dir => !fs.existsSync(path.join(SHM.get(dir), "base")) && !fs.existsSync(path.join(dir, "stores"));
 function folder(t, { windows, mode } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "window-probe-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const name of ["bin", "base", ".X11-unix"]) fs.mkdirSync(path.join(dir, name), { mode: 0o700 });
+  for (const name of ["bin", "base", "stores", ".X11-unix"]) fs.mkdirSync(path.join(dir, name), { mode: 0o700 });
+  // As live: the profile's folder on tmpfs, the stores' on disk (<dir>/stores).
+  const shm = fs.mkdtempSync("/dev/shm/window-probe-");
+  t.after(() => fs.rmSync(shm, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(shm, "base"), { mode: 0o700 });
+  SHM.set(dir, shm);
   fs.copyFileSync(FAKE, path.join(dir, "bin/Xvfb"));
   fs.chmodSync(path.join(dir, "bin/Xvfb"), 0o700);
   if (windows) fs.writeFileSync(path.join(dir, "windows.json"), JSON.stringify(windows));
@@ -262,6 +270,16 @@ try:
 except P["Refused"] as error:
     out["tooLong"] = str(error)
 out["left"] = len(os.listdir(mem))
+# The stores' folder: the first ext4 base, and none refuses. The real check knows /dev/shm isn't.
+disk = P["disk_base"]((D["dir"] + "/absent", mem, D["dir"] + "/disk"), lambda fd: not on(fd))
+out["stores"] = [os.path.dirname(disk), oct(os.stat(disk).st_mode & 0o777)]
+try:
+    P["disk_base"]((mem,), lambda fd: not on(fd))
+except P["Refused"] as error:
+    out["noDisk"] = str(error)
+shm = os.open("/dev/shm", os.O_RDONLY | os.O_DIRECTORY)
+out["shmIsExt4"] = P["_on_ext4"](shm)
+os.close(shm)
 # The real limit, and the real bases with this user's id: the longest launch's profile fits.
 B = runpy.run_path(D["root"] + "/lib/strict-launcher-browser.py")
 out["limit"] = B["_MAX_PRIVATE"]
@@ -272,6 +290,9 @@ print(json.dumps(out))
   assert.equal(got.mode, "0o700");
   assert.equal(got.none, "no tmpfs for the profile, or its path is too long");
   assert.equal(got.fits, true);
+  assert.deepEqual(got.stores, [path.join(dir, "disk"), "0o700"]);
+  assert.equal(got.noDisk, "no ext4 folder for the stores");
+  assert.equal(got.shmIsExt4, false);
   assert.equal(got.tooLong, "no tmpfs for the profile, or its path is too long");
   assert.equal(got.left, 2, "the two folders that fit stay; the one too long is removed");
   assert.ok(got.longest <= got.limit, `${got.longest} > ${got.limit}`);
@@ -305,6 +326,12 @@ class Probe:
     same way, the same plan, and the real phase's check of the private path and its length."""
     def __init__(self, base, node, chrome):
         assert os.path.isabs(node) and os.path.isabs(chrome), (node, chrome)
+        on = os.open(base, os.O_RDONLY | os.O_DIRECTORY)  # A missing folder fails here, as in the real one.
+        try:
+            if not P["_on_ext4"](on):  # CAPTURE's capture store refuses anything but ext4.
+                raise subprocess.CalledProcessError(1, [node, "--input-type=module"])
+        finally:
+            os.close(on)
         self.base, self.node, self.chrome, self.private = base, node, chrome, base + "/private"
         for name in ("private", "scratch"):
             os.mkdir(f"{base}/{name}", 0o700)
@@ -342,6 +369,7 @@ class Probe:
                 os.kill(os.getpid(), getattr(signal, D.get("sig", "SIGTERM")))  # Outside the launcher, once it has returned.
 
 made, runs = [], []
+BASE, DISK = D["shm"] + "/base", D["dir"] + "/stores"
 def display(base):
     made.append(P["PrivateX"](base, xvfb=D["dir"] + "/bin/Xvfb", tmp=D["dir"]))
     return made[-1]
@@ -364,12 +392,12 @@ if D.get("popenSignal"):
         return child
     subprocess.Popen = popen
 if D.get("report"):
-    code = P["run_probe"](lambda signals, progress: P["scenarios"]("/node", "/chrome", D["dir"] + "/base", BP,
-        browser_phase=phase, make_display=display, signals=signals, progress=progress), D["dir"] + "/base", {})
+    code = P["run_probe"](lambda signals, progress: P["scenarios"]("/node", "/chrome", BASE, BP, disk=DISK,
+        browser_phase=phase, make_display=display, signals=signals, progress=progress), (BASE, DISK), {})
     with open(D["dir"] + "/runs", "w") as f:
         json.dump({"code": code, "runs": len(runs), "servers": [m.server.pid for m in made if m.server]}, f)
     sys.exit(0)
-out, checks = P["scenarios"]("/node", "/chrome", D["dir"] + "/base", BP, browser_phase=phase, make_display=display)
+out, checks = P["scenarios"]("/node", "/chrome", BASE, BP, disk=DISK, browser_phase=phase, make_display=display)
 print(json.dumps({"checks": checks, "servers": [m.server.pid for m in made], "rules": {k: v.get("rule") for k, v in out.items() if type(v) is dict}}))
 `;
 
@@ -379,7 +407,7 @@ function report(data) {
 import json, os, runpy, socket, struct, sys, time
 P = runpy.run_path(${JSON.stringify(PROBE)})
 D = json.loads(sys.stdin.read())
-${DRY}`], { input: JSON.stringify({ root: ROOT, probe: PROBE, windows: 1, report: true, ...data }), encoding: "utf8",
+${DRY}`], { input: JSON.stringify({ root: ROOT, probe: PROBE, windows: 1, report: true, shm: SHM.get(data.dir), ...data }), encoding: "utf8",
     env: ENV, timeout: 60_000 });
   assert.equal(result.status, 0, result.stderr);
   return { ...result, ...JSON.parse(fs.readFileSync(path.join(data.dir, "runs"), "utf8")), report: JSON.parse(result.stdout) };
@@ -391,12 +419,13 @@ const running = dir => fs.readdirSync("/proc").filter(n => /^\d+$/.test(n)).filt
 
 test("dry run: every scenario passes with one window, and the rule refuses two", linux, t => {
   const dir = folder(t);
-  const good = py(DRY, { dir, root: ROOT, probe: PROBE, windows: 1 });
+  const good = py(DRY, { dir, shm: SHM.get(dir), root: ROOT, probe: PROBE, windows: 1 });
   assert.deepEqual(Object.entries(good.checks).filter(([, ok]) => ok !== true), []);
   assert.equal(Object.keys(good.checks).length, 13);
   for (const pid of good.servers) assert.equal(alive(pid), false);
   // The control: Chrome showing two windows fails the one-window checks, and only those.
-  const two = py(DRY, { dir: folder(t), root: ROOT, probe: PROBE, windows: 2 });
+  const second = folder(t);
+  const two = py(DRY, { dir: second, shm: SHM.get(second), root: ROOT, probe: PROBE, windows: 2 });
   assert.deepEqual(two.rules, { opens: "more-than-one-window", closed: "more-than-one-window", crashed: "more-than-one-window",
     second: "more-than-one-window", displayLost: "more-than-one-window" });
   assert.equal(two.checks["one window, made by the browser, with the page's title"], false);
@@ -415,7 +444,7 @@ test("a stop signal between or during launches ends the run after that launch, a
     assert.deepEqual(running(dir), [], when);
     assert.deepEqual(fs.readdirSync(dir).filter(n => /^\.X\d+-lock$/.test(n)), [], when);
     assert.deepEqual(fs.readdirSync(path.join(dir, ".X11-unix")), [], when);
-    assert.equal(fs.existsSync(path.join(dir, "base")), false, `${when}: the folder with the cookie is gone`);
+    assert.ok(removed(dir), `${when}: the folders, one with the cookie, are gone`);
   }
 });
 
@@ -465,7 +494,7 @@ test("a stop signal right after the display server's fork still stops it and lea
     for (const pid of got.servers) assert.equal(alive(pid), false, sig);
     assert.deepEqual(running(dir), [], sig);
     assert.deepEqual(fs.readdirSync(dir).filter(n => /^\.X\d+-lock$/.test(n)), [], sig);
-    assert.equal(fs.existsSync(path.join(dir, "base")), false, sig);
+    assert.ok(removed(dir), sig);
   }
 });
 
@@ -497,5 +526,5 @@ test("an unexpected error in a launch still removes the display, its lock and th
   assert.deepEqual(running(dir), []);
   assert.deepEqual(fs.readdirSync(dir).filter(n => /^\.X\d+-lock$/.test(n)), []);
   assert.deepEqual(fs.readdirSync(path.join(dir, ".X11-unix")), []);
-  assert.equal(fs.existsSync(path.join(dir, "base")), false);
+  assert.ok(removed(dir));
 });
