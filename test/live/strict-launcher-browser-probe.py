@@ -227,8 +227,8 @@ class Probe:
                     self.scan(scope)
                 return viewed(seconds)
 
-            def minted(seconds):
-                url = mint(seconds)
+            def minted(seconds, phrase):
+                url = mint(seconds, phrase)
                 self.nonce = url.partition("#n=")[2].encode()
                 return url
             published.mint, published.viewed = minted, watched
@@ -257,7 +257,7 @@ class Probe:
         profile = self.browser["_Profile"](tempfile.mkdtemp(prefix="b-", dir=self.private))
         browser = self.browser["_own_browser"](context, self.checked(self.chrome, (), False), ())
         scope = self.browser["_own_scope"](context, browser, profile, lasting=False)
-        scope.open(url)
+        scope.open(url, None)
         until = time.monotonic() + 15
         while not done(self.requests(start)) and time.monotonic() < until:
             self.scan(scope.process.pid)
