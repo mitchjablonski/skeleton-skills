@@ -106,12 +106,33 @@ def valid_isolation():
         "browser_opener": {"ok": True},
     }
 
+def valid_display():
+    return {
+        "platform": "Linux",
+        "display_vars": {
+            "sandbox": [],
+            "control": {"injected": ["DISPLAY", "WAYLAND_DISPLAY"], "observed": ["DISPLAY", "WAYLAND_DISPLAY"]},
+        },
+        "display_paths": {
+            "checked": ["/tmp/.X11-unix", "/mnt/wslg"],
+            "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2},
+            "control_present": True,
+        },
+        "abstract_probe": {
+            "status": "ok",
+            "sandbox_errno": 111,
+            "control_result": "connected",
+        },
+        "cleanup": "stopped",
+    }
+
 def make_ok_preflight(**overrides):
     kwargs = {
         "expected_receipt": valid_receipt(),
         "observe_runtime": lambda p, c: valid_receipt(),
         "observe_seccomp": lambda c: valid_seccomp(),
         "observe_isolation": lambda c: valid_isolation(),
+        "observe_display": lambda c: valid_display(),
         "node_path": DATA["nodeBin"],
         "allow_self_owned_node": True,
         "browser_path": DATA["nodeBin"],  # Any ELF file will do.
@@ -168,7 +189,11 @@ with tempfile.TemporaryDirectory() as root:
                   nodePath=DATA["nodeBin"], browserPath=elf, runtimeReceipt=valid_receipt())
     options = dict(fingerprint=valid_receipt()["fingerprint_sha256"], opens="skeleton",
                    observe_runtime=observe, observe_seccomp=lambda c: valid_seccomp(),
-                   observe_isolation=lambda c: valid_isolation())
+                   observe_isolation=lambda c: valid_isolation(), observe_display=lambda c: valid_display())
+    assert bind(config, **dict(options, observe_display=None)) is None
+    invalid_display = bind(config, **dict(options, observe_display=lambda c: {}))
+    assert run_with({"preflight":invalid_display.preflight}) == refusal("preflight", "evidence-invalid", "not-started")
+    assert not calls
     for bad in (None, [], "{}", {}):
         assert bind(bad, **options) is None
     for key in config:
@@ -314,6 +339,20 @@ for check_name, code in [
 ]:
     iso = {**valid_isolation(), check_name: {"ok": False, "code": code}}
     assert run_with({"preflight": make_ok_preflight(observe_isolation=lambda c, o=iso: o)}) == refusal("preflight", code, "not-started"), check_name
+
+# Missing observe_display, exceptions, failed evaluations, and unproven display cleanup refuse cleanly.
+assert run_with({"preflight": make_ok_preflight(observe_display=None)}) == refusal("preflight", "prerequisite-unavailable", "not-started")
+for exc, expected_code in [(TimeoutError("t"), "deadline-exceeded"), (RuntimeError("boom"), "step-failed")]:
+    def disp_raiser(c, e=exc): raise e
+    assert run_with({"preflight": make_ok_preflight(observe_display=disp_raiser)}) == refusal("preflight", expected_code, "not-started")
+for bad_disp, expected_code, expected_cleanup in [
+    (None, "evidence-invalid", "not-started"),
+    ({**valid_display(), "platform": "Darwin"}, "prerequisite-unavailable", "not-started"),
+    ({**valid_display(), "display_vars": {**valid_display()["display_vars"], "sandbox": ["DISPLAY"]}}, "step-failed", "not-started"),
+    ({**valid_display(), "abstract_probe": {**valid_display()["abstract_probe"], "status": "timeout"}}, "deadline-exceeded", "not-started"),
+    ({**valid_display(), "cleanup": "unproven"}, "step-failed", "unproven"),
+]:
+    assert run_with({"preflight": make_ok_preflight(observe_display=lambda c, o=bad_disp: o)}) == refusal("preflight", expected_code, expected_cleanup), bad_disp
 
 # X13 seccomp refusals and observer exceptions.
 for bad_obs, expected_code in [
@@ -553,7 +592,8 @@ assert pub["runtimeFingerprintSha256"] == expected_r["fingerprint_sha256"]
 assert pub["runtimeReceipt"] == expected_r
 assert pub["node"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "version": DATA["nodeVersion"], "allowSelfOwned": True}
 assert pub["browser"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}
-assert pub["isolation"] == {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}
+assert pub["isolation"] == {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}
+assert pub["display"] == {"check": "n4-display"}
 assert pub["seccomp"] == {"check": "x13-seccomp", "arch": "x86_64", "programSha256": EXPECTED_BPF_SHA}
 `, { writableNode, writableSha, symNode, missingNode, projDir, projNode, projNodeSha, groupDirNode, groupDirNodeSha });
   } finally {
@@ -1117,7 +1157,7 @@ config = dict(projectIdentity=dict(d["projectIdentity"], path=DATA["project"]),
               browserPath=os.path.realpath(sys.executable), runtimeReceipt=valid_receipt())
 host = bind(config, fingerprint=valid_receipt()["fingerprint_sha256"], opens="fill",
             observe_runtime=lambda p,c: valid_receipt(), observe_seccomp=lambda c: valid_seccomp(),
-            observe_isolation=lambda c: valid_isolation())
+            observe_isolation=lambda c: valid_isolation(), observe_display=lambda c: valid_display())
 assert run_with({"preflight":pf_ok, "directories":host.directories, "history":inspect_dirs}) == refusal("history", "step-failed", "stopped")
 bound = seen["d"]
 assert bound["history"] == d["history"] and bound["storePlan"]["project"] == DATA["project"]

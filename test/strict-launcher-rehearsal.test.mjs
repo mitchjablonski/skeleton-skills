@@ -102,6 +102,10 @@ filters = {"platform": "Linux", "arch": "x86_64", "filter_bytes": seccomp["secco
     "probe": {"status": "ok", "seccomp_mode": 2, "parent_filters": 0, "probe_filters": 1, "vsock_errno": seccomp["EAFNOSUPPORT"],
               "io_uring_errno": seccomp["ENOSYS"], "cleanup": "stopped"}}
 isolation = {name: {"ok": True} for name in ("interop", "mnt", "session_bus", "browser_opener")}
+display = {"platform": "Linux",
+    "display_vars": {"sandbox": [], "control": {"injected": ["DISPLAY", "WAYLAND_DISPLAY"], "observed": ["DISPLAY", "WAYLAND_DISPLAY"]}},
+    "display_paths": {"checked": ["/tmp/.X11-unix", "/mnt/wslg"], "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "control_present": True},
+    "abstract_probe": {"status": "ok", "sandbox_errno": 111, "control_result": "connected"}, "cleanup": "stopped"}
 
 def ok(c):
     return {"phase": c.phase, "ok": True}
@@ -173,7 +177,7 @@ def real(**host):
                 "generation": generation, "updates": authority["updates"]}
     return {
         "preflight": load("launcher-preflight")["make_preflight"](expected_receipt=host["receipt"], observe_runtime=lambda p, c: receipt,
-            observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, node_path=D["node"],
+            observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, observe_display=lambda c: display, node_path=D["node"],
             excluded_roots=(base + "/store", base + "/project"), allow_self_owned_node=True,
             browser_path=host["browser"], allow_self_owned_browser=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
