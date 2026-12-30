@@ -887,25 +887,24 @@ result = [approval(), started]`), [[["authority", "evidence-invalid", "stopped"]
 result = [approval(between=lambda c: settle()), started]`), [[["authority", "store-outcome-unknown", "retained"], null, "closed", null], []]);
 });
 
-// Today's behaviour. Codex has been asked to change both.
-test("a failed capture and an ended session both leave an operator to settle it", t => {
-  const unsettled = `[["stop", "store-outcome-unknown", "unproven"], None, "open", None]`;
+// A failed capture writes nothing and says so, and this command can't end a session.
+test("a failed capture and an attempt to end the session both leave the record closed and unchanged", t => {
+  const unchanged = `[None, FIRST, "closed", None]`;
   const f = approval(t);
   f.approval(String.raw`
 def unreadable(c, made, console):
     os.symlink("plan.js", ${JSON.stringify(path.join(f.places.project, "link"))})
     with open(${JSON.stringify(f.record)}) as file:
         before = file.read()
-    assert approve(console) == UNAVAILABLE
+    assert approve(console) == {"kind": "refused", "reason": "capture-failed", "requestId": "approve"}
     with open(${JSON.stringify(f.record)}) as file:
-        assert file.read() == before, "nothing was written, though the answer can't say so"
-    os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})
-    assert approve(console) == UNAVAILABLE, "and this run can't approve any more"
+        assert file.read() == before, "nothing was written"
+    os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})  # Repaired, but not retried in this run.
 found = approval(unreadable)
-assert found == ${unsettled}, found
+assert found == ${unchanged} and record()["selection"] == FIRST, ("left without trying again", found)
 def ends(c, made, console):
-    assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
+    assert console.call("endSession", requestId="end") == {"kind": "rejected", "code": "invalid-transition", "requestId": "end"}
 found = approval(ends)
-assert found == ${unsettled}, found
+assert found == ${unchanged} and record()["selection"] == FIRST, ("end refused", found)
 result = None`);
 });
