@@ -66,9 +66,12 @@ def _preflight(context):
 
 
 def _history(context, opens):
-    history = _published(context, "history", _HISTORY_KEYS, "strict-launcher-history/v1")
+    # Only the approval command's history takes the final selection from its stop.
+    keys = _HISTORY_KEYS | {"closeAt"} if opens == "skeleton" else _HISTORY_KEYS
+    history = _published(context, "history", keys, "strict-launcher-history/v1")
     selection, enrollment = history["selection"], history["enrollment"]
     _require(_HISTORY["_valid_selection"](selection) and selection["phase"] == opens
+             and (opens == "fill" or callable(history["closeAt"]))
              and _HISTORY["_valid_identity"](history["projectIdentity"])
              and type(enrollment) is dict and set(enrollment) == _ENROLLMENT
              and enrollment["authorityInstanceId"] == selection["authorityInstanceId"]
