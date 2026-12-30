@@ -17,6 +17,12 @@ def _unique(pairs):
     return value
 
 
+def _reject_number(_token):
+    # Only integers occur in the host schema. Reject nonstandard constants
+    # and exponent overflow before any values reach the factory.
+    raise ValueError()
+
+
 def _location(fd):
     path = os.readlink(f"/proc/self/fd/{fd}")
     if (not _safe(path) or not os.path.samestat(os.stat(path), os.fstat(fd))):
@@ -31,7 +37,8 @@ def make_private_host(directory_fd, **policy):
     try:
         with _private_file(directory_fd, "launcher-config.json") as (data, unchanged):
             path = _location(directory_fd)
-            config = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+            config = json.loads(data.decode("utf-8"), object_pairs_hook=_unique,
+                                parse_constant=_reject_number, parse_float=_reject_number)
             host = _HOST["make_host"](config, **policy)
             if host is None:
                 return None
