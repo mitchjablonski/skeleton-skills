@@ -103,7 +103,10 @@ def scan(pid_namespace, since):
 class AgentStopOwner:
     """One per launcher run. `observers` are the host's trusted checks, each
     called as observer(context, generation) and counted only if literally true:
-    the runtime, the review window and the listener."""
+    the runtime, the review window and the listener. `verify` must build its
+    pin from `owner.InitPin`: each runpy load of this file has its own class."""
+
+    InitPin = InitPin
 
     def __init__(self, observers, *, grace_seconds=GRACE_SECONDS, census=scan):
         if (type(observers) is not tuple or not observers or not all(callable(o) for o in observers)
@@ -132,13 +135,19 @@ class AgentStopOwner:
 
     def terminate(self, namespace):
         """Force the stop. Never reaps. Before the init is pinned only the wrapper
-        can be reached, and `exited` keeps the stop unproven."""
-        pin = _pin(namespace)
+        can be reached, and `exited` keeps the stop unproven. Once exit is
+        latched it does nothing: after retire the pidfd number may be reused."""
+        entry = self._entry(namespace)
+        if entry is not None and entry[3]:
+            return
+        pin, failure = _pin(namespace), None
         if pin is not None:
             try:
                 signal.pidfd_send_signal(pin.pidfd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except OSError as error:
+                failure = error  # Still signal the wrapper, then report it.
         wrapper = namespace.wrapper
         # Popen.kill would poll and reap. Unreaped, the pid can't be reused.
         if wrapper.returncode is None:
@@ -146,6 +155,8 @@ class AgentStopOwner:
                 os.kill(wrapper.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        if failure is not None:
+            raise failure
 
     def exited(self, namespace):
         """True once proven and reaped here; False while the wrapper runs; None
@@ -181,8 +192,8 @@ class AgentStopOwner:
     def request_stop(self, namespace, started, deadline):
         """SIGTERM to the init, then SIGKILL after the grace period. A PID 1
         without a handler ignores SIGTERM, so "forced" is the usual answer."""
-        pin, now = _pin(namespace), time.monotonic()
-        if (pin is None or self._entry(namespace) is None or not _clock(started) or not _clock(deadline)
+        pin, now, entry = _pin(namespace), time.monotonic(), self._entry(namespace)
+        if (pin is None or entry is None or entry[4] or not _clock(started) or not _clock(deadline)
                 or not started <= now < deadline):
             raise RuntimeError("stop unavailable")
         grace = min(started + self._grace, deadline)
@@ -202,8 +213,8 @@ class AgentStopOwner:
     def prove(self, namespace, deadline):
         """Independent evidence: the init exited and the namespace is empty by
         the deadline. Never reaps; the adapter then waits on `exited`."""
-        pin = _pin(namespace)
-        if pin is None or self._entry(namespace) is None or not _clock(deadline):
+        pin, entry = _pin(namespace), self._entry(namespace)
+        if pin is None or entry is None or entry[4] or not _clock(deadline):
             return False
         try:
             if not _gone(pin.pidfd, deadline - time.monotonic()):

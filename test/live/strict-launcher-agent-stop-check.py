@@ -36,10 +36,11 @@ def find_init(wrapper, deadline):
     return None
 
 
-def launch(owner, generation, *, pin=True):
+def launch(owner, generation, started, *, pin=True):
     wrapper = subprocess.Popen([BWRAP, "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
                                 "--proc", "/proc", "--dev", "/dev", "--", "/bin/sleep", "60"],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={})
+    started.append(wrapper)  # Before anything that can fail, so cleanup always finds it.
     ns = SimpleNamespace(wrapper=wrapper, gate=None, wrapper_started=None, init=None, release_attempted=False)
     owner.own(ns, generation, SimpleNamespace(close=lambda: None))
     init = find_init(wrapper, time.monotonic() + 5)
@@ -47,7 +48,7 @@ def launch(owner, generation, *, pin=True):
         raise RuntimeError("no namespace init")
     if pin:
         pidfd = os.pidfd_open(init)
-        ns.init = STOP["InitPin"](init, pidfd, STOP["_started"](init), os.readlink(f"/proc/{init}/ns/pid"),
+        ns.init = owner.InitPin(init, pidfd, STOP["_started"](init), os.readlink(f"/proc/{init}/ns/pid"),
                                   STOP["_started"](init))
     return ns, init
 
@@ -70,8 +71,7 @@ def main():
     owner, started, failures = STOP["AgentStopOwner"]((lambda c, g: True,), grace_seconds=0.5), [], []
     try:
         generation = object()
-        ns, _ = launch(owner, generation)
-        started.append(ns.wrapper)
+        ns, _ = launch(owner, generation, started)
         begin = time.monotonic()
         path = owner.request_stop(ns, begin, begin + 10)
         proved = owner.prove(ns, time.monotonic() + 5)
@@ -84,8 +84,7 @@ def main():
             failures.append(f"stop: path={path} proved={proved} code={ns.wrapper.returncode} left={len(census)}")
 
         # Partial start: the wrapper is killed before its init is pinned.
-        partial, init = launch(owner, object(), pin=False)
-        started.append(partial.wrapper)
+        partial, _ = launch(owner, object(), started, pin=False)
         owner.terminate(partial)
         time.sleep(0.5)
         if owner.exited(partial) is not None or partial.wrapper.returncode is not None:

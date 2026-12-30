@@ -127,7 +127,8 @@ authorize recovery after host death.
 slot uses it yet. The host's `start` must call `own(namespace, generation,
 workspace)` before it returns the handle, with interruptions held. The init
 pin is `InitPin(pid, pidfd, started, pid_namespace, since)`, set by `verify`.
-Codex may still change its shape.
+`verify` must build it from `owner.InitPin`: each load of the file has its
+own class, and a pin of another class is refused. Codex may still change its shape.
 
 - `exited` is the only reaper. It answers False while the wrapper runs. It
   answers None while the init's pidfd hasn't reported exit or the pid
@@ -136,7 +137,9 @@ Codex may still change its shape.
   reap the wrapper and latch True. Interruptions are held across reap and latch.
 - `terminate` sends SIGKILL to the init through its pidfd and to the
   unreaped wrapper. It never reaps. Before the pin, only the wrapper can be
-  reached and the stop stays unproven.
+  reached and the stop stays unproven. Once exit is latched it does nothing,
+  because after `retire` the pidfd number may belong to something else. If
+  the init signal fails, it still signals the wrapper, then reports the error.
 - `request_stop` sends SIGTERM through the init's pidfd. It answers
   "graceful" only if exit is proven within the grace period, otherwise it
   forces the stop and answers "forced". A PID 1 without a handler ignores
@@ -145,7 +148,8 @@ Codex may still change its shape.
   It never reaps.
 - `retire(context, generation)` needs the latched exit. It closes the init's
   pidfd and releases the stage pins, once. It does not close the lease: only
-  the history release does, after every exit is proven.
+  the history release does, after every exit is proven. After it,
+  `request_stop` and `prove` refuse.
 - `current` is literal true only when each trusted observer (runtime, review
   window, listener) answers literal true.
 

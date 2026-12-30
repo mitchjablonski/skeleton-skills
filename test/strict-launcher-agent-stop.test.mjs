@@ -210,3 +210,75 @@ except ValueError:
 `);
   assert.deepEqual(out, { current: [true, false, false], built: [false, false, false], bool_grace: false });
 });
+
+test('after retire, a reused pidfd number is never signalled and stop refuses', linux, () => {
+  const out = python(String.raw`
+o, g = owner(grace_seconds=0.1), object()
+ns = launch('ignore')
+o.own(ns, g, Stage())
+start = time.monotonic()
+o.request_stop(ns, start, start + 5)
+deadline = time.monotonic() + 5
+while o.exited(ns) is not True and time.monotonic() < deadline:
+    time.sleep(0.01)
+out['retire'] = o.retire(Ctx(), g)
+other = subprocess.Popen(['/bin/sleep', '60'], env={})
+started_here.append(other)
+fd = os.pidfd_open(other.pid)
+if fd != ns.init.pidfd:
+    os.dup2(fd, ns.init.pidfd)
+    os.close(fd)
+o.terminate(ns)
+time.sleep(0.2)
+out['survives'] = other.poll() is None
+try:
+    o.request_stop(ns, time.monotonic(), time.monotonic() + 5)
+    out['request'] = 'answered'
+except RuntimeError:
+    out['request'] = 'refused'
+out['prove'] = o.prove(ns, time.monotonic() + 1)
+out['exited'] = o.exited(ns)
+`);
+  assert.deepEqual(out, { retire: true, survives: true, request: 'refused', prove: false, exited: true });
+});
+
+test('a failed init signal still kills the wrapper, then reports the error', linux, () => {
+  const out = python(String.raw`
+o = owner()
+ns = launch('ignore')
+o.own(ns, object(), Stage())
+os.close(ns.init.pidfd)
+try:
+    o.terminate(ns)
+    out['raised'] = None
+except OSError as error:
+    out['raised'] = error.errno == 9
+deadline = time.monotonic() + 5
+while not unreaped(ns.wrapper) and time.monotonic() < deadline:
+    time.sleep(0.01)
+out['wrapper_dead'] = unreaped(ns.wrapper)
+out['exited'] = o.exited(ns)
+`);
+  assert.deepEqual(out, { raised: true, wrapper_dead: true, exited: null });
+});
+
+test('only the owner\'s own InitPin class is a pin', linux, () => {
+  const out = python(String.raw`
+o = owner()
+out['same'] = o.InitPin is InitPin
+other = runpy.run_path(sys.argv[1] + 'strict-launcher-agent-stop.py')['InitPin']
+ns = launch('term')
+o.own(ns, object(), Stage())
+pin = ns.init
+ns.init = other(*pin)
+try:
+    o.request_stop(ns, time.monotonic(), time.monotonic() + 5)
+    out['foreign'] = 'answered'
+except RuntimeError:
+    out['foreign'] = 'refused'
+ns.init = o.InitPin(*pin)
+start = time.monotonic()
+out['own'] = o.request_stop(ns, start, start + 5)
+`);
+  assert.deepEqual(out, { same: true, foreign: 'refused', own: 'graceful' });
+});
