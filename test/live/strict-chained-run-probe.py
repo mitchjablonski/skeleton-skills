@@ -14,15 +14,15 @@ from pathlib import Path
 import platform
 import runpy
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+waiting_mounts = runpy.run_path(str(HERE.parent.parent / 'lib/strict-launcher-mounts.py'))['waiting_mounts']
+waiting_init = runpy.run_path(str(HERE.parent.parent / 'lib/strict-launcher-init.py'))['waiting_init']
 admission = runpy.run_path(str(HERE / 'strict-namespace-admission-probe.py'))
 actual = runpy.run_path(str(HERE / 'strict-actual-fill-probe.py'))
 checkpoint = actual['load']('chained_candidate', 'strict-candidate-probe.py').load_checkpoint()
@@ -41,77 +41,6 @@ CASES = {'finalize': None, 'finalize-exterior': 'FILL_EXTERIOR',
 def check(condition, message):
     if not condition:
         raise RuntimeError(message)
-
-
-class Mount(NamedTuple):
-    access: str
-    flags: str
-    propagation: str
-    kind: str
-    device: str
-    root: str
-
-
-def mount_table(pid):
-    """{mount point: Mount} from the kernel's list. A stacked mount refuses."""
-    table = {}
-    for line in Path(f'/proc/{pid}/mountinfo').read_text().splitlines():
-        fields, source = (part.split() for part in line.split(' - ', 1))
-        check(pid == 'self' or fields[4] not in table, 'stacked mount at ' + fields[4])
-        options, tags = fields[5].split(','), ' '.join(fields[6:])
-        table[fields[4]] = Mount(options[0], '+'.join(name for name in ('nosuid', 'nodev') if name in options) or 'none',
-                                 'shared' if 'shared:' in tags else 'slave' if 'master:' in tags else 'private',
-                                 source[0], fields[2], fields[3])
-    return table
-
-
-def mounts(pid, binds):
-    """Every mount in the namespace must be expected: its options, propagation, type, device and root."""
-    found, host = mount_table(pid), mount_table('self')
-    expected = {}
-    # Mounts Bubblewrap creates: the root must be the filesystem's own, on a device the host does not have mounted.
-    for point, flags, kind, root in (('/', 'nosuid+nodev', 'tmpfs', '/newroot'), ('/proc', 'nosuid+nodev', 'proc', '/'),
-                                     ('/dev', 'nosuid+nodev', 'tmpfs', '/'), ('/dev/pts', 'nosuid', 'devpts', '/'),
-                                     ('/tmp', 'nosuid+nodev', 'tmpfs', '/')):
-        device = found[point].device if point in found else None
-        check(device not in {mount.device for mount in host.values()}, 'host filesystem at ' + point)
-        expected[point] = Mount('rw', flags, 'private', kind, device, root)
-
-    def bound(access, source, flags='nosuid+nodev', propagation='private'):
-        real = os.path.realpath(source)
-        point = max((p for p in host if real == p or real.startswith(p.rstrip('/') + '/')), key=len)
-        root = os.path.normpath(os.path.join(host[point].root, os.path.relpath(real, point)))
-        return Mount(access, flags, propagation, host[point].kind, host[point].device, root)
-
-    sources = dict(binds)
-    for root in ('/usr', '/lib', '/lib64'):
-        if os.path.isdir(root):
-            sources[root] = ('ro', root)
-            # Bubblewrap binds recursively, so mounts the host has below these trees come too.
-            real = os.path.realpath(root)
-            sources.update({root + point[len(real):]: ('ro', point) for point in host if point.startswith(real + '/')})
-    for point, (access, source) in sources.items():
-        expected[point] = bound(access, source)
-    for name in ('null', 'zero', 'full', 'random', 'urandom', 'tty'):
-        # Device nodes keep their device, and Bubblewrap leaves them receiving mounts from a shared host /dev.
-        node = sources[f'/dev/{name}'] = ('rw', f'/dev/{name}')
-        expected[f'/dev/{name}'] = bound(*node, 'nosuid', 'slave' if host.get('/dev', host['/']).propagation == 'shared' else 'private')
-    for point, (_, source) in sources.items():
-        check(os.path.samestat(os.stat(f'/proc/{pid}/root{point}'), os.stat(source)), 'unexpected source at ' + point)
-    check(found == expected, 'unexpected mounts: ' + json.dumps(sorted(set(found.items()) ^ set(expected.items()))))
-    return {point: ' '.join(value) for point, value in sorted(found.items())}
-
-
-def descriptors(pid):
-    """The waiting init process holds only /dev/null."""
-    found = {}
-    for name in os.listdir(f'/proc/{pid}/fd'):
-        link = f'/proc/{pid}/fd/{name}'
-        info = os.stat(link)
-        null = stat.S_ISCHR(info.st_mode) and (os.major(info.st_rdev), os.minor(info.st_rdev)) == (1, 3)
-        found[name] = '/dev/null' if null else os.readlink(link)
-    check(found == dict.fromkeys('012', '/dev/null'), 'unexpected descriptors: ' + json.dumps(found))
-    return found
 
 
 class ClientDescriptors:
@@ -211,17 +140,34 @@ def isolation(fill, binds):
     pid = fill.init_pid
     proc = Path('/proc') / str(pid)
     interfaces = [line.split(':')[0].strip() for line in (proc / 'net/dev').read_text().splitlines()[2:]]
-    environ = {entry.split(b'=')[0].decode() for entry in (proc / 'environ').read_bytes().split(b'\0') if entry}
+    init = waiting_init(pid, fill.init_fd)
+    check(init is not None, 'waiting namespace init evidence unavailable')
     found = {
         'separateNetwork': os.readlink(proc / 'ns/net') != os.readlink('/proc/self/ns/net') and interfaces == ['lo'],
         'noDesktopReachable': not lifecycle['desktop_reachable'](pid),
-        'vsockFilterInstalled': lifecycle['seccomp_filter_count'](pid) > lifecycle['seccomp_filter_count']('self'),
-        'noInheritedEnvironment': environ <= {'PWD'},
+        'vsockFilterInstalled': init['addedFilters'] == 1,
+        'noInheritedEnvironment': init['noInheritedEnvironment'],
         'onlyDisposableHome': (os.listdir(proc / 'root/home') == ['agent'] and os.listdir(proc / 'root/home/agent') == ['.claude']
                                and os.listdir(proc / 'root/home/agent/.claude') == []),
     }
     check(all(found.values()), 'isolation unavailable: ' + json.dumps(found))
-    return {**found, 'mounts': mounts(pid, binds), 'descriptors': descriptors(pid)}
+    table = waiting_mounts(pid, fill.init_fd, binds)
+    check(table is not None, 'waiting namespace mounts unavailable')
+    return {**found, 'mounts': table, 'descriptors': init['descriptors']}
+
+
+def initial_progress(fd):
+    """One nonblocking sample. Only a prefix of the fixed sequence is evidence."""
+    try:
+        observed = os.read(fd, 16)
+    except BlockingIOError:
+        observed = b''
+    except OSError:
+        return {}
+    if not (b'R' + b'[]' * 7).startswith(observed):
+        return {}
+    return {'authorityInputObserved': bool(observed), 'authoritySyncsStarted': observed.count(b'['),
+            'authoritySyncsFinished': observed.count(b']')}
 
 
 class ChainedLauncher(admission['NamespaceLauncher']):
@@ -229,6 +175,26 @@ class ChainedLauncher(admission['NamespaceLauncher']):
         super().__init__(node, scratch, check_pins, 'stubborn', protected=True, finalization=True)
         self.client, self.case = client, case
         self.owned, self.receipt = ExitStack(), None
+        self.progress = None
+
+    def spawn(self, command, fds=()):
+        if command[1:3] != [capture['WORKER'], 'managed-authority']:
+            return super().spawn(command, fds)
+        check(len(command) == 7, 'expected an authority readiness report')
+        self.progress, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.owned.callback(os.close, self.progress)
+        try:
+            return super().spawn([*command, str(writer)], (*fds, writer))
+        finally:
+            os.close(writer)
+
+    def initial_report(self, generation):
+        try:
+            return super().initial_report(generation)
+        except terminal_host['TerminalReadFailure'] as exc:
+            if self.progress is not None:
+                exc.read_progress.update(initial_progress(self.progress))
+            raise
 
     def launch_namespace(self, label, stage, workspace):
         check(stage is not None and workspace.capture_ready(), 'stage unavailable')
@@ -374,6 +340,16 @@ def run_cases(scratch, run, cases=CASES):
     try:
         for case in cases:
             runs.append(run(case))
+    except terminal_host['TerminalReadFailure'] as exc:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        if hasattr(exc, 'cleanup_error'):
+            raise
+        # Use only the original failure observation. Never sample a second
+        # time after cleanup, or include any terminal contents in the report.
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.phase, 'consoleAgeMs': exc.age_ms, 'consoleExitStatus': exc.status,
+                          **exc.read_progress}))
+        raise SystemExit(1)
     except admission['FinalizationReportTimeout'] as exc:
         print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
         if hasattr(exc, 'cleanup_error'):

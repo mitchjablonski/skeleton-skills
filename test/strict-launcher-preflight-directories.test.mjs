@@ -165,6 +165,92 @@ function runPy(code, data = {}) {
   return res.stdout;
 }
 
+plainTest("one trusted host binds paths, receipt and exact enrollment pins without accepting policy overrides", linux, () => {
+  runPy(String.raw`
+bind = runpy.run_path("lib/strict-launcher-host.py")["make_host"]
+calls = []
+def observe(pins, context):
+    calls.append(pins)
+    return valid_receipt()
+
+with tempfile.TemporaryDirectory() as root:
+    project, store, scratch, index = [root + "/" + name for name in ("project", "store", "tmp", "index")]
+    for p in (project, store, scratch, index):
+        os.mkdir(p, 0o700)
+    st = os.stat(project)
+    identity = {"path": project, "dev": st.st_dev, "ino": st.st_ino}
+    selection = dict(projectId="p", sessionId="s", reviewRoundId="r", authorityInstanceId="d"*64,
+                     reviewVersion="a"*64, captureVersion="b"*64, phase="skeleton", revision=0)
+    # Use the resolved system interpreter like the pinned-executable tests below.
+    # A utility such as /usr/bin/true can be a symlink or a wrapper on CI.
+    elf = os.path.realpath(sys.executable)
+    config = dict(projectIdentity=dict(identity), selection=dict(selection), enrollmentIndex=index,
+                  storeParent=store, scratchParent=scratch, privateParent=scratch,
+                  nodePath=DATA["nodeBin"], browserPath=elf, runtimeReceipt=valid_receipt())
+    options = dict(fingerprint=valid_receipt()["fingerprint_sha256"], opens="skeleton",
+                   observe_runtime=observe, observe_seccomp=lambda c: valid_seccomp(),
+                   observe_isolation=lambda c: valid_isolation())
+    for bad in (None, [], "{}", {}):
+        assert bind(bad, **options) is None
+    for key in config:
+        assert bind({k:v for k,v in config.items() if k != key}, **options) is None, key
+    for delta in (dict(savedStop=None), dict(allowSelfOwned=True), dict(firstEnrollment=True),
+                  dict(storeParent="relative"), dict(privateParent="/tmp/../work"), dict(scratchParent=None),
+                  dict(enrollmentIndex="/etc/\nindex"), dict(nodePath="/node\ud800"),
+                  dict(scratchParent=store), dict(enrollmentIndex=project+"/child"),
+                  dict(privateParent=index), dict(nodePath=scratch+"/node"), dict(browserPath=project),
+                  dict(selection=dict(selection, revision=False)), dict(projectIdentity=dict(identity, ino=True)),
+                  dict(runtimeReceipt={**valid_receipt(), "extra":False})):
+        assert bind({**config, **delta}, **options) is None, delta
+    for delta in (dict(fingerprint="0"*64), dict(opens="fill"), dict(observe_runtime=None)):
+        assert bind(config, **{**options, **delta}) is None
+    other = receipt_from_obs({**base_obs(), "client_role":"node-channel-control"})
+    assert bind(dict(config, runtimeReceipt=other), **dict(options, fingerprint=other["fingerprint_sha256"])) is None
+    assert bind(dict(config, selection=dict(selection, phase="fill")), **dict(options, opens="fill"))
+    # Descriptor verification only. Neither stand-in executable is run.
+    with open(elf, "rb") as binary:
+        approved = valid_receipt(hashlib.sha256(binary.read()).hexdigest())
+    observed = [approved, valid_receipt()]
+    ready = bind(dict(config, nodePath=elf, runtimeReceipt=approved),
+                 **dict(options, fingerprint=approved["fingerprint_sha256"],
+                        observe_runtime=lambda p,c: observed.pop(0)))
+    def next_phase(c):
+        pf = c.published("preflight")
+        assert pf["node"]["allowSelfOwned"] is False and pf["browser"]["allowSelfOwned"] is False
+        assert pf["runtimeFingerprintSha256"] == approved["fingerprint_sha256"]
+        return {"phase":"directories", "ok":False, "code":"prerequisite-unavailable"}
+    adapters = {"preflight":ready.preflight, "directories":next_phase}
+    first = run_with(adapters)
+    assert first == refusal("directories", "prerequisite-unavailable", "not-started"), first
+    second = run_with(adapters)
+    assert second == refusal("preflight", "evidence-invalid", "not-started"), second
+    host = bind(config, **options)
+    # Neither caller mutation nor a consumer of pins can change a later selection.
+    config["selection"]["revision"] = 7
+    config["projectIdentity"]["path"] = scratch
+    config["runtimeReceipt"]["descriptor"]["node_sha256"] = "0"*64
+    host.pins(None)["selection"].clear()
+    assert host.pins(None) == dict(selection=selection, projectIdentity=identity, enrollmentIndex=index)
+    for _ in range(2):
+        # A non-root-owned node under /var/tmp cannot pass the real executable check.
+        result = run_with({"preflight":host.preflight})
+        assert result == refusal("preflight", "evidence-invalid", "not-started"), result
+    assert len(calls) == 2 and all(p["node_sha256"] == DATA["nodeSha"] for p in calls)
+    os.chmod(index, 0o755)
+    assert run_with({"preflight":host.preflight}) == refusal("preflight", "evidence-invalid", "not-started")
+    os.chmod(index, 0o700)
+    os.rename(index, index+"-real")
+    os.symlink(index+"-real", index)
+    assert run_with({"preflight":host.preflight}) == refusal("preflight", "evidence-invalid", "not-started")
+    os.unlink(index)
+    os.rename(index+"-real", index)
+    os.rename(project, project+"-old")
+    os.mkdir(project, 0o700)
+    assert run_with({"preflight":host.preflight}) == refusal("preflight", "evidence-invalid", "not-started")
+    assert len(calls) == 2 and not os.listdir(scratch) and not os.listdir(store)
+`);
+});
+
 plainTest("preflight default slot, X13, isolation, runtime, and pinned-node refusals return exact codes and cleanup states", linux, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "strict-pf-test-"));
   fs.chmodSync(tmp, 0o700);
@@ -1019,6 +1105,29 @@ assert d["history"] == {
 assert d["stagePath"] == os.path.join(DATA["scratch"], "stage")
 assert seen["stageReady"] is False
 assert not os.path.exists(DATA["scratch"]) and not os.path.exists(DATA["privateDir"]) and os.path.isdir(DATA["historyRoot"])
+
+# The host delegates fresh names and the durable reopen to the real directories adapter.
+# The test preflight supplies the test-owned Node binary that runs the history probe.
+bind = runpy.run_path("lib/strict-launcher-host.py")["make_host"]
+index = DATA["scratch"] + "-index"
+os.mkdir(index, 0o700)
+os.mkdir(DATA["scratch"], 0o700)
+config = dict(projectIdentity=dict(d["projectIdentity"], path=DATA["project"]),
+              selection=dict(projectId="p", sessionId="s", reviewRoundId="r", authorityInstanceId="d"*64,
+                             reviewVersion="a"*64, captureVersion="b"*64, phase="fill", revision=1),
+              enrollmentIndex=index, storeParent=DATA["storeParent"], scratchParent=DATA["scratch"],
+              privateParent=os.path.dirname(DATA["privateDir"]), nodePath=DATA["nodeBin"],
+              browserPath=os.path.realpath(sys.executable), runtimeReceipt=valid_receipt())
+host = bind(config, fingerprint=valid_receipt()["fingerprint_sha256"], opens="fill",
+            observe_runtime=lambda p,c: valid_receipt(), observe_seccomp=lambda c: valid_seccomp(),
+            observe_isolation=lambda c: valid_isolation())
+assert run_with({"preflight":pf_ok, "directories":host.directories, "history":inspect_dirs}) == refusal("history", "step-failed", "stopped")
+bound = seen["d"]
+assert bound["history"] == d["history"] and bound["storePlan"]["project"] == DATA["project"]
+assert os.path.dirname(bound["storePlan"]["scratch"]) == DATA["scratch"]
+assert os.path.dirname(bound["privatePath"]) == config["privateParent"]
+assert host.pins(None)["projectIdentity"] == dict(bound["projectIdentity"], path=bound["storePlan"]["project"])
+assert not os.listdir(DATA["scratch"]) and not os.listdir(config["privateParent"])
 `, { storeParent, project, scratch, privateDir, historyRoot });
 });
 
