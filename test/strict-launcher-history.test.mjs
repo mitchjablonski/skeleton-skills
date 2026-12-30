@@ -353,7 +353,7 @@ result = [result, record()["status"], subprocess.run(["/usr/bin/pgrep", "-P", st
     ["a false answer", `if (step === "close") { process.stdout.write('"history-refused"'); process.exit(0); }`],
     ["no answer", hangs], ["no answer within the launcher's own limit", hangs]]) {
     f.shim(fault);
-    assert.deepEqual(ends(`h["make_history"].__globals__["${name.endsWith("limit") ? "_LAUNCHER_SECONDS" : "_RELEASE_SECONDS"}"] = ${hangs === fault ? 1 : 9.8}
+    assert.deepEqual(ends(`h["make_history"].__globals__["${name.endsWith("limit") ? "_LAUNCHER_SECONDS" : "_RELEASE_SECONDS"}"] = ${hangs === fault ? 1 : 8.5}
     ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "open", ""], name);
   }
   fs.writeFileSync(f.helper, good);
@@ -372,6 +372,63 @@ def authority(c):
     ${refuse("evidence-invalid")}
 result = [run(), record()["status"]]`);
   assert.deepEqual(moved, [["authority", "evidence-invalid"], "open"]);
+});
+
+test("the close's helper is owned before any signal, and without proof of its exit nothing older is released", t => {
+  const f = fixture(t);
+  const found = f.python(String.raw`
+import signal
+E = h["_run_pinned_helper"].__globals__
+spawn, controls = E["spawn_open_pinned"], E["_make_group_controls"]
+older, helpers = [], []
+def first(c):
+    c.own(lambda: "older", lambda _: older.append("released") or True)
+    return directories(c)
+def alarm():
+    os.kill(os.getpid(), signal.SIGALRM)  # The launcher's own deadline for the release.
+def spawning(before):
+    def spawned(*args, **options):
+        if before:
+            alarm()
+        helpers.append(spawn(*args, **options))
+        if not before:
+            alarm()
+        return helpers[-1]
+    return spawned
+def false_exit():
+    stop, exited = controls()
+    return stop, lambda process: False
+def case(name, change):
+    """What the launcher says, whether the older resource went, the record, and live helpers."""
+    global authority
+    settle(); older.clear(); helpers.clear()
+    def authority(c):  # The history phase is done, so only the close sees the change.
+        change()
+        return {"phase": c.phase, "ok": False, "code": "evidence-invalid"}
+    try:
+        result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": first,
+            "history": adapter, "authority": authority})
+    finally:
+        E["spawn_open_pinned"], E["_make_group_controls"] = spawn, controls
+    def running(process):
+        try:
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+        except ChildProcessError:
+            return False  # Reaped, so it was proven gone.
+    live = [p.pid for p in helpers if running(p)]
+    for pid in live:  # Only so the test leaves nothing behind.
+        os.kill(pid, signal.SIGKILL)
+    return [result["cleanup"], list(older), record()["status"], live]
+result = {
+    "an alarm just before the spawn": case("before", lambda: E.update(spawn_open_pinned=spawning(True))),
+    "an alarm just after the spawn": case("after", lambda: E.update(spawn_open_pinned=spawning(False))),
+    "a stop that leaves exited false": case("false", lambda: E.update(_make_group_controls=false_exit)),
+    "the control": case("control", lambda: None),
+}`);
+  const unproven = ["unproven", [], "open", []];
+  assert.deepEqual(found, { "an alarm just before the spawn": unproven, "an alarm just after the spawn": unproven,
+    "a stop that leaves exited false": ["unproven", [], found["a stop that leaves exited false"][2], []],
+    "the control": ["stopped", ["released"], "closed", []] });
 });
 
 test("only a closed record gives a lease, and a busy or leftover lock refuses without touching it", t => {

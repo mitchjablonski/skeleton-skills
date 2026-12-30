@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import signal
 import time
 
 _LIB = Path(__file__).resolve().parent
@@ -30,7 +31,8 @@ _IDS = ("projectId", "sessionId", "reviewRoundId")
 _DIGESTS = ("reviewVersion", "captureVersion", "authorityInstanceId")
 _MAX_INT = 2 ** 53 - 1
 _LAUNCHER_SECONDS = 10  # How long the release asks the launcher to wait: the most it allows.
-_RELEASE_SECONDS = 9.8  # Its own limit, so that it ends before the launcher stops waiting.
+_RELEASE_SECONDS = 8.5  # The helper's own limit. The rest is for stopping it and proving its exit.
+_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 # Refusals known before anything is written. Any other word is an unknown outcome.
 _INSPECTED = {
     "no-mount-policy": "prerequisite-unavailable",
@@ -94,7 +96,7 @@ def _valid_stop(value, private):
 
 class _AfterPhases:
     """What run_pinned_helper needs of a context, for a release. The phases are over then,
-    so the launcher owns no new child, and this one is stopped here."""
+    so the launcher owns no new child, and this one is stopped and proven gone here."""
 
     class NotAcquired(Exception):
         pass
@@ -106,14 +108,30 @@ class _AfterPhases:
         return max(0, self._until - time.monotonic())
 
     def own_child(self, start, stop, exited, *, lasting):
-        self._child = (start(), stop, exited)
+        # Nothing may interrupt this between the fork and the assignment, or nobody would own
+        # the helper. It inherits the blocked signals, but is only ever stopped with SIGKILL.
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            self._child = (start(), stop, exited)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
         return self._child[0]
 
     def finish(self):
-        if self._child:
+        """True only if no helper started or its exit is proven. Never interrupted."""
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            if not self._child:
+                return True
             process, stop, exited = self._child
-            if not exited(process):
-                stop(process)
+            if exited(process) is True:
+                return True
+            stop(process)
+            return exited(process) is True
+        except Exception:
+            return False
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def make_history(pins=None, *, helper=_HELPER):
@@ -175,11 +193,16 @@ def make_history(pins=None, *, helper=_HELPER):
         def give_back(lease):
             """The launcher calls this only if every exit is proven and no write is uncertain.
             Any answer but `closed` leaves the record open, or unknown. It is never retried."""
-            after = _AfterPhases()
+            after, closed = _AfterPhases(), False
             try:
-                return ask("close", after, lease=lease) == "closed"
+                closed = ask("close", after, lease=lease) == "closed"
+            except Exception:
+                pass
             finally:
-                after.finish()
+                gone = after.finish()
+            # False tells the launcher that the helper is gone. Any other answer that isn't True
+            # keeps everything older too, and the cleanup is unproven.
+            return closed if gone else "unproven"
 
         try:
             found = ask("inspect")  # Reads only, so a failed run leaves nothing in doubt.
