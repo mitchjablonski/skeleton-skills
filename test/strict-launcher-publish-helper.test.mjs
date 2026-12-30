@@ -80,12 +80,17 @@ function fixture(t, { finalize = true, sessionId = BASE.sessionId, result = 2 } 
     stopDirectory: dir("stop"), outputDirectory: dir("output"), publicationDirectory: dir("publication"),
     context: { ...context }, generationSequence: 1, captureChain: [approved.captureVersion, final.captureVersion],
     fills: [{ path: "file.js", fenceId: "1" }], coveragePolicyVersion: policy, requestId: "publish-1",
-    publicationId: "pub-1", previous: null };
+    publicationId: "pub-1" };
   const outputVersion = createStrictOutputManifest(final, policy).outputVersion;
-  const published = { published: { projectId: context.projectId, publicationId: "pub-1", sequence: 1, outputVersion } };
+  const published = { published: { projectId: context.projectId, publicationId: "pub-1", sequence: 1, outputVersion }, previous: null };
   const snapshot = () => ["authority/human-authority.json", "publication/publication-journal", "publication/current.json"]
     .map(name => fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name)).toString("hex") : null);
-  return { root, dir, request, published, outputVersion, snapshot, file };
+  // Another final capture of the same session, as a later fill would leave.
+  const finalWith = result => {
+    fs.writeFileSync(file, body(`return ${result};`));
+    return captures.put(validateStrictCaptureWithoutPlaceholders(capture())).captureVersion;
+  };
+  return { root, dir, request, published, outputVersion, snapshot, file, finalWith };
 }
 
 linux("publishes once, and an exact retry after completion returns the same result without writing", t => {
@@ -101,24 +106,25 @@ linux("publishes once, and an exact retry after completion returns the same resu
   assert.deepEqual(f.snapshot(), after);
   // A different request under the same id, or the same request under a new id, never rides on it.
   for (const changed of [{ publicationId: "pub-2" }, { requestId: "publish-2", publicationId: "pub-2" }]) {
-    assert.notDeepEqual(run({ ...f.request, ...changed }).reply, f.published);
+    assert.equal(run({ ...f.request, ...changed }).reply, "authority-refused");
     assert.deepEqual(f.snapshot(), after);
   }
   assert.equal(current().sequence, 1, "a retry after completion never advances twice");
 });
 
-linux("a later publication names its predecessor in any key order, and its retry is the same intent", t => {
+linux("a later publication takes its predecessor from the settled current, and keeps it on retry", t => {
   const first = fixture(t);
   const { published: previous } = run(first.request).reply;
   const second = fixture(t, { sessionId: "session-2", result: 3 });
-  const shared = { outputDirectory: first.dir("output"), publicationDirectory: first.dir("publication"),
+  const request = { ...second.request, outputDirectory: first.dir("output"), publicationDirectory: first.dir("publication"),
     requestId: "publish-2", publicationId: "pub-2" };
-  const reversed = Object.fromEntries(Object.entries(previous).reverse());
-  const reply = run({ ...second.request, ...shared, previous: reversed }).reply;
+  const reply = run(request).reply;
   assert.deepEqual(reply, { published: { projectId: BASE.projectId, publicationId: "pub-2", sequence: 2,
-    outputVersion: second.outputVersion } });
+    outputVersion: second.outputVersion }, previous });
   const after = first.snapshot();
-  assert.deepEqual(run({ ...second.request, ...shared, previous }).reply, reply);
+  // `current` has moved on, but each session's retry still reads its own recorded predecessor.
+  assert.deepEqual(run(request).reply, reply);
+  assert.deepEqual(run(first.request).reply, first.published);
   assert.deepEqual(first.snapshot(), after);
 });
 
@@ -171,7 +177,7 @@ linux("a kill before or after every rename settles to the same publication on th
   }
 });
 
-linux("an unexpected current, a corrupt version or a different predecessor refuse before publication", t => {
+linux("an unexpected current, a corrupt version or another request's final output refuse before publication", t => {
   const f = fixture(t);
   const before = f.snapshot();
   fs.writeFileSync(path.join(f.dir("publication"), "current.json"), "{}");
@@ -185,19 +191,22 @@ linux("an unexpected current, a corrupt version or a different predecessor refus
   assert.equal(run(g.request).reply, "output-refused");
   assert.equal(g.snapshot()[2], null);
 
+  // A final output recorded for another request refuses first: nothing new is installed.
   const h = fixture(t);
-  const previous = { projectId: context.projectId, publicationId: "pub-0", sequence: 1, outputVersion: h.outputVersion };
-  const untouched = h.snapshot();
-  assert.equal(run({ ...h.request, previous }).reply, "publication-refused");
-  assert.deepEqual(h.snapshot(), untouched, "a wrong predecessor never reaches the authority");
+  assert.deepEqual(run(h.request).reply, h.published);
+  const untouched = h.snapshot(), versions = fs.readdirSync(h.dir("output")).sort();
+  const later = [h.request.captureChain[0], h.finalWith(9)];
+  assert.equal(run({ ...h.request, requestId: "publish-2", publicationId: "pub-2", captureChain: later }).reply,
+    "authority-refused");
+  assert.deepEqual(h.snapshot(), untouched);
+  assert.deepEqual(fs.readdirSync(h.dir("output")).sort(), versions);
 });
 
 linux("strict request shapes: integers are not booleans, and replies never carry a path", t => {
   const f = fixture(t);
   const bad = [
     { generationSequence: true }, { generationSequence: 1.5 }, { generationSequence: "1" }, { generationSequence: 0 },
-    { previous: { projectId: context.projectId, publicationId: "p", sequence: true, outputVersion: f.outputVersion } },
-    { previous: false }, { step: "open" }, { outputDirectory: "relative" }, { outputDirectory: f.dir("output") + "/" },
+    { previous: null }, { step: "open" }, { outputDirectory: "relative" }, { outputDirectory: f.dir("output") + "/" },
     { publicationDirectory: f.dir("output") }, { captureChain: [f.request.captureChain[0]] }, { fills: [] },
     { coveragePolicyVersion: "A".repeat(64) }, { context: { ...context, extra: "x" } }, { extra: 1 },
   ];
