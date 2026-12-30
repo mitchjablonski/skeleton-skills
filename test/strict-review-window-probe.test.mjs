@@ -288,9 +288,10 @@ class Probe:
         runs.append(1)
         if D.get("signal") == "during" and len(runs) == 1:
             # As the launcher does: its own handler takes the signal, and the launch ends.
-            previous = signal.signal(signal.SIGTERM, lambda *_: None)
-            os.kill(os.getpid(), signal.SIGTERM)
-            signal.signal(signal.SIGTERM, previous)
+            number = getattr(signal, D.get("sig", "SIGTERM"))
+            previous = signal.signal(number, lambda *_: None)
+            os.kill(os.getpid(), number)
+            signal.signal(number, previous)
         server = adapter.display
         scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", SCOPE, CHROME, D["probe"],
                                   str(server.number), server.tmp, server.authority, str(D["windows"])])
@@ -303,7 +304,7 @@ class Probe:
             scope.kill()
             scope.wait()
             if D.get("signal") == "between" and len(runs) == 1:
-                os.kill(os.getpid(), signal.SIGTERM)  # Outside the launcher, once it has returned.
+                os.kill(os.getpid(), getattr(signal, D.get("sig", "SIGTERM")))  # Outside the launcher, once it has returned.
 
 made, runs = [], []
 def display(base):
@@ -311,6 +312,16 @@ def display(base):
     return made[-1]
 BP = {"Probe": Probe, "family": BP0["family"], "processes": BP0["processes"], "read": BP0["read"]}
 phase = {"_adapter": lambda name, phrase, seat: types.SimpleNamespace(display=seat.display, phrase=phrase)}
+if D.get("popenSignal"):
+    # The first Popen is the display's server: signal the probe right after the fork.
+    real, calls = subprocess.Popen, []
+    def popen(*args, **kwargs):
+        child = real(*args, **kwargs)
+        if not calls:
+            calls.append(child.pid)
+            os.kill(os.getpid(), getattr(signal, D["popenSignal"]))
+        return child
+    subprocess.Popen = popen
 if D.get("report"):
     code = P["run_probe"](lambda signals, progress: P["scenarios"]("/node", "/chrome", D["dir"] + "/base", BP,
         browser_phase=phase, make_display=display, signals=signals, progress=progress), D["dir"] + "/base", {})
@@ -353,9 +364,9 @@ test("dry run: every scenario passes with one window, and the rule refuses two",
 });
 
 test("a stop signal between or during launches ends the run after that launch, and leaves nothing", linux, t => {
-  for (const when of ["between", "during"]) {
+  for (const [when, sig] of [["between", "SIGTERM"], ["during", "SIGTERM"], ["between", "SIGHUP"], ["during", "SIGHUP"]]) {
     const dir = folder(t);
-    const got = report({ dir, signal: when });
+    const got = report({ dir, signal: when, sig });
     assert.equal(got.code, 1, when);
     assert.deepEqual(got.report, { result: "interrupted" }, when);
     assert.equal(got.runs, 1, `${when}: no launch after the signal`);
@@ -400,4 +411,19 @@ open(sys.argv[1] + "/codes", "w").write(json.dumps(codes))
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "codes"), "utf8")), [2, false, 1, false]);
   const [before, after] = result.stdout.trim().split("\n").map(line => JSON.parse(line).result);
   assert.deepEqual([before, after], ["unsupported", "failed"]);
+});
+
+test("a stop signal right after the display server's fork still stops it and leaves nothing", linux, t => {
+  for (const sig of ["SIGTERM", "SIGHUP"]) {
+    const dir = folder(t);
+    const got = report({ dir, popenSignal: sig });
+    assert.equal(got.code, 1, sig);
+    assert.deepEqual(got.report, { result: "interrupted" }, sig);
+    assert.equal(got.runs, 0, `${sig}: no launch began`);
+    assert.equal(got.servers.length, 1, `${sig}: the server was recorded`);
+    for (const pid of got.servers) assert.equal(alive(pid), false, sig);
+    assert.deepEqual(running(dir), [], sig);
+    assert.deepEqual(fs.readdirSync(dir).filter(n => /^\.X\d+-lock$/.test(n)), [], sig);
+    assert.equal(fs.existsSync(path.join(dir, "base")), false, sig);
+  }
 });

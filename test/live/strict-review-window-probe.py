@@ -64,6 +64,27 @@ class Interrupted(Exception):
     """A stop signal arrived."""
 
 
+class blocked:
+    """Hold the stop signals from here to the end of the block. A child started inside
+    gets them unblocked again (`unblock_in_child`). One that came meanwhile is handled as
+    the block ends, once what was started has been recorded."""
+
+    def __enter__(self):
+        self.mask = signal.pthread_sigmask(signal.SIG_BLOCK, Signals.STOP)
+
+    def __exit__(self, *_):
+        signal.pthread_sigmask(signal.SIG_SETMASK, self.mask)
+
+
+def unblock_in_child(then=None):
+    """A preexec_fn: the child must not inherit the blocked stop signals."""
+    def preexec():
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, Signals.STOP)
+        if then:
+            then()
+    return preexec
+
+
 class Signals:
     """SIGTERM, SIGHUP and SIGINT raise Interrupted, except while `deferred`, when they are
     only remembered. During a launch the launcher handles them itself and tears the launch
@@ -74,15 +95,26 @@ class Signals:
         self.arrived, self.deferred, self.previous = False, False, {}
 
     def __enter__(self):
-        self.read, write = os.pipe()
-        for fd in (self.read, write):
-            os.set_blocking(fd, False)
-        self.write = write
-        self.wakeup = signal.set_wakeup_fd(write)
-        self.previous = {number: signal.signal(number, self._handle) for number in self.STOP}
+        # Blocked while installing, so a signal can't leave half of it in place. One that
+        # came meanwhile raises once all is installed, and then everything is undone.
+        try:
+            with blocked():
+                self.read, write = os.pipe()
+                for fd in (self.read, write):
+                    os.set_blocking(fd, False)
+                self.write = write
+                self.wakeup = signal.set_wakeup_fd(write)
+                self.previous = {number: signal.signal(number, self._handle) for number in self.STOP}
+                self.installed = True
+        except Interrupted:
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_):
+        if not getattr(self, "installed", False):
+            return
+        self.installed = False
         for number, handler in self.previous.items():
             signal.signal(number, handler)
         signal.set_wakeup_fd(self.wakeup)
@@ -388,13 +420,16 @@ class PrivateX:
             file.write(authority_entry(number, cookie))
         log = open(f"{self.base}/xvfb-{number}.log", "wb")
         try:
-            self.server = subprocess.Popen(
-                [self.xvfb, f":{number}", "-nolisten", "tcp", "-noreset", "-auth", authority, "-screen", "0", "1280x800x24"],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={"PATH": "/usr/bin:/bin"}, cwd="/",
-                start_new_session=True, preexec_fn=_EXEC["make_pdeathsig_preexec"]())  # Ends with the probe.
+            # A stop signal inside Popen, after the fork, would leave a server nobody owns.
+            with blocked():
+                self.server = subprocess.Popen(
+                    [self.xvfb, f":{number}", "-nolisten", "tcp", "-noreset", "-auth", authority, "-screen", "0", "1280x800x24"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={"PATH": "/usr/bin:/bin"}, cwd="/",
+                    start_new_session=True,  # Ends with the probe.
+                    preexec_fn=unblock_in_child(_EXEC["make_pdeathsig_preexec"]()))
+                self.number = number
         finally:
             log.close()
-        self.number = number
         sock = _wait(self._listening, 10)
         if not sock:
             raise Refused("the probe's Xvfb did not start")
@@ -462,7 +497,18 @@ class PrivateX:
                 self.server.wait(3)
             except subprocess.TimeoutExpired:
                 pass
+        pid = self.server.pid if self.server is not None else None
         self.kill()
+        if pid is not None and self.number is not None:
+            # Stopped before the lock was recorded: it is ours if it names the server just reaped.
+            lock = f"{self.tmp}/.X{self.number}-lock"
+            try:
+                info = os.lstat(lock)
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and lock not in self.created
+                        and Path(lock).read_bytes().strip() == str(pid).encode()):
+                    self.created[lock] = _identity(info)
+            except OSError:
+                pass
         for path, identity in self.created.items():
             try:
                 if _identity(os.lstat(path)) == identity:
@@ -650,6 +696,16 @@ def tmpfs_base(bases=TMPFS_BASES, on_tmpfs=None):
 
 
 def main(node):
+    """Stop signals are handled from the start, before anything is made."""
+    try:
+        with Signals() as signals:
+            return _main(node, signals)
+    except Interrupted:
+        print(json.dumps({"result": "interrupted"}))
+        return 1
+
+
+def _main(node, signals):
     BP = runpy.run_path(str(ROOT / "test/live/strict-launcher-browser-probe.py"))
     chrome = next((c for c in BP["CHROMES"] if os.path.isfile(c)), None)
     if why := refusal(os.environ, chrome=chrome):
@@ -659,42 +715,55 @@ def main(node):
     record = {"chromeSha256": hashlib.sha256(Path(chrome).read_bytes()).hexdigest()}
     for label, binary in (("chrome", chrome), ("xvfb", XVFB)):
         try:
-            run = subprocess.run([binary, "-version" if binary == XVFB else "--version"], capture_output=True,
-                                 env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, timeout=10)
+            with blocked():  # So it can't be left running: run() reaps it before the block ends.
+                run = subprocess.run([binary, "-version" if binary == XVFB else "--version"], capture_output=True,
+                                     env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, timeout=10,
+                                     preexec_fn=unblock_in_child())
             record[label + "Version"] = (run.stdout + run.stderr).decode(errors="replace").strip().splitlines()[:2]
         except (OSError, subprocess.SubprocessError):
             record[label + "Version"] = None
+    base = None
     try:
-        base = tmpfs_base()
+        with blocked():  # The folder is recorded before a signal can end the run.
+            base = tmpfs_base()
     except Refused as error:
         print(json.dumps({"result": "unsupported", "reason": str(error)}))
         return 2
-    code = run_probe(lambda signals, progress: scenarios(node, chrome, base, BP, signals=signals, progress=progress),
-                     base, record, lambda: sorted(BP["leftovers"]() - before))
-    return code
+    finally:
+        if base is not None and signals.arrived:
+            shutil.rmtree(base, ignore_errors=True)
+    return run_probe(lambda signals, progress: scenarios(node, chrome, base, BP, signals=signals, progress=progress),
+                     base, record, lambda: sorted(BP["leftovers"]() - before), signals)
 
 
-def run_probe(run, base, record, new_in_tmp=lambda: []):
+def run_probe(run, base, record, new_in_tmp=lambda: [], signals=None):
     """Run the scenarios with stop signals handled, remove `base`, print one JSON report and
     return the exit code. A refusal is exit 2 only before the first launch."""
-    progress = {}
-    with Signals() as signals:
+    if signals is None:
         try:
-            try:
-                out, checks = run(signals, progress)
-            finally:
-                signals.deferred = True
-                shutil.rmtree(base, ignore_errors=True)
+            with Signals() as own:
+                return run_probe(run, base, record, new_in_tmp, own)
         except Interrupted:
+            shutil.rmtree(base, ignore_errors=True)
             print(json.dumps({"result": "interrupted", **record}))
             return 1
-        except Refused as error:
-            launched = progress.get("launched", False)
-            print(json.dumps({"result": "failed" if launched else "unsupported", "reason": str(error), **record}))
-            return 1 if launched else 2
-        if signals.arrived:  # It came during cleanup, which finished first.
-            print(json.dumps({"result": "interrupted", **record}))
-            return 1
+    progress = {}
+    try:
+        try:
+            out, checks = run(signals, progress)
+        finally:
+            signals.deferred = True
+            shutil.rmtree(base, ignore_errors=True)
+    except Interrupted:
+        print(json.dumps({"result": "interrupted", **record}))
+        return 1
+    except Refused as error:
+        launched = progress.get("launched", False)
+        print(json.dumps({"result": "failed" if launched else "unsupported", "reason": str(error), **record}))
+        return 1 if launched else 2
+    if signals.arrived:  # It came during cleanup, which finished first.
+        print(json.dumps({"result": "interrupted", **record}))
+        return 1
     out["newInTmp"] = new_in_tmp()  # Not a check: any other browser adds names too.
     passed = all(checks.values())
     print(json.dumps({"result": "passed" if passed else "failed", "checks": checks, **record, **out}, indent=1, default=str))
