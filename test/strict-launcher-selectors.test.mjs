@@ -32,7 +32,9 @@ def world(opens):
                  "reviewVersion": "c" * 64, "captureVersion": "d" * 64, "revision": 0, "phase": opens}
     enrollment = {"authorityInstanceId": "b" * 64, "authorityDirectory": "/h/history-v1/authority-v1",
                   "captureDirectory": "/h/history-v1/captures-v1", "expectedContext": {"projectId": "p", "sessionId": "s"}}
-    binding = {**{k: selection[k] for k in m["_SELECTED"]}, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None}
+    binding = {**{k: selection[k] for k in m["_SELECTED"]}, "protocolVersion": 2,
+               "approvedVersion": selection["reviewVersion"] if opens == "fill" else None,
+               "approvedCaptureVersion": selection["captureVersion"] if opens == "fill" else None}
     authority = {"schema": "strict-launcher-authority/v1", "process": Popen(), "stage": object(), "binding": binding,
                  "updates": reader(), "retire": lambda: True}
     if opens == "skeleton":
@@ -99,6 +101,12 @@ for opens in ("fill", "skeleton"):
     case("binding extra", lambda v: v["authority"]["binding"].__setitem__("admissions", "live"))
     case("binding other round", lambda v: v["authority"]["binding"].__setitem__("reviewRoundId", "other"))
     case("binding revision", lambda v: v["authority"]["binding"].__setitem__("revision", 1))
+    case("binding revision false", lambda v: v["authority"]["binding"].__setitem__("revision", False))
+    for wrong in (1, 3, "2", 2.0, True, None):
+        case("binding protocol " + repr(wrong), lambda v, w=wrong: v["authority"]["binding"].__setitem__("protocolVersion", w))
+    for name in ("approvedVersion", "approvedCaptureVersion"):
+        for wrong in ("e" * 64, "", 0, False, None if opens == "fill" else ("c" if name == "approvedVersion" else "d") * 64):
+            case("binding " + name + " " + repr(wrong), lambda v, n=name, w=wrong: v["authority"]["binding"].__setitem__(n, w))
     case("generation type", lambda v: v.__setitem__("console", object()))
     case("generation other enrollment", lambda v: setattr(v["console"], "enrollment", copy.deepcopy(v["history"]["enrollment"])))
     case("generation other authority", lambda v: setattr(v["console"], "authority", Popen()))
@@ -141,6 +149,7 @@ test("production selectors pass on published values only, and refuse anything el
     assert.deepEqual(got.approval, opens === "fill" ? null :
       { pipe: true, state: true, pendingNotes: false, uncertain: false });
     const refusals = out[`${opens} refusals`];
+    assert.equal(Object.keys(refusals).filter(name => name.startsWith("binding ")).length, 20);
     for (const [name, code] of Object.entries(refusals)) {
       const expected = name.startsWith("missing ") || name.startsWith("none ") || name === "console without authority" ||
         name === "no opening" ? "prerequisite-unavailable" : name.includes("ignores") ? "ok" : "evidence-invalid";

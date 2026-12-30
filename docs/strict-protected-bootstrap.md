@@ -1003,6 +1003,8 @@ environment or a project.
 - Only the approval command passes the listener an opening. It needs the
   authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
   runs. A launcher refuses any published opening.
+- The authority's state must be exactly the selected one, on protocol 2. Its approved
+  versions are the selected pair for `fill` and null for `skeleton`.
 - A missing published value refuses with `prerequisite-unavailable`. An extra,
   absent or wrong-typed field refuses with `evidence-invalid` before the phase
   starts anything.

@@ -31,7 +31,6 @@ _HISTORY_KEYS = {"schema", "enrollment", "selection", "projectIdentity", "captur
 _ENROLLMENT = {"authorityInstanceId", "authorityDirectory", "captureDirectory", "expectedContext"}
 _AUTHORITY = {"schema", "process", "stage", "binding", "updates", "retire"}
 _SELECTED = ("projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion", "captureVersion", "revision")
-_STATE = {*_SELECTED, "protocolVersion", "approvedVersion", "approvedCaptureVersion"}
 Selected = namedtuple("Selected", "console readiness listener")
 
 
@@ -80,6 +79,16 @@ def _reader(value):
     return type(value) is io.FileIO and value.mode == "rb" and not value.closed
 
 
+def _bound(binding, opens, selection):
+    """Whether this is exactly the state that the selection opens. False equals 0 in
+    Python, so the two numbers need their own type checks."""
+    approved = (None, None) if opens == "skeleton" else (selection["reviewVersion"], selection["captureVersion"])
+    return (type(binding) is dict and binding == {
+                **{name: selection[name] for name in _SELECTED}, "protocolVersion": 2,
+                "approvedVersion": approved[0], "approvedCaptureVersion": approved[1]}
+            and type(binding["protocolVersion"]) is int and type(binding["revision"]) is int)
+
+
 def _authority(context, opens, selection):
     # Only the approval command's authority may publish an opening, and there it must.
     keys = _AUTHORITY | {"approvalPipe"} if opens == "skeleton" else _AUTHORITY
@@ -93,8 +102,7 @@ def _authority(context, opens, selection):
     binding = authority["binding"]
     _require(isinstance(authority["process"], subprocess.Popen) and authority["stage"] is not None
              and callable(authority["retire"]) and _reader(authority["updates"])
-             and type(binding) is dict and set(binding) == _STATE
-             and all(binding[name] == selection[name] for name in _SELECTED))
+             and _bound(binding, opens, selection))
     _require(opens == "fill" or (_reader(authority["approvalPipe"]) and authority["approvalPipe"] is not authority["updates"]))
     return authority
 
