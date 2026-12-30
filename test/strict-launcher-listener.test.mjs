@@ -12,6 +12,8 @@ import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { pinnedNode } from "./fixtures/pinned-node.mjs";
 import { parseDecisionCodes } from "../lib/strict-decision-codes.mjs";
+import { args, python } from './fixtures/launcher-listener-harness.mjs';
+import { openingFrame } from "../lib/strict-approval-offer.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const WORKER = path.join(ROOT, "lib/strict-launcher-listener-worker.mjs");
@@ -32,92 +34,6 @@ function selection(t) {
     sessionId: "example-session", reviewRoundId: "example-round", phase: "skeleton", reviewVersion: capture.shapeVersion,
     captureVersion: capture.captureVersion, approvedVersion: null, approvedCaptureVersion: null, revision: 0 } };
 }
-
-const prelude = (chosen) => String.raw`
-import http.client, json, os, runpy, signal, subprocess, sys, threading, time, traceback
-m = runpy.run_path("lib/strict-launcher.py")
-a = runpy.run_path("lib/strict-launcher-listener.py")
-chosen = json.loads(${JSON.stringify(JSON.stringify(chosen))})
-second = chosen.pop("second")
-def fresh():
-    """A new update pipe. The phase closes its read end, so each launch needs one."""
-    global commits
-    read, commits = os.pipe()
-    chosen["updates"] = os.fdopen(read, "rb", buffering=0)
-fresh()
-def commit(state):
-    os.write(commits, json.dumps(state).encode() + b"\n")
-generation = chosen["generation"] = object()
-Report = runpy.run_path("lib/strict-protected-generation.py")["Report"]
-seen = {**{k: chosen["state"][k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
-def report(origin=generation, requested_at=1, sequence=-1, **changes):
-    return Report(origin, {**seen, **changes}, sequence=sequence, requested_at=requested_at)
-page = {**chosen["state"], "phase": "scaffold", "pendingNotes": True}
-del page["revision"]
-pids, started = [], a["_start"]
-def start(*args):
-    child = started(*args)
-    pids.append(child.pid)
-    return child
-a["make_adapter"].__globals__["_start"] = start
-def ok(c):
-    return {"phase": c.phase, "ok": True}
-def stop_here(c):
-    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
-def shown(adapter):  # The launcher hides details, and a failing test needs them.
-    def call(c):
-        try:
-            return adapter(c)
-        except Exception:
-            traceback.print_exc()
-            raise
-    return call
-def launch(browser=ok, listener=None, deadlines=None, published=report(), **changes):
-    def readiness(c):
-        c.publish(published)
-        return ok(c)
-    adapter = listener or a["make_adapter"](lambda c: {**chosen, **changes})
-    steps = {**{p: ok for p in m["PHASES"]}, "readiness": readiness, "listener": adapter, "browser": shown(browser), "agent": stop_here}
-    try:
-        return m["rehearse_launcher"](steps, deadlines)
-    finally:
-        if chosen["updates"].closed:
-            os.close(commits)
-            fresh()
-def check(refusal, phase, code, cleanup="stopped"):
-    assert refusal == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, refusal
-def gone():
-    for pid in pids:
-        assert not os.path.exists("/proc/%d" % pid), "a listener was left behind"
-def ended(process):
-    """Wait for its exit without reaping it: only the phase's own check may do that."""
-    until = time.monotonic() + 5
-    while (info := os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)) is None:
-        assert time.monotonic() < until, "still running"
-        time.sleep(0.01)
-    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
-def http_call(port, method, path, body=None, **headers):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    c.request(method, path, body, {"Sec-Fetch-Site": "same-origin", **{k.replace("_", "-"): v for k, v in headers.items()}})
-    r = c.getresponse()
-    data = json.loads(r.read())
-    c.close()
-    return r.status, data
-def bind(url):
-    origin, nonce = url.split("/#n=")
-    port = int(origin.rsplit(":", 1)[1])
-    return http_call(port, "POST", "/api/bind", json.dumps({"nonce": nonce}), Origin=origin, Content_Type="application/json")
-def view(port, tab):
-    return http_call(port, "GET", "/api/view", x_skel_tab=tab, x_skel_req="R" * 43)
-`;
-const args = (chosen, code) => ["-I", "-S", "-B", "-c", `${prelude(chosen)}\n${code}`];
-const python = (chosen, code) => {
-  const result = spawnSync("/usr/bin/python3", args(chosen, `${code}\ngone()\nprint("done")`),
-    { cwd: ROOT, encoding: "utf8", env: {}, timeout: 60_000, killSignal: "SIGKILL" });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "done\n");
-};
 
 // Every static import form, from Node's own parser.
 function staticImports(source) {
@@ -142,12 +58,12 @@ test("the listener slot is empty and nothing else in the product names the adapt
     }
   }
   const worker = read(own[1]);
-  const allowed = ["./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "node:net"];
+  const allowed = ["./strict-approval-offer.mjs", "./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "node:net"];
   assert.deepEqual(staticImports(worker), allowed);
   assert.doesNotMatch(worker.replace(/^\s*\/\/.*$/gm, ""), INDIRECT); // Comments may say "process".
   // The pin itself: each of these would load something without the text check above it noticing.
   for (const line of ['import "./x.mjs";', "import x from './x.mjs';", 'import {\n  x,\n} from "./x.mjs";', 'export * from "./x.mjs";', 'export { x } from "./x.mjs";'])
-    assert.deepEqual(staticImports(`${worker}\n${line}\n`), ["./strict-capture-store.mjs", "./strict-capture-view-model.mjs", "./strict-decision-listener.mjs", "./x.mjs", "node:net"], line);
+    assert.deepEqual(staticImports(`${worker}\n${line}\n`), [...allowed, "./x.mjs"].sort(), line);
   for (const line of ['await import("./x.mjs")', "import /* x */ ('./x.mjs')", 'process.getBuiltinModule("fs")', 'process["getBuiltinModule"]("fs")',
     "const { getBuiltinModule } = process;", "globalThis.process", 'require("fs")', 'eval("1")', 'new Function("1")', 'console.error("x")', "import.meta.resolve"]) assert.match(line, INDIRECT, line);
 });
@@ -180,6 +96,71 @@ def browser(c):
 check(launch(browser), "agent", "prerequisite-unavailable")
 assert len(seen) == 1 and seen[0].process.returncode == -signal.SIGKILL
 assert seen[0]._link.parent.fileno() == -1
+`);
+});
+
+test("a separate approval pipe serves only the matching view until the first commit, even at the same revision", linux, (t) => {
+  const chosen = selection(t);
+  const frame = openingFrame(chosen.state, "ABCD-1234");
+  python(chosen, String.raw`
+frame = bytes.fromhex("${frame.toString("hex")}")
+def opening(data=frame, **changes):
+    read, write = os.pipe()
+    with os.fdopen(write, "wb") as writer:
+        writer.write(data)
+    return {"pipe": os.fdopen(read, "rb", buffering=0), "state": chosen["state"],
+            "uncertain": False, "pendingNotes": False, **changes}
+def browser(c):
+    listener = c.published("listener")
+    assert approval["pipe"].closed
+    def opened():
+        status, bound = bind(listener.mint(5))
+        assert status == 200
+        tab = bound["tab"]
+        status, shown = view(listener.port, tab)
+        assert status == 200
+        assert http_call(listener.port, "GET", "/api/state", x_skel_tab=tab, x_skel_req="S" * 43) == (
+            200, {"binding": shown["view"]["binding"]})
+        return tab, shown
+    tab, shown = opened()
+    assert shown["view"]["binding"] == {**page, "pendingNotes": pending}
+    assert shown["codes"] == ({} if pending else {"approve": {
+        "code": "ABCD-1234", "revision": 0, "reviewVersion": page["reviewVersion"], "captureVersion": page["captureVersion"]}})
+    commit(next_state)
+    deadline = time.monotonic() + 5
+    while view(listener.port, tab)[0] != 403:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert listener.viewed(5) is False
+    _, after = opened()
+    assert after["codes"] == {} and after["view"]["binding"]["pendingNotes"] is True
+    assert after["view"]["binding"]["captureVersion"] == next_state["captureVersion"]
+    return ok(c)
+for pending, next_state in ((False, chosen["state"]), (True, chosen["state"]),
+                            (False, {**chosen["state"], **second, "revision": 1})):
+    approval = opening(pendingNotes=pending)
+    check(launch(browser, approval=approval), "agent", "prerequisite-unavailable")
+    gone()
+    pids.clear()
+# These refusals happen before acquiring anything in this listener-only
+# rehearsal, so the launcher cannot report a proven stop at this phase.
+for changes in ({"uncertain": True}, {"uncertain": 0}, {"pendingNotes": 0}, {"extra": False},
+                {"state": {**chosen["state"], "revision": 1}}, {"data": b""}):
+    approval = opening(**changes)
+    with approval["pipe"]:
+        check(launch(approval=approval), "listener", "evidence-invalid", "unproven")
+    assert pids == []
+approval = opening()
+with approval["pipe"]:
+    commit(chosen["state"])
+    check(launch(approval=approval), "listener", "evidence-invalid", "unproven")
+    assert pids == []
+os.read(chosen["updates"].fileno(), 4096)
+for bad in (frame[:-1], frame + frame, frame.replace(b'"revision":0', b'"revision":1'), b'x' * 4097):
+    approval = opening(bad)
+    check(launch(approval=approval), "listener", "step-failed")
+    assert approval["pipe"].closed
+    gone()
 `);
 });
 
