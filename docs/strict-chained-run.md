@@ -37,6 +37,17 @@ the first state request timed out before the client started. It says nothing
 about the publication deadline. No terminal text is included. A cleanup
 error propagates instead of producing a normal failure report.
 
+For a failed initial report, the chained fixture takes one nonblocking
+sample from the authority before cleanup. Progress can advance between
+the client timeout and this sample. `authorityInputObserved` means
+the worker saw at least one input byte. `authoritySyncsStarted` and
+`authoritySyncsFinished` count the observed starts and successful returns
+of the first state read's seven file and directory syncs. The first three
+belong to lock acquisition, the next two to the record sync and the final
+two to lock release. Five completed syncs place the last observation after
+the record sync. They cannot tell whether the worker was descheduled or
+waiting for storage. Missing or incomplete observations prove no outcome.
+
 ## What happens
 
 1. The host stores the capture, then commits a mock approval of that exact capture.
