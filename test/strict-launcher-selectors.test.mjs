@@ -210,7 +210,7 @@ stage_console = runpy.run_path("lib/strict-protected-generation.py")["stage_cons
 RECORD = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")["published"]({**D["node"], "version": D["nodeVersion"]})
 launcher = m["rehearse_launcher"].__globals__
 launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-made = a["make_authority"](lambda c: {"reconcileHistory": lambda e: e is c.published("history")["enrollment"]}, worker=D["worker"])
+made = a["make_authority"](worker=D["worker"])
 made.__globals__["_STOP_SECONDS"] = 6
 kept, seen = [], {}
 def real_preflight(c):
@@ -250,4 +250,75 @@ result = [[outcome[k] for k in ("phase", "code", "cleanup")], seen]`, { worker, 
     // A fill's records never serve the approval command.
     skeleton_console: "evidence-invalid", skeleton_readiness: "evidence-invalid", skeleton_listener: "evidence-invalid",
     node: true }]);
+});
+
+// The same for the approval command: its own preflight, the approval history and the
+// approval authority with its opening, in one skeleton launch, read by the selectors.
+// Readiness reads them and refuses before input opens, so the record closes unchanged.
+historyTest("the selectors pass on what the approval command's real preflight, history and authority publish", t => {
+  const f = fixture(t, { approved: false }), { tools, store } = f.places;
+  const worker = path.join(tools, "worker.mjs");
+  fs.writeFileSync(worker, `import { mock } from "node:test";
+import { mockOperatorMetadata } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "test/fixtures/strict-operator-metadata.mjs")).href)};
+mockOperatorMetadata(mock, ${JSON.stringify(store)});
+await import(${JSON.stringify(pathToFileURL(path.join(ROOT, "lib/strict-launcher-authority-worker.mjs")).href)});
+`);
+  const found = f.python(String.raw`
+import socket
+a = runpy.run_path("lib/strict-launcher-authority.py")
+sel = runpy.run_path("lib/strict-launcher-selectors.py")
+listener = runpy.run_path("lib/strict-launcher-listener.py")
+command = runpy.run_path("lib/strict-launcher-approve.py")
+stop = runpy.run_path("lib/strict-launcher-approval-stop.py")["stop"]
+stage_console = runpy.run_path("lib/strict-protected-generation.py")["stage_console"]
+real_preflight = runpy.run_path("lib/strict-launcher-approval-preflight.py")["make_approval_preflight"](
+    node_path=D["node"]["path"], node_sha256=D["node"]["sha256"], browser_path=D["node"]["path"],
+    allow_self_owned_node=True, allow_self_owned_browser=True)
+launcher = m["rehearse_launcher"].__globals__
+launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+made = a["make_authority"]("skeleton", worker=D["worker"])
+made.__globals__["_STOP_SECONDS"] = 6
+assert adapter.__code__ is h["approval_history"].__code__ and D["opens"] == "skeleton"
+kept, seen = [], {}
+def authority(c):
+    c.own(lambda: "scratch", lambda _: True)  # As the real directories phase does.
+    return made(c)
+def console(c):
+    stage = c.published("authority")["stage"]
+    generation = c.own_stream(lambda: stage_console(stage, lambda fds: kept.append(socket.socket(fileno=os.dup(fds[0]))),
+                                                    refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+    generation.accept_input = lambda: True  # The real console attaches its gate here.
+    c.publish(generation)
+    return ok(c)
+def readiness(c):
+    for opens in ("fill", "skeleton"):
+        for name in ("_console", "_readiness", "_listener"):
+            try:
+                seen[opens + name] = sorted(sel[name](opens)(c))
+            except sel["_Refused"] as refusal:
+                seen[opens + name] = refusal.code
+    chosen, published = sel["_listener"]("skeleton")(c), c.published("authority")
+    seen["node"] = chosen["node"] is c.published("preflight")["node"]
+    seen["opening"] = (sorted(chosen["approval"]), chosen["approval"]["pipe"] is published["approvalPipe"],
+                       chosen["approval"]["pendingNotes"], chosen["state"] is published["binding"])
+    seen["taken"] = listener["_opening"](chosen["approval"], chosen["state"], chosen["updates"])
+    return {"phase": c.phase, "ok": False, "code": "step-failed"}
+settle()
+try:
+    outcome = m["rehearse_launcher"]({**{p: ok for p in command["PHASES"]}, "preflight": real_preflight,
+        "directories": directories, "history": adapter, "authority": authority, "console": console,
+        "readiness": readiness, "stop": stop}, {"authority": 15}, phases=command["PHASES"])
+finally:
+    for end in kept:
+        end.close()
+result = [[outcome[k] for k in ("phase", "code", "cleanup")], seen, record()["status"],
+          record()["selection"] == D["pins"]["selection"]]`, { worker });
+  assert.deepEqual(found, [["readiness", "step-failed", "stopped"], {
+    skeleton_console: ["stage", "terminal"],
+    skeleton_readiness: ["authority", "enrollment", "generation", "selection", "state"],
+    skeleton_listener: ["approval", "captures", "generation", "node", "state", "updates"],
+    // The approval command's records never serve a fill.
+    fill_console: "evidence-invalid", fill_readiness: "evidence-invalid", fill_listener: "evidence-invalid",
+    node: true, opening: [["pendingNotes", "pipe", "state", "uncertain"], true, false, true], taken: true },
+    "closed", true]);
 });
