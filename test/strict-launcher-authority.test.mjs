@@ -151,6 +151,25 @@ test("the authority slot is empty, and nothing else in the product names the ada
   }
 });
 
+test("the phase takes only exactly the state its selection opens, with typed numbers", () => {
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", String.raw`
+import json, runpy
+opened = runpy.run_path("lib/strict-launcher-authority.py")["_opened"]
+pick = {"projectId": "p", "sessionId": "s", "reviewRoundId": "r", "phase": "skeleton", "reviewVersion": "a" * 64,
+        "captureVersion": "b" * 64, "revision": 0}
+skeleton = {**pick, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None}
+fill = {**skeleton, "phase": "fill", "approvedVersion": "a" * 64, "approvedCaptureVersion": "b" * 64}
+cases = [opened(skeleton, "skeleton", pick), opened(fill, "fill", {**pick, "phase": "fill"}),
+         opened({**skeleton, "revision": False}, "skeleton", pick), opened({**skeleton, "protocolVersion": 2.0}, "skeleton", pick),
+         opened({**skeleton, "protocolVersion": True}, "skeleton", {**pick, "revision": True}),
+         opened({**skeleton, "approvedVersion": "a" * 64}, "skeleton", pick), opened(skeleton, "fill", pick),
+         opened({**fill, "approvedCaptureVersion": None}, "fill", {**pick, "phase": "fill"}),
+         opened({**skeleton, "extra": 1}, "skeleton", pick), opened({**skeleton, "revision": 1}, "skeleton", pick)]
+print(json.dumps(cases))`], { cwd: ROOT, encoding: "utf8", env: {} });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), [true, true, false, false, false, false, false, false, false, false]);
+});
+
 test("the authority holds only its channel, its launcher's link and the updates", t => {
   const f = authority(t);
   const found = f.launch(String.raw`
@@ -910,14 +929,29 @@ assert found == [None, FIRST, "closed", None], found
 fill = a["make_authority"](worker=D["worker"])
 assert fill.__code__ is approving.__code__, "one adapter for both commands"`);
   // A withheld opening ends the worker before any command, and nothing is published.
-  const f = approval(t, null, `const readlink = fs.readlinkSync;
-mock.method(fs, "readlinkSync", (name, ...args) => /^\/proc\/self\/fd\/\d+$/.test(name) ? "socket:[1]" : readlink(name, ...args));`);
+  // Only the opening's write comes up short, as a full or broken pipe would.
+  const f = approval(t, null, `const write = fs.writeSync;
+mock.method(fs, "writeSync", (fd, data, ...args) => String(data).includes("strict-approval-offer") ? 0 : write(fd, data, ...args));`);
   const before = fs.readFileSync(f.record);
   f.approval(String.raw`
 found = approval(lambda c, made, console: None)
 assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found
 result = None`);
   assert.deepEqual(fs.readFileSync(f.record), before);
+});
+
+test("an opened skeleton must say revision 0, not false", t => {
+  // Equal in Python, so only the phase's type check can refuse it.
+  approval(t, String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found`, `const stringify = JSON.stringify;
+let first = true;
+JSON.stringify = (value, ...args) => {
+  const text = stringify(value, ...args);
+  if (!first || !value || Object.keys(value).join() !== "binding") return text;
+  first = false;
+  return text.replace('"revision":0', '"revision":false');
+};`);
 });
 
 test("an ordinary authority publishes no opening and holds no pipe for one", t => {
