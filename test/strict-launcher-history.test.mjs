@@ -232,6 +232,11 @@ mock.method(fs, "renameSync", (from, to) => { rename(from, to); if (to.startsWit
   assert.deepEqual(thrice(`if (step === "open") process.exit(1);`), untaken, "a crash before the lease");
   assert.deepEqual(thrice(`if (step === "open") process.stdout.write('"history-checked" ');`), sticky, "a malformed answer");
   assert.deepEqual(thrice(`if (step === "open") process.exitCode = 1;`), sticky, "a good answer from a failed process");
+  assert.ok([0, 1].includes(f.pin.revision), "Python calls only these two equal to a boolean");
+  assert.deepEqual(thrice(`if (step === "open") {
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (text, ...rest) => write(String(text).replace(/"revision":[01](?=[,}])/, '"revision":${f.pin.revision === 1}'), ...rest);
+}`), sticky, "a lease whose revision is a boolean");
   assert.deepEqual(thrice(`if (step === "open") { setInterval(() => {}, 1000); await new Promise(() => {}); }`, `{"history": 6}`), untaken, "no answer in time");
   // The mount's approval has to change, so "open" gives the lease back. Here that fails.
   const approvalChanged = `state.source = state.observed = "/dev/other";`;
@@ -395,6 +400,9 @@ def spawning(before):
             alarm()
         return helpers[-1]
     return spawned
+def nameless(*args, **options):
+    helpers.append(spawn(*args, **options))
+    raise RuntimeError("after the spawn")  # So its caller never gets the handle.
 def false_exit():
     stop, exited = controls()
     return stop, lambda process: False
@@ -425,12 +433,16 @@ result = {
     "a stop that leaves exited false": case("false", lambda c: E.update(_make_group_controls=false_exit)),
     "a lease check whose helper isn't proven gone": case("check", lambda c: (E.update(_make_group_controls=false_exit),
         c.published("history")["holdsLease"](), E.update(_make_group_controls=controls))),
+    "a start that fails after the spawn": case("nameless", lambda c: E.update(spawn_open_pinned=nameless)),
     "the control": case("control", lambda c: None),
 }`);
+  const nameless = found["a start that fails after the spawn"].pop();
+  assert.equal(nameless.length, 1, "this helper was still alive, and the launcher couldn't know");
   const unproven = ["unproven", [], "open", []];
   assert.deepEqual(found, { "an alarm just before the spawn": unproven, "an alarm just after the spawn": unproven,
     "a stop that leaves exited false": ["unproven", [], found["a stop that leaves exited false"][2], []],
     "a lease check whose helper isn't proven gone": unproven,
+    "a start that fails after the spawn": ["unproven", [], "open"],
     "the control": ["stopped", ["released"], "closed", []] });
 });
 
@@ -507,6 +519,9 @@ def attempt(changes={}, copied=False):
         return ok(c)
     def select(c):
         history = c.published("history")
+        # The production selectors must accept what this phase really publishes.
+        selectors = runpy.run_path("lib/strict-launcher-selectors.py")
+        assert selectors["_history"](c, history["selection"]["phase"]) is history
         return {"enrollment": dict(history["enrollment"]) if copied else history["enrollment"], "selection": history["selection"], **made}
     def listener(c):
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}

@@ -144,6 +144,15 @@ class _Context:
         supervisor.input_exposed = True
         return send()
 
+    def release_agent(self, send):
+        """After a possible release only a proven stop can settle the run."""
+        supervisor = self._live()
+        if self.phase != "agent" or supervisor.agent_attempted or not callable(send):
+            raise RuntimeError("agent release unavailable")
+        supervisor.check()
+        supervisor.agent_attempted = supervisor.input_exposed = True
+        return send()
+
     def own_child(self, start, stop, exited, *, lasting=True):
         """start() returns a handle. exited(handle) is True only for proven exit,
         descendants included, and False while it runs. stop(handle) must not rely
@@ -226,7 +235,7 @@ class _Supervisor:
 
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
-        self.unproven = self.input_exposed = False
+        self.unproven = self.input_exposed = self.agent_attempted = False
 
     # --- Deadlines and signals ---
 

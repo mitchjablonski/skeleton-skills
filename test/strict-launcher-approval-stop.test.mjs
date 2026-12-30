@@ -175,17 +175,16 @@ for pid in pids:
 result = None`, { worker, code });
 }
 
-// The ordinary worker has no project to capture, so it answers an approval `unavailable`, which
-// leaves the outcome unknown. The approval step's authority gives it a project, and its branch
-// tests the committed approval here instead.
-test("a real authority settles at the state it opened, and not after an unavailable answer", t => {
+// The ordinary worker has no project to capture. The pinned store can prove
+// observation failed before publication and settle at its unchanged selection.
+test("the real authority settles unchanged after a mismatch and a capture refusal", t => {
   real(t, String.raw`
 found, published = run(authority("verifyAndCommit", action="approve", requestId="miss", code="0000-0000"))
 assert replies == ["mismatch"] and found is None and removed == ["scratch"], (replies, found)
 assert published["selection"] == FIRST
 found, published = run(authority("verifyAndCommit", action="approve", requestId="approve", code=D["code"]))
-assert replies[1:] == ["rejected"] and found == ["stop", "store-outcome-unknown", "unproven"], (replies, found)
-assert published is None and not removed, (published, removed)`);
+assert replies[1:] == ["refused"] and found is None and removed == ["scratch"], (replies, found)
+assert published["selection"] == FIRST, published`);
 });
 
 test("the real approval authority refuses permanent end and settles unchanged", t => {

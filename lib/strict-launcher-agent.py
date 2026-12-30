@@ -31,6 +31,26 @@ def _alive(process):
         return False
 
 
+def _started(pid):
+    # Field 22. comm may contain spaces, newlines and parentheses.
+    fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+    return int(fields[19])
+
+
+class GatedNamespace:
+    """The stop owner's handle, including while the wrapper is still starting."""
+    def __init__(self, wrapper, gate):
+        self.wrapper, self.gate = wrapper, gate
+        self.wrapper_started = self.init = None
+        self.release_attempted = False
+
+    def release(self):
+        if self.release_attempted or self.init is None or self.wrapper_started is None:
+            raise RuntimeError("agent gate unavailable")
+        self.release_attempted = True  # A lost reply may mean the client ran.
+        return self.gate.release()
+
+
 def _binding(selection):
     return {**{k: v for k, v in selection.items() if k != "authorityInstanceId"},
             "protocolVersion": 2, "approvedVersion": selection["reviewVersion"],
@@ -63,7 +83,8 @@ def _selected(history, authority, generation, listener, readiness):
 
 
 def make_phases(host=None):
-    """host.start returns an owned namespace with a wrapper. host.exited
+    """host.start returns a GatedNamespace immediately after spawn. host.verify
+    must pin its init and verify isolation under the phase deadline. host.exited
     must account for descendants independently, even on a failed start.
     host.retire settles the remaining writers after authority exit.
     Only history release closes the lease once every exit is proven.
@@ -112,7 +133,12 @@ def make_phases(host=None):
             if (host.current(context, owner) is not True or not live(owner)
                     or workspace.capture_ready() is not True):
                 return None
-            return context.own_child(lambda: host.start(owner, workspace), host.terminate, host.exited)
+            def spawn():
+                # Remember the gate before own_child delivers a deferred interruption.
+                run.namespace = host.start(owner, workspace)
+                return run.namespace
+
+            return context.own_child(spawn, host.terminate, host.exited)
 
         if not live(generation):
             return _result(context, "step-failed")
@@ -123,10 +149,24 @@ def make_phases(host=None):
         if (type(report.requested_at) is not int or not ready.requested_at < after <= report.requested_at
                 or report.requested_at > time.monotonic_ns()):
             return _result(context, "evidence-invalid")
-        run.namespace = gate.admit(history["enrollment"], report, 0, materialize, start)
-        if run.namespace is None:
+        ns = gate.admit(history["enrollment"], report, 0, materialize, start)
+        if ns is None:
             return _result(context, "evidence-invalid")
-        if not live(generation) or any(run.namespace.wrapper is p for p in peers):
+        wrapper = ns.wrapper
+        if (ns is not run.namespace or ns.release_attempted or ns.init is not None
+                or ns.wrapper_started is not None or any(wrapper.pid == p.pid for p in peers)
+                or not _alive(wrapper) or not live(generation)):
+            return _result(context, "step-failed")
+        ns.wrapper_started = _started(wrapper.pid)
+        # No wait, inspection or release until the launcher owns the child.
+        if (host.verify(context, ns) is not True or ns.init is None or ns.release_attempted is not False
+                or generation.reconcile_history(history["enrollment"]) is not True
+                or host.current(context, generation) is not True
+                or workspace.capture_ready() is not True or not gate.bound_to(generation)
+                or ns.wrapper is not wrapper or ns.wrapper_started != _started(wrapper.pid)
+                or not _alive(wrapper) or not live(generation)):
+            return _result(context, "evidence-invalid")
+        if context.release_agent(ns.release) is not True or not live(generation):
             return _result(context, "step-failed")
         context.publish(run)
         return _result(context)
@@ -224,7 +264,7 @@ class _Fill:
             self.gate.invalidate()
             return True
         self.closed = self.gate.close_for_stop(self.generation)
-        return self.closed
+        return self.namespace.gate.close() is True and self.closed
 
 
 class _Reopen:

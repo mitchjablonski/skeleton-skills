@@ -186,6 +186,8 @@ with tempfile.TemporaryDirectory() as root:
     other = receipt_from_obs({**base_obs(), "client_role":"node-channel-control"})
     assert bind(dict(config, runtimeReceipt=other), **dict(options, fingerprint=other["fingerprint_sha256"])) is None
     assert bind(dict(config, selection=dict(selection, phase="fill")), **dict(options, opens="fill"))
+    runpy.run_path("test/live/strict-launcher-operator-check.py")["check"](config, options)
+    assert not calls
     # Descriptor verification only. Neither stand-in executable is run.
     with open(elf, "rb") as binary:
         approved = valid_receipt(hashlib.sha256(binary.read()).hexdigest())
@@ -204,6 +206,37 @@ with tempfile.TemporaryDirectory() as root:
     second = run_with(adapters)
     assert second == refusal("preflight", "evidence-invalid", "not-started"), second
     host = bind(config, **options)
+    # Recheck every host state path at preflight, including a distinct private parent.
+    # Only the ancestor changes. Each directory and its pinned identity survive.
+    for key in ("storeParent", "scratchParent", "privateParent", "enrollmentIndex"):
+        parent = root + "/above-" + key
+        leaf = parent + "/root"
+        os.mkdir(parent, 0o700)
+        os.mkdir(leaf, 0o700)
+        changed = bind({**config, key:leaf}, **options)
+        for mode in (0o777, 0o775):
+            os.chmod(parent, mode)
+            refused = run_with({"preflight":changed.preflight})
+            assert refused == refusal("preflight", "evidence-invalid", "not-started"), (key, refused)
+            assert not calls, key
+        os.chmod(parent, 0o700)
+    # A shared project, including a Windows checkout on WSL, need not have
+    # private permissions. The enrolled device and inode must still match.
+    parent = root + "/shared"
+    shared = parent + "/checkout"
+    os.makedirs(shared, mode=0o700)
+    s = os.stat(shared)
+    shared_host = bind(dict(config, nodePath=elf, runtimeReceipt=approved,
+                            projectIdentity=dict(path=shared, dev=s.st_dev, ino=s.st_ino)),
+                       **dict(options, fingerprint=approved["fingerprint_sha256"], observe_runtime=lambda p,c: approved))
+    shared_phases = dict(preflight=shared_host.preflight, directories=next_phase)
+    for above, leaf_mode in ((0o775, 0o700), (0o777, 0o700), (0o700, 0o777), (0o777, 0o777)):
+        os.chmod(parent, above)
+        os.chmod(shared, leaf_mode)
+        assert run_with(shared_phases) == refusal("directories", "prerequisite-unavailable", "not-started")
+    os.rename(shared, shared + "-old")
+    os.mkdir(shared, 0o700)
+    assert run_with(shared_phases) == refusal("preflight", "evidence-invalid", "not-started")
     # Neither caller mutation nor a consumer of pins can change a later selection.
     config["selection"]["revision"] = 7
     config["projectIdentity"]["path"] = scratch
