@@ -64,6 +64,28 @@ Interruptions are held from the worker's start until it is reaped. The
 phase's remaining time bounds the wait. Like the capture store, this does
 not defend against another process of the same user racing on the paths.
 
+### Capturing the stopped stage
+
+`lib/strict-launcher-final-capture.py` provides `make_final_capture(node)`,
+the host's part of `retain_capture` for a finalizing stop. No slot uses it.
+It runs only with the stop owner's literal True from `exited(namespace)`,
+and it gets the stage only as the directory descriptor pinned before the
+agent started. The fixed worker `lib/strict-launcher-final-capture.mjs`
+inherits that descriptor by number and never opens the stage's path.
+
+The manifest is the approved capture's own path and mode list, read from
+the store. An added, removed or renamed file, an excluded folder such as
+`.git`, a link, a special file, a hard link, a changed file mode or a file
+whose markers changed its kind refuses with a fixed `FINAL_...` code.
+Nothing the agent wrote is reported. The worker then stores the capture
+with the capture store's own `put` and reads it back.
+
+It writes a marker line just before the store write. A timeout, kill or
+odd reply after that marker is an unknown outcome, never a failure that
+says nothing was saved. Without the marker, nothing reached the store.
+Only a captured version may go back to `record_finalization`, which
+expects the digest. Anything else leaves that callback unacknowledged.
+
 ### Handing off to the agent
 
 The adapters consume the history selection and enrollment, the authority's
