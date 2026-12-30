@@ -102,7 +102,7 @@ class _AfterPhases:
         pass
 
     def __init__(self):
-        self._until, self._child = time.monotonic() + _RELEASE_SECONDS, None
+        self._until, self._child, self._lost = time.monotonic() + _RELEASE_SECONDS, None, False
 
     def remaining(self):
         return max(0, self._until - time.monotonic())
@@ -111,8 +111,13 @@ class _AfterPhases:
         # Nothing may interrupt this between the fork and the assignment, or nobody would own
         # the helper. It inherits the blocked signals, but is only ever stopped with SIGKILL.
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        self._lost = True  # Until we can name it. Any other error may have left one running.
         try:
             self._child = (start(), stop, exited)
+            self._lost = False
+        except self.NotAcquired:
+            self._lost = False
+            raise
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
         return self._child[0]
@@ -122,7 +127,7 @@ class _AfterPhases:
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
         try:
             if not self._child:
-                return True
+                return not self._lost
             process, stop, exited = self._child
             if exited(process) is True:
                 return True
@@ -186,8 +191,11 @@ def make_history(pins=None, *, helper=_HELPER):
 
         def valid_lease(value):
             return (_exact(value, ("launchId", "selection", "projectIdentity", "storeParent", "savedStop"))
-                    and _is_digest(value["launchId"]) and value["selection"] == selection
-                    and value["projectIdentity"] == identity and value["storeParent"] == plan["storeParent"]
+                    and _is_digest(value["launchId"])
+                    # Checked for types first: False equals 0 in Python.
+                    and _valid_selection(value["selection"]) and value["selection"] == selection
+                    and _valid_identity(value["projectIdentity"]) and value["projectIdentity"] == identity
+                    and value["storeParent"] == plan["storeParent"]
                     and _valid_stop(value["savedStop"], (*private, index)))
 
         def give_back(lease):
