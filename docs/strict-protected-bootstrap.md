@@ -1016,7 +1016,9 @@ env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
   probe's, so it leaves them, and the operator may remove them.
 - **Output.** No window title is printed, only whether it starts with the page's title: a
   window that is loading, or has no title, can be titled with its URL, and the review URL
-  holds a secret.
+  holds a secret. An unexpected error in the probe itself is reported by its type and the
+  file and line of each frame, not its message, which could hold the URL; its display, lock
+  and folder are removed first, and it exits 1.
 - **Exit codes.** 2 only when it can't run, decided before the first launch. A refusal after
   a launch has begun, such as the display hanging up, is a failure: exit 1.
 

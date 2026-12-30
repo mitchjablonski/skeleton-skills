@@ -22,6 +22,7 @@ The product's seat check (lib/strict-launcher-seat.py) isn't exercised: it check
 `:0`, so the probe gives the phase a stand-in (OwnSeat) for its own display.
 Its output holds no window title, only whether each title starts with the page's: a
 loading or untitled window can be titled with its URL, and the review URL holds a secret.
+An unexpected error is reported by its type and frames (file:line), not its message.
 SIGTERM, SIGHUP and SIGINT stop it after the current launch, which the launcher tears
 down, and it then removes its display and folder. A SIGKILL can't be handled: its Xvfb
 and Chrome die with it (parent-death signal), but `/tmp/.X<n>-lock`,
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import types
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +59,7 @@ WSL_MARKERS = ("/mnt/wslg", "/run/WSL", "/proc/sys/fs/binfmt_misc/WSLInterop")
 TMPFS_BASES = ("/dev/shm", f"/run/user/{os.getuid()}")
 FIRST, LAST = 100, 999  # Never :0, and away from any display a desktop would use.
 SECONDS = 15
+LAUNCHES = 5  # Each launch gets the folder <base>/<n>, its profile <base>/<n>/private.
 _HEADER = b"Num RefCount Protocol Flags Type St Inode Path".split()
 
 
@@ -579,11 +582,18 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display, si
     shown = lambda: [w for w in inventory(x, display.resource) if w["shown"]]
     checks["nothing is shown before the launch"] = shown() == []
 
+    launches = []
+
     def launch(label, during, server=display):
         """Run one launch. during(scope pid, family, the review window) runs in the agent slot."""
         signals.check()
         progress["launched"] = True
-        probe, seen = BP["Probe"](f"{base}/{label}", node, chrome), {}
+        launches.append(label)
+        if len(launches) > LAUNCHES:
+            raise ValueError("more launches than LAUNCHES")  # Their paths were checked for that many.
+        folder = f"{base}/{len(launches)}"  # Short: see tmpfs_base.
+        os.mkdir(folder, 0o700)
+        probe, seen = BP["Probe"](folder, node, chrome), {}
         adapter = B["_adapter"](f":{server.number}", PHRASE, OwnSeat(server))
 
         def agent(context):
@@ -683,9 +693,13 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display, si
     return out, checks
 
 
-def tmpfs_base(bases=TMPFS_BASES, on_tmpfs=None):
-    """A new 0700 folder on the first base that is tmpfs: the window mode requires it."""
-    check = on_tmpfs or runpy.run_path(str(ROOT / "lib/strict-launcher-browser.py"))["_on_tmpfs"]
+def tmpfs_base(bases=TMPFS_BASES, on_tmpfs=None, limit=None):
+    """A new 0700 folder on the first base that is tmpfs and short enough: the window mode
+    requires tmpfs, and refuses a profile folder longer than _MAX_PRIVATE bytes."""
+    if on_tmpfs is None or limit is None:
+        B = runpy.run_path(str(ROOT / "lib/strict-launcher-browser.py"))
+        on_tmpfs, limit = on_tmpfs or B["_on_tmpfs"], limit or B["_MAX_PRIVATE"]
+    check = on_tmpfs
     for parent in bases:
         try:
             folder = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -693,10 +707,13 @@ def tmpfs_base(bases=TMPFS_BASES, on_tmpfs=None):
             continue
         try:
             if check(folder):
-                return tempfile.mkdtemp(prefix="skel-window-", dir=parent)  # Short: see _MAX_PRIVATE.
+                made = tempfile.mkdtemp(prefix="skel-window-", dir=parent)
+                if len(os.fsencode(f"{made}/{LAUNCHES}/private")) <= limit:
+                    return made
+                os.rmdir(made)  # Too long for a profile: try the next base.
         finally:
             os.close(folder)
-    raise Refused("no tmpfs for the profile")
+    raise Refused("no tmpfs for the profile, or its path is too long")
 
 
 def main(node):
@@ -765,6 +782,11 @@ def run_probe(run, base, record, new_in_tmp=lambda: [], signals=None):
         launched = progress.get("launched", False)
         print(json.dumps({"result": "failed" if launched else "unsupported", "reason": str(error), **record}))
         return 1 if launched else 2
+    except Exception as error:  # A bug in the probe: the display and folder are gone already.
+        # Its type and where, not its message: a message could hold a review URL.
+        where = [f"{Path(f.filename).name}:{f.lineno}" for f in traceback.extract_tb(error.__traceback__)]
+        print(json.dumps({"result": "failed", "error": type(error).__name__, "where": where, **record}))
+        return 1
     if signals.arrived:  # It came during cleanup, which finished first.
         print(json.dumps({"result": "interrupted", **record}))
         return 1

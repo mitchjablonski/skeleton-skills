@@ -247,24 +247,41 @@ test("the profile goes on the first tmpfs base, and none refuses", linux, t => {
   const got = py(`
 mem = D["dir"] + "/mem"
 on = lambda fd: os.path.samestat(os.fstat(fd), os.stat(mem))
-made = P["tmpfs_base"]((D["dir"] + "/absent", D["dir"] + "/disk", mem), on)
+# A test folder's paths are longer than a real base's: the real limit is checked below.
+made = P["tmpfs_base"]((D["dir"] + "/absent", D["dir"] + "/disk", mem), on, 4096)
 out = {"parent": os.path.dirname(made), "mode": oct(os.stat(made).st_mode & 0o777)}
 try:
-    P["tmpfs_base"]((D["dir"] + "/disk",), on)
+    P["tmpfs_base"]((D["dir"] + "/disk",), on, 4096)
 except P["Refused"] as error:
     out["none"] = str(error)
+# A base whose profile path would be too long is skipped, and leaves nothing.
+need = len(os.fsencode(made + "/%d/private" % P["LAUNCHES"]))
+out["fits"] = os.path.dirname(P["tmpfs_base"]((mem,), on, need)) == mem
+try:
+    P["tmpfs_base"]((mem,), on, need - 1)
+except P["Refused"] as error:
+    out["tooLong"] = str(error)
+out["left"] = len(os.listdir(mem))
+# The real limit, and the real bases with this user's id: the longest launch's profile fits.
+B = runpy.run_path(D["root"] + "/lib/strict-launcher-browser.py")
+out["limit"] = B["_MAX_PRIVATE"]
+out["longest"] = max(len(os.fsencode(b + "/skel-window-12345678/%d/private" % P["LAUNCHES"])) for b in P["TMPFS_BASES"])
 print(json.dumps(out))
-`, { dir });
+`, { dir, root: ROOT });
   assert.equal(got.parent, path.join(dir, "mem"));
   assert.equal(got.mode, "0o700");
-  assert.equal(got.none, "no tmpfs for the profile");
+  assert.equal(got.none, "no tmpfs for the profile, or its path is too long");
+  assert.equal(got.fits, true);
+  assert.equal(got.tooLong, "no tmpfs for the profile, or its path is too long");
+  assert.equal(got.left, 2, "the two folders that fit stay; the one too long is removed");
+  assert.ok(got.longest <= got.limit, `${got.longest} > ${got.limit}`);
 });
 
 // The probe's five launches, with the browser phase and Chrome replaced: a "scope" process
 // whose child makes one window on the fake display, the way Chrome would, and exits when its
 // connection ends. Shows the scenario code itself runs and judges as intended.
 const DRY = String.raw`
-import signal, subprocess, types
+import signal, subprocess, tempfile, types
 BP0 = runpy.run_path(D["root"] + "/test/live/strict-launcher-browser-probe.py")
 CHROME = """
 import os, runpy, socket, sys
@@ -280,12 +297,29 @@ while s.recv(1):
 """
 SCOPE = "import subprocess, sys; subprocess.run(['/usr/bin/python3', '-I', '-S', '-B', '-c', *sys.argv[1:]])"
 
+B0 = runpy.run_path(D["root"] + "/lib/strict-launcher-browser.py")
+
 class Probe:
+    """As strict as the real one (test/live/strict-launcher-browser-probe.py) about what it is
+    given: it makes private/ and scratch/ in a folder that must exist, CAPTURE's project/ the
+    same way, the same plan, and the real phase's check of the private path and its length."""
     def __init__(self, base, node, chrome):
-        self.private = base + "/private"
-        os.makedirs(self.private, 0o700)
-    def run(self, adapter, agent):
+        assert os.path.isabs(node) and os.path.isabs(chrome), (node, chrome)
+        self.base, self.node, self.chrome, self.private = base, node, chrome, base + "/private"
+        for name in ("private", "scratch"):
+            os.mkdir(f"{base}/{name}", 0o700)
+        self.log = base + "/requests"
+        open(self.log, "a").close()
+        os.mkdir(base + "/project", 0o700)  # As CAPTURE does, not recursively.
+        self.plan = {"scratch": base + "/scratch", "project": base + "/project", "storeParent": base + "/captures",
+                     "writableBinds": (base + "/scratch",)}
+    def run(self, adapter, agent=None):
         runs.append(1)
+        if D.get("crash") and len(runs) == 1:
+            raise RuntimeError("a bug in the probe, http://127.0.0.1:1/#n=madeUpSecretValue")
+        if not B0["_private"](self.private, self.plan):  # As the real phase checks it.
+            return {"phase": "browser", "ok": False, "code": "evidence-invalid"}
+        profile = tempfile.mkdtemp(prefix="b-", dir=self.private)  # As _Profile is made, and removed.
         if D.get("signal") == "during" and len(runs) == 1:
             # As the launcher does: its own handler takes the signal, and the launch ends.
             number = getattr(signal, D.get("sig", "SIGTERM"))
@@ -299,6 +333,7 @@ class Probe:
         try:
             return {**agent(context), "cleanup": "stopped"}
         finally:
+            os.rmdir(profile)
             for pid in BP0["family"](scope.pid) - {scope.pid}:
                 os.kill(pid, signal.SIGKILL)
             scope.kill()
@@ -446,4 +481,21 @@ test("a stop before its lock was recorded removes that lock only if it names the
   const kept = report({ dir: other, popenSignal: "SIGTERM", ignoreTerm: true });
   assert.deepEqual(kept.report, { result: "interrupted" });
   assert.equal(fs.readdirSync(other).filter(n => /^\.X\d+-lock$/.test(n)).length, 1, "a lock naming another pid stays");
+});
+
+test("an unexpected error in a launch still removes the display, its lock and the folder", linux, t => {
+  const dir = folder(t);
+  const got = report({ dir, crash: true });
+  assert.equal(got.code, 1);
+  assert.deepEqual(Object.keys(got.report).sort(), ["error", "result", "where"]);
+  assert.equal(got.report.result, "failed");
+  assert.equal(got.report.error, "RuntimeError");
+  assert.ok(got.report.where.some(w => w.startsWith("strict-review-window-probe.py:")), got.report.where);
+  assert.equal(got.stdout.includes("madeUpSecretValue") || got.stderr.includes("madeUpSecretValue"), false, "not its message");
+  assert.equal(got.runs, 1);
+  for (const pid of got.servers) assert.equal(alive(pid), false);
+  assert.deepEqual(running(dir), []);
+  assert.deepEqual(fs.readdirSync(dir).filter(n => /^\.X\d+-lock$/.test(n)), []);
+  assert.deepEqual(fs.readdirSync(path.join(dir, ".X11-unix")), []);
+  assert.equal(fs.existsSync(path.join(dir, "base")), false);
 });
