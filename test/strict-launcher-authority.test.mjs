@@ -142,7 +142,10 @@ test("the authority slot is empty, and nothing else in the product names the ada
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
       const file = path.relative(ROOT, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join("/");
-      if (entry.isFile() && !own.includes(file)) assert.doesNotMatch(read(file), /strict-launcher-authority(?!-retirement\/v1)/, file);
+      if (!entry.isFile() || own.includes(file)) continue;
+      // The selectors read what this phase publishes, so they name its schema, once.
+      const source = file === "lib/strict-launcher-selectors.py" ? read(file).replace('"strict-launcher-authority/v1"', "") : read(file);
+      assert.doesNotMatch(source, /strict-launcher-authority(?!-retirement\/v1)/, file);
     }
   }
 });
