@@ -11,7 +11,20 @@ It runs the real listener and browser phase in window mode, with stand-ins for e
 other phase, and watches the display through the X protocol: the window that opens,
 and what happens when a person closes it, Chrome crashes, a second window appears or
 the display goes away. Strict stays unverified after a pass.
-Exit 0: passed. 1: a check failed. 2: it can't run here.
+Exit 0: passed. 1: a check failed, or a launch had begun when something refused, or it was
+interrupted. 2: it can't run here (decided before the first launch).
+
+Not password-protected for this user: Chrome gets XAUTHORITY=/dev/null from the browser
+phase, as on WSLg, so the probe lets every local client of this user onto its display
+without the cookie (`localuser`). The cookie only keeps other users out.
+The product's seat check (lib/strict-launcher-seat.py) isn't exercised: it checks WSLg's
+`:0`, so the probe gives the phase a stand-in (OwnSeat) for its own display.
+Its output holds no window title, only whether each title starts with the page's: a
+loading or untitled window can be titled with its URL, and the review URL holds a secret.
+SIGTERM, SIGHUP and SIGINT stop it after the current launch, which the launcher tears
+down, and it then removes its display and folder. A SIGKILL can't be handled: its Xvfb
+and Chrome die with it (parent-death signal), but `/tmp/.X<n>-lock`,
+`/tmp/.X11-unix/X<n>` and its `skel-window-*` folder (cookie file, Xvfb log) stay.
 """
 import hashlib
 import json
@@ -28,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 ROOT = Path(__file__).resolve().parents[2]
 _EXEC = runpy.run_path(str(ROOT / "lib/strict-pinned-exec.py"))
@@ -44,6 +58,53 @@ _HEADER = b"Num RefCount Protocol Flags Type St Inode Path".split()
 
 class Refused(Exception):
     """The probe can't run, or its own display isn't proven to be its own."""
+
+
+class Interrupted(Exception):
+    """A stop signal arrived."""
+
+
+class Signals:
+    """SIGTERM, SIGHUP and SIGINT raise Interrupted, except while `deferred`, when they are
+    only remembered. During a launch the launcher handles them itself and tears the launch
+    down; the wakeup fd still records them, so `check()` stops the probe after it."""
+    STOP = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+    def __init__(self):
+        self.arrived, self.deferred, self.previous = False, False, {}
+
+    def __enter__(self):
+        self.read, write = os.pipe()
+        for fd in (self.read, write):
+            os.set_blocking(fd, False)
+        self.write = write
+        self.wakeup = signal.set_wakeup_fd(write)
+        self.previous = {number: signal.signal(number, self._handle) for number in self.STOP}
+        return self
+
+    def __exit__(self, *_):
+        for number, handler in self.previous.items():
+            signal.signal(number, handler)
+        signal.set_wakeup_fd(self.wakeup)
+        os.close(self.read)
+        os.close(self.write)
+
+    def _handle(self, *_):
+        self.arrived = True
+        if not self.deferred:
+            self.deferred = True  # The first one starts the cleanup. Later ones mustn't stop it.
+            raise Interrupted()
+
+    def check(self):
+        """Raise if a stop signal arrived, also one the launcher handled."""
+        try:
+            while data := os.read(self.read, 64):
+                self.arrived = self.arrived or any(number in self.STOP for number in data)
+        except BlockingIOError:
+            pass
+        if self.arrived:
+            self.deferred = True
+            raise Interrupted()
 
 
 class XError(Exception):
@@ -280,6 +341,12 @@ def inventory(x, resource):
     return found
 
 
+def public(windows):
+    """What may be printed about the windows: never a title, which could hold the URL."""
+    return [{**{k: v for k, v in w.items() if k != "title"}, "titleMatches": w["title"].startswith(TITLE)}
+            for w in windows]
+
+
 def review_window(windows, family):
     """The one-window rule: exactly one shown window on the display, made by a process of the
     browser, with the page's title. ("one", window), or the refusal and None."""
@@ -438,20 +505,25 @@ class OwnSeat:
 
 # --- The scenarios ---
 
-def scenarios(node, chrome, base, browser_probe, *, browser_phase=None, make_display=PrivateX):
+def scenarios(node, chrome, base, browser_probe, *, browser_phase=None, make_display=PrivateX,
+              signals=None, progress=None):
     """Each runs one launch with the real listener and browser phase in window mode.
-    Offline tests pass stand-ins for the browser probe, the phase and the display."""
+    Offline tests pass stand-ins for the browser probe, the phase and the display.
+    progress["launched"] turns true when the first launch begins."""
     BP = browser_probe
     B = browser_phase or runpy.run_path(str(ROOT / "lib/strict-launcher-browser.py"))
     out, checks = {}, {}
+    progress = {} if progress is None else progress
+    signals = signals or types.SimpleNamespace(check=lambda: None, deferred=False)
     display = make_display(base)
     try:
-        return _scenarios(node, chrome, base, BP, B, display, out, checks, make_display)
+        return _scenarios(node, chrome, base, BP, B, display, out, checks, make_display, signals, progress)
     finally:
+        signals.deferred = True
         display.stop()  # Also if it never started.
 
 
-def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display):
+def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display, signals, progress):
     name = display.start()
     x = display.x
     shown = lambda: [w for w in inventory(x, display.resource) if w["shown"]]
@@ -459,6 +531,8 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display):
 
     def launch(label, during, server=display):
         """Run one launch. during(scope pid, family, the review window) runs in the agent slot."""
+        signals.check()
+        progress["launched"] = True
         probe, seen = BP["Probe"](f"{base}/{label}", node, chrome), {}
         adapter = B["_adapter"](f":{server.number}", PHRASE, OwnSeat(server))
 
@@ -468,13 +542,15 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display):
             look = lambda: review_window(inventory(server.x, server.resource), BP["family"](scope))[0] == "one"
             found = _wait(look, 5)
             family = BP["family"](scope)
-            seen["windows"] = inventory(server.x, server.resource)
-            seen["rule"] = review_window(seen["windows"], family)[0]
+            windows = inventory(server.x, server.resource)
+            seen["windows"] = public(windows)
+            seen["rule"] = review_window(windows, family)[0]
             seen["family"] = sorted(family)
             if found:
-                seen.update(during(scope, family, review_window(seen["windows"], family)[1]) or {})
+                seen.update(during(scope, family, review_window(windows, family)[1]) or {})
             return {"phase": context.phase, "ok": False, "code": "prerequisite-unavailable"}
         seen["result"] = probe.run(adapter, agent)
+        signals.check()  # The launcher may have handled a stop signal: end here, cleaned up.
         seen["gone"] = _wait(lambda: not set(seen.get("family", ())) & set(BP["processes"]()), 5)
         seen["profileEmpty"] = os.listdir(probe.private) == []
         if server.alive():
@@ -548,7 +624,10 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display):
         checks["after a lost display: no process or profile left"] = (
             seen["result"].get("cleanup") == "stopped" and seen["gone"] and seen["profileEmpty"])
     finally:
+        deferred, signals.deferred = signals.deferred, True
         lost.stop()
+        signals.deferred = deferred
+    signals.check()
     checks["nothing is shown at the end"] = shown() == []
     out["display"] = name
     return out, checks
@@ -590,14 +669,33 @@ def main(node):
     except Refused as error:
         print(json.dumps({"result": "unsupported", "reason": str(error)}))
         return 2
-    try:
-        out, checks = scenarios(node, chrome, base, BP)
-    except Refused as error:
-        print(json.dumps({"result": "unsupported", "reason": str(error), **record}))
-        return 2
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
-    out["newInTmp"] = sorted(BP["leftovers"]() - before)  # Not a check: any other browser adds names too.
+    code = run_probe(lambda signals, progress: scenarios(node, chrome, base, BP, signals=signals, progress=progress),
+                     base, record, lambda: sorted(BP["leftovers"]() - before))
+    return code
+
+
+def run_probe(run, base, record, new_in_tmp=lambda: []):
+    """Run the scenarios with stop signals handled, remove `base`, print one JSON report and
+    return the exit code. A refusal is exit 2 only before the first launch."""
+    progress = {}
+    with Signals() as signals:
+        try:
+            try:
+                out, checks = run(signals, progress)
+            finally:
+                signals.deferred = True
+                shutil.rmtree(base, ignore_errors=True)
+        except Interrupted:
+            print(json.dumps({"result": "interrupted", **record}))
+            return 1
+        except Refused as error:
+            launched = progress.get("launched", False)
+            print(json.dumps({"result": "failed" if launched else "unsupported", "reason": str(error), **record}))
+            return 1 if launched else 2
+        if signals.arrived:  # It came during cleanup, which finished first.
+            print(json.dumps({"result": "interrupted", **record}))
+            return 1
+    out["newInTmp"] = new_in_tmp()  # Not a check: any other browser adds names too.
     passed = all(checks.values())
     print(json.dumps({"result": "passed" if passed else "failed", "checks": checks, **record, **out}, indent=1, default=str))
     return 0 if passed else 1

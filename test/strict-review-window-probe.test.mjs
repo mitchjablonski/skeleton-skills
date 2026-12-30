@@ -285,6 +285,12 @@ class Probe:
         self.private = base + "/private"
         os.makedirs(self.private, 0o700)
     def run(self, adapter, agent):
+        runs.append(1)
+        if D.get("signal") == "during" and len(runs) == 1:
+            # As the launcher does: its own handler takes the signal, and the launch ends.
+            previous = signal.signal(signal.SIGTERM, lambda *_: None)
+            os.kill(os.getpid(), signal.SIGTERM)
+            signal.signal(signal.SIGTERM, previous)
         server = adapter.display
         scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", SCOPE, CHROME, D["probe"],
                                   str(server.number), server.tmp, server.authority, str(D["windows"])])
@@ -296,16 +302,40 @@ class Probe:
                 os.kill(pid, signal.SIGKILL)
             scope.kill()
             scope.wait()
+            if D.get("signal") == "between" and len(runs) == 1:
+                os.kill(os.getpid(), signal.SIGTERM)  # Outside the launcher, once it has returned.
 
-made = []
+made, runs = [], []
 def display(base):
     made.append(P["PrivateX"](base, xvfb=D["dir"] + "/bin/Xvfb", tmp=D["dir"]))
     return made[-1]
 BP = {"Probe": Probe, "family": BP0["family"], "processes": BP0["processes"], "read": BP0["read"]}
 phase = {"_adapter": lambda name, phrase, seat: types.SimpleNamespace(display=seat.display, phrase=phrase)}
+if D.get("report"):
+    code = P["run_probe"](lambda signals, progress: P["scenarios"]("/node", "/chrome", D["dir"] + "/base", BP,
+        browser_phase=phase, make_display=display, signals=signals, progress=progress), D["dir"] + "/base", {})
+    with open(D["dir"] + "/runs", "w") as f:
+        json.dump({"code": code, "runs": len(runs), "servers": [m.server.pid for m in made if m.server]}, f)
+    sys.exit(0)
 out, checks = P["scenarios"]("/node", "/chrome", D["dir"] + "/base", BP, browser_phase=phase, make_display=display)
 print(json.dumps({"checks": checks, "servers": [m.server.pid for m in made], "rules": {k: v.get("rule") for k, v in out.items() if type(v) is dict}}))
 `;
+
+// The whole run as main() does it: report on stdout, exit code and runs in <dir>/runs.
+function report(data) {
+  const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `
+import json, os, runpy, socket, struct, sys, time
+P = runpy.run_path(${JSON.stringify(PROBE)})
+D = json.loads(sys.stdin.read())
+${DRY}`], { input: JSON.stringify({ root: ROOT, probe: PROBE, windows: 1, report: true, ...data }), encoding: "utf8",
+    env: ENV, timeout: 60_000 });
+  assert.equal(result.status, 0, result.stderr);
+  return { ...result, ...JSON.parse(fs.readFileSync(path.join(data.dir, "runs"), "utf8")), report: JSON.parse(result.stdout) };
+}
+// Processes whose command line names the folder: its servers and stand-in browsers.
+const running = dir => fs.readdirSync("/proc").filter(n => /^\d+$/.test(n)).filter(n => {
+  try { return fs.readFileSync(`/proc/${n}/cmdline`).includes(dir); } catch { return false; }
+});
 
 test("dry run: every scenario passes with one window, and the rule refuses two", linux, t => {
   const dir = folder(t);
@@ -320,4 +350,54 @@ test("dry run: every scenario passes with one window, and the rule refuses two",
   assert.equal(two.checks["one window, made by the browser, with the page's title"], false);
   for (const pid of two.servers) assert.equal(alive(pid), false);
   assert.deepEqual(fs.readdirSync(path.join(os.tmpdir())).filter(n => n.startsWith(".X321")), []);
+});
+
+test("a stop signal between or during launches ends the run after that launch, and leaves nothing", linux, t => {
+  for (const when of ["between", "during"]) {
+    const dir = folder(t);
+    const got = report({ dir, signal: when });
+    assert.equal(got.code, 1, when);
+    assert.deepEqual(got.report, { result: "interrupted" }, when);
+    assert.equal(got.runs, 1, `${when}: no launch after the signal`);
+    for (const pid of got.servers) assert.equal(alive(pid), false, when);
+    assert.deepEqual(running(dir), [], when);
+    assert.deepEqual(fs.readdirSync(dir).filter(n => /^\.X\d+-lock$/.test(n)), [], when);
+    assert.deepEqual(fs.readdirSync(path.join(dir, ".X11-unix")), [], when);
+    assert.equal(fs.existsSync(path.join(dir, "base")), false, `${when}: the folder with the cookie is gone`);
+  }
+});
+
+test("no window title reaches the output, even one holding a review secret", linux, t => {
+  const secret = "#n=madeUpSecretValue0123456789abcdefghijklmn";
+  const windows = { "0x300": { shown: true, owner: 4242, properties: { _NET_WM_PID: 4242,
+    _NET_WM_NAME: `127.0.0.1:1234/${secret}`, WM_NAME: `127.0.0.1:1234/${secret}` } } };
+  const dir = folder(t, { windows });
+  const got = report({ dir });
+  assert.equal(got.code, 1);
+  assert.equal(got.report.result, "failed");
+  assert.equal(got.report.checks["nothing is shown before the launch"], false);
+  assert.equal(got.stdout.includes("madeUpSecretValue") || got.stderr.includes("madeUpSecretValue"), false);
+  assert.equal(got.stdout.includes("titleMatches"), true, "the windows are reported, without their titles");
+});
+
+test("a refusal after the first launch is a failure, not an exit 2", linux, t => {
+  const dir = folder(t);
+  const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `
+import json, os, runpy, sys
+P = runpy.run_path(${JSON.stringify(PROBE)})
+codes = []
+for launched in (False, True):
+    base = sys.argv[1] + "/base-" + str(launched)
+    os.mkdir(base)
+    def run(signals, progress, launched=launched):
+        progress["launched"] = launched
+        raise P["Refused"]("the display hung up")
+    codes.append(P["run_probe"](run, base, {}))
+    codes.append(os.path.exists(base))
+open(sys.argv[1] + "/codes", "w").write(json.dumps(codes))
+`, dir], { encoding: "utf8", env: ENV, timeout: 60_000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "codes"), "utf8")), [2, false, 1, false]);
+  const [before, after] = result.stdout.trim().split("\n").map(line => JSON.parse(line).result);
+  assert.deepEqual([before, after], ["unsupported", "failed"]);
 });

@@ -985,7 +985,12 @@ env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
   connects only once the lock names its Xvfb's pid and that process holds a socket of the
   display's name, and only if the connection's peer is that pid. It never uses `:0`. Chrome
   gets `XAUTHORITY=/dev/null` from the phase, so the probe lets this user's local clients
-  in without the cookie (`localuser`), as on WSLg.
+  in without the cookie (`localuser`), as on WSLg. So the display is **not
+  password-protected for this user**: any program of the same user can connect while the
+  probe runs. The cookie only keeps other users out.
+- **Not the product's seat check.** `lib/strict-launcher-seat.py` checks WSLg's `:0`, so the
+  probe gives the browser phase a stand-in that checks its own Xvfb instead. Nothing here
+  shows that the real seat check works on a real display.
 - **One window.** Once the page has loaded, exactly one window may be shown on the display.
   The server's own record of which process made it (X-Resource) must be a process of the
   browser, and its title must start with the page's. A window's `_NET_WM_PID` is only what
@@ -998,6 +1003,17 @@ env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
 - **Cleanup.** It stops only its own Xvfb, by the child it started, and removes a lock or
   socket file only if it is the same file that server made. Its folders are under one new
   directory, which it removes.
+- **Signals.** `SIGTERM`, `SIGHUP` or `SIGINT` ends the run after the current launch: during
+  a launch the launcher handles it and tears the launch down, and the probe sees it
+  afterwards. It then stops its displays, removes its folder and exits 1 with
+  `interrupted`. A `SIGKILL` can't be handled: Xvfb and Chrome still die with the probe
+  (parent-death signal), but `/tmp/.X<n>-lock`, `/tmp/.X11-unix/X<n>` and the
+  `skel-window-*` folder, with the cookie file and the Xvfb log, stay behind.
+- **Output.** No window title is printed, only whether it starts with the page's title: a
+  window that is loading, or has no title, can be titled with its URL, and the review URL
+  holds a secret.
+- **Exit codes.** 2 only when it can't run, decided before the first launch. A refusal after
+  a launch has begun, such as the display hanging up, is a failure: exit 1.
 
 Not run yet. It needs a Linux build box without WSL, with `/usr/bin/python3` 3.9 or later (as
 the launcher), `/usr/bin/Xvfb` whose X-Resource is version 1.2 or later (it refuses
