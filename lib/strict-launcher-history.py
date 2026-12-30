@@ -104,6 +104,7 @@ class _OwnTime:
 
     def __init__(self, seconds):
         self._until, self._child, self._lost = time.monotonic() + seconds, None, False
+        self.gone = False  # Set by finish() while signals are blocked, so nothing can skip it.
 
     def remaining(self):
         return max(0, self._until - time.monotonic())
@@ -124,8 +125,17 @@ class _OwnTime:
         return self._child[0]
 
     def finish(self):
-        """True only if no helper started or its exit is proven. Never interrupted."""
+        """True only if no helper started or its exit is proven. The answer is also kept in
+        `gone` before the mask is restored: a signal that waited may raise as it is."""
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            self.gone = self._proven()
+            self._child = None  # The launch keeps this record to the end, but not the helper's pipes.
+            return self.gone
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+    def _proven(self):
         try:
             if not self._child:
                 return not self._lost
@@ -136,8 +146,6 @@ class _OwnTime:
             return exited(process) is True
         except Exception:
             return False
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def make_history(pins=None, *, helper=_HELPER):
@@ -201,15 +209,15 @@ def make_history(pins=None, *, helper=_HELPER):
 
         doubted = []
 
-        stray = []  # Helpers of this launch that weren't proven gone.
+        helpers = []  # Every later helper of this launch, kept before it starts.
 
         def ask_later(step, seconds, lease):
             own_time = _OwnTime(seconds)
+            helpers.append(own_time)
             try:
                 return ask(step, own_time, lease=lease)
             finally:
-                if own_time.finish() is not True:
-                    stray.append(step)
+                own_time.finish()
 
         def holds_lease():
             """True only if the project's record holds this launch's lease right now. After any
@@ -236,7 +244,7 @@ def make_history(pins=None, *, helper=_HELPER):
                     pass
             # False tells the launcher that no helper of this launch is left. Any other answer
             # that isn't True keeps everything older too, and the cleanup is unproven.
-            return closed if not stray else "unproven"
+            return closed if all(own_time.gone for own_time in helpers) else "unproven"
 
         try:
             found = ask("inspect")  # Reads only, so a failed run leaves nothing in doubt.
