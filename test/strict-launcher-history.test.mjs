@@ -411,6 +411,21 @@ def nameless(*args, **options):
 def false_exit():
     stop, exited = controls()
     return stop, lambda process: False
+def alarmed_exit(proven):
+    """The launcher's deadline comes while finish() has signals blocked, and waits there."""
+    def made():
+        stop, exited = controls()
+        def checked(process):
+            if signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, []):  # Only in finish().
+                alarm()
+            return exited(process) if proven else False
+        return stop, checked
+    return made
+def check_with(made):
+    def change(c):
+        E.update(_make_group_controls=made)
+        c.published("history")["holdsLease"]()
+    return change
 def case(name, change):
     """What the launcher says, whether the older resource went, the record, and live helpers."""
     global authority
@@ -439,6 +454,8 @@ result = {
     "a lease check whose helper isn't proven gone": case("check", lambda c: (E.update(_make_group_controls=false_exit),
         c.published("history")["holdsLease"](), E.update(_make_group_controls=controls))),
     "a start that fails after the spawn": case("nameless", lambda c: E.update(spawn_open_pinned=nameless)),
+    "an alarm during a check whose helper isn't proven gone": case("alarm-false", check_with(alarmed_exit(False))),
+    "an alarm during a check whose helper is proven gone": case("alarm-proven", check_with(alarmed_exit(True))),
     "the control": case("control", lambda c: None),
 }`);
   const nameless = found["a start that fails after the spawn"].pop();
@@ -448,6 +465,9 @@ result = {
     "a stop that leaves exited false": ["unproven", [], found["a stop that leaves exited false"][2], []],
     "a lease check whose helper isn't proven gone": unproven,
     "a start that fails after the spawn": ["unproven", [], "open"],
+    "an alarm during a check whose helper isn't proven gone": unproven,
+    // The record stays open, because the check was interrupted. But nothing of it is left.
+    "an alarm during a check whose helper is proven gone": ["retained", ["released"], "open", []],
     "the control": ["stopped", ["released"], "closed", []] });
 });
 
