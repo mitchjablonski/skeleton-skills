@@ -389,6 +389,52 @@ assert not sent and log.count("remove:scratch") == 3, (sent, log)
 `);
 });
 
+test("agent release is phase-bound, uncertain before send and available once per generation", linux, () => {
+  python(String.raw`
+sent = []
+def send():
+    sent.append("sent")
+    return True
+def before(c):
+    try:
+        signal_self()
+    except BaseException:
+        pass  # Catching the interruption cannot restore permission.
+    c.release_agent(send)
+    return ok(c)
+def release(c):
+    c.release_agent(send)
+    return ok(c)
+check(rehearse(steps(agent=before)), "agent", "step-failed", "stopped")
+check(rehearse(steps(listener=release)), "listener", "step-failed", "stopped")
+check(rehearse(steps(agent=lambda c: c.release_agent(None))), "agent", "step-failed", "stopped")
+assert not sent
+def interrupted(c):
+    c.release_agent(lambda: send() and signal_self())
+    return ok(c)
+check(rehearse(steps(agent=interrupted)), "agent", "store-outcome-unknown", "retained")
+assert len(sent) == 1
+def duplicate(c):
+    release(c)
+    return release(c)
+check(rehearse(steps(agent=duplicate)), "agent", "store-outcome-unknown", "retained")
+assert len(sent) == 2
+def interactive(c):
+    assert c.accept_input(lambda: True) is True
+    return ok(c)
+def ending(c):
+    child = start(c, "agent")
+    assert c.release_agent(send) is True
+    child.kill()
+    return ok(c)
+def restart(c):
+    c.publish(object())
+    return ok(c)
+assert rehearse(steps(readiness=interactive, agent=ending, restart=restart), restarts=1) is None
+assert len(sent) == 4
+`);
+});
+
 test("exceptions, bad replies, a lost peer and signals refuse and tear down", linux, () => {
   python(String.raw`
 for adapter, code in ((fail, "step-failed"), (lambda c: sys.exit(0), "step-failed"), (lambda c: None, "evidence-invalid"),

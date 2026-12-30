@@ -336,6 +336,8 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
+| Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
+| Agent execution | `context.release_agent(send)` permits one separate attempt in the agent phase after the [waiting namespace checks](strict-launcher-agent.md). Both calls mark the outcome uncertain before sending. Only a proven stop settles it. A fresh generation gets new gates. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
 | Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
 
