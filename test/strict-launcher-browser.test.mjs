@@ -295,7 +295,28 @@ function inMemory(t) {
 const TMPFS = 0x01021994;
 const windowed = String.raw`
 phrase = " ".join(("amber", "river", "stone"))  # Joined here, because this script is in a command line itself.
-window = b["_adapter"](TEST_DISPLAY, phrase)
+mounts = base + "/mountinfo"
+def seat():
+    """A made-up WSLg: one real directory through two paths, and a mount table that fits it."""
+    if not os.path.exists(mounts):
+        os.makedirs(base + "/wslg/.X11-unix")
+        os.symlink(base + "/wslg", base + "/same")
+        x0.bind(base + "/wslg/.X11-unix/X0")
+        x0.listen()
+        x0.setblocking(False)
+        device = os.stat(base + "/wslg").st_dev
+        with open(mounts, "w") as f:
+            f.write("81 80 %d:%d / %s/wslg rw - tmpfs none rw\n82 80 %d:%d /.X11-unix %s/same/.X11-unix ro - tmpfs none rw\n"
+                    % (os.major(device), os.minor(device), base, os.major(device), os.minor(device), base))
+    return b["_SEAT"]["Seat"](wslg=base + "/wslg", local=base + "/same/.X11-unix", table=mounts)
+x0 = socket.socket(socket.AF_UNIX)  # This test's own. Nothing may ever connect to it.
+def untouched():
+    try:
+        x0.accept()
+    except BlockingIOError:
+        return True
+    return False
+window = b["_adapter"](TEST_DISPLAY, phrase, seat())
 def view():
     with open(base + "/bin/view") as f:
         return json.load(f)
@@ -338,15 +359,19 @@ test("only code asks for a window, its display is fixed, and these tests refuse 
 import inspect
 private = given["memory"]
 make = b["make_window_adapter"]
+fake_seat = lambda *args, **how: seats.append((args, how)) or made_up
+b["_SEAT"]["Seat"] = fake_seat
+seats, made_up = [], type("MadeUp", (), {"check": lambda self: None})()  # The real one would look at this machine.
 assert str(inspect.signature(b["make_adapter"])) == "()" and str(inspect.signature(make)) == "(phrase)"
 check(launch(browser_phase=make(phrase)), "browser", "step-failed")
-assert asked == [":0"], asked
+assert asked == [":0"] and seats == [((), {})], "both are fixed: no caller names them"
 # Nor does the environment choose one, whether it is read on loading or later.
 os.environ.update(DISPLAY=TEST_DISPLAY, WAYLAND_DISPLAY="test-only", XAUTHORITY=base + "/other")
 late = guard(runpy.run_path("lib/strict-launcher-browser.py"))
-asked.clear()
+late["_SEAT"]["Seat"] = fake_seat
+asked.clear(); seats.clear()
 check(launch(browser_phase=late["make_window_adapter"](phrase)), "browser", "step-failed")
-assert asked == [":0"], asked
+assert asked == [":0"] and seats == [((), {})], asked
 assert not os.path.exists(base + "/bin/pids") and os.listdir(private) == [], "the guard stopped it before any browser"
 check(launch(browser_phase=late["make_adapter"]()), "agent", "prerequisite-unavailable")
 assert asked == [":0", "headless"], asked
@@ -422,6 +447,65 @@ assert urls == [] and asked == [] and os.listdir(private) == [], "refused before
 check(launch(), "agent", "prerequisite-unavailable")  # Headless has no such rule.
 private = given["memory"]
 check(launch(browser_phase=window), "agent", "prerequisite-unavailable")
+`);
+});
+
+test("a window opens only on a checked seat that is still the same once the page has loaded", linux, (t) => {
+  python(inMemory(t), windowed + String.raw`
+private = given["memory"]
+socket_file, refused = base + "/wslg/.X11-unix/X0", []
+good = open(mounts).read()
+def replace():  # Another server takes the address.
+    os.rename(socket_file, socket_file + "-old")
+    other.append(socket.socket(socket.AF_UNIX))
+    other[-1].bind(socket_file)
+other = []
+def put_back():
+    os.unlink(socket_file)
+    os.rename(socket_file + "-old", socket_file)
+def attempt(display_phase, code, before=lambda: None, meanwhile=lambda: None):
+    asked.clear(); urls.clear()
+    viewed = listening_class.viewed
+    def once(self, seconds):
+        answer = viewed(self, seconds)
+        if answer:
+            meanwhile()
+        return answer
+    listening_class.viewed = once
+    try:
+        before()
+        check(launch(browser_phase=display_phase), "browser" if code else "agent", code or "prerequisite-unavailable")
+    finally:
+        listening_class.viewed = viewed
+    assert os.listdir(private) == [] and not (os.path.exists(base + "/bin/pids") and any(map(alive, pids())))
+listening_class = listening.__globals__["Listener"]
+fresh = lambda: b["_adapter"](TEST_DISPLAY, phrase, seat())
+# Wrong from the start: no scope, no URL, no browser.
+def table(text):
+    with open(mounts, "w") as f:
+        f.write(text)
+attempt(fresh(), "evidence-invalid", before=lambda: table(good.replace(" ro ", " rw ")))
+attempt(fresh(), "prerequisite-unavailable", before=lambda: table(""))
+assert asked == [] and urls == [] and not os.path.exists(base + "/bin/pids"), "refused before anything started"
+table(good)
+attempt(fresh(), None)
+# Changed while the page loaded.
+attempt(fresh(), "evidence-invalid", meanwhile=replace)
+assert asked == [TEST_DISPLAY], "this one had started"
+put_back()
+attempt(fresh(), None)
+# The same adapter serves a restart, so it compares with the first launch.
+same = fresh()
+attempt(same, None)
+attempt(same, "evidence-invalid", before=replace)
+assert asked == []
+put_back()
+attempt(same, "evidence-invalid")  # Too late: it has failed once.
+attempt(b["make_adapter"](), None, before=lambda: table(""))  # Headless never asks.
+assert untouched(), "nothing connected in any of these launches"
+client = socket.socket(socket.AF_UNIX)
+client.connect(socket_file)  # The control, on this test's own socket.
+assert not untouched()
 `);
 });
 
