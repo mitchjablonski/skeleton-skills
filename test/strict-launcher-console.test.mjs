@@ -475,6 +475,14 @@ def listener_check(c):
     st_out = read_until(term.master.fileno(), b"Phase skeleton")
     assert b"revision 0." in st_out, st_out
 
+    # A skeleton launch cannot permanently revoke the session before fill.
+    write_all(term.master.fileno(), b"help\r")
+    help_text = read_until(term.master.fileno(), b"without approving.")
+    assert b"reshape" not in help_text and b" end" not in help_text, help_text
+    for line in (b"end\r", b"yes\r", b"reshape K7M2-QX9D\r"):
+        write_all(term.master.fileno(), line)
+        assert b"Unknown command" in read_until(term.master.fileno(), b"Unknown command")
+
     # Multi-line bracketed paste is refused atomically without committing.
     write_all(term.master.fileno(), b"\x1b[200~approve K7M2-QX9D\rstatus\x1b[201~\r")
     rej = read_until(term.master.fileno(), b"Input refused:")
@@ -756,20 +764,18 @@ r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": object(), "termin
 assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
 assert _bad_stage_called == [], "factory must not run on bad stage"
 
-# Already-used/closed stage owns and closes any factory-acquired terminal before test cleanup.
+# Close at handoff, after the live-authority check and terminal acquisition.
+# Closing during selection also sends EOF to the authority, letting its exit
+# preempt the closed-stage refusal. The dead-authority case is tested below.
 base, sp, pj, sc, pr = make_dirs()
 _terms = []
-def closed_stage_select(c):
-    s = c.published("authority")["stage"]
-    s.close()
-    def open_t():
-        t = PrivateTerminal.open()
-        _terms.append(t)
-        return t
-    return {"stage": s, "terminal": open_t}
+def close_at_handoff(stage, launch_console, **options):
+    stage.close()
+    return stage_console(stage, launch_console, **options)
 try:
-    r = rehearse(make_adapters(base, select_fn=closed_stage_select))
-    assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+    r = rehearse(make_adapters(base, stage_fn=close_at_handoff, ptys=_terms))
+    assert (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), r
+    assert len(_terms) == 1
     assert _terms[0].slave.closed and _terms[0].master.closed, "terminal not closed on closed stage"
 finally:
     for _t in _terms:
@@ -1364,6 +1370,11 @@ assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 
 t("launch_report reflects revoked admissions after end -> yes", (node, base) => {
   runPy(String.raw`
+# Ending a session requires the ordinary, already approved fill path.
+STATE.update(phase="fill", revision=1, approvedVersion=STATE["reviewVersion"],
+             approvedCaptureVersion=STATE["captureVersion"])
+AUTH_STATE.update(STATE)
+SELECTION.update(phase="fill", revision=1)
 before = held_fds()
 base, sp, pj, sc, pr = make_dirs()
 ptys, seen = [], {}
