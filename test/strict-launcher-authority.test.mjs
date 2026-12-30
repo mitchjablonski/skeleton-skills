@@ -580,7 +580,20 @@ def attempt(restarts=0, change_in=None):
             return True
         def start(self, generation, workspace):
             started.append(1)
-            return types.SimpleNamespace(wrapper=subprocess.Popen(["/bin/true"], env={}))
+            # The client "runs" once the gate opens: the wrapper reads its end of the pipe and exits.
+            wrapper = subprocess.Popen(["/bin/head", "-c1"], env={}, stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            class Gate:
+                def release(self):
+                    wrapper.stdin.close()
+                    return True
+                def close(self):
+                    wrapper.stdin.close()
+                    return True
+            return check["adapter"]["GatedNamespace"](wrapper, Gate())
+        def verify(self, c, namespace):
+            namespace.init = object()  # Stands in for the pinned init.
+            return True
         def terminate(self, namespace):
             namespace.wrapper.kill()
         def exited(self, namespace):

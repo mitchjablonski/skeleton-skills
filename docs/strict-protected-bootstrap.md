@@ -231,7 +231,12 @@ is empty, so it stops at `preflight`.
   environment, so the file that is run decides.
 
 **Published phase records (`sts-eezz`).**
-- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
+- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
+- **Display isolation (`#231` slice 4).** `lib/strict-desktop-display.py` provides two stdlib-only checks:
+  - `evaluate_display_preflight(observation)` (wired into `preflight` via `observe_display`, required before publishing `strict-launcher-preflight/v1`) requires Linux, proven `cleanup == "stopped"` (`"unproven"` poisons launcher teardown to `"unproven"`), zero leaked display/desktop environment variables with a matching positive control, `ENOENT`/`ENOTDIR` on `/tmp/.X11-unix` and `/mnt/wslg` with `control_present == True`, and `ECONNREFUSED` on a synthetic abstract listener with `control_result == "connected"`.
+  - `check_agent_display_isolation(pid, *, allowed_socket_inodes=())` and `check_agent_sandbox_display(pids, *, allowed_socket_inodes=())` inspect `/proc/<pid>` read-only (`readlink`, `lstat`, `dir_fd` + `O_NOFOLLOW` path walks, `environ`, `fdinfo`, `mountinfo`, and `net/*` tables — **never** connecting to any live WSLg, X11, Wayland, Pulse, or session-bus socket) to confirm separate `net` and `mnt` namespaces, absent display/desktop env vars, absent `/tmp/.X11-unix`, `/mnt/wslg`, `/run/WSL`, and `/proc/sys/fs/binfmt_misc/WSLInterop` paths in `/proc/<pid>/root` without following intermediate symlinks (any symlink along those paths refuses), no open descriptors on those paths (including ` (deleted)` suffixes) or their ancestor directories (`/`, `/tmp`, `/mnt`, `/run`, `/proc`, `/proc/sys`, `/proc/sys/fs`, `/proc/sys/fs/binfmt_misc`), no foreign-mount directory descriptors (checking `fdinfo/<n>` `mnt_id` against `/proc/<pid>/mountinfo`), and no socket descriptors absent from the agent's own `/proc/<pid>/net/*` tables unless explicitly allowlisted by inode in `allowed_socket_inodes`.
+  - **Residual limits and requirements for callers:** the netns check compares namespace IDs only (it does not verify that the sandbox has only `lo` and no external route); the path walk checks the fixed `SANDBOX_DESKTOP_PATHS` rather than comparing `mountinfo` devices for display folders mounted at alternate paths (can share `mountinfo` parsing with `lib/strict-launcher-seat.py` in a follow-up); descriptor checks inspect `/proc/<pid>/fd` only, not per-thread `/proc/<pid>/task/*/fd` tables; sandbox coverage depends on the caller-supplied PID list (nothing in `lib/` enumerates sandbox PIDs yet, and under `bwrap --unshare-pid` callers must include the sandboxed command PID(s), not only `bwrap`'s host supervisor or PID 1 reaper); and `XDG_RUNTIME_DIR`, `WSLENV`, and `DBUS_SESSION_BUS_ADDRESS` are refused even when set to private sandbox paths, so the agent must not set them.
+  - This covers only the Linux host preflight report and `/proc` snapshot at check time; it does not rule out Windows-side capture/input tools or other unsandboxed X11 clients of the same user. Strict status remains `unverified`.
 - `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "leftovers", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
 
 **Directory names (`sts-w55t`).** The host gives two fixed parents, `scratch_parent` and
@@ -754,7 +759,8 @@ excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
 host-supplied raw PTY **factory** (zero-argument callable returning a
 `PrivateTerminal` or descriptor dict with a callable `release`, owned via
 `context.own` so even interrupted acquisition such as `SIGTERM` during setup
-releases it; ready-made dicts and `PrivateTerminal` instances passed directly
+releases it; a terminal factory must close what it opened before raising
+`OSError`; ready-made dicts and `PrivateTerminal` instances passed directly
 are refused, and `_release_terminal` returns `True` only after a proven
 release — never falling through on a missing callback). It also
 allocates and owns a dedicated gate pipe plus a duplicate of the PTY slave
@@ -974,12 +980,18 @@ been run with a stand-in browser that never opens a display.
 
 **Seat check** (`lib/strict-launcher-seat.py`, window mode only). Just before Chrome starts,
 and again once the page has loaded, the phase checks that `:0` has WSLg's layout and hasn't
-changed. After a launcher restart it must also match the first check. It stats
-files and reads the mount table. It never opens or connects to the socket.
+changed. After a launcher restart it must also match the first check. It only
+stats files and reads the mount table and `/proc/net/unix`. It never opens or connects to
+the socket.
 - `/mnt/wslg` and `/tmp/.X11-unix` must each be mounted once, from one tmpfs. The second must
   be the read-only view of `/mnt/wslg/.X11-unix`, with nothing mounted over it or the socket.
 - `X0` must be a socket, and the same file through both paths, on the device that the mount
   table names.
+- No socket in `/proc/net/unix` may have the abstract address `@/tmp/.X11-unix/X0`, listening
+  or not. X clients may try it before the file. WSLg's server is in the same network
+  namespace, but on the WSLg we checked it has no abstract socket. So one listed here is
+  unexpected, and the check refuses. If a later WSLg adds one, every window launch refuses
+  until this rule is reviewed.
 - Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
   not have changed. Any file added to or removed from the X directory counts as a change. For
   `/mnt/wslg` itself only a replacement does, because WSLg's audio sockets and logs are there too.
@@ -990,9 +1002,12 @@ A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else i
 **What the seat check can't promise:**
 - that it is WSLg's own socket. The same user could replace `X0` before the first check;
 - who listens on the socket, or that anyone does;
-- which server Chrome reached. X clients may first try an abstract address of the same
-  name, which has no file to stat. Any program in this network namespace could listen there;
-- that nothing changed and changed back between the two checks, or changed after the second;
+- which server Chrome reached. The list shows only this network namespace, and only at the
+  moment it's read. An abstract listener that starts later, or comes and goes between the two
+  checks, isn't seen. One could also be missed while other sockets open and close. And if
+  the socket file can't be connected to, libxcb tries TCP `localhost:6000` for `:0`, which
+  this check doesn't look at;
+- that nothing else changed and changed back between the two checks, or changed after the second;
 - that the window is visible, on the right screen, or the only one that looks like it;
 - who else uses the display, captures the screen, or watches from Windows.
 

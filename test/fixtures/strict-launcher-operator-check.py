@@ -51,6 +51,12 @@ def check(config, options):
                 target.chmod(good)
             with patch.object(os, "geteuid", return_value=os.geteuid() + 1):
                 assert read() is None
+            def unexpected(*args, **kwargs):
+                raise AssertionError("invalid number reached the host factory")
+            with patch.dict(operator["_HOST"], make_host=unexpected):
+                for token in (b"NaN", b"Infinity", b"-Infinity", b"1e999", b"0.0"):
+                    install(wire.replace(b'"revision": 0', b'"revision": ' + token))
+                    assert read() is None
             for data in (b"[]", b"\xff", b"[" * 2000, wire + b"{}", b'{"extra":1,' + wire[1:],
                          wire.replace(b'"revision": 0', b'"revision":0,"revi\\u0073ion":0'),
                          json.dumps(dict(config, enrollmentIndex=str(parent / "inside"))).encode(),

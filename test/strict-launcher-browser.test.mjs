@@ -308,7 +308,9 @@ def seat():
         with open(mounts, "w") as f:
             f.write("81 80 %d:%d / %s/wslg rw - tmpfs none rw\n82 80 %d:%d /.X11-unix %s/same/.X11-unix ro - tmpfs none rw\n"
                     % (os.major(device), os.minor(device), base, os.major(device), os.minor(device), base))
-    return b["_SEAT"]["Seat"](wslg=base + "/wslg", local=base + "/same/.X11-unix", table=mounts)
+        with open(base + "/sockets", "w") as f:
+            f.write("Num       RefCount Protocol Flags    Type St Inode Path\n")
+    return b["_SEAT"]["Seat"](wslg=base + "/wslg", local=base + "/same/.X11-unix", table=mounts, sockets=base + "/sockets")
 x0 = socket.socket(socket.AF_UNIX)  # This test's own. Nothing may ever connect to it.
 def untouched():
     try:
@@ -326,6 +328,11 @@ test("window mode differs from headless only in one switch and two variables, an
   python(inMemory(t), windowed + String.raw`
 private = given["memory"]
 def run(**how):
+    # The listener acknowledges GET before the fake browser can finish
+    # writing its response. The prior launch must not satisfy this wait.
+    snapshot = base + "/bin/view"
+    if os.path.exists(snapshot):
+        os.unlink(snapshot)
     seen = []
     def agent(c):
         scope, (main, helper) = c.published("browser").process.pid, pids()
@@ -338,6 +345,10 @@ def run(**how):
             assert TEST_DISPLAY not in text or where in ((main, "environ"), (helper, "environ"), (os.getpid(), "cmdline")), where
         argv = [a.replace(root, "ROOT") for a in raw[main, "cmdline"].split("\0")[:-1]]
         assert not [a for a in argv if "http" in a or re.search("[0-9A-Z]{4}-[0-9A-Z]{4}", a) or "debug" in a or "sandbox" in a], argv
+        until = time.monotonic() + 5
+        while not os.path.exists(snapshot):  # Published by atomic rename.
+            assert time.monotonic() < until, "browser did not save this launch's view"
+            time.sleep(0.01)
         seen.append((argv[3:], sorted(row.replace(root, "ROOT") for row in raw[main, "environ"].split("\0") if row), view().get("windowPhrase")))
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
     check(launch(agent, **how), "agent", "prerequisite-unavailable")
