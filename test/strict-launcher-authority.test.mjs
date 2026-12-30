@@ -1049,8 +1049,8 @@ result = [approval(phase=a["approval_authority"])[0][:2], started]`), [refused, 
 result = [approval(phase=a["authority"])[0][:2], started]`), [refused, []], "a skeleton");
 });
 
-// Today's behaviour. Codex has been asked to change both.
-test("a failed capture and an ended session both leave an operator to settle it", t => {
+// A failed capture: today's behaviour, which #640 changes. Ending the session is refused (#637).
+test("a failed capture leaves an operator to settle it, and ending the session is refused", t => {
   const unsettled = `[["stop", "store-outcome-unknown", "unproven"], None, "open", None]`;
   const f = approval(t);
   f.approval(String.raw`
@@ -1066,8 +1066,8 @@ def unreadable(c, made, console):
 found = approval(unreadable)
 assert found == ${unsettled}, found
 def ends(c, made, console):
-    assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
+    assert console.call("endSession", requestId="end") == {"kind": "rejected", "code": "invalid-transition", "requestId": "end"}
 found = approval(ends)
-assert found == ${unsettled}, found
+assert found == [None, FIRST, "closed", None] and record()["selection"] == FIRST, ("end refused", found)
 result = None`);
 });
