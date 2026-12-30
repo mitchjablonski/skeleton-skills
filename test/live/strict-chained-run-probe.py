@@ -224,11 +224,45 @@ def isolation(fill, binds):
     return {**found, 'mounts': mounts(pid, binds), 'descriptors': descriptors(pid)}
 
 
+def initial_progress(fd):
+    """One nonblocking sample. Only a prefix of the fixed sequence is evidence."""
+    try:
+        observed = os.read(fd, 16)
+    except BlockingIOError:
+        observed = b''
+    except OSError:
+        return {}
+    if not (b'R' + b'[]' * 7).startswith(observed):
+        return {}
+    return {'authorityInputObserved': bool(observed), 'authoritySyncsStarted': observed.count(b'['),
+            'authoritySyncsFinished': observed.count(b']')}
+
+
 class ChainedLauncher(admission['NamespaceLauncher']):
     def __init__(self, client, node, scratch, case, check_pins):
         super().__init__(node, scratch, check_pins, 'stubborn', protected=True, finalization=True)
         self.client, self.case = client, case
         self.owned, self.receipt = ExitStack(), None
+        self.progress = None
+
+    def spawn(self, command, fds=()):
+        if command[1:3] != [capture['WORKER'], 'managed-authority']:
+            return super().spawn(command, fds)
+        check(len(command) == 7, 'expected an authority readiness report')
+        self.progress, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.owned.callback(os.close, self.progress)
+        try:
+            return super().spawn([*command, str(writer)], (*fds, writer))
+        finally:
+            os.close(writer)
+
+    def initial_report(self, generation):
+        try:
+            return super().initial_report(generation)
+        except terminal_host['TerminalReadFailure'] as exc:
+            if self.progress is not None:
+                exc.read_progress.update(initial_progress(self.progress))
+            raise
 
     def launch_namespace(self, label, stage, workspace):
         check(stage is not None and workspace.capture_ready(), 'stage unavailable')
@@ -374,6 +408,16 @@ def run_cases(scratch, run, cases=CASES):
     try:
         for case in cases:
             runs.append(run(case))
+    except terminal_host['TerminalReadFailure'] as exc:
+        print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
+        if hasattr(exc, 'cleanup_error'):
+            raise
+        # Use only the original failure observation. Never sample a second
+        # time after cleanup, or include any terminal contents in the report.
+        print(json.dumps({'ok': False, 'strictState': 'unverified', 'code': str(exc), 'case': case,
+                          'phase': exc.phase, 'consoleAgeMs': exc.age_ms, 'consoleExitStatus': exc.status,
+                          **exc.read_progress}))
+        raise SystemExit(1)
     except admission['FinalizationReportTimeout'] as exc:
         print('Fixture failed. Retained scratch at ' + str(scratch), file=sys.stderr)
         if hasattr(exc, 'cleanup_error'):
