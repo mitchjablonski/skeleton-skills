@@ -402,8 +402,8 @@ def case(name, change):
     """What the launcher says, whether the older resource went, the record, and live helpers."""
     global authority
     settle(); older.clear(); helpers.clear()
-    def authority(c):  # The history phase is done, so only the close sees the change.
-        change()
+    def authority(c):  # The history phase is done, so only the later helpers see the change.
+        change(c)
         return {"phase": c.phase, "ok": False, "code": "evidence-invalid"}
     try:
         result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": first,
@@ -420,14 +420,17 @@ def case(name, change):
         os.kill(pid, signal.SIGKILL)
     return [result["cleanup"], list(older), record()["status"], live]
 result = {
-    "an alarm just before the spawn": case("before", lambda: E.update(spawn_open_pinned=spawning(True))),
-    "an alarm just after the spawn": case("after", lambda: E.update(spawn_open_pinned=spawning(False))),
-    "a stop that leaves exited false": case("false", lambda: E.update(_make_group_controls=false_exit)),
-    "the control": case("control", lambda: None),
+    "an alarm just before the spawn": case("before", lambda c: E.update(spawn_open_pinned=spawning(True))),
+    "an alarm just after the spawn": case("after", lambda c: E.update(spawn_open_pinned=spawning(False))),
+    "a stop that leaves exited false": case("false", lambda c: E.update(_make_group_controls=false_exit)),
+    "a lease check whose helper isn't proven gone": case("check", lambda c: (E.update(_make_group_controls=false_exit),
+        c.published("history")["holdsLease"](), E.update(_make_group_controls=controls))),
+    "the control": case("control", lambda c: None),
 }`);
   const unproven = ["unproven", [], "open", []];
   assert.deepEqual(found, { "an alarm just before the spawn": unproven, "an alarm just after the spawn": unproven,
     "a stop that leaves exited false": ["unproven", [], found["a stop that leaves exited false"][2], []],
+    "a lease check whose helper isn't proven gone": unproven,
     "the control": ["stopped", ["released"], "closed", []] });
 });
 
