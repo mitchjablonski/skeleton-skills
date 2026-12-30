@@ -1,0 +1,178 @@
+"""#75 publish adapter (sts-rvsyl R2). Not attached: no launcher phase calls it yet.
+
+`make_publish()` returns `publish(context, finalization, output_directory,
+publication_directory)`. It runs strict-launcher-publish-helper.mjs once through the
+pinned Node from preflight, with one JSON request on stdin, an empty environment,
+cwd=/ and the phase's remaining time. The durable call sits inside context.mutation(),
+so it belongs in a store phase. R4 decides which one.
+
+Everything in the request comes from what preflight and history published, the
+finalizing stop's receipt and the two host directories. Where the finished work goes,
+and whether or when it is published, is the host's decision: nothing here picks a
+directory. Without a finalizing stop's receipt it refuses, so an ordinary stop never
+publishes. The request and publication ids are derived from pinned state, so a retry
+after a crash sends the identical request and saves no file of its own.
+
+The result is one of:
+- {"outcome": "not-started", "code": ...}: nothing ran. Nothing was written.
+- {"outcome": "refused", "word": ...}: the helper named the step that refused. Files may
+  remain. Settle it by sending the identical request again.
+- {"outcome": "unknown"}: a timeout, a kill, or a reply that isn't exactly the helper's.
+  It never says that nothing was saved.
+- {"outcome": "published", "published": pointer}: `current` names this publication.
+Linux only. Strict stays unverified.
+"""
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import signal
+
+_LIB = Path(__file__).resolve().parent
+_EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
+_HISTORY = runpy.run_path(str(_LIB / "strict-launcher-history.py"))
+_HELPER = str(_LIB / "strict-launcher-publish-helper.mjs")
+_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
+_WORDS = frozenset(("invalid", "publication-refused", "not-final", "authority-refused", "output-refused",
+                    "unsettled", "locked", "storage-error"))
+_RECEIPT = {"stopDirectory", "generationSequence", "captureChain", "fills", "coveragePolicyVersion"}
+_POINTER = {"projectId", "publicationId", "sequence", "outputVersion"}
+_CONTEXT = ("projectId", "sessionId", "reviewRoundId")
+_MAX_REPLY = 64 * 1024
+_canonical = _EXEC["is_canonical_abs"]
+_digest = _EXEC["is_digest"]
+
+
+def _count(value):
+    return type(value) is int and value >= 1
+
+
+def _id(value):
+    return (type(value) is str and 0 < len(value) <= 256 and value[0].isascii() and value[0].isalnum()
+            and all(c.isascii() and (c.isalnum() or c in "._:-") for c in value))
+
+
+def publication_ids(selection, generation):
+    """The request id and publication id for one generation of one pinned selection."""
+    pinned = {**{name: selection[name] for name in (*_CONTEXT, "authorityInstanceId")}, "generationSequence": generation}
+
+    def derive(purpose):
+        text = json.dumps({"purpose": purpose, **pinned}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(text.encode("ascii")).hexdigest()
+    return ("publish-request:" + derive("skeleton/publish-request/v1"),
+            "publication:" + derive("skeleton/publication/v1"))
+
+
+def _receipt(value, selection):
+    """The finalizing stop's evidence for the request, or None."""
+    if type(value) is not dict or set(value) != _RECEIPT:
+        return None
+    chain, fills = value["captureChain"], value["fills"]
+    if (not _canonical(value["stopDirectory"]) or not _count(value["generationSequence"])
+            or not _digest(value["coveragePolicyVersion"]) or type(chain) is not list or not 2 <= len(chain) <= 65
+            or not all(_digest(version) for version in chain) or chain[0] != selection["captureVersion"]
+            or type(fills) is not list or len(fills) != len(chain) - 1):
+        return None
+    for fill in fills:
+        if (type(fill) is not dict or set(fill) != {"path", "fenceId"} or type(fill["path"]) is not str
+                or not fill["path"] or type(fill["fenceId"]) is not str or not fill["fenceId"]):
+            return None
+    return value
+
+
+def _unique(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise ValueError(name)
+
+
+def _pointer(value, project):
+    return (type(value) is dict and set(value) == _POINTER and value["projectId"] == project
+            and _id(value["publicationId"]) and _count(value["sequence"]) and _digest(value["outputVersion"]))
+
+
+def _reply(data, request):
+    """The outcome a reply proves. Only an exact one proves anything."""
+    if type(data) is not bytes or not 0 < len(data) <= _MAX_REPLY:
+        return {"outcome": "unknown"}
+    try:
+        reply = json.loads(data.decode("utf-8", "strict"), object_pairs_hook=_unique, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return {"outcome": "unknown"}
+    if type(reply) is str and reply in _WORDS:
+        return {"outcome": "refused", "word": reply}
+    if type(reply) is not dict or set(reply) != {"published"} or type(reply["published"]) is not dict:
+        return {"outcome": "unknown"}
+    published = reply["published"]
+    project = request["context"]["projectId"]
+    if set(published) != _POINTER | {"previous"}:
+        return {"outcome": "unknown"}
+    previous, pointer = published["previous"], {name: published[name] for name in _POINTER}
+    if (not _pointer(pointer, project) or pointer["publicationId"] != request["publicationId"]
+            or not (previous is None or (_pointer(previous, project) and previous["publicationId"] != pointer["publicationId"]))
+            or pointer["sequence"] != (1 if previous is None else previous["sequence"] + 1)):
+        return {"outcome": "unknown"}
+    return {"outcome": "published", "published": published}
+
+
+def make_publish(*, helper=_HELPER):
+    """`helper` is for tests."""
+    def publish(context, finalization, output_directory, publication_directory):
+        def refuse(code):
+            return {"outcome": "not-started", "code": code}
+        try:
+            node, history = context.published("preflight")["node"], context.published("history")
+        except KeyError:
+            return refuse("prerequisite-unavailable")
+        if finalization is None:
+            return refuse("prerequisite-unavailable")  # Only a finalizing stop leaves a receipt.
+        selection, enrollment = history["selection"], history["enrollment"]
+        if not _HISTORY["_valid_selection"](selection) or selection["phase"] != "fill":
+            return refuse("evidence-invalid")  # A skeleton approval never publishes.
+        receipt = _receipt(finalization, selection)
+        if receipt is None:
+            return refuse("evidence-invalid")
+        roots = (enrollment["authorityDirectory"], enrollment["captureDirectory"], receipt["stopDirectory"],
+                 output_directory, publication_directory)
+        if not all(_canonical(root) for root in roots) or len(set(roots)) != len(roots):
+            return refuse("evidence-invalid")
+        request_id, publication_id = publication_ids(selection, receipt["generationSequence"])
+        request = {"step": "publish", "authorityDirectory": roots[0], "captureDirectory": roots[1],
+                   "stopDirectory": roots[2], "outputDirectory": roots[3], "publicationDirectory": roots[4],
+                   "context": {name: selection[name] for name in _CONTEXT},
+                   "generationSequence": receipt["generationSequence"], "captureChain": list(receipt["captureChain"]),
+                   "fills": [dict(fill) for fill in receipt["fills"]],
+                   "coveragePolicyVersion": receipt["coveragePolicyVersion"],
+                   "requestId": request_id, "publicationId": publication_id}
+        allow = node.get("allowSelfOwned", False)
+        try:  # Before anything runs: the same Node file preflight saw.
+            _EXEC["open_pinned_executable"](node["path"], node["sha256"], excluded_roots=roots,
+                                            allow_self_owned=allow).close()
+        except _EXEC["PinnedExecError"] as error:
+            return refuse(error.code if error.code in ("prerequisite-unavailable", "deadline-exceeded")
+                          else "evidence-invalid")
+        if context.remaining() <= 0:
+            return refuse("deadline-exceeded")
+
+        data = None
+        with context.mutation():
+            # Interruptions wait until the helper is reaped, bounded by the phase's time.
+            before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+            try:
+                returncode, data, _stderr = _EXEC["run_pinned_helper"](
+                    context, node["path"], node["sha256"], [helper], stdin_bytes=json.dumps(request).encode("utf-8"),
+                    excluded_roots=roots, allow_self_owned=allow)
+                if returncode != 0:
+                    data = None
+            except Exception:
+                data = None  # Started or not, its outcome is unknown.
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
+        return _reply(data, request)
+
+    return publish
