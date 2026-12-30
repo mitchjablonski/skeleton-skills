@@ -407,9 +407,14 @@ is proven would let another launcher in too early.
 - **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
 - **A history that moved on.** The close accepts only the selection this launch opened. So an
   approval-only step needs its own close with the new selection.
-- **A close that fails** or takes more than 9.8 seconds. It is never retried. After a failed
+- **A close that fails** or takes more than 8.5 seconds. It is never retried. After a failed
   startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
   `unproven` cleanup.
+- **A close or lease check whose helper isn't proven gone.** Each helper is registered with interrupts
+  blocked, so no signal can come between its start and its owner. After the close it is stopped
+  and its exit checked, also with interrupts blocked. Without that proof, or if anything
+  interrupted the release, the launcher releases nothing older and reports `unproven`. That
+  also blocks a restart.
 
 **Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
 
@@ -654,6 +659,52 @@ worker. It returns exactly:
 | `evidence-invalid` | A skeleton, no lease check from `history`, another Node file, or Node inside the workspace or store |
 | `step-failed` | Node didn't start |
 | `store-outcome-unknown` | The lease check didn't answer yes, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
+
+### Stopping an approval
+
+`lib/strict-launcher-approval-stop.py` is the `stop` phase for a run that approves a skeleton
+with no agent. **Its slot is still empty.** An ordinary launch keeps its own `stop`,
+which must prove the agent's exit first.
+
+1. It checks that the run opened a skeleton, at the selection that `history` published.
+2. It retires the authority, as above. That also ends the console's channel and the listener.
+   The authority's answer has no instance ID, so this phase copies it from the opening
+   selection. The proof that it's the same instance is the worker's own recheck of the store.
+3. It publishes `schema` (`strict-launcher-approval-stop/v1`) and `selection`, the final state with
+   the same eight fields as `history`'s.
+
+**Accepted final states:** the one the run opened, or a higher revision of the same project,
+session, round and authority instance. That is a recapture if it is still a skeleton, and an
+approval if it is a fill.
+
+**Not proven here:** that any process other than the authority has exited. The launcher proves
+that next, and only then may the history lease be closed with `selection`.
+
+**What the command then says.** One fixed line, chosen only from the phase in `selection`, so
+it's the same however the session ended, Ctrl-C included:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Approved: the final state is a fill |
+| 1 | A refusal, or the result couldn't be read. Never assume an approval |
+| 2 | Wrong usage. Nothing was started |
+| 3 | Stopped cleanly, but not approved |
+| Any other | Unknown, for example after a signal killed the command. Never assume an approval |
+
+If the line can't be printed, as with a full disk or a closed pipe, the exit code stays the
+same. Ctrl-C is ignored once the run has ended.
+
+| Refusal | Cause |
+| --- | --- |
+| `prerequisite-unavailable` | No `history` or `authority` record |
+| `evidence-invalid` | The run didn't open a skeleton, or the authority opened another state |
+| `store-outcome-unknown` | The authority didn't settle, or its final state isn't an accepted one |
+
+Once terminal input has opened, the launcher reports every refusal as `store-outcome-unknown`.
+After a refusal from this phase the files are kept, and an operator has to look at the
+history. The launcher can also refuse after this phase succeeded, if an exit isn't proven or
+a release fails. In the second case the other releases have already run, so the scratch
+directory may be gone.
 
 ## Console phase
 
