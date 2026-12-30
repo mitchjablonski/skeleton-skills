@@ -411,6 +411,35 @@ This is safe only while the slot is empty.
 
 It can also refuse an unchanged project, because device numbers may change across a reboot.
 
+#### First skeleton enrollment (unattached)
+
+The outside host calls `enrollFirstSkeleton(input, prompt)` from
+`lib/strict-launcher-first-enrollment.mjs` only for an explicitly requested
+first enrollment. Ordinary launch and restart never call it. Supply the final
+`plan`, private `enrollmentIndex`, owned open project directory `projectFd`,
+stable `projectId`, fresh `sessionId` and `reviewRoundId`, and the host's
+human authority `policy`. The host keeps the descriptor open and the project
+quiescent for the call. The synchronous trusted prompt confirms the mount.
+Approving the captured skeleton remains a separate human decision.
+
+After consent the adapter checks the project descriptor again, captures the
+project and records the attempt before creating history. It stores the capture,
+persists the prepared instance pin before installation, then reopens the exact
+history after releasing the mount lock. Only then can the index become
+`closed` with a revision-zero skeleton. An approval launch must still take a
+lease and independently reopen it.
+
+| Result | Host action |
+| --- | --- |
+| `enrolled` | Continue to a separate approval run. |
+| `approval-declined` | Stop. No project reservation was made. |
+| `history-refused` | Check the inputs, mount policy and project. This call did not reserve a project. |
+| `enrollment-unavailable` | Inspect the existing record and lock. Never adopt a history or replace its key. |
+| `history-reconciliation-required` or no answer | Stop and preserve the index and history for reconciliation, even if the lock disappeared and the record now looks closed. |
+
+This adapter does not establish seat trust, create successor sessions, or
+carry write uncertainty across processes. Those are separate host obligations.
+
 #### Project enrollment index (unattached)
 
 `lib/strict-launcher-enrollment.mjs` supplies `openLauncherEnrollment(directory, projectId)`
