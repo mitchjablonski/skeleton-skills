@@ -33,6 +33,8 @@ _PinnedExecError = _EXEC["PinnedExecError"]
 
 SCHEMA = "strict-launcher-directories/v1"
 _PREFLIGHT_SCHEMA = "strict-launcher-preflight/v1"
+# The approval command's lighter preflight. Only its host names it, so a fill refuses it here.
+_PREFLIGHT_SCHEMAS = (_PREFLIGHT_SCHEMA, "strict-launcher-approval-preflight/v1")
 _PRIVATE_PATH_MAX_BYTES = 50
 # The mkdir errors that prove nothing was made: the parent is missing or forbidden, the
 # disk or quota is full, or the filesystem is read-only.
@@ -328,20 +330,25 @@ def make_directories(
     check_history=None,
     stage_factory=None,
     fresh_name=_fresh_name,
+    preflight_schema=_PREFLIGHT_SCHEMA,
 ):
     """Build a directories phase adapter from host-owned paths. Each launch, and each
     restart, gets new directories under the two parents, which the host makes once:
-    owned by this user, mode 0700. They can be the same one. `fresh_name` is for tests."""
+    owned by this user, mode 0700. They can be the same one. `fresh_name` is for tests.
+    `preflight_schema` is the one preflight record this command takes: the full one, or
+    the approval command's."""
 
     def adapter(context):
         if store_parent is None or project is None or scratch_parent is None or private_parent is None:
             return _refuse("prerequisite-unavailable")
+        if type(preflight_schema) is not str or preflight_schema not in _PREFLIGHT_SCHEMAS:
+            return _refuse("evidence-invalid")
 
         try:
             pf = context.published("preflight")
         except KeyError:
             return _refuse("evidence-invalid")
-        if type(pf) is not dict or pf.get("schema") != _PREFLIGHT_SCHEMA:
+        if type(pf) is not dict or pf.get("schema") != preflight_schema:
             return _refuse("evidence-invalid")
         node_info = pf.get("node")
         if (

@@ -18,10 +18,8 @@ import runpy
 _LIB = Path(__file__).resolve().parent
 _PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))
 
-_check_browser = _PREFLIGHT["_check_browser"]
+_check_node, _check_browser = _PREFLIGHT["_check_node"], _PREFLIGHT["_check_browser"]
 _is_canonical_abs = _PREFLIGHT["_is_canonical_abs"]
-_writable_parent = _PREFLIGHT["_writable_parent"]
-_open_pinned_executable = _PREFLIGHT["_open_pinned_executable"]
 _PinnedExecError = _PREFLIGHT["_PinnedExecError"]
 _REFUSAL_CODES = _PREFLIGHT["_REFUSAL_CODES"]
 _refuse = _PREFLIGHT["_refuse"]
@@ -31,22 +29,6 @@ SCHEMA = "strict-launcher-approval-preflight/v1"
 
 def _pinned_code(err):
     return err.code if err.code in _REFUSAL_CODES else "evidence-invalid"
-
-
-def _check_node(path, sha256, excluded_roots, allow_self_owned):
-    """The full preflight's Node check, in its order, with its helpers. Returns a code or None."""
-    if _is_canonical_abs(path) and _writable_parent(path, allow_self_owned):
-        return "evidence-invalid"
-    pinned = None
-    try:
-        pinned = _open_pinned_executable(path, sha256, excluded_roots=excluded_roots,
-                                         allow_self_owned=allow_self_owned is True)
-    except _PinnedExecError as err:
-        return _pinned_code(err)
-    finally:
-        if pinned is not None:
-            pinned.close()
-    return None
 
 
 def make_approval_preflight(*, node_path=None, node_sha256=None, browser_path=None, excluded_roots=(),

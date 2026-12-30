@@ -70,7 +70,7 @@ for n in range(3):  # The deadline before each check, and before publishing.
     out["cases"]["deadline %d" % n] = run(left=[30.0] * n + [0])
 # Reused, not copied: the checks are the very functions the full preflight calls.
 out["reused"] = {name: mod[name] is mod["_PREFLIGHT"][name] and mod[name].__code__.co_filename.rsplit("/", 1)[1]
-                 for name in ("_check_browser", "_writable_parent", "_open_pinned_executable", "_refuse")}
+                 for name in ("_check_node", "_check_browser", "_refuse")}
 print(json.dumps(out))
 `;
 
@@ -88,15 +88,15 @@ test("the approval preflight publishes exactly its schema, node and browser, and
   for (const [name, got] of Object.entries(out.cases)) {
     assert.deepEqual(got, { result: { phase: "preflight", ok: false, code: expected(name) }, records: [] }, name);
   }
-  assert.deepEqual(out.reused, { _check_browser: "strict-launcher-preflight.py", _refuse: "strict-launcher-preflight.py",
-    _writable_parent: "strict-pinned-exec.py", _open_pinned_executable: "strict-pinned-exec.py" });
+  assert.deepEqual(out.reused, { _check_node: "strict-launcher-preflight.py", _check_browser: "strict-launcher-preflight.py",
+    _refuse: "strict-launcher-preflight.py" });
 });
 
 test("the approval preflight runs no sandbox check and takes nothing from the environment", () => {
   const source = fs.readFileSync(path.join(ROOT, "lib/strict-launcher-approval-preflight.py"), "utf8");
   const code = source.replace(/"""[\s\S]*?"""/g, "").replace(/#.*$/gm, "");
   for (const banned of ["observe", "x13", "seccomp", "isolation", "display", "receipt", "os.environ", "sys.argv", "getenv",
-    "subprocess", "socket", "def _check_browser", "def open_pinned", "def writable_parent"]) {
+    "subprocess", "socket", "def _check_browser", "def _check_node", "open_pinned", "writable_parent"]) {
     assert.equal(code.toLowerCase().includes(banned), false, banned);
   }
 });
@@ -145,8 +145,7 @@ print(json.dumps({f: keys(f) for f in ("strict-launcher-history.py", "strict-lau
 test("the phases before the listener read only node and browser from the preflight record", linux, () => {
   assert.deepEqual(python(READERS, {}), {
     "strict-launcher-history.py": ["node"],
-    // Directories also requires the full preflight's schema, so it refuses the approval record
-    // until it accepts this schema too.
+    // Directories also compares the schema with the one its host names.
     "strict-launcher-directories.py": ["node", "schema"],
     "strict-launcher-console.py": ["node"],
     "strict-launcher-browser.py": ["browser"],
