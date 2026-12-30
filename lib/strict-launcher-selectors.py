@@ -27,7 +27,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 _PREFLIGHT = {"schema", "runtimeFingerprintSha256", "runtimeReceipt", "node", "browser", "pins", "seccomp", "isolation"}
 _NODE = {"path", "sha256", "version", "allowSelfOwned"}
-_HISTORY_KEYS = {"schema", "enrollment", "selection", "projectIdentity", "captures"}
+_HISTORY_KEYS = {"schema", "enrollment", "selection", "projectIdentity", "captures", "lease", "enrollmentIndex", "holdsLease"}
 _ENROLLMENT = {"authorityInstanceId", "authorityDirectory", "captureDirectory", "expectedContext"}
 _AUTHORITY = {"schema", "process", "stage", "binding", "updates", "retire"}
 _SELECTED = ("projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion", "captureVersion", "revision")
@@ -68,7 +68,8 @@ def _history(context, opens):
     history = _published(context, "history", _HISTORY_KEYS, "strict-launcher-history/v1")
     selection, enrollment = history["selection"], history["enrollment"]
     _require(_HISTORY["_valid_selection"](selection) and selection["phase"] == opens
-             and _HISTORY["_valid_identity"](history["projectIdentity"])
+             and _HISTORY["_valid_identity"](history["projectIdentity"]) and callable(history["holdsLease"])
+             and type(history["lease"]) is dict and _canonical(history["enrollmentIndex"])
              and type(enrollment) is dict and set(enrollment) == _ENROLLMENT
              and enrollment["authorityInstanceId"] == selection["authorityInstanceId"]
              and _canonical(history["captures"]) and enrollment["captureDirectory"] == history["captures"])

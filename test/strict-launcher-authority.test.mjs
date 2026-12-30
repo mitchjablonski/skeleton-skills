@@ -695,8 +695,10 @@ def approval(use=None, between=None, phase=approving):
             between(c)
         return phase(c)
     def console(c):
-        c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
+        generation = c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
                                            refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+        generation.accept_input = lambda: True  # As the real console attaches its gate.
+        c.publish(generation)
         return ok(c)
     def readiness(c):
         c.accept_input(lambda: True)
@@ -868,6 +870,63 @@ result = [approval(), started]`), [[["authority", "evidence-invalid", "stopped"]
 result = [approval(between=lambda c: settle()), started]`), [[["authority", "store-outcome-unknown", "retained"], null, "closed", null], []]);
 });
 
+test("the approval authority writes one opening for the listener, closes it, and the selectors take it", t => {
+  approval(t, String.raw`
+import fcntl
+selectors = runpy.run_path("lib/strict-launcher-selectors.py")
+listener = runpy.run_path("lib/strict-launcher-listener.py")
+class View:
+    """The real published values. Only preflight is filled out: this harness's stands in."""
+    phase = "listener"
+    def __init__(self, c):
+        self.c = c
+    def published(self, phase):
+        if phase != "preflight":
+            return self.c.published(phase)
+        shape = {name: {} for name in ("runtimeReceipt", "browser", "pins", "seccomp", "isolation")}
+        return {**shape, "schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": "0" * 64,
+                "node": {**self.c.published("preflight")["node"], "version": "v0"}}
+def use(c, made, console):
+    pipe = made["approvalPipe"]
+    mine = os.readlink("/proc/self/fd/%d" % pipe.fileno())
+    assert mine.startswith("pipe:[") and mine not in inside(made["process"].pid).values(), "the worker closed its end"
+    assert mine != os.readlink("/proc/self/fd/%d" % made["updates"].fileno())
+    view = View(c)
+    assert selectors["_console"]("skeleton")(view)["stage"] is made["stage"]
+    ready = selectors["_readiness"]("skeleton")(view)
+    assert ready["state"] is made["binding"] and ready["authority"] is made["process"]
+    chosen = selectors["_listener"]("skeleton")(view)
+    assert chosen["approval"]["pipe"] is pipe and chosen["approval"]["pendingNotes"] is False
+    assert listener["_opening"](chosen["approval"], chosen["state"], chosen["updates"]), "the listener would take it"
+    frame = pipe.read(65536)
+    assert pipe.read(1) == b"" and frame.endswith(b"\n") and frame.count(b"\n") == 1, frame
+    sent = json.loads(frame)
+    assert set(sent) == {"schema", "binding", "code"} and sent["binding"] == D["binding"] and sent["code"] == D["code"], (sent, D["code"])
+    assert D["code"] not in json.dumps(made["binding"]) and D["code"] not in json.dumps(made["retire"].__self__.__dict__, default=str)
+    assert console.call("state")["phase"] == "skeleton"
+found = approval(use)
+assert found == [None, FIRST, "closed", None], found
+fill = a["make_authority"](worker=D["worker"])
+assert fill.__code__ is approving.__code__, "one adapter for both commands"`);
+  // A withheld opening ends the worker before any command, and nothing is published.
+  const f = approval(t, null, `const readlink = fs.readlinkSync;
+mock.method(fs, "readlinkSync", (name, ...args) => /^\/proc\/self\/fd\/\d+$/.test(name) ? "socket:[1]" : readlink(name, ...args));`);
+  const before = fs.readFileSync(f.record);
+  f.approval(String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found
+result = None`);
+  assert.deepEqual(fs.readFileSync(f.record), before);
+});
+
+test("an ordinary authority publishes no opening and holds no pipe for one", t => {
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    assert "approvalPipe" not in made and made["binding"] == D["binding"]
+assert launch(use) == "opened"
+result = None`);
+});
+
 // Today's behaviour. Codex has been asked to change both.
 test("a failed capture and an ended session both leave an operator to settle it", t => {
   const unsettled = `[["stop", "store-outcome-unknown", "unproven"], None, "open", None]`;
@@ -885,8 +944,10 @@ def unreadable(c, made, console):
 found = approval(unreadable)
 assert found == ${unsettled}, found
 def ends(c, made, console):
-    assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"
+    answer = console.call("endSession", requestId="end")
+    assert (answer["kind"], answer["code"]) == ("rejected", "invalid-transition"), answer
+    assert console.call("state")["phase"] == "skeleton"
 found = approval(ends)
-assert found == ${unsettled}, found
+assert found == [None, FIRST, "closed", None], found
 result = None`);
 });
