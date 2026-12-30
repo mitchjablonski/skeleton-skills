@@ -5,7 +5,8 @@ import path from 'node:path';
 import {fork} from 'node:child_process';
 import {captureStrictManifest} from '../lib/strict-capture.mjs';
 import {createCaptureStore} from '../lib/strict-capture-store.mjs';
-import {createHumanAuthorityStore,openHumanAuthorityStore,openHumanAuthorityHistory,preparePinnedHumanAuthorityStore} from '../lib/strict-human-authority-store.mjs';
+import {createHumanAuthorityStore,openHumanAuthorityStore,openHumanAuthorityHistory,preparePinnedHumanAuthorityStore,readPinnedApproval} from '../lib/strict-human-authority-store.mjs';
+import {authorityBinding} from '../lib/strict-authority-binding.mjs';
 import {HUMAN_AUTHORITY_POLICY} from '../lib/strict-human-authority.mjs';
 import {deriveHumanCode} from '../lib/strict-human-command.mjs';
 import {openPinnedHumanAuthorityStore} from '../lib/strict-human-authority-store.mjs';
@@ -387,5 +388,90 @@ linux('human-authority.json remains nonce-free on disk and rejects embedded enro
   assert.equal(f.store.recapture({requestId:'recap'}).code,'unavailable');
   assert.equal(f.store.endSession({requestId:'end'}).code,'unavailable');
   assert.equal(fs.readFileSync(file,'utf8'),raw);
+ }
+});
+
+function approvalReader(f){
+ const record=f.record(),binding=authorityBinding(record.authority.state),pin=humanRecordInstanceId(record);
+ return {binding,pin,read:(expected=binding,deps={captureStore:f.captures},context=f.context,id=pin)=>
+  readPinnedApproval(f.dir,context,deps,id,expected)};
+}
+linux('pinned approval reads replay a frozen code without changing authority or invoking effects',t=>{
+ const f=fixture(t),reader=approvalReader(f),file=path.join(f.dir,'human-authority.json');
+ const bytes=fs.readFileSync(file),counts={...f.count},names=fs.readdirSync(f.dir);
+ const expected={code:f.command('unused').code,revision:0,reviewVersion:f.capture.shapeVersion,captureVersion:f.capture.captureVersion};
+ for(let i=0;i<2;i++){
+  const result=reader.read();assert.deepEqual(result,expected);assert.ok(Object.isFrozen(result));
+ }
+ assert.deepEqual(fs.readFileSync(file),bytes);assert.deepEqual(fs.readdirSync(f.dir),names);assert.deepEqual(f.count,counts);
+ assert.equal(f.record().commands.length,0);assert.equal(f.record().authority.journal.length,0);
+});
+linux('pinned approval requires exact binding data, context and enrollment identity',t=>{
+ const f=fixture(t),r=approvalReader(f);let invoked=false;
+ for(const key of Object.keys(r.binding)){
+  const value=r.binding[key],wrong=typeof value==='number'?value+1:value===null?'a'.repeat(64):value+'x';
+  assert.equal(r.read({...r.binding,[key]:wrong}),null,key);
+ }
+ const missing={...r.binding};delete missing.phase;
+ const accessor=Object.defineProperty({...r.binding},'phase',{enumerable:true,get(){invoked=true;return 'skeleton';}});
+ for(const binding of [null,[],missing,{...r.binding,extra:1},{...r.binding,[Symbol('extra')]:1},accessor,new Proxy(r.binding,{})])assert.equal(r.read(binding),null);
+ assert.equal(invoked,false);
+ assert.equal(r.read(r.binding,undefined,{...f.context,sessionId:'other'}),null);
+ assert.equal(r.read(r.binding,undefined,f.context,'f'.repeat(64)),null);
+ assert.equal(r.read(r.binding,undefined,f.context,'invalid'),null);
+ assert.ok(r.read());
+});
+linux('pinned approval refuses stale recapture, fill phase and revoked admissions',t=>{
+ const f=fixture(t),old=approvalReader(f);
+ fs.writeFileSync(path.join(f.base,'work','file'),'// SKEL[1] body\nreturn 2;\n// /SKEL[1]\n');
+ assert.equal(f.store.recapture({requestId:'changed'}).changed,true);
+ assert.equal(old.read(),null);
+ const current=approvalReader(f);assert.ok(current.read());
+ const command={requestId:'approve',action:'approve',code:current.read().code};
+ assert.equal(f.store.verifyAndCommit(command).kind,'committed');
+ assert.equal(current.read(),null);assert.equal(approvalReader(f).read(),null);
+ assert.equal(f.store.verifyAndCommit(command).kind,'committed');assert.equal(approvalReader(f).read(),null);
+ const revoked=fixture(t);assert.equal(revoked.store.endSession({requestId:'end'}).kind,'admissions-revoked');
+ assert.equal(approvalReader(revoked).read(),null);
+});
+linux('unchanged recapture preserves the approval and does not reset attempts',t=>{
+ const f=fixture(t),reader=approvalReader(f),entry=reader.read();
+ const wrong=entry.code==='0000-0000'?'1111-1111':'0000-0000';
+ assert.equal(f.store.verifyAndCommit({requestId:'miss',action:'approve',code:wrong}).attemptsLeft,1);
+ const before=f.record().current;
+ assert.equal(f.store.recapture({requestId:'same'}).changed,false);
+ assert.deepEqual(reader.read(),entry);
+ assert.deepEqual(f.record().current,before);
+});
+for(const cap of ['roundMismatchCap','sessionMismatchCap','commandCap','authorityCap']){
+ linux('pinned approval refuses exhausted '+cap,t=>{
+  const f=fixture(t,{[cap]:1});
+  if(cap.endsWith('MismatchCap')){
+   const good=f.command('bad'),code=good.code==='0000-0000'?'1111-1111':'0000-0000';
+   assert.equal(f.store.verifyAndCommit({...good,code}).kind,'mismatch');
+  }else assert.equal(f.store.recapture({requestId:'same'}).kind,'recaptured');
+  const file=path.join(f.dir,'human-authority.json'),bytes=fs.readFileSync(file),counts={...f.count};
+  assert.equal(approvalReader(f).read(),null);
+  assert.deepEqual(fs.readFileSync(file),bytes);assert.deepEqual(f.count,counts);
+ });
+}
+linux('pinned approval refuses capture, lock, sync and release failures without mutation',t=>{
+ for(const failure of ['capture','wrong-capture','lock','sync','release']){
+  const f=fixture(t),file=path.join(f.dir,'human-authority.json'),lock=path.join(f.dir,'.authority-lock');
+  const bytes=fs.readFileSync(file),counts={...f.count};let reached=false;
+  const deps={captureStore:f.captures};
+  if(failure==='capture'||failure==='wrong-capture')deps.captureStore={get(){reached=true;if(failure==='capture')throw Error('missing capture');return {...f.capture,captureVersion:'f'.repeat(64)};}};
+  if(failure==='lock'){fs.mkdirSync(lock,{mode:0o700});reached=true;}
+  const sync=fs.fsyncSync;
+  const fault=(failure==='sync'||failure==='release') && t.mock.method(fs,'fsyncSync',fd=>{
+   const target=fs.readlinkSync('/proc/self/fd/'+fd);
+   if((failure==='sync'&&target===file)||(failure==='release'&&target===f.dir&&!fs.existsSync(lock))){reached=true;throw Error('durability failure');}
+   sync(fd);
+  });
+  try{assert.equal(approvalReader(f).read(undefined,deps),null,failure);}
+  finally{if(fault)fault.mock.restore();}
+  assert.equal(reached,true,failure);
+  assert.deepEqual(fs.readFileSync(file),bytes);assert.deepEqual(f.count,counts);
+  assert.equal(fs.existsSync(lock),failure==='lock');
  }
 });

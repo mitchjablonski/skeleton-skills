@@ -23,6 +23,45 @@ let ids = 0;
 const make = (script) => { const m = mock(script); return { m, c: createControlConsole({ authority: m.authority, newRequestId: () => `req-${++ids}` }) }; };
 const keepThenRetry = async (c) => { await c.handle("approve K7M2-QX9D"); await c.handle("retry"); return c.handle("yes"); };
 
+test("approval-only console never offers or dispatches end or reshape, even after approval", async () => {
+  const m = mock({ verify: [committed()] });
+  const c = createControlConsole({ authority: m.authority, approvalOnly: true, newRequestId: () => "one" });
+  const help = (await c.handle("help")).join(" ");
+  assert.match(help, /approve.*recapture.*retry.*status/);
+  assert.doesNotMatch(help, /\bend\b|reshape/);
+  for (const cmd of ["END", "yes", "reshape K7M2-QX9D"]) {
+    assert.deepEqual(await c.handle(cmd), [C.unknownCommand]);
+  }
+  assert.match((await c.handle("approve K7M2-QX9D"))[0], /^Recorded/);
+  assert.deepEqual(await c.handle("end"), [C.unknownCommand]);
+  assert.deepEqual(m.calls.map(call => call.name), ["verify"]);
+});
+
+test("approval-only refusals and retry guidance do not send the operator to end or reload", async () => {
+  const locked = echo({ kind: "locked", unlock: "new-session" });
+  const stale = echo({ kind: "rejected", code: "stale-review" });
+  const changed = echo({ kind: "recaptured", changed: true, revision: 9, reviewVersion: A, captureVersion: B });
+  const last = arg => ({ ...mismatch(arg), attemptsLeft: 0 });
+  const m = mock({ verify: [locked, stale, mismatch, last, unavailable, locked], recapture: [changed] });
+  const c = createControlConsole({ authority: m.authority, approvalOnly: true, newRequestId: () => `req-${++ids}` });
+  const line = async cmd => {
+    const text = (await c.handle(cmd)).join(" ");
+    assert.doesNotMatch(text, /\bend\b|reload/i);
+    return text;
+  };
+  const approve = () => line("approve K7M2-QX9D");
+  assert.match(await approve(), /operator/);
+  assert.match(await approve(), /recapture/);
+  assert.match(await approve(), /1 attempt/);
+  assert.match(await approve(), /operator/);
+  assert.match(await approve(), /unknown/);
+  assert.match(await approve(), /retry/);
+  await line("retry");
+  assert.match(await line("yes"), /retry/);
+  await line("recapture");
+  assert.match(await line("yes"), /run the approval step again/);
+});
+
 test("code normalisation and input policy", () => {
   assert.equal(normalizeCode("k7m2 qx9d"), "K7M2-QX9D");
   assert.equal(normalizeCode("IOLL-0000"), "1011-0000");

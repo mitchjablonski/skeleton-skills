@@ -7,6 +7,36 @@ do not create a first enrollment, start a skeleton session or publish output.
 
 ## Admission
 
+### Checking the waiting namespace
+
+Before releasing a client, `lib/strict-launcher-init.py` can inspect the
+waiting init with `waiting_init(pid, pidfd)`. The host must keep the gate
+closed and own the same open pidfd throughout. Refuse on `None`. The
+chained mock run uses this check. No launcher slot is connected to it.
+
+The check requires a live handle for the reported PID before and after
+sampling, one nested PID namespace with that process as PID 1, one more
+seccomp filter than the host, an empty environment or just `PWD=/work`,
+and exactly descriptors 0, 1 and 2 on the null device. The returned
+evidence contains the number of additional filters, the environment
+verdict and the three descriptor labels. No environment values or names
+of unexpected open files are reported.
+
+This is one observation of a waiting process. The count cannot identify
+the installed filter. The host still has to pin the program it supplies,
+verify ancestry, mounts and isolation, keep the client gated and account
+for the entire namespace through exit.
+
+`lib/strict-launcher-mounts.py` separately checks the kernel mount list
+against the [chained run layout](strict-chained-run.md). The host provides
+the eight trusted bind sources. Destinations and access modes are fixed.
+The function `waiting_mounts(pid, pidfd, binds)` returns the checked table
+or `None`. It checks the live pidfd on each side of the comparison. The
+caller must keep the gate closed, retain ownership of each source and
+prevent changes throughout admission. A snapshot cannot do that for it.
+
+### Handing off to the agent
+
 The adapters consume the history selection and enrollment, the authority's
 startup binding, the console generation, the readiness report, the listener,
 the browser scope and the directory manager's reserved workspace. The
@@ -40,7 +70,11 @@ them. A single startup report cannot establish continuing liveness.
    prove member exits and an empty namespace. Only the registered
    `exited(namespace)` owner may reap the wrapper. It must record group exit
    and cache the return code before the handoff waits on the same handle.
-   An unknown result stops the transition. Physical stop gets two thirds
+   False means it still runs. None means its end isn't settled, for example
+   while the rest of the group is ending. Both are asked again until the stop
+   deadline, and then the stop is unproven. So if other code reaped the
+   wrapper, the refusal takes the whole stop budget.
+   A result still unknown at the deadline stops the transition. Physical stop gets two thirds
    of the remaining phase budget, leaving at least a third for retirement if
    the stop meets its deadline. An unproved stop also leaves writer settlement
    unknown, because the launcher must force teardown without draining.
