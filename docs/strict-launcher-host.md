@@ -4,6 +4,26 @@
 selected review to the preflight, directories and history phases. It is
 unattached. No command reads this configuration yet. Strict remains unverified.
 
+## Reading a private selection
+
+Trusted code can call `make_private_host(directory_fd, **policy)` in
+`lib/strict-launcher-operator.py`. Pass the same independent keyword arguments
+as for `make_host` below. The caller supplies an already pinned descriptor
+above standard error for a dedicated directory. Keep the descriptor open,
+exclude concurrent writers, and keep the directory outside the agent's mounts
+and separate from the project, store, index, scratch and private roots.
+
+The reader takes only `launcher-config.json` in that directory. Use the
+dictionary below as UTF-8 JSON, up to 512 KiB, without duplicate keys. The
+directory and file must belong to the effective user with modes 0700 and
+0600 respectively. The file must be regular, on the same mount, with one
+link. The reader compares the name and open descriptor before and after
+reading and after binding. It rejects incomplete reads and uncertain close.
+
+Refuse on `None`. Never fall back to a different file. A successful read
+binds a snapshot for one invocation. It does not authenticate a new directory,
+prevent rollback, or replace the checks when each phase uses its resources.
+
 ## What the host supplies
 
 Call `make_host(config, fingerprint=..., opens=..., observe_runtime=...,

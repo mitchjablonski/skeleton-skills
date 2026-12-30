@@ -186,6 +186,8 @@ with tempfile.TemporaryDirectory() as root:
     other = receipt_from_obs({**base_obs(), "client_role":"node-channel-control"})
     assert bind(dict(config, runtimeReceipt=other), **dict(options, fingerprint=other["fingerprint_sha256"])) is None
     assert bind(dict(config, selection=dict(selection, phase="fill")), **dict(options, opens="fill"))
+    runpy.run_path("test/live/strict-launcher-operator-check.py")["check"](config, options)
+    assert not calls
     # Descriptor verification only. Neither stand-in executable is run.
     with open(elf, "rb") as binary:
         approved = valid_receipt(hashlib.sha256(binary.read()).hexdigest())
