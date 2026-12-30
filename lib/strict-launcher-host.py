@@ -19,6 +19,7 @@ _canonical_receipt = runpy.run_path(str(_LIB / "strict-runtime-policy.py"))["can
 _EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
 _canonical = _EXEC["is_canonical_abs"]
 _overlaps = _EXEC["overlaps"]
+_safe_ancestors = _EXEC["safe_ancestors"]
 _ROOTS = ("storeParent", "scratchParent", "privateParent", "enrollmentIndex")
 _KEYS = {*_ROOTS, "nodePath", "browserPath", "runtimeReceipt", "selection", "projectIdentity"}
 Host = namedtuple("Host", "preflight directories pins")
@@ -33,7 +34,8 @@ def _current(roots, identity):
     try:
         for root in roots:
             info = os.lstat(root)
-            if not stat.S_ISDIR(info.st_mode) or os.path.realpath(root, strict=True) != root:
+            if (not stat.S_ISDIR(info.st_mode) or os.path.realpath(root, strict=True) != root
+                    or not _safe_ancestors(root)):
                 return False
             if root == identity["path"]:
                 if (info.st_dev, info.st_ino) != (identity["dev"], identity["ino"]):

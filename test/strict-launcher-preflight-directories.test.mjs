@@ -204,6 +204,22 @@ with tempfile.TemporaryDirectory() as root:
     second = run_with(adapters)
     assert second == refusal("preflight", "evidence-invalid", "not-started"), second
     host = bind(config, **options)
+    # Recheck every path at preflight, including a distinct private parent.
+    # Only the ancestor changes. Each directory and its pinned identity survive.
+    for key in ("projectIdentity", "storeParent", "scratchParent", "privateParent", "enrollmentIndex"):
+        parent = root + "/above-" + key
+        leaf = parent + "/root"
+        os.mkdir(parent, 0o700)
+        os.mkdir(leaf, 0o700)
+        s = os.stat(leaf)
+        value = dict(path=leaf, dev=s.st_dev, ino=s.st_ino) if key == "projectIdentity" else leaf
+        changed = bind({**config, key:value}, **options)
+        for mode in (0o777, 0o775):
+            os.chmod(parent, mode)
+            refused = run_with({"preflight":changed.preflight})
+            assert refused == refusal("preflight", "evidence-invalid", "not-started"), (key, refused)
+            assert not calls, key
+        os.chmod(parent, 0o700)
     # Neither caller mutation nor a consumer of pins can change a later selection.
     config["selection"]["revision"] = 7
     config["projectIdentity"]["path"] = scratch
