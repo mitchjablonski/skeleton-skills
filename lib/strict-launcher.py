@@ -429,16 +429,24 @@ class _Supervisor:
             return "unproven"
         if not self.held and not any(child.lasting for child in self.children):
             return "not-started"
-        kept = []
-        for entry in reversed(self.held):
+        kept, newest_first = [], list(reversed(self.held))
+        for index, entry in enumerate(newest_first):
             value, release, on_retain, retain, release_options = entry
             if keep and retain:
                 if on_retain is not None:
                     self.attempt(on_retain, value)
                 kept.append(entry)
-            elif self.attempt(release, value, **release_options) is not True:
+            elif (answer := self.attempt(release, value, **release_options)) is not True:
                 kept.append(entry)
+                # History's release runs a helper. Only False says that helper is gone.
+                # Otherwise it may still write, so nothing older is released.
+                if release_options and answer is not False:
+                    self.unproven = True
+                    kept.extend(newest_first[index + 1:])
+                    break
         self.held = kept[::-1]
+        if self.unproven:
+            return "unproven"
         return "retained" if self.held else "stopped"
 
 

@@ -54,6 +54,7 @@ published = {}
 def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped", exposed=False):
     """What the launcher reports, or "opened" once use() ran in the console phase. No
     process may be left, whatever happened."""
+    settle()  # The launch before may have kept the project's lease.
     before = held()
     # A busy disk can hold a sync for longer than the launcher's 2 s a call. Only a case
     # that expects a clean end waits longer. The others keep the real limits.

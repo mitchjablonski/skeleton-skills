@@ -284,9 +284,21 @@ def history(c):
     return ok(c)
 for expire in (False, True):
     limits.clear()
+    # An interrupted history release can't say that its helper is gone.
     check(rehearse(steps(history=history, authority=fail)), "authority", "step-failed",
-          "retained" if expire else "stopped")
+          "unproven" if expire else "stopped")
     assert limits == [("stream", 2), ("other", 2), ("index", 10)], limits
+# Only False says the helper is gone. Any other answer keeps everything older too.
+for answer, cleanup, older in ((False, "retained", ["older"]), ("unproven", "unproven", []), (1, "unproven", [])):
+    released = []
+    def first(c):
+        c.own(lambda: "older", lambda name: released.append(name) or True)
+        return directories(c)
+    def closing(c):
+        c.own(lambda: "index", lambda _: answer, release_seconds=10)
+        return ok(c)
+    check(rehearse(steps(directories=first, history=closing, authority=fail)), "authority", "step-failed", cleanup)
+    assert released == older, (answer, released)
 limits.clear()
 def exposed(c):
     c.accept_input(lambda: True)
