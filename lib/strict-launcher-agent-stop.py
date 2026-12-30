@@ -1,0 +1,249 @@
+"""The agent host's stop owner for #75. Disabled: no launcher slot uses it.
+
+Supplies `current`, `terminate`, `exited`, `request_stop`, `prove` and
+`retire` for make_phases(host). The host's `start` registers each
+GatedNamespace with `own` before it returns it. `exited` is the only reaper.
+Until `ns.init` holds an InitPin, no exit can be proven and the stop stays
+unproven. The lease is not ours: only the history release closes it.
+strictState stays unverified.
+"""
+from collections import namedtuple
+import math
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import time
+
+InitPin = namedtuple("InitPin", "pid pidfd started pid_namespace since")
+_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
+_NAMESPACE = re.compile(r"pid:\[[0-9]{1,20}\]")
+GRACE_SECONDS = 2.0
+
+
+class Unproven(Exception):
+    """The namespace census could not be completed."""
+
+
+def _int(value, low):
+    return type(value) is int and value >= low
+
+
+def _pin(namespace):
+    """The pinned init, or None while it is not pinned or not well formed."""
+    pin = getattr(namespace, "init", None)
+    if (type(pin) is not InitPin or not _int(pin.pid, 2) or not _int(pin.pidfd, 0)
+            or not _int(pin.started, 0) or not _int(pin.since, 0)
+            or type(pin.pid_namespace) is not str or not _NAMESPACE.fullmatch(pin.pid_namespace)):
+        return None
+    return pin
+
+
+def _clock(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _gone(pidfd, seconds=0.0):
+    """True once the pinned process has exited, waiting up to `seconds`."""
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    # A closed or invalid descriptor answers POLLNVAL, which is not an exit.
+    return any(events & select.POLLIN and not events & select.POLLNVAL
+               for _, events in poller.poll(max(0, int(seconds * 1000))))
+
+
+def _zombie(pid):
+    """True only when every task has exited. A task that vanishes counts as gone."""
+    try:
+        tasks = os.listdir(f"/proc/{pid}/task")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    for task in tasks:
+        try:
+            data = Path(f"/proc/{pid}/task/{task}/stat").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if data.rsplit(b") ", 1)[1].split()[0] not in (b"Z", b"X"):
+            return False
+    return True
+
+
+def _started(pid):
+    return int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()[19])
+
+
+def scan(pid_namespace, since):
+    """Host pids of live processes in the pinned pid namespace.
+
+    One of ours that started after the namespace and can't be read makes the
+    census unproven. Older or other users' processes can't be members.
+    """
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            link = os.readlink(f"/proc/{pid}/ns/pid")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid == os.getuid() and _started(pid) >= since:
+                    raise Unproven("unreadable member")
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            continue
+        if link == pid_namespace and not _zombie(pid):
+            found.append(pid)
+    return sorted(found)
+
+
+class AgentStopOwner:
+    """One per launcher run. `observers` are the host's trusted checks, each
+    called as observer(context, generation) and counted only if literally true:
+    the runtime, the review window and the listener."""
+
+    def __init__(self, observers, *, grace_seconds=GRACE_SECONDS, census=scan):
+        if (type(observers) is not tuple or not observers or not all(callable(o) for o in observers)
+                or not _clock(grace_seconds) or grace_seconds <= 0 or not callable(census)):
+            raise ValueError("invalid stop owner")
+        self._observers, self._grace, self._census = observers, grace_seconds, census
+        self._owned = []  # [namespace, generation, workspace, proven, retired]
+
+    def own(self, namespace, generation, workspace):
+        """Called by start, with interruptions held, before it returns the handle."""
+        if any(entry[0] is namespace for entry in self._owned):
+            raise RuntimeError("namespace already owned")
+        self._owned.append([namespace, generation, workspace, False, False])
+
+    def _entry(self, namespace):
+        for entry in self._owned:
+            if entry[0] is namespace:
+                return entry
+        return None
+
+    def current(self, context, generation):
+        try:
+            return all(observer(context, generation) is True for observer in self._observers)
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def terminate(self, namespace):
+        """Force the stop. Never reaps. Before the init is pinned only the wrapper
+        can be reached, and `exited` keeps the stop unproven."""
+        pin = _pin(namespace)
+        if pin is not None:
+            try:
+                signal.pidfd_send_signal(pin.pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        wrapper = namespace.wrapper
+        # Popen.kill would poll and reap. Unreaped, the pid can't be reused.
+        if wrapper.returncode is None:
+            try:
+                os.kill(wrapper.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def exited(self, namespace):
+        """True once proven and reaped here; False while the wrapper runs; None
+        while the outcome is open, or forever if the init was never pinned or
+        other code reaped the wrapper."""
+        entry = self._entry(namespace)
+        if entry is None:
+            return None
+        if entry[3]:
+            return True
+        wrapper = namespace.wrapper
+        if wrapper.returncode is not None:
+            return None
+        try:
+            if os.waitid(os.P_PID, wrapper.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                return False
+            pin = _pin(namespace)
+            if pin is None or not _gone(pin.pidfd) or self._census(pin.pid_namespace, pin.since):
+                return None
+        except (OSError, ValueError, Unproven):
+            return None
+        # The namespace is empty. Reap and latch together.
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            code = wrapper.poll()
+            if type(code) is not int:
+                return None
+            entry[3] = True
+            return True
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+    def request_stop(self, namespace, started, deadline):
+        """SIGTERM to the init, then SIGKILL after the grace period. A PID 1
+        without a handler ignores SIGTERM, so "forced" is the usual answer."""
+        pin, now = _pin(namespace), time.monotonic()
+        if (pin is None or self._entry(namespace) is None or not _clock(started) or not _clock(deadline)
+                or not started <= now < deadline):
+            raise RuntimeError("stop unavailable")
+        grace = min(started + self._grace, deadline)
+        try:
+            signal.pidfd_send_signal(pin.pidfd, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        while time.monotonic() < grace:
+            if self.exited(namespace) is True:
+                return "graceful"
+            time.sleep(min(0.01, max(0, grace - time.monotonic())))
+        if time.monotonic() >= deadline:
+            raise RuntimeError("stop deadline passed")
+        self.terminate(namespace)
+        return "forced"
+
+    def prove(self, namespace, deadline):
+        """Independent evidence: the init exited and the namespace is empty by
+        the deadline. Never reaps; the adapter then waits on `exited`."""
+        pin = _pin(namespace)
+        if pin is None or self._entry(namespace) is None or not _clock(deadline):
+            return False
+        try:
+            if not _gone(pin.pidfd, deadline - time.monotonic()):
+                return False
+            while self._census(pin.pid_namespace, pin.since):
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.01)
+        except (OSError, ValueError, Unproven):
+            return False
+        return time.monotonic() <= deadline
+
+    def retire(self, context, generation):
+        """Settle what this owner holds for the generation after its exit is
+        proven: close the init pidfd and release the stage pins. The copy
+        worker is reaped before materialize returns, so no writer of ours is
+        left. Literal true only if every step succeeded, once."""
+        remaining = context.remaining()
+        entries = [entry for entry in self._owned if entry[1] is generation]
+        if not entries or not _clock(remaining) or remaining <= 0:
+            return False
+        settled = True
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            for entry in entries:
+                namespace, _, workspace, proven, retired = entry
+                pin = _pin(namespace)
+                if retired or not proven or pin is None or namespace.wrapper.returncode is None:
+                    settled = False
+                    continue
+                entry[4] = True  # Before the close, so a descriptor is never closed twice.
+                try:
+                    os.close(pin.pidfd)
+                except OSError:
+                    settled = False
+                try:
+                    if workspace.close() is not None:
+                        settled = False
+                except (OSError, ValueError, RuntimeError):
+                    settled = False
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        return settled
