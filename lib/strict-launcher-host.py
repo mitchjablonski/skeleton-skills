@@ -34,13 +34,13 @@ def _current(roots, identity):
     try:
         for root in roots:
             info = os.lstat(root)
-            if (not stat.S_ISDIR(info.st_mode) or os.path.realpath(root, strict=True) != root
-                    or not _safe_ancestors(root)):
+            if not stat.S_ISDIR(info.st_mode) or os.path.realpath(root, strict=True) != root:
                 return False
             if root == identity["path"]:
                 if (info.st_dev, info.st_ino) != (identity["dev"], identity["ino"]):
                     return False
-            elif info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            elif (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
+                  or not _safe_ancestors(root)):
                 return False
     except OSError:
         return False

@@ -42,10 +42,14 @@ the selected revision. After an approval, supply the independently confirmed
 fill selection for the next invocation.
 
 Each preflight rechecks the enrolled project identity and canonical directories
-before running fresh observations. Each root and every directory above it
-must belong to root or the effective user. Group or other write access
-requires the sticky bit. The four host directories themselves must belong
-to the effective user with mode 0700. These early checks do not reserve paths.
+before running fresh observations. A shared project can have writable parents
+and permissions, as with a Windows checkout on WSL. Its device and inode must
+match enrollment. The launcher uses the approved capture for the agent.
+
+The store, scratch, private and index directories must belong to the effective
+user with mode 0700. Each directory above them must belong to root or the
+effective user. Group or other write access there requires the sticky bit.
+These early checks do not reserve paths.
 The downstream executable, mount, store, lease and capture checks still apply.
 Provisioning the trusted configuration and the stable index, keeping them out
 of the agent's reach and preventing rollback remain host responsibilities.
