@@ -69,3 +69,15 @@ def published(node):
     assert result == {"phase": "preflight", "ok": True}, result
     assert len(context.records) == 1
     return context.records[0]
+
+
+def approval_published(node, **options):
+    """The record the real approval preflight publishes for this Node copy, also its browser."""
+    adapter = runpy.run_path("lib/strict-launcher-approval-preflight.py")["make_approval_preflight"](
+        node_path=node["path"], node_sha256=node["sha256"], browser_path=node["path"],
+        allow_self_owned_node=True, allow_self_owned_browser=True, **options)
+    context = _Context()
+    result = adapter(context)
+    assert result == {"phase": "preflight", "ok": True}, result
+    assert len(context.records) == 1
+    return context.records[0]
