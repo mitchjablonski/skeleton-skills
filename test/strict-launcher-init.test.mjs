@@ -63,6 +63,16 @@ with child() as (proc, fd), child() as (other, other_fd):
                        nested(pid) + b"Seccomp:\t2\n", nested(pid).replace(b"filters:\t1", b"filters:\t2"),
                        nested(pid).replace(b"filters:\t1", b"filters:\t0"), nested(pid) + b"NSpid:\t1\n"):
             assert observe(pid, fd) is None
+        # Counts must agree with mode on both sides, even when the delta is one.
+        for parent, status in (
+                (b"Seccomp:\t0\nSeccomp_filters:\t1\n", nested(pid).replace(b"filters:\t1", b"filters:\t2")),
+                (b"Seccomp:\t0\nSeccomp_filters:\t0\n", nested(pid).replace(b"Seccomp:\t2", b"Seccomp:\t0")),
+                (b"Seccomp:\t1\nSeccomp_filters:\t0\n", nested(pid)),
+                (b"Seccomp:\t2\nSeccomp_filters:\t0\n", nested(pid)),
+                (b"Seccomp:\t0\nSeccomp_filters:\t0\n", nested(pid).replace(b"filters:\t1", b"filters:\t-1")),
+                (b"Seccomp:\t0\nSeccomp_filters:\t0\n", nested(pid).replace(b"filters:\t1", b"filters:\t1 2"))):
+            assert observe(pid, fd) is None, (parent, status)
+        parent = b"Seccomp:\t0\nSeccomp_filters:\t0\n"
         with open("/dev/null") as extra:
             for options in (dict(pass_fds=(extra.fileno(),)), dict(stderr=subprocess.PIPE),
                             dict(env={"PWD":"/other"}), dict(env={"DISPLAY":":0"})):
@@ -82,6 +92,17 @@ with child() as (proc, fd), child() as (other, other_fd):
         with patch.dict(observe.__globals__, _live=exit_during_observation):
             assert observe(pid, fd) is None and checks == [pid, pid]
         assert observe(pid, fd) is None
+
+# WNOWAIT deliberately leaves the exited child unreaped: fdinfo still names
+# its PID, so only polling the real pidfd distinguishes it from a live child.
+with child() as (zombie, zombie_fd):
+    zombie.kill()
+    exited = os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)
+    assert exited.si_pid == zombie.pid
+    live = observe.__globals__["_live"]
+    info = Path(f"/proc/self/fdinfo/{zombie_fd}").read_bytes()
+    assert observe.__globals__["_field"](info, b"Pid") == [str(zombie.pid).encode()]
+    assert live(zombie.pid, zombie_fd) is False
 `], {
     cwd: fileURLToPath(new URL("..", import.meta.url)), env: {}, encoding: "utf8", timeout: 30_000,
   });

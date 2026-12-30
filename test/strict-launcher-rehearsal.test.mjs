@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
+import { enrollProject } from "./fixtures/strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
@@ -82,8 +83,11 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   selection.authorityInstanceId = humanRecordInstanceId(JSON.parse(fs.readFileSync(record)));
   fs.rmdirSync(at("scratch")); // directories makes one for each launch.
   const { dev, ino } = fs.statSync(at("project")), before = fs.readFileSync(record);
+  const pins = { selection, projectIdentity: { path: at("project"), dev, ino }, enrollmentIndex: at("tools/index") };
+  fs.mkdirSync(pins.enrollmentIndex, { mode: 0o700 });
+  enrollProject(pins.enrollmentIndex, { ...pins, storeParent: at("store") });
   return { base, home, unchanged: () => assert.deepEqual(fs.readFileSync(record), before, "no launch changes the authority record"), node, nodeSha: createHash("sha256").update(fs.readFileSync(node)).digest("hex"), nodeVersion: process.versions.node,
-    pins: { selection, projectIdentity: { path: at("project"), dev, ino }, savedStop: null } };
+    pins };
 }
 
 const PRELUDE = String.raw`
@@ -102,6 +106,10 @@ filters = {"platform": "Linux", "arch": "x86_64", "filter_bytes": seccomp["secco
     "probe": {"status": "ok", "seccomp_mode": 2, "parent_filters": 0, "probe_filters": 1, "vsock_errno": seccomp["EAFNOSUPPORT"],
               "io_uring_errno": seccomp["ENOSYS"], "cleanup": "stopped"}}
 isolation = {name: {"ok": True} for name in ("interop", "mnt", "session_bus", "browser_opener")}
+display = {"platform": "Linux",
+    "display_vars": {"sandbox": [], "control": {"injected": ["DISPLAY", "WAYLAND_DISPLAY"], "observed": ["DISPLAY", "WAYLAND_DISPLAY"]}},
+    "display_paths": {"checked": ["/tmp/.X11-unix", "/mnt/wslg"], "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "control_present": True},
+    "abstract_probe": {"status": "ok", "sandbox_errno": 111, "control_result": "connected"}, "cleanup": "stopped"}
 
 def ok(c):
     return {"phase": c.phase, "ok": True}
@@ -173,7 +181,7 @@ def real(**host):
                 "generation": generation, "updates": authority["updates"]}
     return {
         "preflight": load("launcher-preflight")["make_preflight"](expected_receipt=host["receipt"], observe_runtime=lambda p, c: receipt,
-            observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, node_path=D["node"],
+            observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, observe_display=lambda c: display, node_path=D["node"],
             excluded_roots=(base + "/store", base + "/project"), allow_self_owned_node=True,
             browser_path=host["browser"], allow_self_owned_browser=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
@@ -182,6 +190,19 @@ def real(**host):
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness, noninteractive=True),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
         "browser": load("launcher-browser")["make_adapter"]()}
+
+def lease(status=None):
+    """The project's enrollment record, after settling it as an operator would if it has this status."""
+    name, = os.listdir(tools + "/index")
+    with open(tools + "/index/" + name, "r+") as file:
+        found = json.load(file)
+        if found["status"] == status:
+            found = {**found, "status": "closed"}
+            del found["launchId"]
+            file.seek(0)
+            file.truncate()
+            file.write(json.dumps(found, sort_keys=True, separators=(",", ":")) + "\n")
+    return found["status"]
 
 def updating(c):
     """The authority stand-in, with an update to the browser once preflight has seen it."""
@@ -274,7 +295,8 @@ result = launch()
 assert result is None and reached == list(REAL), (result, launch.trouble)
 stops, releases = [[phase for kind, phase in events if kind == wanted] for wanted in ("stop", "release")]
 assert stops == ["browser", "listener", "console", "authority"], stops  # The agent had already exited.
-assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "directories", "directories", "directories"], releases
+assert releases == ["browser", "browser", "browser", "listener", "console", "authority", "authority", "history", "directories", "directories", "directories"], releases
+assert lease() == "closed"
 result = launch(restarts=1)
 assert result is None and reached == list(REAL) * 2, (result, launch.trouble)
 `);
@@ -342,6 +364,9 @@ refused("history", "store-outcome-unknown", "retained", kept=2, history=noting()
 assert events == []
 os.unlink(lock)
 refused("agent", "step-failed", "unproven", kept=4, agent=browser_dies)
+refused("history", "evidence-invalid", kept=4, history=noting())  # The lease is still open.
+records.pop()
+assert lease("open") == "closed"
 before = sorted(os.walk(runs))
 assert len(os.listdir(runs)) == 4 and not [f for _, _, files in before for f in files], "no URL is left"
 assert launch(kept=4, restarts=1, history=noting()) is None and reached == list(REAL) * 2, launch.trouble

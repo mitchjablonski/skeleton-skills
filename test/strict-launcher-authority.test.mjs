@@ -54,6 +54,7 @@ published = {}
 def launch(use=None, phase=phase, between=None, seconds=15, died=False, cleanup="stopped", exposed=False):
     """What the launcher reports, or "opened" once use() ran in the console phase. No
     process may be left, whatever happened."""
+    settle()  # The launch before may have kept the project's lease.
     before = held()
     # A busy disk can hold a sync for longer than the launcher's 2 s a call. Only a case
     # that expects a clean end waits longer. The others keep the real limits.
@@ -142,7 +143,10 @@ test("the authority slot is empty, and nothing else in the product names the ada
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
       const file = path.relative(ROOT, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join("/");
-      if (entry.isFile() && !own.includes(file)) assert.doesNotMatch(read(file), /strict-launcher-authority(?!-retirement\/v1)/, file);
+      if (!entry.isFile() || own.includes(file)) continue;
+      // The selectors read what this phase publishes, so they name its schema, once.
+      const source = file === "lib/strict-launcher-selectors.py" ? read(file).replace('"strict-launcher-authority/v1"', "") : read(file);
+      assert.doesNotMatch(source, /strict-launcher-authority(?!-retirement\/v1)/, file);
     }
   }
 });

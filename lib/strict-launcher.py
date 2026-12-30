@@ -144,6 +144,15 @@ class _Context:
         supervisor.input_exposed = True
         return send()
 
+    def release_agent(self, send):
+        """After a possible release only a proven stop can settle the run."""
+        supervisor = self._live()
+        if self.phase != "agent" or supervisor.agent_attempted or not callable(send):
+            raise RuntimeError("agent release unavailable")
+        supervisor.check()
+        supervisor.agent_attempted = supervisor.input_exposed = True
+        return send()
+
     def own_child(self, start, stop, exited, *, lasting=True):
         """start() returns a handle. exited(handle) is True only for proven exit,
         descendants included, and False while it runs. stop(handle) must not rely
@@ -226,7 +235,7 @@ class _Supervisor:
 
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
-        self.unproven = self.input_exposed = False
+        self.unproven = self.input_exposed = self.agent_attempted = False
 
     # --- Deadlines and signals ---
 
@@ -420,16 +429,24 @@ class _Supervisor:
             return "unproven"
         if not self.held and not any(child.lasting for child in self.children):
             return "not-started"
-        kept = []
-        for entry in reversed(self.held):
+        kept, newest_first = [], list(reversed(self.held))
+        for index, entry in enumerate(newest_first):
             value, release, on_retain, retain, release_options = entry
             if keep and retain:
                 if on_retain is not None:
                     self.attempt(on_retain, value)
                 kept.append(entry)
-            elif self.attempt(release, value, **release_options) is not True:
+            elif (answer := self.attempt(release, value, **release_options)) is not True:
                 kept.append(entry)
+                # History's release runs a helper. Only False says that helper is gone.
+                # Otherwise it may still write, so nothing older is released.
+                if release_options and answer is not False:
+                    self.unproven = True
+                    kept.extend(newest_first[index + 1:])
+                    break
         self.held = kept[::-1]
+        if self.unproven:
+            return "unproven"
         return "retained" if self.held else "stopped"
 
 

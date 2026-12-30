@@ -4,6 +4,7 @@ The supervisor supplies the directory descriptor and approved fingerprint
 independently of the runtime being measured. Never derive either from agent
 input or a newly observed receipt. The host must exclude concurrent writers.
 """
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import runpy
@@ -40,6 +41,37 @@ def _mount(fd):
     return rows[0][1]
 
 
+@contextmanager
+def private_file(directory_fd, name):
+    """Read one bounded file relative to a trusted open directory. The caller
+    must recheck unchanged() before accepting a result derived from the bytes.
+    """
+    if (type(directory_fd) is not int or directory_fd < 3 or type(name) is not str
+            or name not in (_NAME, 'launcher-config.json')):
+        raise ValueError()
+    parent = _identity(os.fstat(directory_fd), directory=True)
+    named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    expected = _identity(named)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=directory_fd)
+    try:
+        def unchanged():
+            return (_identity(os.fstat(fd)) == expected and _mount(fd) == _mount(directory_fd)
+                    and _identity(os.stat(name, dir_fd=directory_fd, follow_symlinks=False)) == expected
+                    and _identity(os.fstat(directory_fd), directory=True) == parent)
+
+        if not unchanged():
+            raise ValueError()
+        data = os.read(fd, named.st_size + 1)
+        if len(data) != named.st_size or not unchanged():
+            raise ValueError()
+        yield data, unchanged
+    finally:
+        try:
+            os.close(fd)
+        except OSError as error:
+            raise _CloseFailed() from error
+
+
 def select_private_runtime(directory_fd, fingerprint, observe, *, required_role):
     """Read the fixed receipt anew for each launch and reopen. No writes.
 
@@ -48,24 +80,10 @@ def select_private_runtime(directory_fd, fingerprint, observe, *, required_role)
     runtime-selected result permits the next preflight check.
     """
     refused = {'kind': 'refused', 'code': 'runtime-selection-invalid'}
-    if type(directory_fd) is not int or directory_fd < 3 or type(fingerprint) is not str:
+    if type(fingerprint) is not str:
         return refused
     try:
-        parent = _identity(os.fstat(directory_fd), directory=True)
-        named = os.stat(_NAME, dir_fd=directory_fd, follow_symlinks=False)
-        expected = _identity(named)
-        fd = os.open(_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=directory_fd)
-        try:
-            def unchanged():
-                return (_identity(os.fstat(fd)) == expected and _mount(fd) == _mount(directory_fd)
-                        and _identity(os.stat(_NAME, dir_fd=directory_fd, follow_symlinks=False)) == expected
-                        and _identity(os.fstat(directory_fd), directory=True) == parent)
-
-            if not unchanged():
-                return refused
-            data = os.read(fd, named.st_size + 1)
-            if len(data) != named.st_size or not unchanged():
-                return refused
+        with private_file(directory_fd, _NAME) as (data, unchanged):
             selected = _policy['parse_runtime_selection'](data, required_role=required_role)
             if selected is None or selected['fingerprint_sha256'] != fingerprint:
                 return refused
@@ -74,11 +92,6 @@ def select_private_runtime(directory_fd, fingerprint, observe, *, required_role)
             if result['kind'] != 'runtime-selected':
                 return result
             return result if unchanged() else refused
-        finally:
-            try:
-                os.close(fd)
-            except OSError as error:
-                raise _CloseFailed() from error
     except _CloseFailed:
         return {'kind': 'refused', 'code': 'runtime-observation-cleanup-unproven'}
     except (OSError, ValueError, OverflowError):

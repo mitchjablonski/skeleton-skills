@@ -231,7 +231,12 @@ is empty, so it stops at `preflight`.
   environment, so the file that is run decides.
 
 **Published phase records (`sts-eezz`).**
-- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
+- `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
+- **Display isolation (`#231` slice 4).** `lib/strict-desktop-display.py` provides two stdlib-only checks:
+  - `evaluate_display_preflight(observation)` (wired into `preflight` via `observe_display`, required before publishing `strict-launcher-preflight/v1`) requires Linux, proven `cleanup == "stopped"` (`"unproven"` poisons launcher teardown to `"unproven"`), zero leaked display/desktop environment variables with a matching positive control, `ENOENT`/`ENOTDIR` on `/tmp/.X11-unix` and `/mnt/wslg` with `control_present == True`, and `ECONNREFUSED` on a synthetic abstract listener with `control_result == "connected"`.
+  - `check_agent_display_isolation(pid, *, allowed_socket_inodes=())` and `check_agent_sandbox_display(pids, *, allowed_socket_inodes=())` inspect `/proc/<pid>` read-only (`readlink`, `lstat`, `dir_fd` + `O_NOFOLLOW` path walks, `environ`, `fdinfo`, `mountinfo`, and `net/*` tables — **never** connecting to any live WSLg, X11, Wayland, Pulse, or session-bus socket) to confirm separate `net` and `mnt` namespaces, absent display/desktop env vars, absent `/tmp/.X11-unix`, `/mnt/wslg`, `/run/WSL`, and `/proc/sys/fs/binfmt_misc/WSLInterop` paths in `/proc/<pid>/root` without following intermediate symlinks (any symlink along those paths refuses), no open descriptors on those paths (including ` (deleted)` suffixes) or their ancestor directories (`/`, `/tmp`, `/mnt`, `/run`, `/proc`, `/proc/sys`, `/proc/sys/fs`, `/proc/sys/fs/binfmt_misc`), no foreign-mount directory descriptors (checking `fdinfo/<n>` `mnt_id` against `/proc/<pid>/mountinfo`), and no socket descriptors absent from the agent's own `/proc/<pid>/net/*` tables unless explicitly allowlisted by inode in `allowed_socket_inodes`.
+  - **Residual limits and requirements for callers:** the netns check compares namespace IDs only (it does not verify that the sandbox has only `lo` and no external route); the path walk checks the fixed `SANDBOX_DESKTOP_PATHS` rather than comparing `mountinfo` devices for display folders mounted at alternate paths (can share `mountinfo` parsing with `lib/strict-launcher-seat.py` in a follow-up); descriptor checks inspect `/proc/<pid>/fd` only, not per-thread `/proc/<pid>/task/*/fd` tables; sandbox coverage depends on the caller-supplied PID list (nothing in `lib/` enumerates sandbox PIDs yet, and under `bwrap --unshare-pid` callers must include the sandboxed command PID(s), not only `bwrap`'s host supervisor or PID 1 reaper); and `XDG_RUNTIME_DIR`, `WSLENV`, and `DBUS_SESSION_BUS_ADDRESS` are refused even when set to private sandbox paths, so the agent must not set them.
+  - This covers only the Linux host preflight report and `/proc` snapshot at check time; it does not rule out Windows-side capture/input tools or other unsandboxed X11 clients of the same user. Strict status remains `unverified`.
 - `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "leftovers", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
 
 **Directory names (`sts-w55t`).** The host gives two fixed parents, `scratch_parent` and
@@ -336,6 +341,8 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
+| Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
+| Agent execution | `context.release_agent(send)` permits one separate attempt in the agent phase after the [waiting namespace checks](strict-launcher-agent.md). Both calls mark the outcome uncertain before sending. Only a proven stop settles it. A fresh generation gets new gates. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
 | Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
 
@@ -354,13 +361,8 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **The session** has no limit.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
-  for each admission closed, each child forced to stop and each ordinary release.
-  Only the history phase can request a different release limit with
-  `context.own(acquire, release, release_seconds=10)` (whole seconds from 1 to 10).
-  This allows for the pinned helper's locked history check and synced enrollment
-  write after proven exits. A timeout retains the resource without retry.
-  Stream releases and `on_retain` still have 2 seconds. There is no overall
-  limit because there is no limit on the number of resources.
+  for each admission closed, each child forced to stop and each thing released. There
+  is no overall limit, because nothing limits how many of those there are.
 
 These aren't hard limits. The launcher stops a call by raising in it, which can't
 interrupt an `acquire()`, a system call the kernel won't interrupt, C code that doesn't
@@ -389,13 +391,37 @@ adapters and plain child processes.
 over or review. **Its slot is still empty.** It only reopens history. It never
 enrolls, and it starts nothing that outlives it.
 
-**What it does.** It runs the pinned Node twice, each time as a one-shot helper
+**What it does.** It runs the pinned Node three times, each time as a one-shot helper
 (`lib/strict-launcher-history-helper.mjs`):
-1. **Inspect** only reads. It checks the mount, a leftover authority lock, saved
-   stop requests, the enrollment pin and the selection. It can only refuse.
-2. **Open** runs `checkRetainedStopReceipt` (if an earlier session has a saved
-   stop) and `reopenSelectedHistory`. Only these can accept. They take locks and
-   sync, so this step runs inside `mutation()`.
+1. **Inspect** only reads. It checks the project's enrollment record first, then the mount, a
+   leftover authority lock, saved stop requests, the enrollment pin and the selection.
+   It can only refuse.
+2. **Open** first takes the project's lease, which changes its record from `closed` to `open`.
+   Only then it runs `reopenSelectedHistory`, and `checkRetainedStopReceipt` if an earlier
+   session ended. So of two launchers started together, only the one with the lease touches the
+   history's locks. Only all of these together can accept. They take locks and sync, so this
+   step runs inside `mutation()`. If the mount's approval has to change, it closes the record again.
+3. **Close** runs at teardown. It reopens the history at the same selection and then changes
+   the record back to `closed`.
+
+**Only this phase's own release closes the record.** No other phase or host callback may,
+including the agent phase's `host.retire`: a second close fails, and one made before every exit
+is proven would let another launcher in too early.
+
+**When the record stays open.** Every later launch then refuses with `evidence-invalid`, and
+**no operator command exists yet to settle it**:
+- **Any unknown outcome** once the lease may have been taken, in any phase.
+- **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
+- **A history that moved on.** The close accepts only the selection this launch opened. So an
+  approval-only step needs its own close with the new selection.
+- **A close that fails** or takes more than 8.5 seconds. It is never retried. After a failed
+  startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
+  `unproven` cleanup.
+- **A close whose helper isn't proven gone.** The helper is registered with interrupts
+  blocked, so no signal can come between its start and its owner. After the close it is stopped
+  and its exit checked, also with interrupts blocked. Without that proof, or if anything
+  interrupted the release, the launcher releases nothing older and reports `unproven`. That
+  also blocks a restart.
 
 **Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
 
@@ -403,22 +429,20 @@ enrolls, and it starts nothing that outlives it.
 | --- | --- |
 | `selection` | The eight fields `reopenSelectedHistory` takes, including `authorityInstanceId`, the enrollment pin |
 | `projectIdentity` | The enrolled project's `path`, `dev` and `ino`. No stored record holds them |
-| `savedStop` | `None`, which is the host saying there is none, or an earlier session's `storeParent` and stop `pins` |
+| `enrollmentIndex` | The host's one directory of project enrollment records, outside the stores, the project and the scratch space. An earlier session's saved stop comes from the record, never from the caller |
 
 **Published:** `enrollment` (the object every later phase must pass on), `selection`,
-`projectIdentity` and `captures`, the checked capture store path.
+`projectIdentity`, `captures` (the checked capture store path), `lease` and `enrollmentIndex`.
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No pins, no usable operator mount policy, or a first enrollment |
-| `evidence-invalid` | Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
+| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, or a busy one. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
+| `evidence-invalid` | An enrollment record that isn't `closed`, can't be read or holds other pins. Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
 | `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
 
-**An unknown outcome is not remembered.** The adapter keeps it only in memory, and
-any refusal ends the launcher process, so in practice that protects nothing. The next
-start forgets it, and may accept a good read after a failed sync. Only a leftover lock
-or a saved stop request persists, because it is on disk and nothing here clears it.
-This is safe only while the slot is empty.
+**What isn't remembered:** an unknown outcome before the lease is taken, such as a failed
+read in "inspect" or an "open" that never ran. The next start forgets it. No authority,
+console or agent had started by then.
 
 **Project changes it can't see:**
 - a directory deleted and recreated that gets the same inode number at the same path;
@@ -511,10 +535,12 @@ Blocks attaching this slot:
 - **1.** Where do the enrollment pin and the project identity live, who writes them at
   enrollment, and who updates the selection after each commit?
 - **3.** A new launcher process has no memory of an unknown outcome. Where is it recorded?
+  **Answered:** the enrollment record stays `open`.
 - **4.** How does the host learn of an earlier saved stop without being told? This phase
-  can only see requests beside its own history.
+  can only see requests beside its own history. **Answered:** from the enrollment record.
 - **6.** Who does the first enrollment, and in which phase?
 - **7.** Who keeps other writers out between this check and the authority opening the store?
+  **Answered:** the lease, against other launchers. Tools that ignore the record aren't kept out.
 
 Blocks `restart`:
 - **5.** A receipt matches only a revoked session, and only a live one can be reopened. So any
@@ -552,15 +578,13 @@ launch runs, so nothing is captured then:
   updates. After that this launch can only end the session, and its cleanup is `unproven`.
 
 **What the next launch does today:**
-- **After a refused reshape** it opens normally, because the history is unchanged. Nothing
-  records that the last launch ended `unproven`.
-- **After an ended session** `history` refuses with `evidence-invalid`, every time.
-- **No operator command exists for either case.** Refusing the next launch until the last one is
-  settled comes with A3, the enrollment record on #75.
+- **After a refused reshape or an ended session** `history` refuses with `evidence-invalid`,
+  every time, because the enrollment record is still `open`.
+- **No operator command exists for either case.** Settling the record by hand is A3's open part.
 
 **Blocker before the slot can be attached:**
-- **A3, history lease and stop proof.** Nothing keeps other writers out between the history
-  check and the worker's open, or carries the earlier stop proof through admission.
+- **A3, history lease and stop proof.** `history` holds the lease, but this phase doesn't check
+  it yet, at its own start or at admission.
 
 **Host input.** `host(context)` returns exactly this:
 
@@ -690,7 +714,8 @@ excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
 host-supplied raw PTY **factory** (zero-argument callable returning a
 `PrivateTerminal` or descriptor dict with a callable `release`, owned via
 `context.own` so even interrupted acquisition such as `SIGTERM` during setup
-releases it; ready-made dicts and `PrivateTerminal` instances passed directly
+releases it; a terminal factory must close what it opened before raising
+`OSError`; ready-made dicts and `PrivateTerminal` instances passed directly
 are refused, and `_release_terminal` returns `True` only after a proven
 release — never falling through on a missing callback). It also
 allocates and owns a dedicated gate pipe plus a duplicate of the PTY slave
@@ -898,14 +923,48 @@ been run with a stand-in browser that never opens a display.
 - **The phrase** goes to the listener, which shows it to the URL's tab only. It isn't in
   any command line or environment. The caller makes it, prints it in the person's terminal
   first, and it stays the same after a restart. A malformed one is a `ValueError`.
+- **The display** is checked first, see "Seat check" below.
 - **tmpfs only:** a window leaves more copies of the page on disk, so the new profile
   must be on tmpfs. Otherwise the phase refuses before it mints a URL. Memory
   can still be swapped to disk.
 - **Closing the window** ends the session through the normal stop, if Chrome exits with
   its last window.
-- **Not checked yet:** that `:0` is the person's own WSLg display, that exactly one
-  window opened, and that it is gone afterwards. WSLg's display has no password, so any
-  program of the same user can read the page or imitate the window.
+- **Not checked yet:** that exactly one window opened, and that it is gone afterwards.
+  WSLg's display has no password, so any program of the same user can read the page or
+  imitate the window.
+
+**Seat check** (`lib/strict-launcher-seat.py`, window mode only). Just before Chrome starts,
+and again once the page has loaded, the phase checks that `:0` has WSLg's layout and hasn't
+changed. After a launcher restart it must also match the first check. It only
+stats files and reads the mount table and `/proc/net/unix`. It never opens or connects to
+the socket.
+- `/mnt/wslg` and `/tmp/.X11-unix` must each be mounted once, from one tmpfs. The second must
+  be the read-only view of `/mnt/wslg/.X11-unix`, with nothing mounted over it or the socket.
+- `X0` must be a socket, and the same file through both paths, on the device that the mount
+  table names.
+- No socket in `/proc/net/unix` may have the abstract address `@/tmp/.X11-unix/X0`, listening
+  or not. X clients may try it before the file. WSLg's server is in the same network
+  namespace, but on the WSLg we checked it has no abstract socket. So one listed here is
+  unexpected, and the check refuses. If a later WSLg adds one, every window launch refuses
+  until this rule is reviewed.
+- Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
+  not have changed. Any file added to or removed from the X directory counts as a change. For
+  `/mnt/wslg` itself only a replacement does, because WSLg's audio sockets and logs are there too.
+
+A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else is
+`evidence-invalid`, and it stays that way until a new launch.
+
+**What the seat check can't promise:**
+- that it is WSLg's own socket. The same user could replace `X0` before the first check;
+- who listens on the socket, or that anyone does;
+- which server Chrome reached. The list shows only this network namespace, and only at the
+  moment it's read. An abstract listener that starts later, or comes and goes between the two
+  checks, isn't seen. One could also be missed while other sockets open and close. And if
+  the socket file can't be connected to, libxcb tries TCP `localhost:6000` for `:0`, which
+  this check doesn't look at;
+- that nothing else changed and changed back between the two checks, or changed after the second;
+- that the window is visible, on the right screen, or the only one that looks like it;
+- who else uses the display, captures the screen, or watches from Windows.
 
 **Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
 hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the
@@ -989,6 +1048,25 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
   update while it starts can mix versions. Ownership still keeps the agent out.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
+
+## Phase selectors
+
+`lib/strict-launcher-selectors.py` builds the console, readiness and listener
+adapters with production `select` functions. It isn't attached. `make_selected(opens)`
+takes the command's fixed phase, the same `opens` its host gives `make_host`: `fill`
+for the launcher, `skeleton` for the approval command. Each select reads only what
+preflight, history, authority and console published. Nothing comes from argv, the
+environment or a project.
+
+- Readiness is always interactive. A generation without `accept_input` is refused.
+- Only the approval command passes the listener an opening. It needs the
+  authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
+  runs. A launcher refuses any published opening.
+- The authority's state must be exactly the selected one, on protocol 2. Its approved
+  versions are the selected pair for `fill` and null for `skeleton`.
+- A missing published value refuses with `prerequisite-unavailable`. An extra,
+  absent or wrong-typed field refuses with `evidence-invalid` before the phase
+  starts anything.
 
 ## Offline rehearsal
 
