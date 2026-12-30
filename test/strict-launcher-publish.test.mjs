@@ -60,10 +60,15 @@ def reply(value):
     return "process.stdout.write(%s);" % json.dumps(json.dumps(value) if not isinstance(value, bytes) else value.decode())
 def run(body, finalization=receipt, context=None, output="/host/output", publication="/host/publication"):
     context = context or Context()
-    return helper(body)(context, finalization, output, publication), context
+    try:
+        return helper(body)(context, finalization, output, publication), context
+    except p["Unsettled"] as error:
+        return {"raised": True, **error.outcome}, context
 ids = p["publication_ids"](selection, 2)
 def pointer(**changes):
-    return {"projectId": "project", "publicationId": ids[1], "sequence": 1, "outputVersion": V("f"), "previous": None, **changes}
+    return {"projectId": "project", "publicationId": ids[1], "sequence": 1, "outputVersion": V("f"), **changes}
+def done(previous=None, **changes):
+    return {"published": pointer(**changes), "previous": previous}
 `;
 
 function python(code) {
@@ -80,14 +85,14 @@ function python(code) {
 
 test("a published reply that names exactly this publication proves it, and the request is all pinned", linux, () => {
   const out = python(String.raw`
-result, context = run(reply({"published": pointer()}))
+result, context = run(reply(done()))
 got = seen()
 older = {"projectId": "project", "publicationId": "publication:older", "sequence": 3, "outputVersion": V("9")}
-later, _ = run(reply({"published": pointer(sequence=4, previous=older)}))
+later, _ = run(reply(done(older, sequence=4)))
 print(json.dumps({"result": result, "later": later, "starts": context.starts, "writing": context.writing, **got, "ids": ids}))`);
   assert.deepEqual(out.result, { outcome: "published", published: { projectId: "project", publicationId: out.ids[1],
-    sequence: 1, outputVersion: "f".repeat(64), previous: null } });
-  assert.equal(out.later.outcome, "published");
+    sequence: 1, outputVersion: "f".repeat(64) }, previous: null });
+  assert.deepEqual([out.later.outcome, out.later.previous.sequence], ["published", 3]);
   assert.deepEqual([out.starts, out.writing, out.cwd, out.env], [[true], false, "/", []], "inside mutation, empty env, cwd /");
   assert.deepEqual(out.request, { step: "publish", authorityDirectory: "/s/history-v1/authority-v1",
     captureDirectory: "/s/history-v1/captures-v1", stopDirectory: "/host/stop", outputDirectory: "/host/output",
@@ -111,45 +116,48 @@ print(json.dumps({"same": p["publication_ids"](dict(reversed(list(selection.item
   assert.equal(new Set(all).size, all.length, "a changed generation or pin gives other ids");
 });
 
-test("each helper word is a refusal that names its step, and nothing else is", linux, () => {
+test("only the two words returned before any write leave the mutation; every other word raises", linux, () => {
   const words = ["invalid", "publication-refused", "not-final", "authority-refused", "output-refused", "unsettled", "locked", "storage-error"];
   const out = python(String.raw`
 print(json.dumps([run(reply(word))[0] for word in ${JSON.stringify([...words, "published", "refused", "Locked"])}]))`);
-  assert.deepEqual(out, [...words.map(word => ({ outcome: "refused", word })), ...Array(3).fill({ outcome: "unknown" })]);
+  const early = ["invalid", "not-final"];
+  assert.deepEqual(out, [...words.map(word => early.includes(word) ? { outcome: "refused", word } : { raised: true, outcome: "refused", word }),
+    ...Array(3).fill({ raised: true, outcome: "unknown" })]);
 });
 
 test("any other reply, a timeout, a kill or a failed exit is an unknown outcome", linux, () => {
   const out = python(String.raw`
 cases = {
-  "extra field": reply({"published": pointer(extra=1)}),
-  "extra key": reply({"published": pointer(), "also": 1}),
-  "other publication": reply({"published": pointer(publicationId="publication:other")}),
-  "other project": reply({"published": pointer(projectId="other")}),
-  "skipped sequence": reply({"published": pointer(sequence=2)}),
-  "bool sequence": reply({"published": pointer(sequence=True)}),
-  "bad version": reply({"published": pointer(outputVersion="F" * 64)}),
-  "previous of another project": reply({"published": pointer(sequence=2, previous={**pointer(sequence=1, publicationId="publication:x"), "projectId": "other"})}),
-  "previous is itself": reply({"published": pointer(sequence=2, previous={k: v for k, v in pointer().items() if k != "previous"})}),
-  "previous shape": reply({"published": pointer(sequence=2, previous={"sequence": 1})}),
-  "no previous": reply({"published": {k: v for k, v in pointer().items() if k != "previous"}}),
+  "extra field": reply(done(extra=1)),
+  "extra key": reply({**done(), "also": 1}),
+  "previous inside": reply({"published": {**pointer(), "previous": None}}),
+  "no previous": reply({"published": pointer()}),
+  "other publication": reply(done(publicationId="publication:other")),
+  "other project": reply(done(projectId="other")),
+  "skipped sequence": reply(done(sequence=2)),
+  "bool sequence": reply(done(sequence=True)),
+  "bad version": reply(done(outputVersion="F" * 64)),
+  "previous of another project": reply(done({**pointer(publicationId="publication:x"), "projectId": "other"}, sequence=2)),
+  "previous is itself": reply(done(pointer(), sequence=2)),
+  "previous shape": reply(done({"sequence": 1}, sequence=2)),
   "duplicate key": 'process.stdout.write(\'{"published":1,"published":2}\');',
   "constant": 'process.stdout.write("NaN");',
   "two replies": 'process.stdout.write(\'"locked""locked"\');',
   "empty": "",
-  "nonzero exit": reply("locked") + " process.exitCode = 1;",
-  "killed": reply("locked") + ' process.kill(process.pid, "SIGKILL");',
-  "late": "await new Promise(done => setTimeout(done, 5000));" + reply("locked"),
+  "nonzero exit": reply("invalid") + " process.exitCode = 1;",
+  "killed": reply("invalid") + ' process.kill(process.pid, "SIGKILL");',
+  "late": "await new Promise(done => setTimeout(done, 5000));" + reply("invalid"),
 }
 out = {}
 for name, body in cases.items():
     out[name] = run(body, context=Context(seconds=1.5) if name == "late" else None)[0]
 print(json.dumps(out))`);
-  for (const [name, result] of Object.entries(out)) assert.deepEqual(result, { outcome: "unknown" }, name);
+  for (const [name, result] of Object.entries(out)) assert.deepEqual(result, { raised: true, outcome: "unknown" }, name);
 });
 
 test("without a finalizing stop's receipt, or with one that doesn't fit, nothing runs", linux, () => {
   const out = python(String.raw`
-body = reply({"published": pointer()})
+body = reply(done())
 def bad(**changes):
     return {**receipt, **changes}
 cases = [None, {}, bad(extra=1), bad(generationSequence=True), bad(generationSequence=0), bad(captureChain=[V("d"), V("c")]),
@@ -172,7 +180,7 @@ events = []
 def handler(number, frame):
     events.append(["signal", os.path.exists("/proc/%d" % seen()["pid"])])
 signal.signal(signal.SIGTERM, handler)
-result, _ = run('process.kill(process.ppid, "SIGTERM"); await new Promise(done => setTimeout(done, 200));' + reply({"published": pointer()}))
+result, _ = run('process.kill(process.ppid, "SIGTERM"); await new Promise(done => setTimeout(done, 200));' + reply(done()))
 events.append(["returned", result["outcome"]])
 print(json.dumps(events))`);
   assert.deepEqual(out, [["signal", false], ["returned", "published"]]);
@@ -192,10 +200,10 @@ test("only the publish adapter names its helper", () => {
   }
 });
 
-test("in a launcher store phase, the call is a durable write that the launcher sees end", linux, () => {
+test("in a launcher store phase, only a settled call ends the write; a killed helper is store-outcome-unknown", linux, () => {
   const out = python(String.raw`
 m = runpy.run_path("lib/strict-launcher.py")
-publish, got = helper(reply({"published": pointer()})), {}
+got = {}
 def ok(c):
     return {"phase": c.phase, "ok": True}
 def preflight(c):
@@ -204,13 +212,19 @@ def preflight(c):
 def history(c):
     c.publish({"selection": selection, "enrollment": enrollment})
     return ok(c)
-def authority(c):  # R4 picks the phase. Any store phase may write.
-    got["result"] = publish(c, receipt, "/host/output", "/host/publication")
-    got["writing"] = c._supervisor.writing
-    return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
-result = m["rehearse_launcher"]({**{phase: ok for phase in m["PHASES"]}, "preflight": preflight, "history": history,
-                                  "authority": authority})
-print(json.dumps({**got, "result": got["result"]["outcome"], "launcher": [result[k] for k in ("phase", "code")]}))`);
-  // Not store-outcome-unknown: the write ended inside mutation().
-  assert.deepEqual([out.result, out.writing, out.launcher], ["published", false, ["authority", "prerequisite-unavailable"]]);
+def launch(body):
+    publish = helper(body)
+    def authority(c):  # R4 picks the phase. Any store phase may write.
+        got["result"] = publish(c, receipt, "/host/output", "/host/publication")["outcome"]
+        got["writing"] = c._supervisor.writing
+        return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
+    got.clear()
+    result = m["rehearse_launcher"]({**{phase: ok for phase in m["PHASES"]}, "preflight": preflight, "history": history,
+                                      "authority": authority})
+    return [got.get("result"), got.get("writing"), result["phase"], result["code"]]
+print(json.dumps([launch(reply(done())), launch(reply("not-final")), launch(reply("unsettled")),
+                  launch(reply(done()) + ' process.kill(process.pid, "SIGKILL");')]))`);
+  assert.deepEqual(out, [["published", false, "authority", "prerequisite-unavailable"],
+    ["refused", false, "authority", "prerequisite-unavailable"],
+    [null, null, "authority", "store-outcome-unknown"], [null, null, "authority", "store-outcome-unknown"]]);
 });

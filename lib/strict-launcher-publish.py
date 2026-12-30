@@ -15,11 +15,15 @@ after a crash sends the identical request and saves no file of its own.
 
 The result is one of:
 - {"outcome": "not-started", "code": ...}: nothing ran. Nothing was written.
-- {"outcome": "refused", "word": ...}: the helper named the step that refused. Files may
-  remain. Settle it by sending the identical request again.
-- {"outcome": "unknown"}: a timeout, a kill, or a reply that isn't exactly the helper's.
-  It never says that nothing was saved.
-- {"outcome": "published", "published": pointer}: `current` names this publication.
+- {"outcome": "refused", "word": "invalid" or "not-final"}: the helper refused before its
+  first write.
+- {"outcome": "published", "published": pointer, "previous": pointer or None}: `current`
+  names this publication.
+Anything else leaves context.mutation() by raising Unsettled, so the launcher reports
+store-outcome-unknown. Its `outcome` is {"outcome": "refused", "word": ...} for any other
+helper word, where files may remain, or {"outcome": "unknown"} for a timeout, a kill or a
+reply that isn't exactly the helper's. Either way, settle it by sending the identical
+request again. Neither says that nothing was saved.
 Linux only. Strict stays unverified.
 """
 import hashlib
@@ -35,6 +39,7 @@ _HELPER = str(_LIB / "strict-launcher-publish-helper.mjs")
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 _WORDS = frozenset(("invalid", "publication-refused", "not-final", "authority-refused", "output-refused",
                     "unsettled", "locked", "storage-error"))
+_BEFORE_WRITE = frozenset(("invalid", "not-final"))  # The helper returns these before its first write.
 _RECEIPT = {"stopDirectory", "generationSequence", "captureChain", "fills", "coveragePolicyVersion"}
 _POINTER = {"projectId", "publicationId", "sequence", "outputVersion"}
 _CONTEXT = ("projectId", "sessionId", "reviewRoundId")
@@ -80,6 +85,14 @@ def _receipt(value, selection):
     return value
 
 
+class Unsettled(Exception):
+    """The store may have changed. `outcome` says what the helper showed, if anything."""
+
+    def __init__(self, outcome):
+        super().__init__(outcome.get("word", "unknown"))
+        self.outcome = outcome
+
+
 def _unique(pairs):
     keys = [key for key, _ in pairs]
     if len(set(keys)) != len(keys):
@@ -106,18 +119,15 @@ def _reply(data, request):
         return {"outcome": "unknown"}
     if type(reply) is str and reply in _WORDS:
         return {"outcome": "refused", "word": reply}
-    if type(reply) is not dict or set(reply) != {"published"} or type(reply["published"]) is not dict:
+    if type(reply) is not dict or set(reply) != {"published", "previous"}:
         return {"outcome": "unknown"}
-    published = reply["published"]
+    pointer, previous = reply["published"], reply["previous"]
     project = request["context"]["projectId"]
-    if set(published) != _POINTER | {"previous"}:
-        return {"outcome": "unknown"}
-    previous, pointer = published["previous"], {name: published[name] for name in _POINTER}
     if (not _pointer(pointer, project) or pointer["publicationId"] != request["publicationId"]
             or not (previous is None or (_pointer(previous, project) and previous["publicationId"] != pointer["publicationId"]))
             or pointer["sequence"] != (1 if previous is None else previous["sequence"] + 1)):
         return {"outcome": "unknown"}
-    return {"outcome": "published", "published": published}
+    return {"outcome": "published", "published": pointer, "previous": previous}
 
 
 def make_publish(*, helper=_HELPER):
@@ -173,6 +183,9 @@ def make_publish(*, helper=_HELPER):
                 data = None  # Started or not, its outcome is unknown.
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
-        return _reply(data, request)
+            outcome = _reply(data, request)
+            if outcome["outcome"] != "published" and outcome.get("word") not in _BEFORE_WRITE:
+                raise Unsettled(outcome)  # Never leave a possible write as if it were settled.
+        return outcome
 
     return publish
