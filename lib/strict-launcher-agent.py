@@ -159,7 +159,7 @@ def make_phases(host=None):
             return _result(context, "step-failed")
         ns.wrapper_started = _started(wrapper.pid)
         # No wait, inspection or release until the launcher owns the child.
-        if (host.verify(context, ns) is not True or ns.init is None
+        if (host.verify(context, ns) is not True or ns.init is None or ns.release_attempted is not False
                 or generation.reconcile_history(history["enrollment"]) is not True
                 or host.current(context, generation) is not True
                 or workspace.capture_ready() is not True or not gate.bound_to(generation)

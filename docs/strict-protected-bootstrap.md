@@ -336,6 +336,8 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
+| Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
+| Agent execution | `context.release_agent(send)` permits one separate attempt in the agent phase after the [waiting namespace checks](strict-launcher-agent.md). Both calls mark the outcome uncertain before sending. Only a proven stop settles it. A fresh generation gets new gates. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
 | Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
 
@@ -1008,14 +1010,39 @@ been run with a stand-in browser that never opens a display.
 - **The phrase** goes to the listener, which shows it to the URL's tab only. It isn't in
   any command line or environment. The caller makes it, prints it in the person's terminal
   first, and it stays the same after a restart. A malformed one is a `ValueError`.
+- **The display** is checked first, see "Seat check" below.
 - **tmpfs only:** a window leaves more copies of the page on disk, so the new profile
   must be on tmpfs. Otherwise the phase refuses before it mints a URL. Memory
   can still be swapped to disk.
 - **Closing the window** ends the session through the normal stop, if Chrome exits with
   its last window.
-- **Not checked yet:** that `:0` is the person's own WSLg display, that exactly one
-  window opened, and that it is gone afterwards. WSLg's display has no password, so any
-  program of the same user can read the page or imitate the window.
+- **Not checked yet:** that exactly one window opened, and that it is gone afterwards.
+  WSLg's display has no password, so any program of the same user can read the page or
+  imitate the window.
+
+**Seat check** (`lib/strict-launcher-seat.py`, window mode only). Just before Chrome starts,
+and again once the page has loaded, the phase checks that `:0` has WSLg's layout and hasn't
+changed. After a launcher restart it must also match the first check. It stats
+files and reads the mount table. It never opens or connects to the socket.
+- `/mnt/wslg` and `/tmp/.X11-unix` must each be mounted once, from one tmpfs. The second must
+  be the read-only view of `/mnt/wslg/.X11-unix`, with nothing mounted over it or the socket.
+- `X0` must be a socket, and the same file through both paths, on the device that the mount
+  table names.
+- Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
+  not have changed. Any file added to or removed from the X directory counts as a change. For
+  `/mnt/wslg` itself only a replacement does, because WSLg's audio sockets and logs are there too.
+
+A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else is
+`evidence-invalid`, and it stays that way until a new launch.
+
+**What the seat check can't promise:**
+- that it is WSLg's own socket. The same user could replace `X0` before the first check;
+- who listens on the socket, or that anyone does;
+- which server Chrome reached. X clients may first try an abstract address of the same
+  name, which has no file to stat. Any program in this network namespace could listen there;
+- that nothing changed and changed back between the two checks, or changed after the second;
+- that the window is visible, on the right screen, or the only one that looks like it;
+- who else uses the display, captures the screen, or watches from Windows.
 
 **Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
 hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the
@@ -1099,6 +1126,25 @@ On 2026-12-19 it passed with Chrome 143.0.7499.192 on one WSL2 machine:
   update while it starts can mix versions. Ownership still keeps the agent out.
 - A person can't see a headless page. The windowed start is left for the watched
   session with Mitch.
+
+## Phase selectors
+
+`lib/strict-launcher-selectors.py` builds the console, readiness and listener
+adapters with production `select` functions. It isn't attached. `make_selected(opens)`
+takes the command's fixed phase, the same `opens` its host gives `make_host`: `fill`
+for the launcher, `skeleton` for the approval command. Each select reads only what
+preflight, history, authority and console published. Nothing comes from argv, the
+environment or a project.
+
+- Readiness is always interactive. A generation without `accept_input` is refused.
+- Only the approval command passes the listener an opening. It needs the
+  authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
+  runs. A launcher refuses any published opening.
+- The authority's state must be exactly the selected one, on protocol 2. Its approved
+  versions are the selected pair for `fill` and null for `skeleton`.
+- A missing published value refuses with `prerequisite-unavailable`. An extra,
+  absent or wrong-typed field refuses with `evidence-invalid` before the phase
+  starts anything.
 
 ## Offline rehearsal
 
