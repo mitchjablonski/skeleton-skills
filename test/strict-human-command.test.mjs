@@ -129,6 +129,7 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
   'strict-output-store.mjs',
   'strict-host-finalization.mjs',
   'strict-round-history.mjs',
+  'strict-launcher-publish-helper.mjs',
  ];
  const candidateImport = /['"][^'"]*(?:strict-human-(?:command|authority(?:-store)?|channel)|strict-authority-child|strict-launcher-authority-worker|strict-protected-publication|strict-output-store|strict-host-finalization|strict-round-history)\.mjs['"]/;
  for (const directory of ['lib', 'bin']) {
@@ -140,6 +141,8 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
    if (file === 'strict-launcher-authority.py') source = source.replace('"strict-launcher-authority-worker.mjs"', '');
    assert.doesNotMatch(source, candidateImport, `${directory}/${file}`);
    assert.doesNotMatch(source, /strict-launcher-first-enrollment/, `${directory}/${file}`);
+   // Unattached until the publish phase (R2) starts it.
+   assert.doesNotMatch(source, /strict-launcher-publish-helper/, `${directory}/${file}`);
   }
  }
 });

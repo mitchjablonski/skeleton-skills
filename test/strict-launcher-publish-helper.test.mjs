@@ -18,7 +18,8 @@ import { createStrictStopReceiptStore, STOP_RECEIPT_FORMAT } from "../lib/strict
 
 const HELPER = fileURLToPath(new URL("../lib/strict-launcher-publish-helper.mjs", import.meta.url));
 const linux = (name, fn) => test(name, { skip: process.platform !== "linux" }, fn);
-const context = { projectId: "publish-example", sessionId: "session-1", reviewRoundId: "round-1" };
+const BASE = { projectId: "publish-example", sessionId: "session-1", reviewRoundId: "round-1" };
+const context = BASE;
 // Test-only preload: SIGKILL the helper at its Nth rename, before or after it lands.
 const KILL = `import fs from "node:fs"; const rename = fs.renameSync; let n = 0;
 const at = Number(process.env.KILL_AT), after = process.env.KILL_AFTER === "1";
@@ -35,7 +36,8 @@ function run(request, env = {}) {
 }
 
 /** One approved round, filled once, admissions revoked, and a finalization receipt for generation 1. */
-function fixture(t, { finalize = true } = {}) {
+function fixture(t, { finalize = true, sessionId = BASE.sessionId, result = 2 } = {}) {
+  const context = { ...BASE, sessionId };
   const root = fs.mkdtempSync(path.join(storeRoot(), "skel-publish-helper-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = name => path.join(root, name);
@@ -58,7 +60,7 @@ function fixture(t, { finalize = true } = {}) {
   const key = JSON.parse(fs.readFileSync(path.join(dir("authority"), "human-authority.json"), "utf8")).epochs.at(-1).keyHex;
   assert.equal(writer.verifyAndCommit({ requestId: "approve", action: "approve",
     code: deriveHumanCode(state, "approve", Buffer.from(key, "hex")) }).kind, "committed");
-  fs.writeFileSync(file, body("return 2;"));
+  fs.writeFileSync(file, body(`return ${result};`));
   const final = captures.put(validateStrictCaptureWithoutPlaceholders(capture()));
   if (finalize) assert.equal(writer.endSession({ requestId: "end" }).kind, "admissions-revoked");
   const stops = createStrictStopReceiptStore(dir("stop"), context);
@@ -103,6 +105,21 @@ linux("publishes once, and an exact retry after completion returns the same resu
     assert.deepEqual(f.snapshot(), after);
   }
   assert.equal(current().sequence, 1, "a retry after completion never advances twice");
+});
+
+linux("a later publication names its predecessor in any key order, and its retry is the same intent", t => {
+  const first = fixture(t);
+  const { published: previous } = run(first.request).reply;
+  const second = fixture(t, { sessionId: "session-2", result: 3 });
+  const shared = { outputDirectory: first.dir("output"), publicationDirectory: first.dir("publication"),
+    requestId: "publish-2", publicationId: "pub-2" };
+  const reversed = Object.fromEntries(Object.entries(previous).reverse());
+  const reply = run({ ...second.request, ...shared, previous: reversed }).reply;
+  assert.deepEqual(reply, { published: { projectId: BASE.projectId, publicationId: "pub-2", sequence: 2,
+    outputVersion: second.outputVersion } });
+  const after = first.snapshot();
+  assert.deepEqual(run({ ...second.request, ...shared, previous }).reply, reply);
+  assert.deepEqual(first.snapshot(), after);
 });
 
 linux("an ordinary stop, with admissions live and no finalization receipt, never publishes", t => {
