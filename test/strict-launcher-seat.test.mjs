@@ -16,7 +16,15 @@ const PRELUDE = String.raw`
 import os, runpy, shutil, socket, sys, time
 s = runpy.run_path("lib/strict-launcher-seat.py")
 base = sys.argv[1]
-wslg, local, table, spaces = (base + name for name in ("/wslg", "/same/.X11-unix", "/mountinfo", "/ns"))
+wslg, local, table, spaces, sockets = (base + name for name in ("/wslg", "/same/.X11-unix", "/mountinfo", "/ns", "/sockets"))
+HEADER = b"Num       RefCount Protocol Flags    Type St Inode Path\n"
+NAME = b"@" + os.fsencode(local) + b"/X0"
+def listed(*names, header=HEADER, flags=b"00010000"):
+    """The kernel's list, with these addresses as it would print them."""
+    with open(sockets, "wb") as f:
+        f.write(header + b"0000000000000000: 00000003 00000000 00000000 0001 03 10111\n")
+        for name in names:
+            f.write(b"0000000000000000: 00000002 00000000 " + flags + b" 0001 01 12345 " + name + b"\n")
 folder, X0 = wslg + "/.X11-unix", wslg + "/.X11-unix/X0"
 servers = []
 def serve(path=X0):
@@ -36,12 +44,13 @@ def build():
         open(spaces + "/" + name, "w").close()
     serve()
     write(*ROWS)
+    listed(b"@/tmp/dbus-x", os.fsencode(local) + b"/X0")  # The file socket is listed too, without "@".
 device = "%d:%d" % (os.major(os.stat(base).st_dev), os.minor(os.stat(base).st_dev))
 OTHER = "80 1 8:48 / / rw shared:1 - ext4 /dev/sdd rw"
 MAIN = "81 80 %s / %s rw,relatime shared:2 - tmpfs none rw" % (device, wslg)
 VIEW = "128 80 %s /.X11-unix %s ro,relatime shared:2 - tmpfs none rw" % (device, local)
 ROWS = (OTHER, MAIN, VIEW)
-seat = lambda: s["Seat"](wslg=wslg, local=local, table=table, namespaces=spaces)
+seat = lambda: s["Seat"](wslg=wslg, local=local, table=table, namespaces=spaces, sockets=sockets)
 def accepted():
     """How many connections reached the stand-in servers."""
     count = 0
@@ -82,10 +91,10 @@ test("only the browser phase names the seat check, and its real paths are fixed"
   }
   python(t, String.raw`
 assert s["Seat"].__init__.__kwdefaults__ == {"wslg": "/mnt/wslg", "local": "/tmp/.X11-unix",
-    "table": "/proc/self/mountinfo", "namespaces": "/proc/self/ns"}`);
+    "table": "/proc/self/mountinfo", "namespaces": "/proc/self/ns", "sockets": "/proc/net/unix"}`);
 });
 
-test("it opens only the mount table, and never the socket", linux, (t) => {
+test("it opens only the mount table and the socket list, and never the socket", linux, (t) => {
   python(t, String.raw`
 events = []
 one = seat()
@@ -93,7 +102,7 @@ sys.addaudithook(lambda name, args: events.append((name, args[0])) if watching a
 watched, watching = ("open", "subprocess.Popen", "os.posix_spawn", "os.fork", "os.system", "os.exec", "import"), True
 assert one.check() is None and one.check() is None
 watching = False
-assert events == [("open", table)] * 2, events
+assert events == [("open", table), ("open", sockets)] * 2, events
 assert accepted() == 0
 client = socket.socket(socket.AF_UNIX)
 watching = True
@@ -129,6 +138,54 @@ wrong(lambda: (os.unlink(X0), open(X0, "w").close()))
 wrong(lambda: (os.rename(X0, X0 + "-real"), os.symlink(X0 + "-real", X0)))
 wrong(lambda: shutil.rmtree(folder))
 wrong(lambda: os.unlink(spaces + "/net"))
+assert accepted() == 0`);
+});
+
+test("any socket with the abstract address refuses, whatever other names hold", linux, (t) => {
+  python(t, String.raw`
+wrong(lambda: listed(NAME))
+wrong(lambda: listed(b"@other", NAME, b"@other"))
+wrong(lambda: listed(NAME, flags=b"00000000"))  # Bound, so it could listen at any time.
+wrong(lambda: listed(b"@a\nb", b"@\xff\xfe", b"@\r\x0b\x1c", b"\xe2\x80\xa8", NAME, b"@ "))
+wrong(lambda: listed(b"@a\n0: 2 0 10000 1 1 1 " + NAME))  # Only made to look like a row. Refused all the same.
+wrong(lambda: listed(header=b""))
+wrong(lambda: listed(header=b"Num Path\n"))
+wrong(lambda: os.unlink(sockets))
+for name in (NAME + b"0", NAME + b"@", NAME + b" ", NAME[:-1] + b"1", b"@" + NAME, b"@x" + NAME[1:], NAME[1:], NAME.upper(),
+             b"@\xff\n\x00\r " + NAME + b"-", NAME + b"\xff", NAME + b"\r"):
+    build()
+    listed(name, b"@\xff\xfe \r\x0b", b"@a\nb")
+    assert seat().check() is None, name
+assert accepted() == 0`);
+});
+
+test("the kernel lists such a socket as the check expects", linux, (t) => {
+  python(t, String.raw`
+# The address is made from this test's own folder, so it is nobody's display.
+one = lambda: s["Seat"](wslg=wslg, local=local, table=table, namespaces=spaces)
+def bound(address):
+    servers.append(socket.socket(socket.AF_UNIX))
+    servers[-1].bind(address)
+    servers[-1].setblocking(False)
+    return servers.pop()
+mine = b"\0" + os.fsencode(local) + b"/X0"
+assert one().check() is None
+odd = [bound(b"\0" + os.fsencode(base) + tail) for tail in (b"\n\xff \0", b" x\n")]
+near = [bound(mine + b"\0"), bound(mine + b"1")]
+assert one().check() is None, "other addresses, some with odd bytes"
+before = one()
+assert before.check() is None
+held = bound(mine)
+assert one().check() == before.check() == "evidence-invalid", "bound"
+held.listen()
+assert one().check() == "evidence-invalid", "listening"
+try:
+    held.accept()
+    raise AssertionError("something connected")
+except BlockingIOError:
+    pass
+held.close()
+assert one().check() is None and before.check() == "evidence-invalid"
 assert accepted() == 0`);
 });
 

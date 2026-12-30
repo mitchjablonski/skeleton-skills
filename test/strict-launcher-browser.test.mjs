@@ -308,7 +308,9 @@ def seat():
         with open(mounts, "w") as f:
             f.write("81 80 %d:%d / %s/wslg rw - tmpfs none rw\n82 80 %d:%d /.X11-unix %s/same/.X11-unix ro - tmpfs none rw\n"
                     % (os.major(device), os.minor(device), base, os.major(device), os.minor(device), base))
-    return b["_SEAT"]["Seat"](wslg=base + "/wslg", local=base + "/same/.X11-unix", table=mounts)
+        with open(base + "/sockets", "w") as f:
+            f.write("Num       RefCount Protocol Flags    Type St Inode Path\n")
+    return b["_SEAT"]["Seat"](wslg=base + "/wslg", local=base + "/same/.X11-unix", table=mounts, sockets=base + "/sockets")
 x0 = socket.socket(socket.AF_UNIX)  # This test's own. Nothing may ever connect to it.
 def untouched():
     try:
