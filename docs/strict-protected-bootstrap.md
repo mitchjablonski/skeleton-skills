@@ -407,9 +407,14 @@ is proven would let another launcher in too early.
 - **An exit that isn't proven,** or a launcher that dies. The close doesn't run then.
 - **A history that moved on.** The close accepts only the selection this launch opened. So an
   approval-only step needs its own close with the new selection.
-- **A close that fails** or takes more than 9.8 seconds. It is never retried. After a failed
+- **A close that fails** or takes more than 8.5 seconds. It is never retried. After a failed
   startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
   `unproven` cleanup.
+- **A close or lease check whose helper isn't proven gone.** Each helper is registered with interrupts
+  blocked, so no signal can come between its start and its owner. After the close it is stopped
+  and its exit checked, also with interrupts blocked. Without that proof, or if anything
+  interrupted the release, the launcher releases nothing older and reports `unproven`. That
+  also blocks a restart.
 
 **Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
 
