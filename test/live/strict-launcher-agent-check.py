@@ -265,6 +265,8 @@ def exercise(case, root):
             if case == 'missing-init':
                 return True
             ns.init = object()  # Stand-in for the pinned init identity.
+            if case == 'invalid-latch':
+                ns.release_attempted = 0  # Falsey is not a fresh gate.
             if case == 'failed-identity':
                 ns.wrapper_started += 1
             if case == 'peer-during-verify':
@@ -456,7 +458,7 @@ def exercise(case, root):
         assert events == cycle[:1 if case in before_copy else 2 if case == 'unsettled' else 3], events
 
 
-blocked = ('interrupt-spawn', 'failed-verify', 'missing-init', 'truthy-verify', 'peer-during-verify',
+blocked = ('interrupt-spawn', 'failed-verify', 'missing-init', 'truthy-verify', 'invalid-latch', 'peer-during-verify',
            'interrupt-verify', 'late-verify', 'lost-lease', 'stale-window', 'stale-workspace', 'failed-identity')
 bad_close = ('failed-close', 'truthy-close')
 uncertain_release = ('truthy-release', 'lost-release', 'interrupt-before-send', 'interrupt-after-send')

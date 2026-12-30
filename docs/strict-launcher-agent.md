@@ -35,6 +35,13 @@ or `None`. It checks the live pidfd on each side of the comparison. The
 caller must keep the gate closed, retain ownership of each source and
 prevent changes throughout admission. A snapshot cannot do that for it.
 
+The kernel mount list covers the mounts visible under the waiting process's
+root. It cannot establish which other files a process can reach through open
+descriptors. On a host with shared `/dev`, Bubblewrap's six device binds
+(`null`, `zero`, `full`, `random`, `urandom` and `tty`) can receive host mount
+changes. The comparison expects slave propagation on those six binds in
+that case. The host must maintain the checked layout through use.
+
 ### Handing off to the agent
 
 The adapters consume the history selection and enrollment, the authority's
