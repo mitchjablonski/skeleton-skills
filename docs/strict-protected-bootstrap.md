@@ -218,6 +218,18 @@ and all other slots are empty, so it stops at `preflight` with
 `prerequisite-unavailable`. It is not a supported launcher, and nothing in
 `skel` starts it. Run it as `/usr/bin/python3 -I -S lib/strict-launcher.py`.
 
+**Approval-only command.** `/usr/bin/python3 -I -S lib/strict-launcher-approve.py` will be
+where a person approves a skeleton, with no agent running. **It only refuses:** every slot
+is empty, so it stops at `preflight`.
+- **Same supervisor, own table.** Its phases are `preflight` to `browser`, then `stop`.
+- **No `agent` or `restart`.** The supervisor never runs a phase outside the command's
+  fixed list, even if a table holds an adapter for it.
+- **A wrong list refuses** at `preflight` with `evidence-invalid`, before any adapter runs. It
+  must keep the launcher's order, without repeats, and may leave out only `listener`,
+  `browser`, `agent` and `restart`.
+- **No switch between the two.** Neither command takes an argument or reads the
+  environment, so the file that is run decides.
+
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}}`.
 - `directories` publishes `{"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent", "project", "scratch", "agentHome": "fresh-tmpfs", "writableBinds": (scratch,)}, "privatePath", "leftovers", "projectIdentity": {"dev", "ino"}, "history": {"root", "authority", "captures", "policy", "firstEnrollment"}, "stagePath", "workspaceStage"}` after rejecting `first_enrollment=True` on restart, refusing any `privatePath` longer than 50 UTF-8 bytes before creating anything (Chrome profile socket path limit), running the read-only durable history check through `lib/strict-pinned-exec.py` (verifying and executing one open Node descriptor as an owned child), creating fresh `0700` `scratch` and host-only `privatePath` (for the browser profile; never listed in `writableBinds` or mounted in the sandbox, refused on overlap with store/history/project/scratch/Node) with descriptor-based no-follow teardown, and verifying `WorkspaceStage.prepare()` (F3) against the owned scratch descriptor as the last gate before `history`. `privatePath` is retained whenever scratch is retained (after a failed `stop` phase, `store-outcome-unknown`, or unproven cleanup), so the browser phase must not rely on its removal to destroy the review URL.
@@ -324,6 +336,8 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
+| Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
+| Agent execution | `context.release_agent(send)` permits one separate attempt in the agent phase after the [waiting namespace checks](strict-launcher-agent.md). Both calls mark the outcome uncertain before sending. Only a proven stop settles it. A fresh generation gets new gates. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
 | Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
 
@@ -415,6 +429,83 @@ This is safe only while the slot is empty.
 - a swap after `directories` looked.
 
 It can also refuse an unchanged project, because device numbers may change across a reboot.
+
+#### First skeleton enrollment (unattached)
+
+The outside host calls `enrollFirstSkeleton(input, prompt)` from
+`lib/strict-launcher-first-enrollment.mjs` only for an explicitly requested
+first enrollment. Ordinary launch and restart never call it. Supply the final
+`plan`, private `enrollmentIndex`, owned open project directory `projectFd`,
+stable `projectId`, fresh `sessionId` and `reviewRoundId`, and the host's
+human authority `policy`. The host keeps the descriptor open and the project
+quiescent for the call. The synchronous trusted prompt confirms the mount.
+Approving the captured skeleton remains a separate human decision.
+
+After consent the adapter checks the project descriptor again, captures the
+project and records the attempt before creating history. It stores the capture,
+persists the prepared instance pin before installation, then reopens the exact
+history after releasing the mount lock. Only then can the index become
+`closed` with a revision-zero skeleton. An approval launch must still take a
+lease and independently reopen it.
+
+| Result | Host action |
+| --- | --- |
+| `enrolled` | Continue to a separate approval run. |
+| `approval-declined` | Stop. No project reservation was made. |
+| `history-refused` | Check the inputs, mount policy and project. This call did not reserve a project. |
+| `enrollment-unavailable` | Inspect the existing record and lock. Never adopt a history or replace its key. |
+| `history-reconciliation-required` or no answer | Stop and preserve the index and history for reconciliation, even if the lock disappeared and the record now looks closed. |
+
+This adapter does not establish seat trust, create successor sessions, or
+carry write uncertainty across processes. Those are separate host obligations.
+
+#### Project enrollment index (unattached)
+
+`lib/strict-launcher-enrollment.mjs` supplies `openLauncherEnrollment(directory, projectId)`
+for the outside host. The host must pin one private, pre-provisioned 0700 ext4
+directory across launches, outside scratch, projects and histories. The index
+keys records and writer locks by project ID. The host must assign exactly one
+stable ID per project across stores. Different IDs have independent locks.
+The index is neither a rollback anchor nor proof of the contents of a history.
+
+1. `read()` returns `{status, record, locked}`. The lock observation is separate
+   from the record. It is true for any entry at the lock path, even before the
+   first write, false if absent, and null if the check itself failed. It cannot
+   establish that a lock is stale or that a record is durable. Only an absent
+   record with no lock permits first
+   enrollment with explicit `predecessor: null`. A successor needs the exact
+   ended predecessor after independent stop verification. The host calls
+   `beginEnrollment({sessionId, storeParent, projectIdentity, predecessor})`
+   before creating history, then `pinEnrollment(attempt, initialSkeleton)` before
+   `install()`. The one-time CAS pins the exact eight-field skeleton selection at
+   revision 0 (the initial authority contract) and returns the pinned enrolling
+   record. Call `finishEnrollment(pinnedAttempt, selection)` with that record and
+   the exact pinned selection after verifying the installed history. Finishing
+   removes `pinnedSelection` and returns true. An interrupted enrollment
+   stays unavailable to launch.
+2. `take({selection, projectIdentity, storeParent})` changes closed to open and
+   returns a fresh JSON lease. Its `savedStop` is null on first enrollment,
+   otherwise the predecessor's store and stop pins, even for approval-only
+   launches. Only a writer
+   lock collision reports `busy`. A persistent open lease needs reconciliation.
+   Neither `read()` nor `check(lease)` writes or acquires a lock. A true check
+   is a point-in-time comparison, and the host must still reconcile history.
+3. Serialize admission with retirement. After proven exit and locked comparison,
+   `close(lease, finalSelection)` pins the same session and authority instance.
+   Only `end(lease, stopPins)` records a terminal transition, after independent
+   proof of the synced stop and exit. The stop instance identifies the receipt
+   store, distinct from the authority instance. The pins must match the leased
+   round. After a reshape, close with the new selection before a later launch
+   can end that round.
+
+Only `close` and `end` wait for contention, for up to 250 ms of retries on
+known pre-write lock collisions. This lets a competing launch finish its
+refusal. No retry removes a lock or repeats a write.
+
+A lost reply or `store-outcome-unknown` requires outside-host reconciliation.
+Never expire locks or infer success from a subsequent read. A release can fail
+after its lock disappears. The host still needs to carry this uncertainty
+across processes before attaching the adapter.
 
 **Questions for Codex.** The numbers are fixed, because #75 refers to them.
 
@@ -542,6 +633,52 @@ worker. It returns exactly:
 | `step-failed` | Node didn't start |
 | `store-outcome-unknown` | History wasn't shown to be settled, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
 
+### Stopping an approval
+
+`lib/strict-launcher-approval-stop.py` is the `stop` phase for a run that approves a skeleton
+with no agent. **Its slot is still empty.** An ordinary launch keeps its own `stop`,
+which must prove the agent's exit first.
+
+1. It checks that the run opened a skeleton, at the selection that `history` published.
+2. It retires the authority, as above. That also ends the console's channel and the listener.
+   The authority's answer has no instance ID, so this phase copies it from the opening
+   selection. The proof that it's the same instance is the worker's own recheck of the store.
+3. It publishes `schema` (`strict-launcher-approval-stop/v1`) and `selection`, the final state with
+   the same eight fields as `history`'s.
+
+**Accepted final states:** the one the run opened, or a higher revision of the same project,
+session, round and authority instance. That is a recapture if it is still a skeleton, and an
+approval if it is a fill.
+
+**Not proven here:** that any process other than the authority has exited. The launcher proves
+that next, and only then may the history lease be closed with `selection`.
+
+**What the command then says.** One fixed line, chosen only from the phase in `selection`, so
+it's the same however the session ended, Ctrl-C included:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Approved: the final state is a fill |
+| 1 | A refusal, or the result couldn't be read. Never assume an approval |
+| 2 | Wrong usage. Nothing was started |
+| 3 | Stopped cleanly, but not approved |
+| Any other | Unknown, for example after a signal killed the command. Never assume an approval |
+
+If the line can't be printed, as with a full disk or a closed pipe, the exit code stays the
+same. Ctrl-C is ignored once the run has ended.
+
+| Refusal | Cause |
+| --- | --- |
+| `prerequisite-unavailable` | No `history` or `authority` record |
+| `evidence-invalid` | The run didn't open a skeleton, or the authority opened another state |
+| `store-outcome-unknown` | The authority didn't settle, or its final state isn't an accepted one |
+
+Once terminal input has opened, the launcher reports every refusal as `store-outcome-unknown`.
+After a refusal from this phase the files are kept, and an operator has to look at the
+history. The launcher can also refuse after this phase succeeded, if an exit isn't proven or
+a release fails. In the second case the other releases have already run, so the scratch
+directory may be gone.
+
 ## Console phase
 
 `lib/strict-launcher-console.py` and `lib/strict-launcher-console-worker.mjs`
@@ -668,10 +805,10 @@ lasting child in the host network namespace. The worker loads one capture by
 digest and serves the [decision listener](strict-decision-listener.md) on
 127.0.0.1. Before publishing, the adapter binds a tab, checks the authenticated
 state answer against the selected binding, and revokes that tab.
-- **Link:** requests and one-time URLs use a private socketpair. The worker gets
-  no environment, no terminal and no other inherited descriptor except the
-  read end of the update pipe, and nothing
-  identifying appears in its arguments.
+- **Link:** requests and one-time URLs use a private socketpair. Alongside it
+  the worker inherits only the read end of the update pipe and, for an optional
+  approval opening, a second read end. It gets no environment or terminal.
+  Nothing identifying appears in its arguments.
 - **Parent death:** the kernel kills the worker when the launcher dies, even if
   the worker is stopped or busy. It also exits when its link closes.
 - **Published:** `process`, `generation`, `port`, `mint(seconds, phrase)` for the
@@ -700,10 +837,22 @@ starts, and updates (below) cover the page.
 The authority publishes its own phase names. The adapter maps `skeleton` to the
 page's `scaffold` and `finalized` to `done`, and refuses any other name.
 
-**Pending notes** don't come from the authority. The adapter starts them at
-`true`, the value under which no approve code can be offered. The page's C5
-declaration can't change that yet: it appears only beside an approve code, and
-it is never sent to the listener. Code issuance has to settle this.
+**Approval opening.** The default selection keeps `pendingNotes` true and
+offers no code. A host can additionally supply `approval` with these fields.
+
+- `pipe` is the read end of a separate, completed anonymous pipe from the
+  pinned authority. The launcher must first verify that the writer succeeded
+  and closed its copy. It passes the descriptor without reading the code.
+  The worker reads one canonical frame through EOF before it starts listening.
+- `state` must match the full startup skeleton, including revision. The host
+  must independently establish `uncertain: false` and a boolean `pendingNotes`
+  for that exact state. An unknown outcome refuses the opening. Pending notes
+  withhold the code. The offer itself proves neither input.
+
+Only the authenticated view can carry the code. The state response remains
+binding-only. The page still asks the human about unsent notes before displaying
+the code. This local choice never clears a host hold. No production selector
+supplies an opening yet.
 
 **Updates.** The listener reads a one-way pipe, and the authority side has to
 write it. The unattached adapter in "Authority phase" follows these rules:
@@ -718,6 +867,9 @@ write it. The unattached adapter in "Authority phase" follows these rules:
   fields only, so revoking admissions doesn't change it.
 
 What the listener does:
+- **On the first commit with an opening** it permanently withdraws the offer,
+  restores the notes hold and revokes navigation even if the revision did not
+  change. An unsuccessful decision can consume the remaining attempts.
 - **On a change** it loads the new capture and revokes the live tab and any unused
   URL. A new page needs a new `mint()`. The old page stays on screen until its
   next request, which is refused. It doesn't notice by itself yet.
@@ -728,15 +880,15 @@ What the listener does:
 
 **Not built yet:**
 - **Update writer:** written, but not attached. See "Authority phase".
-- **Code issuance:** Codex owns it, and Claude owns the page side. The first version
-  is read-only.
+- **Attachment:** the host must provide notes and outcome evidence, connect the
+  authority writer and ensure that a withdrawn page is no longer visible.
 
 ## Browser phase
 
 `lib/strict-launcher-browser.py` is a draft adapter. **Its slot is still empty.**
 
 **What it does.** It creates a fresh profile, mints the listener's one-time URL,
-starts headless Chrome on that profile, and publishes `process` only after the
+starts Chrome on that profile, headless by default, and publishes `process` only after the
 listener reports that the URL's tab loaded the selected capture. There is no
 other browser or profile to fall back to, and the URL is never printed.
 - **The URL** isn't in any command line, environment or refusal. The launcher sends
@@ -744,6 +896,9 @@ other browser or profile to fall back to, and the URL is never printed.
   `Preferences` file (mode 0600, in a 0700 directory) as the startup page. Processes
   of the same user can read that file until cleanup. A command line would be readable
   by every user on the machine. The token works once.
+- **What goes over that socket** is one line: `headless` or the display, then the URL. Nothing
+  in the URL can change the mode. The launcher also refuses a listener URL that isn't
+  exactly the loopback origin, `/#n=` and a 43-character token.
 - **What runs:** the phase opens Chrome once, checks that open file, and passes the
   descriptor to the scope, which starts Chrome from it. The scope itself is the system's
   Python, root-owned and started through `own_pinned_child`. No digest was approved for
@@ -754,6 +909,50 @@ other browser or profile to fall back to, and the URL is never printed.
 - **Outside hosts:** a Chrome resolver rule blocks every host name. It doesn't block a
   numeric address.
 - **Closing the browser ends the session,** as for any lasting child.
+
+**Window mode** (#231). Headless is the default. `make_window_adapter(phrase)` shows the
+page in a window instead, so a person can read it. Nothing calls it yet, and it has only
+been run with a stand-in browser that never opens a display.
+- **What differs:** `--ozone-platform=x11` replaces `--headless=new`, and Chrome also gets
+  `DISPLAY=:0` and `XAUTHORITY=/dev/null`. That is WSLg's X display, and it's fixed in the
+  code. No argument, environment variable or published value chooses the mode or the
+  display. Only tests name another one.
+- **The phrase** goes to the listener, which shows it to the URL's tab only. It isn't in
+  any command line or environment. The caller makes it, prints it in the person's terminal
+  first, and it stays the same after a restart. A malformed one is a `ValueError`.
+- **The display** is checked first, see "Seat check" below.
+- **tmpfs only:** a window leaves more copies of the page on disk, so the new profile
+  must be on tmpfs. Otherwise the phase refuses before it mints a URL. Memory
+  can still be swapped to disk.
+- **Closing the window** ends the session through the normal stop, if Chrome exits with
+  its last window.
+- **Not checked yet:** that exactly one window opened, and that it is gone afterwards.
+  WSLg's display has no password, so any program of the same user can read the page or
+  imitate the window.
+
+**Seat check** (`lib/strict-launcher-seat.py`, window mode only). Just before Chrome starts,
+and again once the page has loaded, the phase checks that `:0` has WSLg's layout and hasn't
+changed. After a launcher restart it must also match the first check. It stats
+files and reads the mount table. It never opens or connects to the socket.
+- `/mnt/wslg` and `/tmp/.X11-unix` must each be mounted once, from one tmpfs. The second must
+  be the read-only view of `/mnt/wslg/.X11-unix`, with nothing mounted over it or the socket.
+- `X0` must be a socket, and the same file through both paths, on the device that the mount
+  table names.
+- Both mounts, `/mnt/wslg`, the directory, the socket and the launcher's namespaces must
+  not have changed. Any file added to or removed from the X directory counts as a change. For
+  `/mnt/wslg` itself only a replacement does, because WSLg's audio sockets and logs are there too.
+
+A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else is
+`evidence-invalid`, and it stays that way until a new launch.
+
+**What the seat check can't promise:**
+- that it is WSLg's own socket. The same user could replace `X0` before the first check;
+- who listens on the socket, or that anyone does;
+- which server Chrome reached. X clients may first try an abstract address of the same
+  name, which has no file to stat. Any program in this network namespace could listen there;
+- that nothing changed and changed back between the two checks, or changed after the second;
+- that the window is visible, on the right screen, or the only one that looks like it;
+- who else uses the display, captures the screen, or watches from Windows.
 
 **Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
 hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the

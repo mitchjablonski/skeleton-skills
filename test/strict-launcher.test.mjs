@@ -109,7 +109,7 @@ assert "rehearse_launcher" not in m["main"].__code__.co_names
   assert.equal(source.match(/_ADAPTERS\b/g).length, 2, "the table is defined once and read once");
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).bin, { skel: "bin/skel.mjs" });
   for (const dir of ["bin", "hooks", "skills", "agents", ".claude-plugin"]) for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").includes("strict-launcher.py"), entry.name);
+    if (entry.isFile()) assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").match(/strict-launcher(-approve)?\.py/), entry.name);
   }
 });
 
@@ -386,6 +386,52 @@ check(rehearse(steps(readiness=hides(lambda: None)), {"readiness": 0.2}), "readi
 check(rehearse(steps(readiness=hides(signal_self))), "readiness", "step-failed", "stopped")
 check(rehearse(steps(readiness=lambda c: c.accept_input(None))), "readiness", "step-failed", "stopped")
 assert not sent and log.count("remove:scratch") == 3, (sent, log)
+`);
+});
+
+test("agent release is phase-bound, uncertain before send and available once per generation", linux, () => {
+  python(String.raw`
+sent = []
+def send():
+    sent.append("sent")
+    return True
+def before(c):
+    try:
+        signal_self()
+    except BaseException:
+        pass  # Catching the interruption cannot restore permission.
+    c.release_agent(send)
+    return ok(c)
+def release(c):
+    c.release_agent(send)
+    return ok(c)
+check(rehearse(steps(agent=before)), "agent", "step-failed", "stopped")
+check(rehearse(steps(listener=release)), "listener", "step-failed", "stopped")
+check(rehearse(steps(agent=lambda c: c.release_agent(None))), "agent", "step-failed", "stopped")
+assert not sent
+def interrupted(c):
+    c.release_agent(lambda: send() and signal_self())
+    return ok(c)
+check(rehearse(steps(agent=interrupted)), "agent", "store-outcome-unknown", "retained")
+assert len(sent) == 1
+def duplicate(c):
+    release(c)
+    return release(c)
+check(rehearse(steps(agent=duplicate)), "agent", "store-outcome-unknown", "retained")
+assert len(sent) == 2
+def interactive(c):
+    assert c.accept_input(lambda: True) is True
+    return ok(c)
+def ending(c):
+    child = start(c, "agent")
+    assert c.release_agent(send) is True
+    child.kill()
+    return ok(c)
+def restart(c):
+    c.publish(object())
+    return ok(c)
+assert rehearse(steps(readiness=interactive, agent=ending, restart=restart), restarts=1) is None
+assert len(sent) == 4
 `);
 });
 
