@@ -316,6 +316,12 @@ if D.get("popenSignal"):
     # The first Popen is the display's server: signal the probe right after the fork.
     real, calls = subprocess.Popen, []
     def popen(*args, **kwargs):
+        if D.get("ignoreTerm") and not calls:
+            given = kwargs["preexec_fn"]
+            def preexec():
+                given()
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Right after the fork: terminate() does nothing.
+            kwargs["preexec_fn"] = preexec
         child = real(*args, **kwargs)
         if not calls:
             calls.append(child.pid)
@@ -426,4 +432,18 @@ test("a stop signal right after the display server's fork still stops it and lea
     assert.deepEqual(fs.readdirSync(dir).filter(n => /^\.X\d+-lock$/.test(n)), [], sig);
     assert.equal(fs.existsSync(path.join(dir, "base")), false, sig);
   }
+});
+
+test("a stop before its lock was recorded removes that lock only if it names the server", linux, t => {
+  // The server ignores SIGTERM from the fork on, so only the kill ends it and its lock stays.
+  const ours = folder(t, { mode: "ignore-term" });
+  const got = report({ dir: ours, popenSignal: "SIGTERM", ignoreTerm: true });
+  assert.deepEqual(got.report, { result: "interrupted" });
+  for (const pid of got.servers) assert.equal(alive(pid), false);
+  assert.deepEqual(fs.readdirSync(ours).filter(n => /^\.X\d+-lock$/.test(n)), [], "the lock naming the reaped server is removed");
+  // The opposite: a lock naming another pid isn't provably ours, so it stays.
+  const other = folder(t, { mode: "wrong-lock ignore-term" });
+  const kept = report({ dir: other, popenSignal: "SIGTERM", ignoreTerm: true });
+  assert.deepEqual(kept.report, { result: "interrupted" });
+  assert.equal(fs.readdirSync(other).filter(n => /^\.X\d+-lock$/.test(n)).length, 1, "a lock naming another pid stays");
 });

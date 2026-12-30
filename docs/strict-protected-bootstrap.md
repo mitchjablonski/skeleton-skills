@@ -1008,7 +1008,10 @@ env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
   afterwards. It then stops its displays, removes its folder and exits 1 with
   `interrupted`. A `SIGKILL` can't be handled: Xvfb and Chrome still die with the probe
   (parent-death signal), but `/tmp/.X<n>-lock`, `/tmp/.X11-unix/X<n>` and the
-  `skel-window-*` folder, with the cookie file and the Xvfb log, stay behind.
+  `skel-window-*` folder, with the cookie file and the Xvfb log, stay behind. An Xvfb that is
+  killed before the probe saw it listening can leave `/tmp/.X11-unix/X<n>`, and one killed
+  while it creates its lock can leave `/tmp/.tX<n>-lock`. Neither can be proven to be the
+  probe's, so it leaves them, and the operator may remove them.
 - **Output.** No window title is printed, only whether it starts with the page's title: a
   window that is loading, or has no title, can be titled with its URL, and the review URL
   holds a secret.

@@ -25,6 +25,9 @@ SIGTERM, SIGHUP and SIGINT stop it after the current launch, which the launcher 
 down, and it then removes its display and folder. A SIGKILL can't be handled: its Xvfb
 and Chrome die with it (parent-death signal), but `/tmp/.X<n>-lock`,
 `/tmp/.X11-unix/X<n>` and its `skel-window-*` folder (cookie file, Xvfb log) stay.
+An Xvfb that is killed before the probe saw it listening can leave `/tmp/.X11-unix/X<n>`,
+and one killed while it creates its lock can leave `/tmp/.tX<n>-lock`. Neither can be
+proven to be the probe's, so it leaves them, and the operator may remove them.
 """
 import hashlib
 import json

@@ -8,7 +8,8 @@ each one to `<folder>/requests.jsonl`. As a real server does, a client's windows
 it hangs up. Asked to close a window (WM_DELETE_WINDOW), it hangs up on the window's
 client, as Chrome exits with its last window. `<folder>/mode` can make it misbehave:
 "wrong-lock" (the lock names another pid), "other-holder" (a child holds the socket) or
-"old-resource" (X-Resource 1.0, without client ids).
+"old-resource" (X-Resource 1.0, without client ids). "ignore-term" keeps it from handling
+SIGTERM, so its lock stays after a kill. Several modes can be given, separated by spaces.
 """
 import json
 import os
@@ -128,7 +129,7 @@ def _serve(conn, cookie, windows):
                 conn.sendall(reply(sequence, struct.pack("<II", atom("CARDINAL" if fmt == 32 else "STRING"), 0)
                                    + struct.pack("<I", len(data) // (fmt // 8)), data, detail=fmt))
         elif opcode == RESOURCE and detail == 0:
-            conn.sendall(reply(sequence, struct.pack("<HH", 1, 2 if mode != "old-resource" else 0)))
+            conn.sendall(reply(sequence, struct.pack("<HH", 1, 2 if "old-resource" not in mode.split() else 0)))
         elif opcode == RESOURCE and detail == 4:
             owner = known.get("owner") if known else None
             ids = b"" if owner is None else struct.pack("<IIII", window, 2, 4, owner)
@@ -163,20 +164,21 @@ def main(argv):
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(f"\0{HERE}/.X11-unix/X{number}")
     listener.listen(8)
-    if mode == "other-holder" and os.fork() == 0:
+    if "other-holder" in mode.split() and os.fork() == 0:
         import ctypes
         ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG: it ends with its parent.
         signal.pause()  # It keeps a copy of the socket. The parent then drops its own.
-    if mode == "other-holder":
+    if "other-holder" in mode.split():
         listener.close()
     lock_file = HERE / f".X{number}-lock"
-    lock_file.write_text("%10d\n" % (os.getpid() + (1 if mode == "wrong-lock" else 0)))
+    lock_file.write_text("%10d\n" % (os.getpid() + (1 if "wrong-lock" in mode.split() else 0)))
 
     def end(*_):
         lock_file.unlink(missing_ok=True)
         os._exit(0)
-    signal.signal(signal.SIGTERM, end)
-    if mode == "other-holder":
+    if "ignore-term" not in mode.split():
+        signal.signal(signal.SIGTERM, end)
+    if "other-holder" in mode.split():
         signal.pause()
     while True:
         conn, _ = listener.accept()
