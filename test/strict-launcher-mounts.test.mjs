@@ -43,9 +43,10 @@ with tempfile.TemporaryDirectory() as base:
         table[point] = Mount(access, "nosuid" if point in dev else "nosuid+nodev", "private",
                              "ext4", "8:1", os.path.realpath(src))
     original_stat = os.stat
+    namespace_sources = sources
     def stat(path, *args, **kwargs):
         if str(path).startswith("/proc/10/root/"):
-            path = sources[str(path).removeprefix("/proc/10/root")][1]
+            path = namespace_sources[str(path).removeprefix("/proc/10/root")][1]
         return original_stat(path, *args, **kwargs)
     def check(found=table, given=binds, live=(True, True)):
         states = iter(live)
@@ -53,6 +54,20 @@ with tempfile.TemporaryDirectory() as base:
                         _mount_table=lambda pid: host if pid=="self" else found), patch.object(os,"stat",stat):
             return observe(10, 12, given)
     assert set(check()) == set(table)
+    # All mountinfo fields still match; a different inode must refuse evidence.
+    replacement = Path(base) / "different-work"
+    replacement.mkdir()
+    assert not os.path.samestat(original_stat(replacement), original_stat(binds["/work"][1]))
+    namespace_sources = {**sources, "/work": ("rw", replacement)}
+    assert check() is None
+    namespace_sources = sources
+    assert set(check()) == set(table)
+    # A symlink resolves to exactly the expected source and matching inode.
+    # Source validation must nevertheless reject the noncanonical input path.
+    alias = Path(base) / "work-alias"
+    alias.symlink_to(binds["/work"][1], target_is_directory=True)
+    assert os.path.realpath(alias) == str(binds["/work"][1])
+    assert check(given={**binds, "/work": ("rw", alias)}) is None
     assert check(live=(True, False)) is None
     assert check(given={**binds, "/bad":("ro",base)}) is None
     assert check(given={**binds, "/opt/node":("rw",binds["/opt/node"][1])}) is None

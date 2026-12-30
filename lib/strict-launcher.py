@@ -13,6 +13,7 @@ runs no teardown: children need their own parent-death handling.
 """
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import runpy
 import signal
@@ -143,6 +144,15 @@ class _Context:
         supervisor.input_exposed = True
         return send()
 
+    def release_agent(self, send):
+        """After a possible release only a proven stop can settle the run."""
+        supervisor = self._live()
+        if self.phase != "agent" or supervisor.agent_attempted or not callable(send):
+            raise RuntimeError("agent release unavailable")
+        supervisor.check()
+        supervisor.agent_attempted = supervisor.input_exposed = True
+        return send()
+
     def own_child(self, start, stop, exited, *, lasting=True):
         """start() returns a handle. exited(handle) is True only for proven exit,
         descendants included, and False while it runs. stop(handle) must not rely
@@ -225,7 +235,7 @@ class _Supervisor:
 
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
-        self.unproven = self.input_exposed = False
+        self.unproven = self.input_exposed = self.agent_attempted = False
 
     # --- Deadlines and signals ---
 
@@ -419,16 +429,24 @@ class _Supervisor:
             return "unproven"
         if not self.held and not any(child.lasting for child in self.children):
             return "not-started"
-        kept = []
-        for entry in reversed(self.held):
+        kept, newest_first = [], list(reversed(self.held))
+        for index, entry in enumerate(newest_first):
             value, release, on_retain, retain, release_options = entry
             if keep and retain:
                 if on_retain is not None:
                     self.attempt(on_retain, value)
                 kept.append(entry)
-            elif self.attempt(release, value, **release_options) is not True:
+            elif (answer := self.attempt(release, value, **release_options)) is not True:
                 kept.append(entry)
+                # History's release runs a helper. Only False says that helper is gone.
+                # Otherwise it may still write, so nothing older is released.
+                if release_options and answer is not False:
+                    self.unproven = True
+                    kept.extend(newest_first[index + 1:])
+                    break
         self.held = kept[::-1]
+        if self.unproven:
+            return "unproven"
         return "retained" if self.held else "stopped"
 
 
@@ -455,13 +473,31 @@ def _render_report(refusal, nodes):
     return render_host_fallback(refusal["phase"])
 
 
+def _say(text, stream):
+    """Print it if that's possible. Python flushes again at exit, and failing there would
+    replace the exit code, so after a failure the rest goes to /dev/null."""
+    if stream is None:  # Closed before Python started.
+        return
+    try:
+        print(text, file=stream, flush=True)
+    except (OSError, ValueError):
+        try:
+            null = os.open(os.devnull, os.O_WRONLY | os.O_CLOEXEC)
+            os.dup2(null, stream.fileno())
+            if null != stream.fileno():  # They're equal if it was closed.
+                os.close(null)
+        except (OSError, ValueError):
+            pass  # The exit code becomes 120, which says nothing about the run.
+
+
 def _finish(refusal, nodes=_NODES):
     if refusal is None:
         return 0
     try:
-        print(_render(refusal, nodes), file=sys.stderr, flush=True)
+        text = _render(refusal, nodes)
     except Exception:
-        pass
+        return 1
+    _say(text, sys.stderr)
     return 1
 
 
@@ -470,14 +506,24 @@ def rehearse_launcher(adapters, deadlines=None, *, restarts=0, exit_seconds=_EXI
     return _Supervisor(adapters, {**_DEADLINES, **(deadlines or {})}, exit_seconds, phases).run(restarts)
 
 
-def launch(argv, usage, adapters, phases):
+def launch(argv, usage, adapters, phases, report=None):
     """The whole command, for this file and strict-launcher-approve.py. Each passes its
-    own fixed table."""
+    own fixed table. After a proven stop, report(what `stop` published) gives the exit
+    code, in place of 0, and a line to print."""
     # Isolated mode keeps PYTHONPATH and user site code out of the launcher.
     if argv or not sys.flags.isolated or not sys.flags.no_site or sys.platform != "linux":
-        print(usage, file=sys.stderr)
+        _say(usage, sys.stderr)
         return 2
-    return _finish(_Supervisor(adapters, _DEADLINES, phases=phases).run())
+    # run() handles signals itself, then puts this back. So a Ctrl-C after it, while the
+    # result is printed, can't replace the result with a traceback.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    supervisor = _Supervisor(adapters, _DEADLINES, phases=phases)
+    refusal = supervisor.run()
+    if refusal is None and report is not None:
+        code, text = report(supervisor.published.get("stop"))
+        _say(text, sys.stdout)
+        return code
+    return _finish(refusal)
 
 
 def main(argv):

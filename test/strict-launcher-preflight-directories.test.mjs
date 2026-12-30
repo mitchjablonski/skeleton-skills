@@ -106,12 +106,33 @@ def valid_isolation():
         "browser_opener": {"ok": True},
     }
 
+def valid_display():
+    return {
+        "platform": "Linux",
+        "display_vars": {
+            "sandbox": [],
+            "control": {"injected": ["DISPLAY", "WAYLAND_DISPLAY"], "observed": ["DISPLAY", "WAYLAND_DISPLAY"]},
+        },
+        "display_paths": {
+            "checked": ["/tmp/.X11-unix", "/mnt/wslg"],
+            "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2},
+            "control_present": True,
+        },
+        "abstract_probe": {
+            "status": "ok",
+            "sandbox_errno": 111,
+            "control_result": "connected",
+        },
+        "cleanup": "stopped",
+    }
+
 def make_ok_preflight(**overrides):
     kwargs = {
         "expected_receipt": valid_receipt(),
         "observe_runtime": lambda p, c: valid_receipt(),
         "observe_seccomp": lambda c: valid_seccomp(),
         "observe_isolation": lambda c: valid_isolation(),
+        "observe_display": lambda c: valid_display(),
         "node_path": DATA["nodeBin"],
         "allow_self_owned_node": True,
         "browser_path": DATA["nodeBin"],  # Any ELF file will do.
@@ -168,7 +189,11 @@ with tempfile.TemporaryDirectory() as root:
                   nodePath=DATA["nodeBin"], browserPath=elf, runtimeReceipt=valid_receipt())
     options = dict(fingerprint=valid_receipt()["fingerprint_sha256"], opens="skeleton",
                    observe_runtime=observe, observe_seccomp=lambda c: valid_seccomp(),
-                   observe_isolation=lambda c: valid_isolation())
+                   observe_isolation=lambda c: valid_isolation(), observe_display=lambda c: valid_display())
+    assert bind(config, **dict(options, observe_display=None)) is None
+    invalid_display = bind(config, **dict(options, observe_display=lambda c: {}))
+    assert run_with({"preflight":invalid_display.preflight}) == refusal("preflight", "evidence-invalid", "not-started")
+    assert not calls
     for bad in (None, [], "{}", {}):
         assert bind(bad, **options) is None
     for key in config:
@@ -186,6 +211,8 @@ with tempfile.TemporaryDirectory() as root:
     other = receipt_from_obs({**base_obs(), "client_role":"node-channel-control"})
     assert bind(dict(config, runtimeReceipt=other), **dict(options, fingerprint=other["fingerprint_sha256"])) is None
     assert bind(dict(config, selection=dict(selection, phase="fill")), **dict(options, opens="fill"))
+    runpy.run_path("test/fixtures/strict-launcher-operator-check.py")["check"](config, options)
+    assert not calls
     # Descriptor verification only. Neither stand-in executable is run.
     with open(elf, "rb") as binary:
         approved = valid_receipt(hashlib.sha256(binary.read()).hexdigest())
@@ -204,6 +231,37 @@ with tempfile.TemporaryDirectory() as root:
     second = run_with(adapters)
     assert second == refusal("preflight", "evidence-invalid", "not-started"), second
     host = bind(config, **options)
+    # Recheck every host state path at preflight, including a distinct private parent.
+    # Only the ancestor changes. Each directory and its pinned identity survive.
+    for key in ("storeParent", "scratchParent", "privateParent", "enrollmentIndex"):
+        parent = root + "/above-" + key
+        leaf = parent + "/root"
+        os.mkdir(parent, 0o700)
+        os.mkdir(leaf, 0o700)
+        changed = bind({**config, key:leaf}, **options)
+        for mode in (0o777, 0o775):
+            os.chmod(parent, mode)
+            refused = run_with({"preflight":changed.preflight})
+            assert refused == refusal("preflight", "evidence-invalid", "not-started"), (key, refused)
+            assert not calls, key
+        os.chmod(parent, 0o700)
+    # A shared project, including a Windows checkout on WSL, need not have
+    # private permissions. The enrolled device and inode must still match.
+    parent = root + "/shared"
+    shared = parent + "/checkout"
+    os.makedirs(shared, mode=0o700)
+    s = os.stat(shared)
+    shared_host = bind(dict(config, nodePath=elf, runtimeReceipt=approved,
+                            projectIdentity=dict(path=shared, dev=s.st_dev, ino=s.st_ino)),
+                       **dict(options, fingerprint=approved["fingerprint_sha256"], observe_runtime=lambda p,c: approved))
+    shared_phases = dict(preflight=shared_host.preflight, directories=next_phase)
+    for above, leaf_mode in ((0o775, 0o700), (0o777, 0o700), (0o700, 0o777), (0o777, 0o777)):
+        os.chmod(parent, above)
+        os.chmod(shared, leaf_mode)
+        assert run_with(shared_phases) == refusal("directories", "prerequisite-unavailable", "not-started")
+    os.rename(shared, shared + "-old")
+    os.mkdir(shared, 0o700)
+    assert run_with(shared_phases) == refusal("preflight", "evidence-invalid", "not-started")
     # Neither caller mutation nor a consumer of pins can change a later selection.
     config["selection"]["revision"] = 7
     config["projectIdentity"]["path"] = scratch
@@ -281,6 +339,20 @@ for check_name, code in [
 ]:
     iso = {**valid_isolation(), check_name: {"ok": False, "code": code}}
     assert run_with({"preflight": make_ok_preflight(observe_isolation=lambda c, o=iso: o)}) == refusal("preflight", code, "not-started"), check_name
+
+# Missing observe_display, exceptions, failed evaluations, and unproven display cleanup refuse cleanly.
+assert run_with({"preflight": make_ok_preflight(observe_display=None)}) == refusal("preflight", "prerequisite-unavailable", "not-started")
+for exc, expected_code in [(TimeoutError("t"), "deadline-exceeded"), (RuntimeError("boom"), "step-failed")]:
+    def disp_raiser(c, e=exc): raise e
+    assert run_with({"preflight": make_ok_preflight(observe_display=disp_raiser)}) == refusal("preflight", expected_code, "not-started")
+for bad_disp, expected_code, expected_cleanup in [
+    (None, "evidence-invalid", "not-started"),
+    ({**valid_display(), "platform": "Darwin"}, "prerequisite-unavailable", "not-started"),
+    ({**valid_display(), "display_vars": {**valid_display()["display_vars"], "sandbox": ["DISPLAY"]}}, "step-failed", "not-started"),
+    ({**valid_display(), "abstract_probe": {**valid_display()["abstract_probe"], "status": "timeout"}}, "deadline-exceeded", "not-started"),
+    ({**valid_display(), "cleanup": "unproven"}, "step-failed", "unproven"),
+]:
+    assert run_with({"preflight": make_ok_preflight(observe_display=lambda c, o=bad_disp: o)}) == refusal("preflight", expected_code, expected_cleanup), bad_disp
 
 # X13 seccomp refusals and observer exceptions.
 for bad_obs, expected_code in [
@@ -520,7 +592,8 @@ assert pub["runtimeFingerprintSha256"] == expected_r["fingerprint_sha256"]
 assert pub["runtimeReceipt"] == expected_r
 assert pub["node"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "version": DATA["nodeVersion"], "allowSelfOwned": True}
 assert pub["browser"] == {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}
-assert pub["isolation"] == {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True}
+assert pub["isolation"] == {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}
+assert pub["display"] == {"check": "n4-display"}
 assert pub["seccomp"] == {"check": "x13-seccomp", "arch": "x86_64", "programSha256": EXPECTED_BPF_SHA}
 `, { writableNode, writableSha, symNode, missingNode, projDir, projNode, projNodeSha, groupDirNode, groupDirNodeSha });
   } finally {
@@ -1084,7 +1157,7 @@ config = dict(projectIdentity=dict(d["projectIdentity"], path=DATA["project"]),
               browserPath=os.path.realpath(sys.executable), runtimeReceipt=valid_receipt())
 host = bind(config, fingerprint=valid_receipt()["fingerprint_sha256"], opens="fill",
             observe_runtime=lambda p,c: valid_receipt(), observe_seccomp=lambda c: valid_seccomp(),
-            observe_isolation=lambda c: valid_isolation())
+            observe_isolation=lambda c: valid_isolation(), observe_display=lambda c: valid_display())
 assert run_with({"preflight":pf_ok, "directories":host.directories, "history":inspect_dirs}) == refusal("history", "step-failed", "stopped")
 bound = seen["d"]
 assert bound["history"] == d["history"] and bound["storePlan"]["project"] == DATA["project"]
