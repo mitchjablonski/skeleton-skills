@@ -516,6 +516,9 @@ def attempt(changes={}, copied=False):
         return ok(c)
     def select(c):
         history = c.published("history")
+        # The production selectors must accept what this phase really publishes.
+        selectors = runpy.run_path("lib/strict-launcher-selectors.py")
+        assert selectors["_history"](c, history["selection"]["phase"]) is history
         return {"enrollment": dict(history["enrollment"]) if copied else history["enrollment"], "selection": history["selection"], **made}
     def listener(c):
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
