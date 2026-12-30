@@ -967,7 +967,9 @@ A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else i
 - that the window is visible, on the right screen, or the only one that looks like it;
 - who else uses the display, captures the screen, or watches from Windows.
 
-**Review window probe** (#231, opt-in, build box only). It runs the listener and this phase
+**Review window probe** (#231, opt-in). It runs only on a Linux that isn't WSL, normally
+the CI job "review window (live)" in `.github/workflows/live.yml`, and never on the owner's
+desktop. It runs the listener and this phase
 in window mode with real Chrome, on an Xvfb the probe starts itself, and watches that
 display through the X protocol. Every other phase is a stand-in.
 
@@ -1018,11 +1020,15 @@ env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
 - **Exit codes.** 2 only when it can't run, decided before the first launch. A refusal after
   a launch has begun, such as the display hanging up, is a failure: exit 1.
 
-Not run yet. It needs a Linux build box without WSL, with `/usr/bin/python3` 3.9 or later (as
-the launcher), `/usr/bin/Xvfb` whose X-Resource is version 1.2 or later (it refuses
-otherwise), Google Chrome or Chromium at one of the paths of the headless probe, and the Node
-binary given on its command line. It
-installs nothing. The offline test, `test/strict-review-window-probe.test.mjs`, runs its
+Not run yet. It needs a Linux without WSL, with `/usr/bin/python3` 3.9 or later (as the
+launcher), `/usr/bin/Xvfb` whose X-Resource is version 1.2 or later (it refuses otherwise),
+Google Chrome or Chromium at one of the paths of the headless probe, and the Node binary
+given on its command line. The probe installs nothing. The CI job, on a disposable
+GitHub-hosted runner with no secrets, provides them: it installs Xvfb if it's missing, copies
+Node into a fresh root-owned folder, makes Chrome's folders root-owned and not writable by
+others, and lifts Ubuntu's AppArmor limit on unprivileged user namespaces so Chrome's sandbox
+can start (it never passes `--no-sandbox`). Exit 2 fails the job, and only the probe's JSON
+is printed; nothing is uploaded. The offline test, `test/strict-review-window-probe.test.mjs`, runs its
 logic against a stand-in server, `test/fixtures/fake-x-server.py`, and a stand-in browser.
 
 **What it can't show:**

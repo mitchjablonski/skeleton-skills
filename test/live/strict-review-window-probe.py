@@ -4,8 +4,9 @@
     env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
         test/live/strict-review-window-probe.py <absolute node path>
 
-Build box only. It refuses on WSL, and unless it has started its own Xvfb on a free
-display numbered 100 to 999. It never uses `:0` or any socket it didn't see its own
+Only on a Linux that isn't WSL, normally the CI job "review window (live)" in
+.github/workflows/live.yml; never on the owner's desktop. It refuses on WSL, and unless it
+has started its own Xvfb on a free display numbered 100 to 999. It never uses `:0` or any socket it didn't see its own
 Xvfb listen on, and it talks only to that server, after checking the peer's pid.
 It runs the real listener and browser phase in window mode, with stand-ins for every
 other phase, and watches the display through the X protocol: the window that opens,
@@ -170,14 +171,14 @@ def refusal(environ, *, platform=sys.platform, markers=WSL_MARKERS, release="/pr
     for marker in markers:
         try:
             os.lstat(marker)
-            return "WSL: run this on the build box"
+            return "WSL: run this in the live CI job"
         except FileNotFoundError:
             pass
         except OSError:
-            return "WSL: run this on the build box"  # Can't tell, so refuse.
+            return "WSL: run this in the live CI job"  # Can't tell, so refuse.
     try:
         if b"microsoft" in Path(release).read_bytes().lower():
-            return "WSL: run this on the build box"
+            return "WSL: run this in the live CI job"
     except OSError:
         return "kernel release unreadable"
     if not os.path.isfile(xvfb):

@@ -72,8 +72,8 @@ print(json.dumps({k: P["refusal"](env, **{**base, **change}) for k, (env, change
 `, { dir });
   assert.deepEqual(got, {
     control: null, platform: "not Linux", display: "unset DISPLAY and WAYLAND_DISPLAY",
-    wayland: "unset DISPLAY and WAYLAND_DISPLAY", marker: "WSL: run this on the build box",
-    release: "WSL: run this on the build box", unreadable: "kernel release unreadable",
+    wayland: "unset DISPLAY and WAYLAND_DISPLAY", marker: "WSL: run this in the live CI job",
+    release: "WSL: run this in the live CI job", unreadable: "kernel release unreadable",
     xvfb: `no ${dir}/none`, chrome: "no Chrome",
   });
 });
