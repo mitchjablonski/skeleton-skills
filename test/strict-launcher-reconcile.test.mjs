@@ -132,7 +132,7 @@ function makeStopPins(f, sessionId = "session", reviewRoundId = "round") {
 function enrollReal(t, f, sessionId = "session") {
   const operator = mockOperatorMetadata(t.mock, f.storeParent);
   t.after(operator.check);
-  return enroll(f.plan, sessionId);
+  return enroll(f.plan, sessionId, { approved: false });
 }
 
 test("module exports only read-only symbols and disables mutation", () => {
