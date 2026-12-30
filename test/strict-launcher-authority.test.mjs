@@ -1080,15 +1080,15 @@ def unreadable(c, made, console):
     os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})  # Repaired, but not retried in this run.
 found = approval(unreadable)
 assert found == ${unchanged} and record()["selection"] == FIRST, ("left without trying again", found)
+def ends(c, made, console):
+    assert console.call("endSession", requestId="end") == {"kind": "rejected", "code": "invalid-transition", "requestId": "end"}
+found = approval(ends)
+assert found == ${unchanged} and record()["selection"] == FIRST, ("end refused", found)
 def repaired(c, made, console):
     os.symlink("plan.js", ${JSON.stringify(path.join(f.places.project, "link"))})
     assert approve(console)["kind"] == "refused"
     os.unlink(${JSON.stringify(path.join(f.places.project, "link"))})
     assert approve(console)["kind"] == "committed"
-assert approval(repaired) == COMMITTED, "a repaired project can be approved in the same run"
-def ends(c, made, console):
-    assert console.call("endSession", requestId="end") == {"kind": "rejected", "code": "invalid-transition", "requestId": "end"}
-found = approval(ends)
-assert found == ${unchanged} and record()["selection"] == FIRST, ("end refused", found)
+assert approval(repaired) == COMMITTED, "a repaired project can be approved in the same run"  # Last: it moves the record on.
 result = None`);
 });
