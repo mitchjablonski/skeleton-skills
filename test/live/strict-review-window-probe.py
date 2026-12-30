@@ -628,6 +628,13 @@ def _scenarios(node, chrome, base, disk, BP, B, display, out, checks, make_displ
         out[label] = seen
         return seen
 
+    def executable(pid):
+        """Only the program's name: a command line can hold the review URL."""
+        try:
+            return os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        except OSError:
+            return None
+
     def ended(scope):
         """The scope ended by itself: a zombie its owner hasn't reaped yet, or gone."""
         return _wait(lambda: BP["processes"]().get(scope, (0, "Z"))[1] == "Z")
@@ -652,12 +659,13 @@ def _scenarios(node, chrome, base, disk, BP, B, display, out, checks, make_displ
 
     # 3. Chrome itself is killed: its window goes with its connection, and the scope clears up.
     def crash(scope, family, window):
-        table = BP["processes"]()
-        main = [p for p in family if table.get(p, (0,))[0] == scope
-                and b"--type=" not in (BP["read"](f"/proc/{p}/cmdline") or b"--type=")]
-        if len(main) != 1:
-            return {"browserFound": False}
-        os.kill(main[0], signal.SIGKILL)
+        # The browser is the window's maker as the X server recorded it, not a guess from
+        # command lines: Chrome has other direct children without --type= (its crash handler).
+        table, owner = BP["processes"](), window["owner"]
+        if not (owner in family and table.get(owner, (0,))[0] == scope and window["claims"] == owner):
+            return {"browserFound": False, "ownerIsMember": owner in family,
+                    "members": sorted([table.get(p, (0,))[0], executable(p)] for p in family)}
+        os.kill(owner, signal.SIGKILL)
         return {"browserFound": True, "scopeEnded": bool(ended(scope)), "windowGone": bool(_wait(lambda: not shown()))}
     seen = launch("crashed", crash)
     checks["a crashed browser ends its scope and its window"] = seen.get("browserFound") and seen.get("scopeEnded") and seen.get("windowGone")
@@ -766,10 +774,10 @@ def _main(node, signals):
         return 2
     before = BP["leftovers"]()
     record = {"chromeSha256": hashlib.sha256(Path(chrome).read_bytes()).hexdigest()}
-    for label, binary in (("chrome", chrome), ("xvfb", XVFB)):
+    for label, binary in (("chrome", chrome),):  # Xvfb has no version option.
         try:
             with blocked():  # So it can't be left running: run() reaps it before the block ends.
-                run = subprocess.run([binary, "-version" if binary == XVFB else "--version"], capture_output=True,
+                run = subprocess.run([binary, "--version"], capture_output=True,
                                      env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, timeout=10,
                                      preexec_fn=unblock_in_child())
             record[label + "Version"] = (run.stdout + run.stderr).decode(errors="replace").strip().splitlines()[:2]

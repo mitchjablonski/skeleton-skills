@@ -316,7 +316,10 @@ for _ in range(int(count)):
 while s.recv(1):
     pass
 """
-SCOPE = "import subprocess, sys; subprocess.run(['/usr/bin/python3', '-I', '-S', '-B', '-c', *sys.argv[1:]])"
+# Like Chrome's crash handler: a second direct child of the scope without --type=, which
+# makes no window. Only the window's maker is the browser.
+SCOPE = ("import subprocess, sys; h = subprocess.Popen(['/usr/bin/python3', '-I', '-S', '-B', '-c', 'import time; time.sleep(60)']); "
+         "subprocess.run(['/usr/bin/python3', '-I', '-S', '-B', '-c', *sys.argv[1:]]); h.kill(); h.wait()")
 
 B0 = runpy.run_path(D["root"] + "/lib/strict-launcher-browser.py")
 
