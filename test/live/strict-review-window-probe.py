@@ -207,6 +207,11 @@ class XClient:
         head, _ = self._request(98, struct.pack("<Hxx", len(data)) + data)
         return head[9] if head[8] else None
 
+    def resource_version(self, opcode):
+        """X-Resource's QueryVersion, asking for 1.2: (major, minor)."""
+        head, _ = self._request(opcode, struct.pack("<BBxx", 1, 2), detail=0)
+        return struct.unpack_from("<HH", head, 8)
+
     def client_pid(self, window, opcode):
         """The pid the server itself recorded for the client that made the window: X-Resource's
         QueryClientIds, LocalClientPID. No client can set this."""
@@ -311,7 +316,7 @@ class PrivateX:
         else:
             raise Refused("no free display number")
         cookie = os.urandom(16)
-        authority = f"{self.base}/xauth-{number}"
+        self.authority = authority = f"{self.base}/xauth-{number}"
         with os.fdopen(os.open(authority, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
             file.write(authority_entry(number, cookie))
         log = open(f"{self.base}/xvfb-{number}.log", "wb")
@@ -329,8 +334,8 @@ class PrivateX:
         self.x = XClient(sock, cookie)
         self.x.allow_local_user(_user())
         self.resource = self.x.extension("X-Resource")
-        if self.resource is None:
-            raise Refused("Xvfb has no X-Resource extension, so a window's maker can't be told")
+        if self.resource is None or self.x.resource_version(self.resource) < (1, 2):
+            raise Refused("Xvfb has no X-Resource 1.2, so a window's maker can't be told")
         return f":{number}"
 
     def alive(self):
@@ -350,14 +355,13 @@ class PrivateX:
             rows = unix_rows(Path(f"/proc/{pid}/net/unix").read_bytes())
         except (OSError, ValueError):
             return None
-        self.created[lock] = (info.st_dev, info.st_ino)
+        self.created[lock] = _identity(info)
         names = {f"@{self.tmp}/.X11-unix/X{self.number}".encode(): "\0", f"{self.tmp}/.X11-unix/X{self.number}".encode(): ""}
         for inode, path in rows:
             if path in names and f"socket:[{inode}]" in held:
                 if not names[path]:  # A file: remember it, to remove only that one after a kill.
                     try:
-                        found = os.lstat(path)
-                        self.created[os.fsdecode(path)] = (found.st_dev, found.st_ino)
+                        self.created[os.fsdecode(path)] = _identity(os.lstat(path))
                     except OSError:
                         return None
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -394,11 +398,15 @@ class PrivateX:
         self.kill()
         for path, identity in self.created.items():
             try:
-                info = os.lstat(path)
-                if (info.st_dev, info.st_ino) == identity:
+                if _identity(os.lstat(path)) == identity:
                     os.unlink(path)
             except OSError:
                 pass  # Already gone, or not ours any more.
+
+
+def _identity(info):
+    """A file, as made: an inode number alone can be reused by the next file."""
+    return info.st_dev, info.st_ino, info.st_ctime_ns, stat.S_IFMT(info.st_mode)
 
 
 def _user():
@@ -418,26 +426,32 @@ class OwnSeat:
         self.display, self.failed = display, None
 
     def check(self):
-        if self.failed is None and not (self.display.alive() and all(
-                (os.lstat(p).st_dev, os.lstat(p).st_ino) == i for p, i in self.display.created.items() if os.path.exists(p))):
-            self.failed = "evidence-invalid"
+        if self.failed is None:
+            try:
+                same = all(_identity(os.lstat(p)) == i for p, i in self.display.created.items())
+            except OSError:
+                same = False
+            if not (self.display.alive() and same):
+                self.failed = "evidence-invalid"
         return self.failed
 
 
 # --- The scenarios ---
 
-def scenarios(node, chrome, base, browser_probe):
-    """Each runs one launch with the real listener and browser phase in window mode."""
-    BP, B = browser_probe, runpy.run_path(str(ROOT / "lib/strict-launcher-browser.py"))
+def scenarios(node, chrome, base, browser_probe, *, browser_phase=None, make_display=PrivateX):
+    """Each runs one launch with the real listener and browser phase in window mode.
+    Offline tests pass stand-ins for the browser probe, the phase and the display."""
+    BP = browser_probe
+    B = browser_phase or runpy.run_path(str(ROOT / "lib/strict-launcher-browser.py"))
     out, checks = {}, {}
-    display = PrivateX(base)
+    display = make_display(base)
     try:
-        return _scenarios(node, chrome, base, BP, B, display, out, checks)
+        return _scenarios(node, chrome, base, BP, B, display, out, checks, make_display)
     finally:
         display.stop()  # Also if it never started.
 
 
-def _scenarios(node, chrome, base, BP, B, display, out, checks):
+def _scenarios(node, chrome, base, BP, B, display, out, checks, make_display):
     name = display.start()
     x = display.x
     shown = lambda: [w for w in inventory(x, display.resource) if w["shown"]]
@@ -450,8 +464,10 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks):
 
         def agent(context):
             scope = context.published("browser").process.pid
+            # Asked again each time: helpers may still be starting.
+            look = lambda: review_window(inventory(server.x, server.resource), BP["family"](scope))[0] == "one"
+            found = _wait(look, 5)
             family = BP["family"](scope)
-            found = _wait(lambda: review_window(inventory(server.x, server.resource), family)[0] == "one", 5)
             seen["windows"] = inventory(server.x, server.resource)
             seen["rule"] = review_window(seen["windows"], family)[0]
             seen["family"] = sorted(family)
@@ -520,7 +536,7 @@ def _scenarios(node, chrome, base, BP, B, display, out, checks):
     checks["after a second window: no process or profile left"] = clean(seen)
 
     # 5. The display goes away. Chrome is expected to exit with it (not known yet).
-    lost = PrivateX(base)
+    lost = make_display(base)
     try:
         lost.start()
 

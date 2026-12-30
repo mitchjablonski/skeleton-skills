@@ -1,0 +1,323 @@
+// #231: the review-window live probe's own logic, offline. No display, Xvfb or browser:
+// a stand-in server (test/fixtures/fake-x-server.py) on an abstract socket named after a
+// temporary folder. DISPLAY and WAYLAND_DISPLAY stay unset in every child.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const PROBE = path.join(ROOT, "test/live/strict-review-window-probe.py");
+const FAKE = path.join(ROOT, "test/fixtures/fake-x-server.py");
+const linux = { skip: process.platform !== "linux" && "Linux only" };
+const ENV = { PATH: "/usr/bin:/bin" };
+
+// The probe's functions in /usr/bin/python3 -I -S -B. The code prints one JSON value.
+function py(code, data = {}) {
+  const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", `
+import json, os, runpy, socket, struct, sys, time
+P = runpy.run_path(${JSON.stringify(PROBE)})
+D = json.loads(sys.stdin.read())
+${code}`], { input: JSON.stringify(data), encoding: "utf8", env: ENV, timeout: 60_000 });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+// A folder that stands in for /tmp, with the fake server installed as its Xvfb.
+function folder(t, { windows, mode } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "window-probe-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const name of ["bin", "base", ".X11-unix"]) fs.mkdirSync(path.join(dir, name), { mode: 0o700 });
+  fs.copyFileSync(FAKE, path.join(dir, "bin/Xvfb"));
+  fs.chmodSync(path.join(dir, "bin/Xvfb"), 0o700);
+  if (windows) fs.writeFileSync(path.join(dir, "windows.json"), JSON.stringify(windows));
+  if (mode) fs.writeFileSync(path.join(dir, "mode"), mode);
+  return dir;
+}
+const requests = dir => fs.existsSync(path.join(dir, "requests.jsonl"))
+  ? fs.readFileSync(path.join(dir, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+// Starts the fake through PrivateX, runs `code` with `x` and `display`, then stops it.
+const START = `
+X = P["PrivateX"](D["dir"] + "/base", xvfb=D["dir"] + "/bin/Xvfb", tmp=D["dir"], numbers=lambda: 321)
+out = {}
+try:
+    out["display"] = X.start()
+    out["pid"] = X.server.pid
+    x = X.x
+`;
+const STOP = `
+finally:
+    X.stop()
+out["running"] = X.server.poll() is None
+print(json.dumps(out))
+`;
+
+test("refuses to run off Linux, with a display set, on WSL, or without Xvfb or Chrome", linux, t => {
+  const dir = folder(t);
+  fs.writeFileSync(path.join(dir, "release"), "6.8.0-generic\n");
+  fs.writeFileSync(path.join(dir, "wsl-release"), "6.6.87.2-microsoft-standard-WSL2\n");
+  fs.writeFileSync(path.join(dir, "marker"), "");
+  const got = py(`
+base = dict(platform="linux", markers=(D["dir"] + "/absent",), release=D["dir"] + "/release", xvfb=D["dir"] + "/bin/Xvfb", chrome="/c")
+cases = {"control": ({}, {}), "platform": ({}, dict(platform="win32")), "display": ({"DISPLAY": ":test-only"}, {}),
+         "wayland": ({"WAYLAND_DISPLAY": "w"}, {}), "marker": ({}, dict(markers=(D["dir"] + "/marker",))),
+         "release": ({}, dict(release=D["dir"] + "/wsl-release")), "unreadable": ({}, dict(release=D["dir"] + "/none")),
+         "xvfb": ({}, dict(xvfb=D["dir"] + "/none")), "chrome": ({}, dict(chrome=None))}
+print(json.dumps({k: P["refusal"](env, **{**base, **change}) for k, (env, change) in cases.items()}))
+`, { dir });
+  assert.deepEqual(got, {
+    control: null, platform: "not Linux", display: "unset DISPLAY and WAYLAND_DISPLAY",
+    wayland: "unset DISPLAY and WAYLAND_DISPLAY", marker: "WSL: run this on the build box",
+    release: "WSL: run this on the build box", unreadable: "kernel release unreadable",
+    xvfb: `no ${dir}/none`, chrome: "no Chrome",
+  });
+});
+
+test("the real WSL markers are in the list, and the probe exits 2 with a display set", linux, () => {
+  const got = py(`print(json.dumps([P["WSL_MARKERS"], P["FIRST"], P["LAST"]]))`);
+  assert.deepEqual(got, [["/mnt/wslg", "/run/WSL", "/proc/sys/fs/binfmt_misc/WSLInterop"], 100, 999]);
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", PROBE, process.execPath],
+    { env: { ...ENV, DISPLAY: ":test-only" }, encoding: "utf8", timeout: 60_000 });
+  assert.equal(run.status, 2, run.stderr);
+  assert.equal(JSON.parse(run.stdout).result, "unsupported");
+});
+
+test("a display number is free only without a lock, a socket file or an abstract socket", linux, t => {
+  const dir = folder(t);
+  const got = py(`
+header = b"Num       RefCount Protocol Flags    Type St Inode Path\\n"
+row = lambda path: b"0000000000000000: 00000002 00000000 00010000 0001 01 4242 " + path + b"\\n"
+free = lambda n, table=header: P["slot_free"](n, D["dir"], table)
+out = {"free": free(321), "zero": free(0), "high": free(1000)}
+out["abstract"] = free(321, header + row(("@" + D["dir"] + "/.X11-unix/X321").encode()))
+out["otherAbstract"] = free(321, header + row(("@" + D["dir"] + "/.X11-unix/X3210").encode()) + row(b"@/tmp/.X11-unix/X321"))
+out["file"] = free(321, header + row((D["dir"] + "/.X11-unix/X321").encode()))
+open(D["dir"] + "/.X321-lock", "w").close()
+out["lock"] = free(321)
+os.unlink(D["dir"] + "/.X321-lock")
+try:
+    free(321, b"not a table\\n")
+except ValueError:
+    out["badTable"] = "refused"
+os.mkdir(D["dir"] + "/.X11-unix/X321")
+out["socketFile"] = free(321)
+print(json.dumps(out))
+`, { dir });
+  assert.deepEqual(got, { free: true, zero: false, high: false, abstract: false, otherAbstract: true, file: false,
+    lock: false, socketFile: false, badTable: "refused" });
+});
+
+test("the authority record has Xvfb's layout", linux, () => {
+  const got = py(`
+entry = P["authority_entry"](321, bytes(range(16)))
+host = socket.gethostname().encode()
+expected = struct.pack(">HH", 256, len(host)) + host + b"\\0\\x03321\\0\\x12MIT-MAGIC-COOKIE-1\\0\\x10" + bytes(range(16))
+print(json.dumps(entry == expected))
+`);
+  assert.equal(got, true);
+});
+
+test("the one-window rule needs one shown window, made by the browser, with the page's title", linux, () => {
+  const got = py(`
+T = P["TITLE"]
+w = lambda **k: {"id": 1, "shown": True, "override": False, "owner": 10, "claims": 10, "title": T + " - Chrome", **k}
+rule = lambda windows: P["review_window"](windows, {10, 11})[0]
+print(json.dumps({"one": rule([w(), w(id=2, shown=False, owner=99)]), "none": rule([w(shown=False)]),
+  "two": rule([w(), w(id=2, owner=11)]), "claimsOnly": rule([w(owner=99, claims=10)]), "unknownMaker": rule([w(owner=None)]),
+  "title": rule([w(title="Skeleton decision")]), "empty": rule([])}))
+`);
+  assert.deepEqual(got, { one: "one", none: "no-window", two: "more-than-one-window", claimsOnly: "not-the-browser",
+    unknownMaker: "not-the-browser", title: "other-title", empty: "no-window" });
+});
+
+test("its own server: started, proven by peer pid, let this user in, and stopped with its lock", linux, t => {
+  const windows = { "0x200": { shown: true, owner: 4242, properties: { _NET_WM_PID: 4242, _NET_WM_NAME: "Skeleton decision (prototype)" } },
+    "0x201": { shown: false, owner: 4242, properties: {} } };
+  const dir = folder(t, { windows });
+  const got = py(START + `
+    out["inventory"] = P["inventory"](x, X.resource)
+    out["seat"] = P["OwnSeat"](X).check()
+    fake = x.look_alike(P["TITLE"], 4242)
+    out["withFake"] = [w for w in P["inventory"](x, X.resource) if w["id"] == fake]
+    x.close_window(0x200)
+    x.destroy(fake)
+    out["afterDestroy"] = [w["id"] for w in P["inventory"](x, X.resource)]
+    out["lockWhileRunning"] = os.path.exists(D["dir"] + "/.X321-lock")
+    out["user"] = P["_user"]()
+` + STOP, { dir });
+  assert.equal(got.display, ":321");
+  assert.equal(got.running, false);
+  assert.equal(alive(got.pid), false);
+  assert.equal(got.seat, null);
+  assert.equal(got.lockWhileRunning, true);
+  assert.equal(fs.existsSync(path.join(dir, ".X321-lock")), false);
+  assert.deepEqual(got.inventory, [
+    { id: 0x200, shown: true, override: false, owner: 4242, claims: 4242, title: "Skeleton decision (prototype)" },
+    { id: 0x201, shown: false, override: false, owner: 4242, claims: null, title: "" }]);
+  // The look-alike claims the browser's pid. The server records the probe as its maker.
+  assert.equal(got.withFake.length, 1);
+  assert.equal(got.withFake[0].claims, 4242);
+  assert.equal(got.withFake[0].title, "Skeleton decision (prototype)");
+  assert.notEqual(got.withFake[0].owner, 4242);
+  assert.deepEqual(got.afterDestroy, [0x200, 0x201]);
+  const sent = requests(dir);
+  const hosts = sent.find(r => r.opcode === 109);
+  assert.equal(Buffer.from(hosts.body, "hex").subarray(4, 14 + got.user.length).toString("latin1"), `localuser\0${got.user}`);
+  assert.equal(Buffer.from(hosts.body, "hex")[0], 5); // ServerInterpreted
+  const event = Buffer.from(sent.find(r => r.opcode === 25).body, "hex");
+  assert.equal(event.readUInt32LE(0), 0x200); // Sent to the window,
+  assert.equal(event.readUInt32LE(4), 0); // with no event mask: to the client that made it.
+  assert.equal(event[8], 33); // ClientMessage,
+  assert.equal(event[9], 32); // format 32, WM_PROTOCOLS with WM_DELETE_WINDOW.
+  const atoms = sent.filter(r => r.opcode === 16).map(r => Buffer.from(r.body, "hex"));
+  assert.ok(atoms.some(a => a.subarray(4, 4 + a.readUInt16LE(0)).toString() === "WM_DELETE_WINDOW"));
+  // Every request came from the probe's one connection.
+  assert.equal(new Set(sent.map(r => r.peer)).size, 1);
+});
+
+test("a wrong cookie, a lock naming another pid, or a socket the server doesn't hold refuses", linux, t => {
+  for (const [mode, reason] of [["wrong-lock", "the probe's Xvfb did not start"], ["other-holder", "the probe's Xvfb did not start"],
+    ["old-resource", "Xvfb has no X-Resource 1.2, so a window's maker can't be told"]]) {
+    const dir = folder(t, { mode });
+    const started = Date.now();
+    const got = py(`
+X = P["PrivateX"](D["dir"] + "/base", xvfb=D["dir"] + "/bin/Xvfb", tmp=D["dir"], numbers=lambda: 321)
+out = {}
+try:
+    X.start()
+except P["Refused"] as error:
+    out["refused"] = str(error)
+finally:
+    out["pid"] = X.server.pid if X.server else None
+    X.stop()
+print(json.dumps(out))
+`, { dir });
+    assert.equal(got.refused, reason, mode);
+    assert.equal(alive(got.pid), false, mode);
+    assert.ok(Date.now() - started < 30_000);
+  }
+  // The control and the cookie: the same server, its authority file changed after start.
+  const dir = folder(t);
+  const got = py(`
+X = P["PrivateX"](D["dir"] + "/base", xvfb=D["dir"] + "/bin/Xvfb", tmp=D["dir"], numbers=lambda: 321)
+out = {}
+try:
+    out["display"] = X.start()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect("\\0" + D["dir"] + "/.X11-unix/X321")
+    try:
+        P["XClient"](sock, b"x" * 16)
+    except P["Refused"] as error:
+        out["wrongCookie"] = str(error)
+finally:
+    X.stop()
+print(json.dumps(out))
+`, { dir });
+  assert.deepEqual(got, { display: ":321", wrongCookie: "the display refused the probe's cookie" });
+});
+
+test("after a kill it removes only the lock its own server made", linux, t => {
+  const dir = folder(t);
+  const got = py(START + `
+    X.kill()
+    out["lockLeft"] = os.path.exists(D["dir"] + "/.X321-lock")
+` + STOP, { dir });
+  assert.equal(got.lockLeft, true); // SIGKILL: the server couldn't remove it,
+  assert.equal(fs.existsSync(path.join(dir, ".X321-lock")), false); // so stop() did.
+  const other = folder(t);
+  const kept = py(START + `
+    X.kill()
+    os.unlink(D["dir"] + "/.X321-lock")
+    with open(D["dir"] + "/.X321-lock", "w") as f:
+        f.write("someone else\\n")  # Another file in its place.
+` + STOP, { dir: other });
+  assert.equal(kept.running, false);
+  assert.equal(fs.readFileSync(path.join(other, ".X321-lock"), "utf8"), "someone else\n");
+});
+
+test("the profile goes on the first tmpfs base, and none refuses", linux, t => {
+  const dir = folder(t);
+  fs.mkdirSync(path.join(dir, "mem"));
+  fs.mkdirSync(path.join(dir, "disk"));
+  const got = py(`
+mem = D["dir"] + "/mem"
+on = lambda fd: os.path.samestat(os.fstat(fd), os.stat(mem))
+made = P["tmpfs_base"]((D["dir"] + "/absent", D["dir"] + "/disk", mem), on)
+out = {"parent": os.path.dirname(made), "mode": oct(os.stat(made).st_mode & 0o777)}
+try:
+    P["tmpfs_base"]((D["dir"] + "/disk",), on)
+except P["Refused"] as error:
+    out["none"] = str(error)
+print(json.dumps(out))
+`, { dir });
+  assert.equal(got.parent, path.join(dir, "mem"));
+  assert.equal(got.mode, "0o700");
+  assert.equal(got.none, "no tmpfs for the profile");
+});
+
+// The probe's five launches, with the browser phase and Chrome replaced: a "scope" process
+// whose child makes one window on the fake display, the way Chrome would, and exits when its
+// connection ends. Shows the scenario code itself runs and judges as intended.
+const DRY = String.raw`
+import signal, subprocess, types
+BP0 = runpy.run_path(D["root"] + "/test/live/strict-launcher-browser-probe.py")
+CHROME = """
+import os, runpy, socket, sys
+P = runpy.run_path(sys.argv[1])
+number, tmp, auth, count = sys.argv[2:6]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("\\0%s/.X11-unix/X%s" % (tmp, number))
+x = P["XClient"](s, open(auth, "rb").read()[-16:])
+for _ in range(int(count)):
+    x.look_alike(P["TITLE"] + " - Chromium", os.getpid())
+while s.recv(1):
+    pass
+"""
+SCOPE = "import subprocess, sys; subprocess.run(['/usr/bin/python3', '-I', '-S', '-B', '-c', *sys.argv[1:]])"
+
+class Probe:
+    def __init__(self, base, node, chrome):
+        self.private = base + "/private"
+        os.makedirs(self.private, 0o700)
+    def run(self, adapter, agent):
+        server = adapter.display
+        scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", SCOPE, CHROME, D["probe"],
+                                  str(server.number), server.tmp, server.authority, str(D["windows"])])
+        context = types.SimpleNamespace(phase="agent", published=lambda name: types.SimpleNamespace(process=scope))
+        try:
+            return {**agent(context), "cleanup": "stopped"}
+        finally:
+            for pid in BP0["family"](scope.pid) - {scope.pid}:
+                os.kill(pid, signal.SIGKILL)
+            scope.kill()
+            scope.wait()
+
+made = []
+def display(base):
+    made.append(P["PrivateX"](base, xvfb=D["dir"] + "/bin/Xvfb", tmp=D["dir"]))
+    return made[-1]
+BP = {"Probe": Probe, "family": BP0["family"], "processes": BP0["processes"], "read": BP0["read"]}
+phase = {"_adapter": lambda name, phrase, seat: types.SimpleNamespace(display=seat.display, phrase=phrase)}
+out, checks = P["scenarios"]("/node", "/chrome", D["dir"] + "/base", BP, browser_phase=phase, make_display=display)
+print(json.dumps({"checks": checks, "servers": [m.server.pid for m in made], "rules": {k: v.get("rule") for k, v in out.items() if type(v) is dict}}))
+`;
+
+test("dry run: every scenario passes with one window, and the rule refuses two", linux, t => {
+  const dir = folder(t);
+  const good = py(DRY, { dir, root: ROOT, probe: PROBE, windows: 1 });
+  assert.deepEqual(Object.entries(good.checks).filter(([, ok]) => ok !== true), []);
+  assert.equal(Object.keys(good.checks).length, 13);
+  for (const pid of good.servers) assert.equal(alive(pid), false);
+  // The control: Chrome showing two windows fails the one-window checks, and only those.
+  const two = py(DRY, { dir: folder(t), root: ROOT, probe: PROBE, windows: 2 });
+  assert.deepEqual(two.rules, { opens: "more-than-one-window", closed: "more-than-one-window", crashed: "more-than-one-window",
+    second: "more-than-one-window", displayLost: "more-than-one-window" });
+  assert.equal(two.checks["one window, made by the browser, with the page's title"], false);
+  for (const pid of two.servers) assert.equal(alive(pid), false);
+  assert.deepEqual(fs.readdirSync(path.join(os.tmpdir())).filter(n => n.startsWith(".X321")), []);
+});
