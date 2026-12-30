@@ -63,7 +63,8 @@ _DEADLINES = {"preflight": 30, "directories": 30, "history": 30, "authority": 15
 _HUMAN_SECONDS = 600
 _URL_REMAINS = ("The browser's files could not all be removed. They may still hold this session's review address. "
                 "Once shutdown is verified, delete the browser's private directory by hand.")
-_CALL_SECONDS = 2  # At most, for each admission, stop, proof or release call.
+_CALL_SECONDS = 2  # Each admission, stop, proof or ordinary release call.
+_HISTORY_RELEASE_SECONDS = 10  # Opt-in for the locked, synced history helper only.
 _EXIT_SECONDS = 10  # One teardown, from its first exit proof to its last.
 _POLL_SECONDS = 0.05
 # Not PATH: that could run a program from the workspace with the launcher's rights.
@@ -143,6 +144,15 @@ class _Context:
         supervisor.input_exposed = True
         return send()
 
+    def release_agent(self, send):
+        """After a possible release only a proven stop can settle the run."""
+        supervisor = self._live()
+        if self.phase != "agent" or supervisor.agent_attempted or not callable(send):
+            raise RuntimeError("agent release unavailable")
+        supervisor.check()
+        supervisor.agent_attempted = supervisor.input_exposed = True
+        return send()
+
     def own_child(self, start, stop, exited, *, lasting=True):
         """start() returns a handle. exited(handle) is True only for proven exit,
         descendants included, and False while it runs. stop(handle) must not rely
@@ -153,22 +163,29 @@ class _Context:
         return supervisor.acquire(start, lambda handle: supervisor.children.append(
             _Child(self.phase, handle, stop, exited, lasting)))
 
-    def own(self, acquire, release, *, on_retain=None):
+    def own(self, acquire, release, *, on_retain=None, release_seconds=None):
         """Scratch, mounts, descriptors. release(value) runs only after every exit
         is proven, and returns exactly True once it is gone. When retaining
-        evidence, on_retain may close its descriptors without removing files."""
-        return self._own(acquire, release, on_retain, retain=True)
+        evidence, on_retain may close its descriptors without removing files.
+        Only history may opt into a longer release, never a longer on_retain."""
+        if release_seconds is not None and (
+                self.phase != "history" or type(release_seconds) is not int
+                or not 1 <= release_seconds <= _HISTORY_RELEASE_SECONDS):
+            raise ValueError("invalid history release limit")
+        return self._own(acquire, release, on_retain, retain=True, release_seconds=release_seconds)
 
     def own_stream(self, acquire, release):
         """Close transient communication handles after proven exits even when
         private files must survive. Never use for scratch, locks or evidence."""
         return self._own(acquire, release, None, retain=False)
 
-    def _own(self, acquire, release, on_retain, *, retain):
+    def _own(self, acquire, release, on_retain, *, retain, release_seconds=None):
         supervisor = self._live()
         if self.phase == "preflight":
             raise RuntimeError("preflight only observes")
-        return supervisor.acquire(acquire, lambda value: supervisor.held.append((value, release, on_retain, retain)))
+        release_options = {} if release_seconds is None else {"seconds": release_seconds}
+        return supervisor.acquire(acquire, lambda value: supervisor.held.append(
+            (value, release, on_retain, retain, release_options)))
 
     def holds_review_url(self, forget):
         """Call this before the URL reaches any file. After teardown, forget() has one more
@@ -218,7 +235,7 @@ class _Supervisor:
 
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
-        self.unproven = self.input_exposed = False
+        self.unproven = self.input_exposed = self.agent_attempted = False
 
     # --- Deadlines and signals ---
 
@@ -412,16 +429,24 @@ class _Supervisor:
             return "unproven"
         if not self.held and not any(child.lasting for child in self.children):
             return "not-started"
-        kept = []
-        for entry in reversed(self.held):
-            value, release, on_retain, retain = entry
+        kept, newest_first = [], list(reversed(self.held))
+        for index, entry in enumerate(newest_first):
+            value, release, on_retain, retain, release_options = entry
             if keep and retain:
                 if on_retain is not None:
                     self.attempt(on_retain, value)
                 kept.append(entry)
-            elif self.attempt(release, value) is not True:
+            elif (answer := self.attempt(release, value, **release_options)) is not True:
                 kept.append(entry)
+                # History's release runs a helper. Only False says that helper is gone.
+                # Otherwise it may still write, so nothing older is released.
+                if release_options and answer is not False:
+                    self.unproven = True
+                    kept.extend(newest_first[index + 1:])
+                    break
         self.held = kept[::-1]
+        if self.unproven:
+            return "unproven"
         return "retained" if self.held else "stopped"
 
 

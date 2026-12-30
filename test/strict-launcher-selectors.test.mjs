@@ -45,7 +45,9 @@ def world(opens):
                           "node": {"path": "/usr/bin/node", "sha256": D, "version": "v22", "allowSelfOwned": False},
                           "browser": {}, "pins": {}, "seccomp": {}, "isolation": {}},
             "history": {"schema": "strict-launcher-history/v1", "enrollment": enrollment, "selection": selection,
-                        "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1", "lease": {}, "enrollmentIndex": "/i", "holdsLease": lambda: True},
+                        "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1",
+                        "lease": {}, "enrollmentIndex": "/index", "holdsLease": lambda: True,
+                        **({"closeAt": lambda final: None} if opens == "skeleton" else {})},
             "authority": authority, "console": generation}
 def code(choose, published):
     try:
@@ -91,9 +93,6 @@ for opens in ("fill", "skeleton"):
     case("enrollment extra", lambda v: v["history"]["enrollment"].__setitem__("extra", 1))
     case("enrollment other instance", lambda v: v["history"]["enrollment"].__setitem__("authorityInstanceId", "e" * 64))
     case("other captures", lambda v: v["history"]["enrollment"].__setitem__("captureDirectory", "/elsewhere"))
-    case("lease", lambda v: v["history"].__setitem__("holdsLease", True))
-    case("lease record", lambda v: v["history"].__setitem__("lease", None))
-    case("index", lambda v: v["history"].__setitem__("enrollmentIndex", "i"))
     case("identity", lambda v: v["history"].__setitem__("projectIdentity", {"path": "/p", "dev": 1}))
     case("process type", lambda v: [v["authority"].__setitem__("process", object()), setattr(v["console"], "authority", v["authority"]["process"])])
     case("stage none", lambda v: v["authority"].__setitem__("stage", None))

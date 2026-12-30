@@ -6,9 +6,18 @@ is the text layer of the launcher control window from
 into fixed-copy output lines, against an injected authority.
 
 `lib/strict-control-session.mjs` combines the parser and console for one
-generation. Only the live test worker uses it. A new session generates
-random request IDs by default. The fixture keeps its own fixed test ID.
-It still restricts decisions to the isolated decision exercise.
+generation. Both the live test worker and the unattached launcher console use
+it. A new session generates random request IDs by default. The fixture keeps
+its own fixed test ID.
+
+The launcher console fixes its command set from its initial authority state
+before opening terminal input. A skeleton gets only approval, recapture,
+retry, status and help. Close the terminal to leave without approving. A
+changed recapture requires running the approval step again to see the new
+review. Recapture cannot reset the attempt limit. The operator must handle
+lockout outside this run. A later state change never enables `end` or
+`reshape` on that same console. The authority must enforce this restriction
+independently before the launcher is attached.
 
 Terminal commands and launch observations share one private channel.
 The host supplies a 32-byte challenge after EOF and owns the synchronous
@@ -48,17 +57,26 @@ verifyAndCommit({ action, code, requestId }) ->
   { kind: "committed", requestId, action, revision, reviewVersion, captureVersion, at }   // at: UTC ISO
   { kind: "mismatch", requestId, revision, reviewVersion, captureVersion, attemptsLeft }
   { kind: "locked", requestId, unlock: "recapture" | "new-session" }
+  { kind: "refused", requestId, reason: "capture-failed" } // approve only
   { kind: "rejected", requestId, code }                  // STRICT_REJECTIONS
   { kind: "journal-full", requestId }                    // R4: no new requests
   { kind: "record-unreadable", requestId }               // R3: outcome unknown, retry won't help
   { kind: "unavailable", requestId }                     // or a throw: outcome unknown
 recapture({ requestId }) ->
   { kind: "recaptured", requestId, changed, revision, reviewVersion, captureVersion }
-  { kind: "refused", requestId, reason: "fill-phase" | "locked" }
+  { kind: "refused", requestId, reason: "fill-phase" | "locked" | "capture-failed" }
   (plus rejected / journal-full / record-unreadable / unavailable as above)
 endSession({ requestId }) -> { kind: "admissions-revoked", requestId, at }   // closes new decisions only
 state() -> { phase, revision, reviewVersion, captureVersion, admissions? }   // admissions: "live" | "revoked"
 ```
+
+**Capture failure.** A pinned skeleton can return `capture-failed` if reading
+the project throws before capture publication. The authority must first check
+for replay and validate the stored capture. It then has to sync the record and
+release the lock successfully. A fresh refusal leaves the request unrecorded
+and the selection unchanged. Check the files before trying again. A refusal on
+a resend leaves the earlier outcome unknown. Storage errors and lost replies
+also remain unknown.
 
 **Order of checks.** The authority looks up an exact same-ID retry in its
 journal **before** checking the lock, the attempt cap, the current code or

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { enrollProject, useStandIn } from "./strict-launcher-enrollment.mjs";
+import { enrollProject } from "./strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../../lib/strict-capture.mjs";
@@ -33,7 +33,7 @@ export function temporary(t, name) {
 }
 
 // One enrolled session under its own store parent, and the host's pins for it.
-export function enroll(plan, sessionId, { approved = false } = {}) {
+export function enroll(plan, sessionId, { approved = true } = {}) {
   const source = path.join(plan.project, "plan.js");
   const observe = () => {
     const fd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -69,9 +69,6 @@ m = runpy.run_path("lib/strict-launcher.py")
 h = runpy.run_path("lib/strict-launcher-history.py")
 D = json.loads(sys.stdin.read())
 got, proofs, pids = [], [], []
-# A busy disk can hold the syncs of a release for longer than the launcher's 2 s.
-m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-h["make_history"].__globals__["_RELEASE_SECONDS"] = 7.5
 def record():
     """The project's enrollment record, as it is on disk."""
     with open(D["record"]) as file:
@@ -93,7 +90,7 @@ def directories(c):
                            "firstEnrollment": D.get("firstEnrollment", False), **D.get("history", {})}})
     return ok(c)
 def authority(c):
-    got.append({name: value for name, value in c.published("history").items() if name != "holdsLease"})
+    got.append({name: "callable" if callable(value) else value for name, value in c.published("history").items()})
     proofs.append(c.reopen_proof())
     return ok(c)
 def agent(c):
@@ -106,7 +103,8 @@ def agent(c):
 def restart(c):
     c.publish("stopped")
     return ok(c)
-adapter = h["make_history"](lambda c: D["pins"], helper=D["helper"])
+# The command that fits the enrolled session: an approval if it is still a skeleton.
+adapter = h["make_history"](lambda c: D["pins"], opens=D["opens"], helper=D["helper"])
 def run(history=adapter, deadlines=None, restarts=0, first=directories):
     got.clear(); proofs.clear()
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": first,
@@ -129,7 +127,7 @@ export function fixture(t, options = {}) {
   fs.chmodSync(node, 0o755);
   // The real helper, after the same synthetic operator metadata and at most one fault.
   function shim(fault = "") {
-    fs.writeFileSync(helper, `${useStandIn}import fs from "node:fs";
+    fs.writeFileSync(helper, `import fs from "node:fs";
 import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
 const { state } = mockOperatorMetadata(mock, ${JSON.stringify(places.store)});
@@ -152,7 +150,7 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
     const record = path.join(places.index, name);
     return { record, enrolled: fs.readFileSync(record, "utf8") };
   };
-  const data = { ...enrollAgain(), plan, privatePath: places.private, helper, identity: { dev, ino },
+  const data = { ...enrollAgain(), opens: f.pin.phase, plan, privatePath: places.private, helper, identity: { dev, ino },
     node: { path: node, sha256: sha256(fs.readFileSync(node)), allowSelfOwned: true },
     pins: { selection: f.pin, projectIdentity: enrolled, enrollmentIndex: places.index } };
   f.python = (code, changes = {}) => {

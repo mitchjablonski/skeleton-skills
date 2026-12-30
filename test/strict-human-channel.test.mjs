@@ -8,6 +8,21 @@ function authority(onCall=()=>{}){return {verifyAndCommit(a){onCall(a);return {k
 function frame(v){const body=Buffer.from(typeof v==='string'?v:JSON.stringify(v)),h=Buffer.alloc(4);h.writeUInt32BE(body.length);return Buffer.concat([h,body]);}
 const req=(sequence=1)=>({version:1,sequence,operation:'recapture',args:{requestId:'r1'}});
 
+test('a capture refusal must match both the operation and the request',async()=>{
+ const [a,b]=pair(),auth=authority(),client=createHumanCommandClient(a);
+ const refusal={kind:'refused',reason:'capture-failed',requestId:'r'};
+ auth.verifyAndCommit=auth.recapture=auth.endSession=()=>refusal;
+ const server=createHumanCommandServer(b,auth);
+ try {
+  const unavailable={kind:'rejected',code:'unavailable'};
+  assert.deepEqual(await client.endSession({requestId:'r'}),unavailable);
+  assert.deepEqual(await client.verifyAndCommit({requestId:'r',action:'reshape',code:'0000-0000'}),unavailable);
+  assert.deepEqual(await client.recapture({requestId:'other'}),unavailable);
+  assert.deepEqual(await client.recapture({requestId:'r'}),refusal);
+  assert.deepEqual(await client.verifyAndCommit({requestId:'r',action:'approve',code:'0000-0000'}),refusal);
+ } finally { server.close(); }
+});
+
 test('state failures have fixed local reasons without changing replies or replaying calls', async t => {
   const unavailable = {kind:'rejected',code:'unavailable'};
   function check(result, reason) {

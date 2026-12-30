@@ -5,18 +5,19 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { createHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
+import { createHumanAuthorityStore, openHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { retainProtectedStopRequest } from "../lib/strict-protected-history.mjs";
 import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
-import { lockName, openLauncherEnrollment } from "./fixtures/strict-launcher-enrollment.mjs";
+import { openLauncherEnrollment } from "../lib/strict-launcher-enrollment.mjs";
+import { lockName } from "./fixtures/strict-launcher-enrollment.mjs";
 import { ROOT, enroll, fixture, key, sha256, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
 const EVIDENCE = "history evidence-invalid", UNAVAILABLE = "history prerequisite-unavailable";
 const UNKNOWN = "history store-outcome-unknown";
 
-for (const approved of [false, true]) test(`history reopens an enrolled ${approved ? "approved fill" : "skeleton"} and publishes exactly what was checked`, t => {
-  const f = fixture(t, { approved });
+test("history reopens an enrolled approved fill and publishes exactly what was checked", t => {
+  const f = fixture(t);
   const { root, pin } = f;
   const before = fs.readFileSync(f.record);
   const result = f.python(`run(restarts=1); result = {"got": got, "proofs": proofs, "same": got[0]["selection"] is not D["pins"]["selection"]}`);
@@ -26,7 +27,7 @@ for (const approved of [false, true]) test(`history reopens an enrolled ${approv
   const published = { schema: "strict-launcher-history/v1", enrollment: { authorityInstanceId: pin.authorityInstanceId,
     authorityDirectory: path.join(root, "authority-v1"), captureDirectory: captures,
     expectedContext: { projectId: "project", sessionId: "session" } }, selection: pin, projectIdentity: f.data.pins.projectIdentity, captures,
-    enrollmentIndex: f.places.index, lease: { selection: pin, projectIdentity: f.data.pins.projectIdentity, storeParent: f.places.store, savedStop: null } };
+    enrollmentIndex: f.places.index, holdsLease: "callable", lease: { selection: pin, projectIdentity: f.data.pins.projectIdentity, storeParent: f.places.store, savedStop: null } };
   assert.deepEqual(result, { got: [published, published], proofs: [null, "stopped"], same: true });
   assert.deepEqual(fs.readFileSync(f.record), before);
   assert.deepEqual(fs.readdirSync(path.join(root, "authority-v1")), ["human-authority.json"]);
@@ -43,8 +44,8 @@ test("history refuses host pins that don't match the enrolled session, and the s
     "another project": selection({ projectId: "other" }),
     "another session": selection({ sessionId: "other" }),
     "another round": selection({ reviewRoundId: "other" }),
-    "another revision": selection({ revision: 1 }),
-    "another phase": selection({ phase: "fill" }),
+    "another revision": selection({ revision: 2 }),
+    "another phase": selection({ phase: "skeleton" }),
     "another review": selection({ reviewVersion: zero }),
     "another capture": selection({ captureVersion: zero }),
     "a boolean revision": selection({ revision: false }),
@@ -68,9 +69,11 @@ test("history refuses host pins that don't match the enrolled session, and the s
 test("the pin catches a new enrollment with the same public state", t => {
   const f = fixture(t), first = fs.readFileSync(f.record);
   const other = path.join(f.places.store, "other-authority");
-  const { authorityInstanceId, ...state } = f.pin;
-  createHumanAuthorityStore(other, { state: { ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null },
-    policy: JSON.parse(first).policy }, { captureStore: f.captures, observeUnderLock: () => f.capture, keyBytes: () => key });
+  const { authorityInstanceId, ...pin } = f.pin;
+  const state = { ...pin, phase: "skeleton", revision: 0, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null };
+  const again = createHumanAuthorityStore(other, { state, policy: JSON.parse(first).policy },
+    { captureStore: f.captures, observeUnderLock: () => f.capture, keyBytes: () => key });
+  assert.equal(again.verifyAndCommit({ action: "approve", requestId: "approve", code: deriveHumanCode(state, "approve", key) }).kind, "committed");
   fs.writeFileSync(f.record, fs.readFileSync(path.join(other, "human-authority.json")));
   assert.equal(f.run(), EVIDENCE);
   fs.writeFileSync(f.record, first);
@@ -231,6 +234,11 @@ mock.method(fs, "renameSync", (from, to) => { rename(from, to); if (to.startsWit
   assert.deepEqual(thrice(`if (step === "open") process.exit(1);`), untaken, "a crash before the lease");
   assert.deepEqual(thrice(`if (step === "open") process.stdout.write('"history-checked" ');`), sticky, "a malformed answer");
   assert.deepEqual(thrice(`if (step === "open") process.exitCode = 1;`), sticky, "a good answer from a failed process");
+  assert.ok([0, 1].includes(f.pin.revision), "Python calls only these two equal to a boolean");
+  assert.deepEqual(thrice(`if (step === "open") {
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (text, ...rest) => write(String(text).replace(/"revision":[01](?=[,}])/, '"revision":${f.pin.revision === 1}'), ...rest);
+}`), sticky, "a lease whose revision is a boolean");
   assert.deepEqual(thrice(`if (step === "open") { setInterval(() => {}, 1000); await new Promise(() => {}); }`, `{"history": 6}`), untaken, "no answer in time");
   // The mount's approval has to change, so "open" gives the lease back. Here that fails.
   const approvalChanged = `state.source = state.observed = "/dev/other";`;
@@ -327,7 +335,8 @@ for child in children:
 
 test("the lease is closed only after a proven and certain end", t => {
   const f = fixture(t), { authorityInstanceId, ...state } = f.pin;
-  const approve = deriveHumanCode({ ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null }, "approve", key);
+  const reshape = deriveHumanCode({ ...state, protocolVersion: 2, approvedVersion: state.reviewVersion,
+    approvedCaptureVersion: state.captureVersion }, "reshape", key);
   const ends = body => {
     const found = f.python(String.raw`
 def authority(c):
@@ -352,17 +361,18 @@ result = [result, record()["status"], subprocess.run(["/usr/bin/pgrep", "-P", st
     ["a false answer", `if (step === "close") { process.stdout.write('"history-refused"'); process.exit(0); }`],
     ["no answer", hangs], ["no answer within the launcher's own limit", hangs]]) {
     f.shim(fault);
-    assert.deepEqual(ends(`h["make_history"].__globals__["_RELEASE_SECONDS"] = ${name === "no answer" ? 1 : 7.5}
-    m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = ${name.endsWith("limit") ? 1 : 8}
+    assert.deepEqual(ends(`h["make_history"].__globals__["${name.endsWith("limit") ? "_LAUNCHER_SECONDS" : "_RELEASE_SECONDS"}"] = ${hangs === fault ? 1 : 8.5}
     ${refuse("evidence-invalid")}`), [["authority", "evidence-invalid"], "open", ""], name);
   }
   fs.writeFileSync(f.helper, good);
   // The history moved on and nobody told this phase, so it can't vouch for the new state.
-  assert.equal(f.authority.verifyAndCommit({ action: "approve", requestId: "approve", code: "00000000" }).kind, "mismatch");
+  assert.equal(f.authority.verifyAndCommit({ action: "reshape", requestId: "reshape", code: "00000000" }).kind, "mismatch");
   assert.equal(f.run(), "opened", "a counted wrong code is no other selection");
   const advance = JSON.stringify(path.join(f.places.tools, "advance")), record = JSON.stringify(f.record);
   const before = fs.readFileSync(f.record);
-  assert.equal(f.authority.verifyAndCommit({ action: "approve", requestId: "approve-2", code: approve }).kind, "committed");
+  const later = openHumanAuthorityStore(path.dirname(f.record), { projectId: "project", sessionId: "session" },  // Each round needs a new key.
+    { captureStore: f.captures, observeUnderLock: () => f.capture, keyBytes: () => Buffer.alloc(32, 8) });
+  assert.equal(later.verifyAndCommit({ action: "reshape", requestId: "reshape-2", code: reshape }).kind, "committed");
   fs.writeFileSync(path.join(f.places.tools, "advance"), fs.readFileSync(f.record));
   fs.writeFileSync(f.record, before);
   const moved = f.python(String.raw`
@@ -372,6 +382,93 @@ def authority(c):
     ${refuse("evidence-invalid")}
 result = [run(), record()["status"]]`);
   assert.deepEqual(moved, [["authority", "evidence-invalid"], "open"]);
+});
+
+test("the close's helper is owned before any signal, and without proof of its exit nothing older is released", t => {
+  const f = fixture(t);
+  const found = f.python(String.raw`
+import signal
+E = h["_run_pinned_helper"].__globals__
+spawn, controls = E["spawn_open_pinned"], E["_make_group_controls"]
+older, helpers = [], []
+def first(c):
+    c.own(lambda: "older", lambda _: older.append("released") or True)
+    return directories(c)
+def alarm():
+    os.kill(os.getpid(), signal.SIGALRM)  # The launcher's own deadline for the release.
+def spawning(before):
+    def spawned(*args, **options):
+        if before:
+            alarm()
+        helpers.append(spawn(*args, **options))
+        if not before:
+            alarm()
+        return helpers[-1]
+    return spawned
+def nameless(*args, **options):
+    helpers.append(spawn(*args, **options))
+    raise RuntimeError("after the spawn")  # So its caller never gets the handle.
+def false_exit():
+    stop, exited = controls()
+    return stop, lambda process: False
+def alarmed_exit(proven):
+    """The launcher's deadline comes while finish() has signals blocked, and waits there."""
+    def made():
+        stop, exited = controls()
+        def checked(process):
+            if signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, []):  # Only in finish().
+                alarm()
+            return exited(process) if proven else False
+        return stop, checked
+    return made
+def check_with(made):
+    def change(c):
+        E.update(_make_group_controls=made)
+        c.published("history")["holdsLease"]()
+    return change
+def case(name, change):
+    """What the launcher says, whether the older resource went, the record, and live helpers."""
+    global authority
+    settle(); older.clear(); helpers.clear()
+    def authority(c):  # The history phase is done, so only the later helpers see the change.
+        change(c)
+        return {"phase": c.phase, "ok": False, "code": "evidence-invalid"}
+    try:
+        result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": preflight, "directories": first,
+            "history": adapter, "authority": authority})
+    finally:
+        E["spawn_open_pinned"], E["_make_group_controls"] = spawn, controls
+    def running(process):
+        try:
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+        except ChildProcessError:
+            return False  # Reaped, so it was proven gone.
+    live = [p.pid for p in helpers if running(p)]
+    for pid in live:  # Only so the test leaves nothing behind.
+        os.kill(pid, signal.SIGKILL)
+    return [result["cleanup"], list(older), record()["status"], live]
+result = {
+    "an alarm just before the spawn": case("before", lambda c: E.update(spawn_open_pinned=spawning(True))),
+    "an alarm just after the spawn": case("after", lambda c: E.update(spawn_open_pinned=spawning(False))),
+    "a stop that leaves exited false": case("false", lambda c: E.update(_make_group_controls=false_exit)),
+    "a lease check whose helper isn't proven gone": case("check", lambda c: (E.update(_make_group_controls=false_exit),
+        c.published("history")["holdsLease"](), E.update(_make_group_controls=controls))),
+    "a start that fails after the spawn": case("nameless", lambda c: E.update(spawn_open_pinned=nameless)),
+    "an alarm during a check whose helper isn't proven gone": case("alarm-false", check_with(alarmed_exit(False))),
+    "an alarm during a check whose helper is proven gone": case("alarm-proven", check_with(alarmed_exit(True))),
+    "the control": case("control", lambda c: None),
+}`);
+  const nameless = found["a start that fails after the spawn"].pop();
+  assert.equal(nameless.length, 1, "this helper was still alive, and the launcher couldn't know");
+  const unproven = ["unproven", [], "open", []];
+  assert.deepEqual(found, { "an alarm just before the spawn": unproven, "an alarm just after the spawn": unproven,
+    "a stop that leaves exited false": ["unproven", [], found["a stop that leaves exited false"][2], []],
+    "a lease check whose helper isn't proven gone": unproven,
+    "a start that fails after the spawn": ["unproven", [], "open"],
+    "an alarm during a check whose helper isn't proven gone": unproven,
+    // The record stays open, because the check was interrupted. But nothing of it is left.
+    "an alarm during a check whose helper is proven gone": ["retained", ["released"], "open", []],
+    "the control": ["stopped", ["released"], "closed", []] });
 });
 
 test("only a closed record gives a lease, and a busy or leftover lock refuses without touching it", t => {
@@ -429,7 +526,7 @@ def attempt(changes={}, copied=False):
     def console(c):
         selected = c.published("history")["selection"]
         state = {**{k: v for k, v in selected.items() if k != "authorityInstanceId"},
-                 "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None, **changes}
+                 "protocolVersion": 2, "approvedVersion": selected["reviewVersion"], "approvedCaptureVersion": selected["captureVersion"], **changes}
         shown = {**{k: state[k] for k in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
         def start(*args):
             def launch(fds):
@@ -447,6 +544,9 @@ def attempt(changes={}, copied=False):
         return ok(c)
     def select(c):
         history = c.published("history")
+        # The production selectors must accept what this phase really publishes.
+        selectors = runpy.run_path("lib/strict-launcher-selectors.py")
+        assert selectors["_history"](c, history["selection"]["phase"]) is history
         return {"enrollment": dict(history["enrollment"]) if copied else history["enrollment"], "selection": history["selection"], **made}
     def listener(c):
         return {"phase": c.phase, "ok": False, "code": "prerequisite-unavailable"}
@@ -455,7 +555,7 @@ def attempt(changes={}, copied=False):
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": real_preflight, "directories": real,
         "history": adapter, "console": console, "readiness": r["make_adapter"](select, noninteractive=True), "listener": listener})
     return [result[k] for k in ("phase", "code", "cleanup")]
-result = [attempt(), attempt({"revision": 1}), attempt(copied=True), attempt()]
+result = [attempt(), attempt({"revision": 2}), attempt(copied=True), attempt()]
 `);
   const accepted = ["listener", "prerequisite-unavailable", "stopped"], refused = ["readiness", "evidence-invalid", "stopped"];
   assert.deepEqual(answer, [accepted, refused, refused, accepted]);

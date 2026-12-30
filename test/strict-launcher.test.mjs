@@ -262,6 +262,60 @@ check(rehearse(steps(console=budget, readiness=None)), "readiness", "prerequisit
 `);
 });
 
+test("only history release can opt into more time, after proof and without retries", linux, () => {
+  python(String.raw`
+limits = []
+supervisor = m["_Supervisor"]
+bounded = supervisor.bounded
+def measure(self, seconds, call, *, hold):
+    self.measured_limit = seconds
+    return bounded(self, seconds, call, hold=hold)
+supervisor.bounded = measure
+
+def history(c):
+    def release(name):
+        limits.append((name, c._supervisor.measured_limit))
+        if name == "index" and expire:
+            raise m["_Expired"]()
+        return True
+    c.own(lambda: "index", release, release_seconds=10, on_retain=lambda _: release("kept"))
+    c.own(lambda: "other", release)
+    c.own_stream(lambda: "stream", release)
+    return ok(c)
+for expire in (False, True):
+    limits.clear()
+    # An interrupted history release can't say that its helper is gone.
+    check(rehearse(steps(history=history, authority=fail)), "authority", "step-failed",
+          "unproven" if expire else "stopped")
+    assert limits == [("stream", 2), ("other", 2), ("index", 10)], limits
+# Only False says the helper is gone. Any other answer keeps everything older too.
+for answer, cleanup, older in ((False, "retained", ["older"]), ("unproven", "unproven", []), (1, "unproven", [])):
+    released = []
+    def first(c):
+        c.own(lambda: "older", lambda name: released.append(name) or True)
+        return directories(c)
+    def closing(c):
+        c.own(lambda: "index", lambda _: answer, release_seconds=10)
+        return ok(c)
+    check(rehearse(steps(directories=first, history=closing, authority=fail)), "authority", "step-failed", cleanup)
+    assert released == older, (answer, released)
+limits.clear()
+def exposed(c):
+    c.accept_input(lambda: True)
+    return fail(c)
+check(rehearse(steps(history=history, readiness=exposed)), "readiness", "store-outcome-unknown", "retained")
+assert limits == [("stream", 2), ("kept", 2)], limits
+
+def invalid(c):
+    c.own(lambda: log.append("acquired"), lambda _: True, release_seconds=limit)
+    return ok(c)
+for phase, limit in [("directories", 10), *(("history", n) for n in (0, -1, True, 1.5, 11, "10"))]:
+    check(rehearse(steps(**{phase: invalid})), phase, "step-failed",
+          "not-started" if phase == "directories" else "stopped")
+assert "acquired" not in log
+`);
+});
+
 test("input can commit before the launcher hears back, until a proven stop", linux, () => {
   python(String.raw`
 def open_gate(c):
@@ -323,6 +377,73 @@ for gate, code in ((ok, "step-failed"), (open_gate, "store-outcome-unknown")):
     assert "remove:scratch" in log and "restart" not in log
 check(rehearse(steps(readiness=open_gate, agent=ending, restart=fail), restarts=1),
       "restart", "step-failed", "stopped")
+`);
+});
+
+test("a refusal before input is attempted stays a plain refusal", linux, () => {
+  python(String.raw`
+sent = []
+def hides(stopped):
+    """Swallow the launcher's interruption, then try to open input anyway."""
+    def adapter(c):
+        try:
+            stopped()
+            time.sleep(30)
+        except BaseException:
+            pass
+        c.accept_input(lambda: sent.append(c.phase) or True)
+        return ok(c)
+    return adapter
+check(rehearse(steps(readiness=hides(lambda: None)), {"readiness": 0.2}), "readiness", "deadline-exceeded", "stopped")
+check(rehearse(steps(readiness=hides(signal_self))), "readiness", "step-failed", "stopped")
+check(rehearse(steps(readiness=lambda c: c.accept_input(None))), "readiness", "step-failed", "stopped")
+assert not sent and log.count("remove:scratch") == 3, (sent, log)
+`);
+});
+
+test("agent release is phase-bound, uncertain before send and available once per generation", linux, () => {
+  python(String.raw`
+sent = []
+def send():
+    sent.append("sent")
+    return True
+def before(c):
+    try:
+        signal_self()
+    except BaseException:
+        pass  # Catching the interruption cannot restore permission.
+    c.release_agent(send)
+    return ok(c)
+def release(c):
+    c.release_agent(send)
+    return ok(c)
+check(rehearse(steps(agent=before)), "agent", "step-failed", "stopped")
+check(rehearse(steps(listener=release)), "listener", "step-failed", "stopped")
+check(rehearse(steps(agent=lambda c: c.release_agent(None))), "agent", "step-failed", "stopped")
+assert not sent
+def interrupted(c):
+    c.release_agent(lambda: send() and signal_self())
+    return ok(c)
+check(rehearse(steps(agent=interrupted)), "agent", "store-outcome-unknown", "retained")
+assert len(sent) == 1
+def duplicate(c):
+    release(c)
+    return release(c)
+check(rehearse(steps(agent=duplicate)), "agent", "store-outcome-unknown", "retained")
+assert len(sent) == 2
+def interactive(c):
+    assert c.accept_input(lambda: True) is True
+    return ok(c)
+def ending(c):
+    child = start(c, "agent")
+    assert c.release_agent(send) is True
+    child.kill()
+    return ok(c)
+def restart(c):
+    c.publish(object())
+    return ok(c)
+assert rehearse(steps(readiness=interactive, agent=ending, restart=restart), restarts=1) is None
+assert len(sent) == 4
 `);
 });
 

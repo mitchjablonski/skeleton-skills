@@ -11,13 +11,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
-import { enrollProject, useStandIn } from "./fixtures/strict-launcher-enrollment.mjs";
+import { enrollProject } from "./fixtures/strict-launcher-enrollment.mjs";
 import { mockOperatorMetadata } from "./fixtures/strict-operator-metadata.mjs";
 import { humanRecordInstanceId } from "../lib/strict-anchor-head.mjs";
 import { captureStrictManifest } from "../lib/strict-capture.mjs";
 import { createCaptureStore } from "../lib/strict-capture-store.mjs";
 import { HUMAN_AUTHORITY_POLICY } from "../lib/strict-human-authority.mjs";
 import { createHumanAuthorityStore } from "../lib/strict-human-authority-store.mjs";
+import { deriveHumanCode } from "../lib/strict-human-command.mjs";
 import { withProtectedHistory } from "../lib/strict-protected-history.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -56,7 +57,7 @@ function setup(t) {
   fs.writeFileSync(at("tools/browser.py"), BROWSER, { mode: 0o755 });
   fs.writeFileSync(at("tools/browser"), elfFor(at("tools/browser.py")), { mode: 0o755 });
   // The real history helper, after the same synthetic operator metadata.
-  fs.writeFileSync(at("tools/helper.mjs"), `${useStandIn}import { mock } from "node:test";
+  fs.writeFileSync(at("tools/helper.mjs"), `import { mock } from "node:test";
 import { mockOperatorMetadata } from ${JSON.stringify(url("test/fixtures/strict-operator-metadata.mjs"))};
 mockOperatorMetadata(mock, ${JSON.stringify(at("store"))});
 await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
@@ -70,13 +71,17 @@ await import(${JSON.stringify(url("lib/strict-launcher-history-helper.mjs"))});
   const capture = observe(), plan = { storeParent: at("store"), project: at("project"), scratch: at("scratch"), agentHome: "fresh-tmpfs", writableBinds: [at("scratch")] };
   const selection = { projectId: "project", sessionId: "session", reviewRoundId: "round", phase: "skeleton", revision: 0,
     reviewVersion: capture.shapeVersion, captureVersion: capture.captureVersion };
+  const initial = { ...selection, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null }, key = Buffer.alloc(32, 7);
   let record;
   assert.equal(withProtectedHistory(plan, { operation: "enroll", prompt: (text) => /Type (approve [a-f0-9]{12}) to confirm/.exec(text)[1], use(layout) {
     const captureStore = createCaptureStore(layout.captures);
     captureStore.put(capture);
-    createHumanAuthorityStore(layout.authority, { state: { ...selection, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null },
+    const authority = createHumanAuthorityStore(layout.authority, { state: initial,
       policy: { policyVersion: HUMAN_AUTHORITY_POLICY, roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10 } },
-    { captureStore, observeUnderLock: observe, keyBytes: () => Buffer.alloc(32, 7) });
+    { captureStore, observeUnderLock: observe, keyBytes: () => key });
+    const code = deriveHumanCode(initial, "approve", key);
+    assert.equal(authority.verifyAndCommit({ action: "approve", requestId: "approve", code }).kind, "committed");
+    Object.assign(selection, { phase: "fill", revision: 1 });
     record = path.join(layout.authority, "human-authority.json");
     return true;
   } }), "history-checked");
@@ -106,6 +111,10 @@ filters = {"platform": "Linux", "arch": "x86_64", "filter_bytes": seccomp["secco
     "probe": {"status": "ok", "seccomp_mode": 2, "parent_filters": 0, "probe_filters": 1, "vsock_errno": seccomp["EAFNOSUPPORT"],
               "io_uring_errno": seccomp["ENOSYS"], "cleanup": "stopped"}}
 isolation = {name: {"ok": True} for name in ("interop", "mnt", "session_bus", "browser_opener")}
+display = {"platform": "Linux",
+    "display_vars": {"sandbox": [], "control": {"injected": ["DISPLAY", "WAYLAND_DISPLAY"], "observed": ["DISPLAY", "WAYLAND_DISPLAY"]}},
+    "display_paths": {"checked": ["/tmp/.X11-unix", "/mnt/wslg"], "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "control_present": True},
+    "abstract_probe": {"status": "ok", "sandbox_errno": 111, "control_result": "connected"}, "cleanup": "stopped"}
 
 def ok(c):
     return {"phase": c.phase, "ok": True}
@@ -143,7 +152,7 @@ def authority(c, **binding):
     os.close(write)
     state = {k: v for k, v in selection.items() if k != "authorityInstanceId"}
     c.publish({"process": stage.authority, "stage": stage, "updates": updates,
-               "binding": {**state, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None, **binding}})
+               "binding": {**state, "protocolVersion": 2, "approvedVersion": state["reviewVersion"], "approvedCaptureVersion": state["captureVersion"], **binding}})
     return ok(c)
 def console(c, **changes):
     """A stand-in process on the real stage_console."""
@@ -177,21 +186,16 @@ def real(**host):
                 "generation": generation, "updates": authority["updates"]}
     return {
         "preflight": load("launcher-preflight")["make_preflight"](expected_receipt=host["receipt"], observe_runtime=lambda p, c: receipt,
-            observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, node_path=D["node"],
+            observe_seccomp=lambda c: filters, observe_isolation=lambda c: isolation, observe_display=lambda c: display, node_path=D["node"],
             excluded_roots=(base + "/store", base + "/project"), allow_self_owned_node=True,
             browser_path=host["browser"], allow_self_owned_browser=True),
         "directories": load("launcher-directories")["make_directories"](store_parent=base + "/store", project=base + "/project",
             scratch_parent=D["home"], private_parent=host["private"]),
-        "history": patient(load("launcher-history")["make_history"])(lambda c: host["pins"], helper=tools + "/helper.mjs"),
+        "history": load("launcher-history")["make_history"](lambda c: host["pins"], helper=tools + "/helper.mjs"),
         "readiness": load("launcher-readiness")["make_adapter"](for_readiness, noninteractive=True),
         "listener": load("launcher-listener")["make_adapter"](for_listener),
         "browser": load("launcher-browser")["make_adapter"]()}
 
-# A busy disk can hold the syncs that close the lease for longer than the launcher's 2 s.
-m["rehearse_launcher"].__globals__["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-def patient(make_history):
-    make_history.__globals__["_RELEASE_SECONDS"] = 7.5
-    return make_history
 def lease(status=None):
     """The project's enrollment record, after settling it as an operator would if it has this status."""
     name, = os.listdir(tools + "/index")
@@ -309,8 +313,8 @@ other = {**D["pins"], "selection": {**D["pins"]["selection"], "authorityInstance
 refused("preflight", "evidence-invalid", "not-started", host={"receipt": {**receipt, "fingerprint_sha256": "0" * 64}})
 refused("directories", "evidence-invalid", "not-started", host={"private": "/usr"})
 refused("history", "evidence-invalid", host={"pins": other})
-refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=1))
-refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion="0" * 64))  # Readiness can't see this field.
+refused("readiness", "evidence-invalid", console=lambda c: console(c, revision=2))
+refused("listener", "step-failed", authority=lambda c: authority(c, approvedVersion=None))  # Readiness can't see this field.
 refused("preflight", "prerequisite-unavailable", "not-started", host={"browser": tools + "/missing"})
 refused("preflight", "evidence-invalid", "not-started", host={"browser": tools + "/browser.py"})  # A script.
 refused("browser", "evidence-invalid", authority=updating)

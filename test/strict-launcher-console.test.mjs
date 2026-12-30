@@ -169,6 +169,15 @@ def valid_seccomp():
 def valid_isolation():
     return {k: {"ok": True} for k in ("interop", "mnt", "session_bus", "browser_opener")}
 
+def valid_display():
+    return {
+        "platform": "Linux",
+        "display_vars": {"sandbox": [], "control": {"injected": ["DISPLAY", "WAYLAND_DISPLAY"], "observed": ["DISPLAY", "WAYLAND_DISPLAY"]}},
+        "display_paths": {"checked": ["/tmp/.X11-unix", "/mnt/wslg"], "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "control_present": True},
+        "abstract_probe": {"status": "ok", "sandbox_errno": 111, "control_result": "connected"},
+        "cleanup": "stopped",
+    }
+
 def make_dirs():
     base = tempfile.mkdtemp(prefix="cp-", dir=DATA["storeBase"])
     store_parent = os.path.join(base, "sp")
@@ -189,6 +198,7 @@ def make_ok_preflight(node_bin=None, node_sha=None, allow_self=True):
         observe_runtime=lambda p, c: receipt_from_obs(base_obs(ns)),
         observe_seccomp=lambda c: valid_seccomp(),
         observe_isolation=lambda c: valid_isolation(),
+        observe_display=lambda c: valid_display(),
         node_path=nb,
         allow_self_owned_node=allow_self,
         browser_path=nb,
@@ -475,6 +485,14 @@ def listener_check(c):
     st_out = read_until(term.master.fileno(), b"Phase skeleton")
     assert b"revision 0." in st_out, st_out
 
+    # A skeleton launch cannot permanently revoke the session before fill.
+    write_all(term.master.fileno(), b"help\r")
+    help_text = read_until(term.master.fileno(), b"without approving.")
+    assert b"reshape" not in help_text and b" end" not in help_text, help_text
+    for line in (b"end\r", b"yes\r", b"reshape K7M2-QX9D\r"):
+        write_all(term.master.fileno(), line)
+        assert b"Unknown command" in read_until(term.master.fileno(), b"Unknown command")
+
     # Multi-line bracketed paste is refused atomically without committing.
     write_all(term.master.fileno(), b"\x1b[200~approve K7M2-QX9D\rstatus\x1b[201~\r")
     rej = read_until(term.master.fileno(), b"Input refused:")
@@ -589,10 +607,11 @@ with open(child_script, "w", encoding="utf-8") as fh:
         "rc = runtime_mod['receipt_from_observations'](obs)\n"
         "sc_obs = {'platform':'Linux','arch':'x86_64','filter_bytes':seccomp_mod['seccomp_program'](),'seccomp_supported':True,'probe':{'status':'ok','seccomp_mode':2,'parent_filters':0,'probe_filters':1,'vsock_errno':seccomp_mod['EAFNOSUPPORT'],'io_uring_errno':seccomp_mod['ENOSYS'],'cleanup':'stopped'}}\n"
         "iso = {k:{'ok':True} for k in ('interop','mnt','session_bus','browser_opener')}\n"
+        "disp = {'platform':'Linux','display_vars':{'sandbox':[],'control':{'injected':['DISPLAY','WAYLAND_DISPLAY'],'observed':['DISPLAY','WAYLAND_DISPLAY']}},'display_paths':{'checked':['/tmp/.X11-unix','/mnt/wslg'],'sandbox_errnos':{'/tmp/.X11-unix':2,'/mnt/wslg':2},'control_present':True},'abstract_probe':{'status':'ok','sandbox_errno':111,'control_result':'connected'},'cleanup':'stopped'}\n"
         "enr = object()\n"
         "def ok(c): return {'phase': c.phase, 'ok': True}\n"
         "ad = {p: ok for p in launcher['PHASES']}\n"
-        "ad['preflight'] = preflight_mod['make_preflight'](expected_receipt=rc, observe_runtime=lambda p,c: rc, observe_seccomp=lambda c: sc_obs, observe_isolation=lambda c: iso, node_path=DATA['nodeBin'], allow_self_owned_node=True, browser_path=DATA['nodeBin'], allow_self_owned_browser=True)\n"
+        "ad['preflight'] = preflight_mod['make_preflight'](expected_receipt=rc, observe_runtime=lambda p,c: rc, observe_seccomp=lambda c: sc_obs, observe_isolation=lambda c: iso, observe_display=lambda c: disp, node_path=DATA['nodeBin'], allow_self_owned_node=True, browser_path=DATA['nodeBin'], allow_self_owned_browser=True)\n"
         "ad['directories'] = dirs_mod['make_directories'](store_parent=DATA['sp'], project=DATA['pj'], scratch_parent=DATA['sc'], private_parent=DATA['pr'], first_enrollment=True, check_history=lambda *a: None)\n"
         "ad['history'] = lambda c: (c.publish({'enrollment':enr,'selection':SEL}), ok(c))[1]\n"
         "def auth(c):\n"
@@ -756,20 +775,18 @@ r = rehearse(make_adapters(base, select_fn=lambda c: {"stage": object(), "termin
 assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
 assert _bad_stage_called == [], "factory must not run on bad stage"
 
-# Already-used/closed stage owns and closes any factory-acquired terminal before test cleanup.
+# Close at handoff, after the live-authority check and terminal acquisition.
+# Closing during selection also sends EOF to the authority, letting its exit
+# preempt the closed-stage refusal. The dead-authority case is tested below.
 base, sp, pj, sc, pr = make_dirs()
 _terms = []
-def closed_stage_select(c):
-    s = c.published("authority")["stage"]
-    s.close()
-    def open_t():
-        t = PrivateTerminal.open()
-        _terms.append(t)
-        return t
-    return {"stage": s, "terminal": open_t}
+def close_at_handoff(stage, launch_console, **options):
+    stage.close()
+    return stage_console(stage, launch_console, **options)
 try:
-    r = rehearse(make_adapters(base, select_fn=closed_stage_select))
-    assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
+    r = rehearse(make_adapters(base, stage_fn=close_at_handoff, ptys=_terms))
+    assert (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), r
+    assert len(_terms) == 1
     assert _terms[0].slave.closed and _terms[0].master.closed, "terminal not closed on closed stage"
 finally:
     for _t in _terms:
@@ -1178,6 +1195,27 @@ assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
 });
 
+t("an unused gate closes after proven exits, even when a possible write keeps the files", (node, base) => {
+  runPy(String.raw`
+for opened in (False, True):
+    base, sp, pj, sc, pr = make_dirs()
+    kept = []
+    def unused(c):
+        gen = c.published("console")
+        cells = dict(zip(gen.accept_input.__code__.co_freevars, gen.accept_input.__closure__))
+        kept.append((gen, cells["gate"].cell_contents))
+        assert not kept[0][1]["write"].closed and not kept[0][1]["flush"].closed
+        # The attempt counts even if the signal never reaches the console's own gate.
+        assert not opened or c.accept_input(lambda: False) is False
+        return {"phase": "readiness", "ok": False, "code": "step-failed"}
+    res = rehearse(make_adapters(base, readiness_fn=unused))
+    assert (res["phase"], res["code"], res["cleanup"]) == (
+        ("readiness", "store-outcome-unknown", "retained") if opened else ("readiness", "step-failed", "stopped")), res
+    assert bool(os.listdir(sc)) == opened and bool(os.listdir(pr)) == opened, "only a possible write keeps the files"
+    assert all(kept[0][1][key].closed for key in ("read", "write", "flush")), ("the gate stayed open", opened)
+`, node, base);
+});
+
 t("refused readiness, dead-peer accept_input, malformed gate frames, and premature gate leave input closed", (node, base) => {
   runPy(String.raw`
 before = held_fds()
@@ -1343,6 +1381,11 @@ assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 
 t("launch_report reflects revoked admissions after end -> yes", (node, base) => {
   runPy(String.raw`
+# Ending a session requires the ordinary, already approved fill path.
+STATE.update(phase="fill", revision=1, approvedVersion=STATE["reviewVersion"],
+             approvedCaptureVersion=STATE["captureVersion"])
+AUTH_STATE.update(STATE)
+SELECTION.update(phase="fill", revision=1)
 before = held_fds()
 base, sp, pj, sc, pr = make_dirs()
 ptys, seen = [], {}
