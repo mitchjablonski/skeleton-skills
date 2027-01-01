@@ -544,6 +544,55 @@ Never expire locks or infer success from a subsequent read. A release can fail
 after its lock disappears. The host still needs to carry this uncertainty
 across processes before attaching the adapter.
 
+#### Enrollment reconciliation (read-only, unattached)
+
+`lib/strict-launcher-reconcile.mjs` provides `inspectLauncherReconciliation`
+and `formatReconciliationReport` for outside-host diagnostics only.
+`RECONCILE_MUTATION_ENABLED` is `false`: no mutation, lock removal, directory
+creation, storage repair, or `fsync` runs during inspection, and mutating
+actions stay disabled until Claude and Codex agree how host shutdown proof
+binds the exact observed attempt/lease and processes.
+
+- An unobservable lock (`locked: null` or failed directory check) is reported
+  as `unknown`, never inferred unlocked, and fails closed.
+- After inspecting project identity, history, locks, and authority, the
+  enrollment record and its lock are read a second time. If either changed
+  (or the second read failed), inspection returns `changed-during-inspection`
+  with retry guidance instead of reporting two moments as one. Even two
+  matching reads do not prove shutdown or authorize a write.
+- A held history lock (`.authority-lock` or `.approval-lock`) on a pinned
+  enrolling, `closed`, `open`, or `ended` record is reported as
+  `hold-history-locked` (a writer may be in progress; retry without removing
+  locks) rather than a drift or mismatch. Unpinned `enrolling` records with
+  existing `history-v1` continue to report `block-abort-unpinned-history`.
+- Unreadable enrollment records advise trying the inspection again before
+  treating the result as an incident, because a healthy write may be in
+  progress. Absent-history observations use `observed-*` names
+  (`observed-unpinned-enrollment-absent-history`,
+  `observed-pinned-enrollment-absent-history`) and say "observed absent"
+  rather than implying permission to act.
+- Matching `closed` and pinned `enrolling` states are factual observations
+  only (`observed-closed-match`, `observed-pinned-enrollment-match`). An
+  unlocked exact match never proves the last write or lock release was
+  acknowledged and does not verify mount approval, capture bytes, or
+  predecessor stop receipts; launch still requires independent host
+  confirmation and locked protected-history verification.
+- Any existing `storeParent/history-v1` entry (including an empty directory,
+  file, or symlink) or uncertain absence blocks abort while the enrolling
+  record continues to block new enrollment. Preserve the index and history
+  untouched and seek outside-host recovery; never adopt, move, rename, or
+  delete them.
+- `ended` states remain diagnostic (`observed-ended-revoked-match`,
+  `diagnostic-ended-authority-mismatch`, `diagnostic-ended-mismatch`).
+  Mismatched revoked authority identity or selection context is distinguished,
+  and successor enrollment still requires independent verification of durable
+  stop evidence against `stopPins`.
+- For successor attempts, `savedStop` is not the previous `ended` record;
+  recommendations never promise rollback to it.
+- For an `open` lease, a newer authority revision is never inferred as settled;
+  those cases stay diagnostic pending a separate recovery proof.
+- `strictState` remains `unverified`.
+
 **Questions for Codex.** The numbers are fixed, because #75 refers to them.
 
 Blocks attaching this slot:
