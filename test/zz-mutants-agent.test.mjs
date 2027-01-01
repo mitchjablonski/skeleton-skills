@@ -8,7 +8,7 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const S = 'lib/strict-launcher-agent-stop.py', G = 'lib/strict-protected-generation.py', L = 'lib/strict-launcher.py',
   C = 'lib/strict-launcher-console.py', N = 'lib/strict-control-session.mjs', K = 'lib/strict-control-console.mjs', A = 'lib/strict-launcher-agent.py',
-  R = 'lib/strict-stop-receipt-store.mjs', P = 'lib/strict-launcher-stop-store.py', H = 'lib/strict-protected-history.mjs', U = 'lib/strict-launcher-authority.py', W = 'lib/strict-launcher-authority-worker.mjs';
+  R = 'lib/strict-stop-receipt-store.mjs', Q = 'lib/strict-supervisor-handoff.py', P = 'lib/strict-launcher-stop-store.py', H = 'lib/strict-protected-history.mjs', U = 'lib/strict-launcher-authority.py', W = 'lib/strict-launcher-authority-worker.mjs';
 function copy(edits) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mut-'));
   for (const name of fs.readdirSync(ROOT)) if (!['.git', 'node_modules'].includes(name)) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
@@ -46,3 +46,5 @@ agent('no recheck after registration', ' or unready()\n', '\n');
 agent('unknown registration releases', 'type(run.stops.register(context.remaining())) is not int', 'run.stops.register(context.remaining()) == "never"');
 agent('tombstone not required', ' or run.stops.retire(observed, context.remaining()) is not True', ' or run.stops.retire(observed, context.remaining()) == "never"');
 agent('proof of another namespace', ' or proof.namespace is not namespace:', ':');
+agent('helpers not owned', '        context.own_child(lambda: run.stops.helpers, _kill_all, _all_gone, lasting=False)\n', '');
+agent('helper still there counts as gone', 'all(process.poll() is not None for process in helpers)', 'True');

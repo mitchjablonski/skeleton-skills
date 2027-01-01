@@ -8,7 +8,7 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const S = 'lib/strict-launcher-agent-stop.py', G = 'lib/strict-protected-generation.py', L = 'lib/strict-launcher.py',
   C = 'lib/strict-launcher-console.py', N = 'lib/strict-control-session.mjs', K = 'lib/strict-control-console.mjs', A = 'lib/strict-launcher-agent.py',
-  R = 'lib/strict-stop-receipt-store.mjs', P = 'lib/strict-launcher-stop-store.py', H = 'lib/strict-protected-history.mjs', U = 'lib/strict-launcher-authority.py', W = 'lib/strict-launcher-authority-worker.mjs';
+  R = 'lib/strict-stop-receipt-store.mjs', Q = 'lib/strict-supervisor-handoff.py', P = 'lib/strict-launcher-stop-store.py', H = 'lib/strict-protected-history.mjs', U = 'lib/strict-launcher-authority.py', W = 'lib/strict-launcher-authority-worker.mjs';
 function copy(edits) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mut-'));
   for (const name of fs.readdirSync(ROOT)) if (!['.git', 'node_modules'].includes(name)) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
@@ -43,7 +43,7 @@ const real = (name, file, from, to, which) => mutant(name, file, from, to, REAL,
 real('stale active generation taken over', R, '        record.activeGeneration !== null) return null;\n    const seq = safeInt(record.highestGeneration + 1,', '        false) return null;\n    if (record.activeGeneration !== null) return record.activeGeneration;\n    const seq = safeInt(record.highestGeneration + 1,', 'claim');
 real('unpinned store', R, '    if (!Object.hasOwn(record, "enrollmentNonce") || stopStoreInstanceId(record, record.enrollmentNonce) !== instanceId ||\n        record.activeGeneration !== null) return null;', '    if (record.activeGeneration !== null) return null;', 'claim');
 real('registration repeated', P, '        if operation in self._done:', '        if False:', 'claim');
-real('stop store keeps the fixed limit', P, 'frame.encode(), seconds=seconds)', 'frame.encode())', 'slow');
+real('stop store keeps the fixed limit', P, 'frame.encode(), seconds=seconds, ', 'frame.encode(), ', 'slow');
 real('asked with no time left', P, '        if not seconds > 0:', '        if False:', 'claim');
 real('another generation retired', P, ' or observed["generationSequence"] != self.sequence', '', 'claim');
 real('frame alone finalizes', U, 'history != ("history-ended" if ended else "history-checked")', 'False', 'final');
@@ -55,3 +55,7 @@ real('partial frame treated as none', A, 'ending not in ("absent", "ended")', 'F
 real('wrong retirement schema', A, '(_ENDED if ended else "strict-launcher-authority-retirement/v1")', '"strict-launcher-authority-retirement/v1"', 'final');
 real('capture outcome ignored', A, 'found["captureVersion"] if found["outcome"] == "captured" else None', 'found.get("captureVersion", "a" * 64)', 'final');
 real('request custody not confirmed', A, 'retain_request=lambda _, sent: run.stops.retain(sent, context.remaining())', 'retain_request=lambda _, sent: True', 'final');
+real('helper kept only after the call', Q, '        helpers.append(start())\n        return helpers[-1]\n', '        made = start()\n        signal.pthread_sigmask(signal.SIG_SETMASK, before)\n        helpers.append(made)\n        return made\n', 'slow');
+real('helper dropped while it may still run', Q, "                raise StopUnproven('stop-writer-cleanup-unproven') from exc\n", "                helpers.remove(process)\n                raise StopUnproven('stop-writer-cleanup-unproven') from exc\n", 'slow');
+real('store helpers not kept', P, ', helpers=self.helpers)', ')', 'slow');
+real('receipt writer not kept', Q, ', helpers=self._helpers)', ')', 'final');
