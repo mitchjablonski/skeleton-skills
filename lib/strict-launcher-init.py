@@ -69,3 +69,39 @@ def waiting_init(pid, pidfd):
         return {"addedFilters": added, "noInheritedEnvironment": clean, "descriptors": descriptors}
     except (OSError, ValueError, OverflowError):
         return None
+
+
+def _started(proc):
+    # comm may contain spaces, closing parentheses and newlines.
+    return int((proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19])
+
+
+def worker_identity(init, pid, pidfd):
+    """Check the host's candidate worker against its previously verified InitPin.
+
+    Both pidfds are borrowed and must remain open. The caller owns the closed
+    worker gate and identifies the trusted stub. This checks process identity
+    only, never readiness, executable provenance, or permission to release.
+    """
+    try:
+        if (type(init.started) is not int or init.started < 0 or pid == init.pid
+                or not _live(init.pid, init.pidfd) or not _live(pid, pidfd)):
+            return None
+        parent = Path("/proc") / str(init.pid)
+        worker = Path("/proc") / str(pid)
+        if (_started(parent) != init.started
+                or _field((parent / "status").read_bytes(), b"NSpid") != [str(init.pid).encode(), b"1"]
+                or os.readlink(parent / "ns/pid") != init.pid_namespace
+                or os.readlink(worker / "ns/pid") != init.pid_namespace):
+            return None
+        status = (worker / "status").read_bytes()
+        nested = _field(status, b"NSpid")
+        started = _started(worker)
+        if (len(nested) != 2 or nested[0] != str(pid).encode() or not nested[1].isdigit()
+                or int(nested[1]) <= 1 or _field(status, b"PPid") != [str(init.pid).encode()]
+                or _field(status, b"Tgid") != [str(pid).encode()] or started < init.started
+                or not _live(pid, pidfd) or not _live(init.pid, init.pidfd)):
+            return None
+        return {"pid": pid, "started": started, "namespacePid": int(nested[1])}
+    except (AttributeError, IndexError, OSError, ValueError, OverflowError):
+        return None
