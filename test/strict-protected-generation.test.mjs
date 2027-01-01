@@ -106,6 +106,9 @@ for bad in (frame[:-1], b"x", frame + b"x", frame * 2, b"E" + frame[1:]):
 assert report(close=False) == (None, "absent", "absent")
 assert report(frame, close=False) == (None, "invalid", "invalid")
 assert report(frame[:4], close=False) == (None, "invalid", "invalid")
+# Wrong bytes can never become the frame, so the launcher hears at once, not only at end of file.
+for bad in (b"x", b"E" + frame[1:], frame[:4] + b"x"):
+    assert report(bad, close=False) == ("invalid",) * 3, bad
 assert held() == before
 `);
 });
