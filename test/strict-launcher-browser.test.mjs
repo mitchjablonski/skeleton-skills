@@ -1037,6 +1037,7 @@ while True:
             open(path, "w").close()
         except OSError:
             pass
+    time.sleep(0.001)  # Without it, on a busy disk, it now and then wins every round for 5 seconds.
 """
 writer = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-c", code, own], stdout=subprocess.PIPE)
 try:
