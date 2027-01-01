@@ -1065,13 +1065,13 @@ m["rehearse_launcher"].__globals__["_DEADLINES"]["agent"] = 60
 launch(agent)`), { cwd: ROOT, env: {}, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
   const started = JSON.parse(String((await once(child.stdout, "data"))[0]));
-  const running = () => started.filter((pid) => { try { return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } });
+  const running = () => started.filter((pid) => { try { return !/\) [ZX] /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } });
   assert.equal(running().length, 3);
   child.kill("SIGKILL");
   await once(child, "exit");
   const deadline = performance.now() + 8000;
-  while (running().length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
-  const left = running();
+  let left;
+  while ((left = running()).length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
   for (const pid of left) process.kill(pid, "SIGKILL"); // started by this test
   assert.deepEqual(left, []);
   while (fs.readdirSync(path.join(given.base, "private")).length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
