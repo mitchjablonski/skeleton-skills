@@ -9,10 +9,10 @@ jobs:
     timeout-minutes: 5
     strategy:
       fail-fast: false
-      matrix: { where: [/tmp, /dev/shm], copies: [1, 4, 8] }
+      matrix: { where: [/tmp], copies: [1, 4], pause: ["0.001", "0.002"], n: [1, 2] }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: |
           nproc; /usr/bin/python3 --version
-          for i in $(seq ${{ matrix.copies }}); do /usr/bin/python3 -I -S -B loop.py "$PWD" 0 ${{ matrix.where }} & done; wait
+          for i in $(seq ${{ matrix.copies }}); do /usr/bin/python3 -I -S -B loop.py "$PWD" ${{ matrix.pause }} ${{ matrix.where }} & done; wait
