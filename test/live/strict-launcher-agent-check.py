@@ -95,6 +95,7 @@ def exercise(case, root):
     handles, releases, checks = [], [], []
     odd_exit, reached = [], []  # What exited() says once, straight after prove(); the odd cases that got there.
     claims, retired = [], []  # What each launch's stop store was asked for.
+    kept, released = [], []  # The stop store's own helpers, and what teardown released.
     proofs, stop_ended = [], []  # Per prove(): its deadline and what exited() then said. When each stop returned.
     group = case in ('active-loss', 'outside-reap', 'group-ending')
     group_stop, group_exited = load('pinned-exec')['_make_group_controls']()
@@ -132,6 +133,9 @@ def exercise(case, root):
             enrollment = runs[0].enrollment
         project = '2' if case == 'changed-project' and runs else '1'
         c.publish(dict(selection=selected, enrollment=enrollment, captures='store', projectIdentity={'ino': project}))
+        if case in stragglers:
+            c.own(lambda: 'lease', lambda _: released.append('lease') is None)
+            c.own_stream(lambda: 'pipes', lambda _: released.append(kept[0].poll()) is None)
         return ok(c)
 
     def authority(c):
@@ -317,6 +321,7 @@ def exercise(case, root):
             n = len(claims) + 1
             class Stops:
                 sequence, context = None, dict(projectId='project', sessionId='session', reviewRoundId='round')
+                helpers = kept
                 def register(self, seconds):
                     assert 0 < seconds <= 30
                     assert checks[-3:] == ['verify', *ready] and not handles[-1].release_attempted
@@ -324,6 +329,11 @@ def exercise(case, root):
                     claims.append(n)
                     if case == 'claim-raises':
                         raise OSError('reply lost')
+                    if case in stragglers:
+                        # Killed at its time limit, but not gone: at first, or ever.
+                        until = time.monotonic() + (0.3 if case == 'straggler-ends' else 60)
+                        kept.append(SimpleNamespace(kill=lambda: None, poll=lambda: -9 if time.monotonic() >= until else None))
+                        raise OSError('helper still there')
                     if case == 'claim-late':
                         os.kill(os.getpid(), signal.SIGALRM)
                     if case == 'claim-interrupted':
@@ -472,7 +482,7 @@ def exercise(case, root):
     steps['restart'] = check_restart
     late = case in ('outside-reap', 'none-until-late')  # These use up the stop budget, so make it small.
     result = launcher['rehearse_launcher'](steps, {'stop': 3} if late else {}, restarts=1,
-                                          exit_seconds=0.25 if case == 'outside-reap' else 10)
+                                          exit_seconds=0.25 if case == 'outside-reap' else 2 if case == 'straggler-stays' else 10)
     assert all(p.returncode is not None for p in children), case
     assert all(ns.gate.closed for ns in handles), case
     for child in children:
@@ -491,7 +501,9 @@ def exercise(case, root):
         assert not (root / 'ran-0').exists() and result['cleanup'] == 'stopped', (case, result)
         assert not claims, 'refused before registration'
     elif case in claimed:
-        assert (result['phase'], result['code'], result['cleanup']) == ('agent', 'store-outcome-unknown', 'retained'), (case, result)
+        assert (result['phase'], result['code'], result['cleanup']) == (
+            'agent', 'store-outcome-unknown', 'unproven' if case == 'straggler-stays' else 'retained'), (case, result)
+        assert released == ([-9] if case == 'straggler-ends' else []), (case, released)
         assert events == cycle[:4] and claims == [1] and not retired, (case, events)
         assert len(handles) == 1 and not releases and not handles[0].release_attempted, case
         assert not (root / 'ran-0').exists()
@@ -559,9 +571,10 @@ blocked = ('missing-worker', 'worker-gone', 'worker-changed', 'worker-new-init',
 bad_close = ('failed-close', 'truthy-close')
 uncertain_release = ('truthy-release', 'lost-release', 'interrupt-before-send', 'interrupt-after-send')
 ready = ['lease', 'current']
+stragglers = ('straggler-ends', 'straggler-stays')
 # The generation is registered, or may be, and the client never ran.
 claimed = ('claim-unknown', 'claim-raises', 'claim-late', 'claim-interrupted', 'claim-peer-loss', 'claim-swaps-pin',
-           'late-lease', 'late-window', 'late-pin')
+           'late-lease', 'late-window', 'late-pin', *stragglers)
 bad_exits = ('unproven', 'truthy-prove', 'truthy-exit', 'no-returncode', 'no-client-proof', 'foreign-proof')
 bad_tombstones = ('tombstone-raises', 'tombstone-truthy', 'tombstone-refused')
 bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'changed-binding', 'boolean-revision',
