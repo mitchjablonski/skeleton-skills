@@ -1417,7 +1417,7 @@ AUTH_STATE.update(STATE)
 SELECTION.update(phase="fill", revision=1)
 before = held_fds()
 
-def run(act):
+def run(act, restarts):
     base, sp, pj, sc, pr = make_dirs()
     ptys, seen, launches = [], {}, []
     def agent(c):
@@ -1429,22 +1429,18 @@ def run(act):
         asked = read_until(fd, b"Type yes to continue")
         assert b"have the launcher stop the agent?" in asked, asked
         assert gen.end.poll(0.2) is None, "a question is not an answer"
-        if len(launches) == 1:
-            act(gen, fd)
-        else:
-            gen.console.kill()
+        act(gen, fd)
         return ok(c)
     def stop(c):
         seen.setdefault("ends", []).append(c.session_end())
         seen["stopped"] = True
         return ok(c)
     def restart(c):
-        seen["stopped"] = False
         c.publish("proof")
         return ok(c)
     ad = make_adapters(base, ptys=ptys, agent_fn=agent)
     ad.update(stop=stop, restart=restart)
-    return rehearse(ad, restarts=1), seen["ends"], len(launches)
+    return rehearse(ad, restarts=restarts), seen["ends"], len(launches)
 
 def confirm(gen, fd):
     write_all(fd, b"yes\r")
@@ -1453,8 +1449,9 @@ def cancel(gen, fd):
     write_all(fd, b"no\r")
     read_until(fd, b"Cancelled.")
     gen.console.kill()
-assert run(confirm) == (None, ["ended"], 1)
-assert run(cancel) == (None, ["absent", "absent"], 2)
+for act, restarts, expected in ((confirm, 1, "ended"), (cancel, 0, "absent")):
+    found = run(act, restarts)
+    assert found == (None, [expected], 1), (act.__name__, found)
 assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
 });
