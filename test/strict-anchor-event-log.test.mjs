@@ -8,8 +8,7 @@ import { createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
 import { createAnchorRecovery } from "../lib/strict-anchor-recovery.mjs";
 import { MAX_ANCHOR_EVENT_LOG_BYTES, contextEvents, parseAnchorEventLog, serializeAnchorEventLog } from "../lib/strict-anchor-event-log.mjs";
 import { createAnchorEventLog, openAnchorFileStore } from "../lib/strict-anchor-file-store.mjs";
-import { anchorDirectory } from "./strict-anchor-file-fixture.mjs";
-import { storeTest } from "./ext4-store-root.mjs";
+import { anchorDirectory, anchorStoreTest } from "./strict-anchor-file-fixture.mjs";
 
 const ID = "a".repeat(64), T1 = "1".repeat(64), LOG = "c".repeat(64), CTX = "proj/s1";
 const authority = n => ({ journal: Array.from({ length: n }, (_, i) => ({ intent: { requestId: `r${i}` } })) });
@@ -59,7 +58,7 @@ test("the format accepts only exact events, and no prefix or single changed byte
   assert.deepEqual(contextEvents(list, CTX).map(event => event.repeats), [false, true, false, false, false]);
 });
 
-storeTest("the log is opt-in, created once, and kept per context", t => {
+anchorStoreTest("the log is opt-in, created once, and kept per context", t => {
   const dir = provision(t, 2);
   assert.throws(() => createAnchorRecovery(open(dir, FAST, { eventLogId: undefined }), { now: () => 1 }), /lacks checkEvents/);
   const before = fs.readFileSync(path.join(dir, "events"));
@@ -88,7 +87,7 @@ function logWithRoom(free) {
   return serializeAnchorEventLog(LOG, list);
 }
 
-storeTest("every event of an operation must fit before anything changes", t => {
+anchorStoreTest("every event of an operation must fit before anything changes", t => {
   const room = list => size([RETIRE, ...list].map(event => ({ contextKey: CTX, event }))) - size([{ contextKey: CTX, event: RETIRE }]);
   for (const [run, setup, need, changed] of [[retire, [0, true], room([CANCEL, RETIRE]), ["retired", 0, false]],
     [reanchor, [3, false], room([REANCHOR]), ["live", 1, false]]]) {
@@ -106,7 +105,7 @@ storeTest("every event of an operation must fit before anything changes", t => {
   }
 });
 
-storeTest("re-anchor checks the log before asking the human, and again before writing", t => {
+anchorStoreTest("re-anchor checks the log before asking the human, and again before writing", t => {
   for (const early of [true, false]) {
     const dir = provision(t, 3), file = path.join(dir, "events"); let asked = 0;
     if (early) fs.unlinkSync(file);
@@ -116,7 +115,7 @@ storeTest("re-anchor checks the log before asking the human, and again before wr
   }
 });
 
-storeTest("a missing, damaged, swapped or full log refuses recovery, changes nothing and is never repaired", t => {
+anchorStoreTest("a missing, damaged, swapped or full log refuses recovery, changes nothing and is never repaired", t => {
   const file = dir => path.join(dir, "events");
   const damage = {
     missing: dir => fs.unlinkSync(file(dir)), empty: dir => fs.writeFileSync(file(dir), ""),
@@ -158,7 +157,7 @@ function stopAt(n, renamed) {
   return io;
 }
 
-storeTest("recovery stopped at any sync or rename: the event comes first, and a re-run finishes without losing it", t => {
+anchorStoreTest("recovery stopped at any sync or rename: the event comes first, and a re-run finishes without losing it", t => {
   const rows = [["retire", retire, [0, true], ["cancel-pending", "retire"], ["retired", 0, false]],
     ["re-anchor", reanchor, [3, false], ["reanchor"], ["live", 1, false]]];
   for (const [name, run, setup, types, done] of rows) for (const renamed of [false, true]) {
@@ -183,7 +182,7 @@ storeTest("recovery stopped at any sync or rename: the event comes first, and a 
   }
 });
 
-storeTest("an event whose sync fails is an unknown outcome and stops the write it describes", t => {
+anchorStoreTest("an event whose sync fails is an unknown outcome and stops the write it describes", t => {
   const dir = provision(t, 2), s = open(dir); let armed = false, calls = 0;
   const failing = open(dir, { fsyncSync() { if (armed && ++calls === 2) throw Error("EIO"); } }); // 1: temp file, 2: directory
   assert.throws(() => retire({ ...failing, appendEvent(...args) { armed = true; try { failing.appendEvent(...args); } finally { armed = false; } } }),

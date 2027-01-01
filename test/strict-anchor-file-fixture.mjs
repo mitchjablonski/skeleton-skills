@@ -9,6 +9,12 @@ import { createAnchorDirectory, openAnchorFileStore } from "../lib/strict-anchor
 import { parseAnchorHead } from "../lib/strict-anchor-head.mjs";
 import { storeRoot, storeTest } from "./ext4-store-root.mjs";
 
+// The file store needs Linux directory fsync and refuses elsewhere.
+export const anchorStoreTest = (name, options, fn) => {
+  if (typeof options === "function") [options, fn] = [{}, options];
+  return storeTest(name, { ...options, skip: process.platform !== "linux" && "anchor file stores are Linux only" }, fn);
+};
+
 export function anchorDirectory(t) {
   const parent = fs.mkdtempSync(path.join(storeRoot(), "skel-anchor-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
@@ -48,5 +54,5 @@ function fileAnchor(t) {
 export const coordinatorFor = anchor => anchor.coordinator ?? createAnchorCoordinator(anchor);
 export const onBothStores = fake => (name, run) => {
   test(`${name} [fake store]`, () => run(fake));
-  storeTest(`${name} [file store]`, t => run(() => fileAnchor(t)));
+  anchorStoreTest(`${name} [file store]`, t => run(() => fileAnchor(t)));
 };

@@ -221,12 +221,16 @@ retiring, finds the same selection revoked under its locks. The launcher calls
 other's case. Nothing that only one side says is enough, and a report that isn't
 the exact frame refuses. Then, under one mutation and deadline:
 
-1. the authority's retirement proves the revocation and its own exit;
-2. the agent is stopped, and the init, the client and the wrapper proven gone;
+1. the authority's retirement proves the revocation and its own exit, for which it
+   has at most a third of the time left in the phase (10 of the 30 seconds);
+2. the agent is stopped whatever the answer, within two thirds of what is left then, and the init, the client and the wrapper proven gone;
 3. `host.final_capture(context, exit_proven, stage_fd, captures, approved)`, from
    `make_final_capture(node)`, stores the stopped stage;
 4. the stop store keeps the exact receipt request, and the receipt is written for
    the generation registered before release.
+
+The agent keeps running during step 1. Without a confirmed revocation in that time
+it is killed at once and steps 3 and 4 don't run.
 
 Nothing is retried. Any failure or missing client proof still forces the stop,
 records nothing more and reports `store-outcome-unknown`. The generation then

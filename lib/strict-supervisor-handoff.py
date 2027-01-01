@@ -138,6 +138,11 @@ class StopHandoff:
         self._unacknowledged_receipts = set()
         self._unacknowledged_callbacks = set()
 
+    def limit_stop(self, seconds):
+        """Shorten the stop's time once earlier work has used some of it. Never lengthens it.
+        With nothing left a fault stop still signals first, then stays unproven."""
+        self._stop_seconds = max(0, min(self._stop_seconds, seconds))
+
     def own(self, namespace, wrapper, *, finalization=None):
         if id(namespace) in self._owned or any(entry.wrapper is wrapper for entry in self._owned.values()):
             raise StopUnproven('namespace-already-owned')
