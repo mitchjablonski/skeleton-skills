@@ -320,7 +320,7 @@ owned lasting child exits, the person's confirmed end arrives, or a signal arriv
 launcher closes admission and runs `stop`. It then proves every owned exit
 itself. Nothing restarts after a confirmed or unreadable end. A confirmed end also
 makes the listener exit, which the launcher may see first, so after a lost child it
-waits up to 1.5 seconds for the frame. After a signal it takes only a frame that is
+waits up to 1.5 seconds for the frame, with admission already closed. After a signal it takes only a frame that is
 already there. `restart` runs only after that proof, and is followed by a new startup
 trace from `preflight`. If `restart` publishes no proof, it refuses with
 `evidence-invalid` before that. The proof will be a fresh, single-use
