@@ -159,7 +159,7 @@ def authority(operation, **args):
         owned.process = c.own_child(lambda: subprocess.Popen([D["node"]["path"], D["worker"]], stdin=owned.theirs, pass_fds=fds),
                                     owned.stop, owned.exited)
         pids.append(owned.process.pid)
-        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1], "stage": stage}, 10)
+        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1], "project": stage}, 10)
         theirs.close(); writer.close(); owned.theirs.close()
         body = json.dumps({"version": 1, "sequence": 1, "operation": operation, "args": args}, separators=(",", ":")).encode()
         console.settimeout(10)
@@ -175,16 +175,14 @@ for pid in pids:
 result = None`, { worker, code });
 }
 
-// The ordinary worker has no project to capture. The pinned store can prove
-// observation failed before publication and settle at its unchanged selection.
-test("the real authority settles unchanged after a mismatch and a capture refusal", t => {
+test("a real authority settles at the state it opened, or at the approval it committed", t => {
   real(t, String.raw`
 found, published = run(authority("verifyAndCommit", action="approve", requestId="miss", code="0000-0000"))
 assert replies == ["mismatch"] and found is None and removed == ["scratch"], (replies, found)
 assert published["selection"] == FIRST
 found, published = run(authority("verifyAndCommit", action="approve", requestId="approve", code=D["code"]))
-assert replies[1:] == ["refused"] and found is None and removed == ["scratch"], (replies, found)
-assert published["selection"] == FIRST, published`);
+assert replies[1:] == ["committed"] and found is None and removed == ["scratch"], (replies, found)
+assert published["selection"] == {**FIRST, "phase": "fill", "revision": 1}, published`);
 });
 
 test("the real approval authority refuses permanent end and settles unchanged", t => {

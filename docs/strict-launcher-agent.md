@@ -68,9 +68,11 @@ with the manifest, taken from the stored copy. Any refusal, including the
 deadline, returns None and leaves what was written. Never reuse that stage.
 `WorkspaceStage.bind_capture` measures the bytes again for admission.
 
-Interruptions are held from the worker's start until it is reaped. The
-phase's remaining time bounds the wait. Like the capture store, this does
-not defend against another process of the same user racing on the paths.
+Interruptions are held from the worker's start until it is reaped: for the
+phase's remaining time, and up to 2 seconds more after a SIGKILL. A worker
+that outlasts even that is left behind, so a refused stage may still have a
+writer. Like the capture store, this does not defend against another process
+of the same user racing on the paths.
 
 ### Capturing the stopped stage
 
@@ -91,6 +93,14 @@ with the capture store's own `put` and reads it back.
 It writes a marker line just before the store write. A timeout, kill or
 odd reply after that marker is an unknown outcome, never a failure that
 says nothing was saved. Without the marker, nothing reached the store.
+A worker that hasn't ended 2 seconds after SIGKILL is unknown too, and so
+is one whose pipe something else still holds open 2 seconds after that.
+
+A kill during the store write can leave that version with two links. The
+store then refuses every read and write of it, so trying again fails the
+same way until an operator removes the leftover temporary file.
+The worker checks files, not folders: an empty folder that the agent added
+isn't noticed. Publishing must not assume that the folders were checked.
 Only a captured version may go back to `record_finalization`, which
 expects the digest. Anything else leaves that callback unacknowledged.
 
