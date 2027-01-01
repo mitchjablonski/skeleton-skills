@@ -659,7 +659,7 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
     steps = {"preflight": preflight, "directories": directories, "history": adapter, "authority": phase, "console": console,
              "readiness": check["readiness"](select, noninteractive=True), "listener": peer, "browser": peer, **phases, "agent": agent}
     result = m["rehearse_launcher"](steps, restarts=restarts)
-    assert children() == [], children()
+    assert children() == [], (result, [(pid, open("/proc/%s/stat" % pid).read().split(") ")[-1][0], open("/proc/%s/cmdline" % pid).read()) for pid in children()])
     with open(D["record"]) as file:
         same = file.read() == changed[0] if changed else None
     return [result and [result[name] for name in ("phase", "code", "cleanup")], len(started), record()["status"], same]
@@ -764,27 +764,28 @@ ${body}`);
   const before = stops.read();
   // Not the pinned store, another round, or nothing registered: nothing is written.
   assert.deepEqual(python(String.raw`
-result = [refused(opened(instance="0" * 64).register), refused(opened(selection={"reviewRoundId": "other"}).register),
-          refused(lambda: (lambda s: s.retire(observed(s)))(opened()))]`), ["StopUnproven", "StopUnproven", false]);
+result = [refused(opened(instance="0" * 64).register, 20), refused(opened(selection={"reviewRoundId": "other"}).register, 20),
+          refused(lambda: (lambda s: s.retire(observed(s), 20))(opened())), refused(opened().register, 0), refused(opened().register, -1)]`),
+  ["StopUnproven", "StopUnproven", false, "RuntimeError", "RuntimeError"]);
   assert.deepEqual(stops.read(), before);
   // One claim per launch, and only its own generation can be retired.
   assert.deepEqual(python(String.raw`
 store = opened()
-result = [store.register(), refused(store.register), refused(store.retire, observed(store, generationSequence=2))]`),
+result = [store.register(20), refused(store.register, 20), refused(store.retire, observed(store, generationSequence=2), 20)]`),
   [1, "RuntimeError", false]);
   const stale = stops.read();
   assert.equal(stale.activeGeneration, 1);
   // registerGeneration(1) would accept this stale record as its own. A fresh launch must not.
   assert.deepEqual(stops.handle.registerGeneration(1), { generationSequence: 1, active: true });
-  assert.equal(python("result = refused(opened().register)"), "StopUnproven");
+  assert.equal(python("result = refused(opened().register, 20)"), "StopUnproven");
   assert.deepEqual(stops.read(), stale);
   // Once it is settled, the next number follows the stored highest one.
   assert.deepEqual(python(String.raw`
 store = opened()
 store.sequence = 1
-done = store.retire(observed(store))
+done = store.retire(observed(store), 20)
 after = opened()
-result = [done, after.register(), refused(after.retire, observed(after, members=[]))]`),
+result = [done, after.register(20), refused(after.retire, observed(after, members=[]), 20)]`),
   [true, 2, "StopUnproven"]);
   const last = stops.read();
   assert.deepEqual([last.highestGeneration, last.activeGeneration, last.retiredGenerations.length], [2, 2, 1]);
@@ -863,4 +864,37 @@ result = None`;
     assert.deepEqual(fs.readFileSync(f.record), before);
     assert.equal(f.launch("result = launch()"), "opened", "killed between commands, it leaves no lock");
   }
+});
+
+test("the stop store waits for the phase's time, and a late reply is unknown and never asked for again", t => {
+  // The claim is written at once. Only its reply takes 3 s, far longer than the patched fixed limit.
+  const claim = call => {
+    const f = authority(t), stops = f.stops(), { worker } = f.extra.stops;
+    fs.writeFileSync(worker, fs.readFileSync(worker, "utf8").replace("await import", `const write = fs.writeSync;
+mock.method(fs, "writeSync", (fd, text) => { if (fd === 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000); return write(fd, text); });
+await import`));
+    const result = f.launch(String.raw`
+opened = runpy.run_path("lib/strict-launcher-stop-store.py")["open_stop_store"]
+reply = opened.__globals__["_host_reply"]
+fixed, reply.__globals__["_WRITER_SECONDS"] = reply.__globals__["_WRITER_SECONDS"], 1
+store = opened(D["node"]["path"], D["plan"], D["binding"], D["stops"]["instance"], worker=D["stops"]["worker"])
+def ask(call, *args):
+    try:
+        return call(*args)
+    except Exception as error:
+        return type(error).__name__
+def unlimited():
+    return reply(D["node"]["path"], store._worker, [], json.dumps({"operation": "claim", "plan": D["plan"],
+                 "context": store.context, "instanceId": D["stops"]["instance"]}).encode())
+result = [fixed, ${call}]`);
+    return [result, stops.read().activeGeneration];
+  };
+  assert.deepEqual(claim("ask(store.register, 40), ask(store.register, 40)"), [[5, 1, "RuntimeError"], 1]);
+  assert.deepEqual(claim("ask(store.register, 1), ask(store.register, 40)")[0], [5, "StopUnproven", "RuntimeError"]);
+  // Called without a limit, as the receipt writer does, it keeps the fixed one.
+  assert.deepEqual(claim("ask(unlimited)")[0], [5, "StopUnproven"]);
+  const callers = fs.readdirSync(path.join(ROOT, "lib")).filter(name => name.endsWith(".py") &&
+    fs.readFileSync(path.join(ROOT, "lib", name), "utf8").includes("_host_reply(") );
+  assert.deepEqual(callers, ["strict-launcher-stop-store.py", "strict-supervisor-handoff.py"]);
+  assert.equal(fs.readFileSync(path.join(ROOT, "lib/strict-supervisor-handoff.py"), "utf8").split("seconds=").length, 2);
 });
