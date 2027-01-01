@@ -22,6 +22,14 @@ evidence contains the number of additional filters, the environment
 verdict and the three descriptor labels. No environment values or names
 of unexpected open files are reported.
 
+The same module offers `worker_identity(init, pid, pidfd)` for the next
+barrier. The launcher must identify the trusted waiting stub, keep its
+client gate closed and retain both pidfds. The observer checks for a live
+direct child of the pinned PID 1 in the same PID namespace. It returns
+the host PID, start tick and nested PID. Refuse on `None` or a changed
+identity. This check alone cannot establish which program is waiting or
+authorize a release. The launcher does not call it yet.
+
 This is one observation of a waiting process. The count cannot identify
 the installed filter. The host still has to pin the program it supplies,
 verify ancestry, mounts and isolation, keep the client gated and account
