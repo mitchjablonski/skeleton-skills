@@ -625,6 +625,7 @@ class End:
     def poll(self, seconds=0):
         return self.answer if time.monotonic() >= self.at else None
     def final(self, seconds=0):
+        assert admission == ["closed"], "still open while the end is awaited"
         self.waits.append(seconds)
         until = time.monotonic() + seconds
         while self.poll() is None and time.monotonic() < until:
@@ -632,7 +633,7 @@ class End:
         if self.answer == "raise":
             raise OSError("pipe")
         return self.poll() or "absent"
-seen, ends = [], []
+seen, ends, admission = [], [], []
 def run(end, *, lost=False):
     log.clear(); seen.clear(); ends.clear()
     def console(c):
@@ -646,6 +647,8 @@ def run(end, *, lost=False):
             raise AssertionError("accepted")
         return ok(c)
     def agent(c):
+        admission[:] = ["open"]
+        c.own_admission(lambda: admission.__setitem__(0, "closed") is None)
         child = start(c, "agent")
         if lost or len(ends) > 1:
             child.kill()

@@ -321,7 +321,7 @@ class _Supervisor:
         return self.end_report is not None and self.attempt(self.end_report.poll) in ("ended", "invalid")
 
     def settle_end(self):
-        """Read the end once, before admission closes. A signal never waits for it."""
+        """Read the end once, before `stop` runs. A signal never waits for it."""
         if self.end_report is not None:
             answer = self.attempt(self.end_report.final, 0 if self.pending else _END_SECONDS)
             self.session_end = answer if answer in ("ended", "absent") else "invalid"
@@ -378,10 +378,10 @@ class _Supervisor:
                 return self.refuse(code)
         while not self.pending and self.attempt(self.lost_child) is False and not self.end_seen():
             time.sleep(_POLL_SECONDS)
-        self.settle_end()
         self.phase = "stop"
         if not self.close_admissions():
             return self.refuse("step-failed")  # No stop writes while work may still be admitted.
+        self.settle_end()  # It may wait, so admission is closed by now.
         code = self.step("stop")
         if code is not None:
             return self.refuse(code)
