@@ -7,6 +7,7 @@ highest one, under the store's lock, and refuses if any generation is active,
 whoever registered it. Each call is made at most once: after a lost reply only
 an operator can tell what was written. Strict stays unverified.
 """
+from hashlib import sha256
 import json
 from pathlib import Path
 import runpy
@@ -52,6 +53,18 @@ class StopStore:
         reply = self._ask("retire", observed=observed)
         return (type(reply) is dict and set(reply) == {"retiredGeneration"}
                 and type(reply["retiredGeneration"]) is int and reply["retiredGeneration"] == self.sequence)
+
+    def enrollment(self):
+        """The fields of the handoff's FinalizationEnrollment for this generation."""
+        name = json.dumps(self._context, sort_keys=True, separators=(",", ":")).encode("ascii")
+        directory = self._plan["storeParent"] + "/stop-v1/" + sha256(name).hexdigest()
+        return (self._node, directory, *self._context.values(), self.sequence)
+
+    def retain(self, request):
+        """True once the host holds the exact receipt request, before its writer runs."""
+        reply = self._ask("retain", instanceId=self._instance, generationSequence=self.sequence,
+                          request=request.decode("ascii"))
+        return type(reply) is dict and reply == {"retainedRequest": sha256(request).hexdigest()}
 
 
 def open_stop_store(node, plan, selection, instance_id, *, worker=_WORKER):

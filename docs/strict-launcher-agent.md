@@ -172,7 +172,7 @@ Nothing creates the stop store or its pin at enrollment yet either.
    `settled` is true, `code` is null, and `binding` matches the ten fields
    reconstructed from the selection saved at admission. The original worker
    must also have exited with status zero. This live-only contract cannot
-   confirm an ended session.
+   confirm an ended session. The finalizing stop below has its own.
 4. Then the stop store records the generation's `checkpoint-restart`
    tombstone, from the same proof. It is not a receipt, names no capture and
    publishes nothing. Without it nothing can restart.
@@ -192,6 +192,35 @@ The launcher caller sets the restart count. Each transition needs its own proof.
 This path does not use a finalization receipt or call `StopHandoff.reopen`,
 which would stop and stage peers a second time. An in-memory token cannot
 authorize recovery after host death.
+
+### The finalizing stop
+
+`stop` finalizes only when both are true: the console reported the person's
+confirmed `end` on this generation's own pipe, and the original authority, while
+retiring, finds the same selection revoked under its locks. The launcher calls
+`retire(seconds, ended=True)` for that. Its reply has the schema
+`strict-launcher-ended-authority/v1`, and neither kind of retirement settles the
+other's case. Nothing that only one side says is enough, and a report that isn't
+the exact frame refuses. Then, under one mutation and deadline:
+
+1. the authority's retirement proves the revocation and its own exit;
+2. the agent is stopped, and the init, the client and the wrapper proven gone;
+3. `host.final_capture(context, exit_proven, stage_fd, captures, approved)`, from
+   `make_final_capture(node)`, stores the stopped stage;
+4. the stop store keeps the exact receipt request, and the receipt is written for
+   the generation registered before release.
+
+Nothing is retried. Any failure or missing client proof still forces the stop,
+records nothing more and reports `store-outcome-unknown`. The generation then
+stays active, or has a request with no confirmed receipt, until an operator
+reconciles it. A client that ends on SIGTERM with a nonzero status is one such case.
+
+Nothing restarts afterwards. The history release can close the lease only for a
+live session, so for now it stays open after a finalizing stop, and the launcher
+reports `store-outcome-unknown` even though the receipt is recorded. Publishing from
+the receipt is a separate step that doesn't exist here. If it uses intermediate
+captures computed from the approved and final ones, those are a derivation in a
+fixed order, never a history anyone observed.
 
 ### The stop owner
 
