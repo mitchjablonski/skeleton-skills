@@ -272,7 +272,7 @@ def make_phases(host=None):
                 observed = _HANDOFF["generation_retirement"](
                     run.stops.context, run.stops.sequence, path, proof, run.namespace.wrapper.returncode,
                     time.clock_gettime_ns(time.CLOCK_BOOTTIME))
-                # The tombstone is last of the writes: it lets the next launch register.
+                # The tombstone follows the worker's settled history: it lets the next launch register.
                 if not run.drain(context) or run.stops.retire(observed) is not True:
                     raise RuntimeError("unsettled history")
             if (host.retire(context, run.generation) is not True
