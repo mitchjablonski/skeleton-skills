@@ -109,3 +109,62 @@ with child() as (zombie, zombie_fd):
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
 });
+
+test("worker identity binds a live process to the pinned init before client release", {
+  skip: process.platform !== "linux",
+}, () => {
+  const result = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", String.raw`
+import os, runpy, subprocess, sys
+from pathlib import Path
+from unittest.mock import patch
+
+check = runpy.run_path("lib/strict-launcher-init.py")["worker_identity"]
+Pin = runpy.run_path("lib/strict-launcher-agent-stop.py")["InitPin"]
+parent = os.getpid()
+proc = Path("/proc") / str(parent)
+started = check.__globals__["_started"](proc)
+init = Pin(parent, os.pidfd_open(parent), started, os.readlink(proc / "ns/pid"), started)
+with subprocess.Popen([sys.executable, "-I", "-S", "-c", "input()"], stdin=subprocess.PIPE) as child:
+    pid = child.pid
+    fd = os.pidfd_open(pid)
+    try:
+        # Real parent, child, pidfds, namespace links and start ticks. Only
+        # simulate the inner pid column so CI needs no unshare privilege.
+        read = Path.read_bytes
+        path = Path("/proc") / str(pid)
+        def nested(p):
+            data = read(p)
+            if p == path / "status":
+                data += extra
+            if p == proc / "status" or p == path / "status":
+                tag = b"1" if p == proc / "status" else inner
+                return b"\n".join(line.split()[0]+b"\t"+p.parent.name.encode()+b"\t"+tag
+                    if line.startswith(b"NSpid:") else line for line in data.split(b"\n"))
+            return data
+        with patch.object(Path, "read_bytes", nested):
+            inner, extra = b"2", b""
+            assert check(init, pid, fd) == {"pid":pid, "started":check.__globals__["_started"](path), "namespacePid":2}
+            assert check(init, pid, init.pidfd) is None
+            assert check(init._replace(pidfd=fd), pid, fd) is None
+            assert check(init._replace(started=started+1), pid, fd) is None
+            assert check(init._replace(pid_namespace="pid:[0]"), pid, fd) is None
+            assert check(init, parent, init.pidfd) is None
+            for extra in (b"\nPPid: 1\n", b"\nTgid: 1\n"):
+                assert check(init, pid, fd) is None
+            extra = b""
+            for inner in (b"1", b"0", b"2 3", b"x", b"2\nNSpid: 1 2"):
+                assert check(init, pid, fd) is None
+            inner = b"2"
+            child.kill()
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            assert check(init, pid, fd) is None
+    finally:
+        child.kill()
+        os.close(fd)
+        os.close(init.pidfd)
+`], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)), env: {}, encoding: "utf8", timeout: 30_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});

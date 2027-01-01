@@ -1,0 +1,28 @@
+{
+  "request": {
+    "context": {
+      "projectId": "vector-project",
+      "sessionId": "session:1",
+      "reviewRoundId": "round.1"
+    },
+    "generationSequence": 12,
+    "captureChain": [
+      "2687f86ed6784b8a5fca36e6c468e12aa44dc3c7e8137e3160d1a95079bdcd02",
+      "a4888af4e46c129c695ee32775a8c233f113c82e7cd4e6fd3cbb1fda5659f36a",
+      "2443630b4620165c8b173e7265e17526fe2787ae594364dd6d839ad58f2fc007"
+    ],
+    "fills": [
+      {
+        "path": "src/caf\u00e9/e\u0301-\u65e5\u672c\u8a9e.js",
+        "fenceId": "1"
+      },
+      {
+        "path": "src/\ud83e\udded \"q\"\\\u2028.js",
+        "fenceId": "step-2"
+      }
+    ],
+    "coveragePolicyVersion": "823412d1eacb67956220e532959f0104603057c88704863ca38e7cd188fda812",
+    "publicationId": "publication:vector"
+  },
+  "requestId": "publish-request:e05fe8a46d8440c26503f9f317a562fce29a241733b431a71d0ab1a386a89386"
+}
