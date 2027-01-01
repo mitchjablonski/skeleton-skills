@@ -1,9 +1,9 @@
 // #75: the production selectors for console, readiness and listener. Each case starts
 // from one valid set of published values and changes exactly one thing. Not attached.
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -164,7 +164,7 @@ test("production selectors pass on published values only, and refuse anything el
 });
 
 test("the selectors take nothing from the environment, arguments or a test allowance", () => {
-  const source = fs.readFileSync(`${ROOT}lib/strict-launcher-selectors.py`, "utf8");
+  const source = readFileSync(`${ROOT}lib/strict-launcher-selectors.py`, "utf8");
   for (const banned of ["os.environ", "sys.argv", "getenv", "noninteractive", "allow_self_owned", "pendingNotes\": True"]) {
     assert.equal(source.includes(banned), false, banned);
   }
