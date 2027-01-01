@@ -499,6 +499,22 @@ binds the exact observed attempt/lease and processes.
 
 - An unobservable lock (`locked: null` or failed directory check) is reported
   as `unknown`, never inferred unlocked, and fails closed.
+- After inspecting project identity, history, locks, and authority, the
+  enrollment record and its lock are read a second time. If either changed
+  (or the second read failed), inspection returns `changed-during-inspection`
+  with retry guidance instead of reporting two moments as one. Even two
+  matching reads do not prove shutdown or authorize a write.
+- A held history lock (`.authority-lock` or `.approval-lock`) on a pinned
+  enrolling, `closed`, `open`, or `ended` record is reported as
+  `hold-history-locked` (a writer may be in progress; retry without removing
+  locks) rather than a drift or mismatch. Unpinned `enrolling` records with
+  existing `history-v1` continue to report `block-abort-unpinned-history`.
+- Unreadable enrollment records advise trying the inspection again before
+  treating the result as an incident, because a healthy write may be in
+  progress. Absent-history observations use `observed-*` names
+  (`observed-unpinned-enrollment-absent-history`,
+  `observed-pinned-enrollment-absent-history`) and say "observed absent"
+  rather than implying permission to act.
 - Matching `closed` and pinned `enrolling` states are factual observations
   only (`observed-closed-match`, `observed-pinned-enrollment-match`). An
   unlocked exact match never proves the last write or lock release was
