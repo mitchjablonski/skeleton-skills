@@ -10,8 +10,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { anchorHeadOf, serializeAnchorHead } from "../lib/strict-anchor-head.mjs";
 import { createAnchorCoordinator } from "../lib/strict-anchor-coordinator.mjs";
 import { createAnchorDirectory, openAnchorFileStore } from "../lib/strict-anchor-file-store.mjs";
-import { anchorDirectory } from "./strict-anchor-file-fixture.mjs";
-import { storeTest } from "./ext4-store-root.mjs";
+import { anchorDirectory, anchorStoreTest } from "./strict-anchor-file-fixture.mjs";
 
 const ID = "a".repeat(64), OTHER = "b".repeat(64), T1 = "1".repeat(64), CTX = "../proj/s1", LOCK = ".anchor-lock";
 const authority = n => ({ journal: Array.from({ length: n }, (_, i) => ({ intent: { requestId: `r${i}` } })) });
@@ -29,7 +28,7 @@ const enroll = (dir, io) => createAnchorCoordinator(open(dir, {}, io)).enroll({ 
   initialRecord: authority(0), storeAbsent: () => true, create: () => assert.fail("must not create"), prove() {} });
 const code = value => error => { assert.equal(error.code, value, error.stack); return true; };
 
-storeTest("names are hashed, files private, absence is null, and calls need the lock and the binding", t => {
+anchorStoreTest("names are hashed, files private, absence is null, and calls need the lock and the binding", t => {
   const dir = anchorDirectory(t), s = open(dir);
   for (const call of [() => s.readEntry(ID), () => s.readPending(CTX), () => s.readLiveEntries(CTX), () => s.writeEntry(CTX, live(0)),
     () => s.writePending(CTX, PENDING), () => s.clearPending(CTX, PENDING)]) assert.throws(call, code("ANCHOR_REFUSED"));
@@ -68,7 +67,7 @@ storeTest("names are hashed, files private, absence is null, and calls need the 
   for (const over of [{ contextKey: "" }, { contextKey: "a\0b" }, { kind: "other" }]) assert.throws(() => open(dir, over), code("ANCHOR_REFUSED"));
 });
 
-storeTest("corrupt, oversized, mismatched or unsafe files refuse and are not rewritten (vector 20)", t => {
+anchorStoreTest("corrupt, oversized, mismatched or unsafe files refuse and are not rewritten (vector 20)", t => {
   const edit = change => file => fs.writeFileSync(file, change(fs.readFileSync(file)));
   const json = change => edit(bytes => JSON.stringify(change(JSON.parse(bytes))));
   const replaceWith = make => file => { fs.renameSync(file, path.join(path.dirname(path.dirname(file)), "moved")); make(file); };
@@ -102,7 +101,7 @@ storeTest("corrupt, oversized, mismatched or unsafe files refuse and are not rew
   assert.throws(() => count(dir), code("ANCHOR_REFUSED"));
 });
 
-storeTest("a corrupt sibling, a leftover temp and an unsynced name are never read as absent or durable", t => {
+anchorStoreTest("a corrupt sibling, a leftover temp and an unsynced name are never read as absent or durable", t => {
   const dir = anchorDirectory(t); put(dir, 2);
   const file = fileOf(dir, "entry-"), temp = path.join(dir, `.anchor-${"0".repeat(8)}-0000-4000-8000-${"0".repeat(12)}.tmp`);
   fs.copyFileSync(file, temp);
@@ -116,7 +115,7 @@ storeTest("a corrupt sibling, a leftover temp and an unsynced name are never rea
   assert.throws(() => s.withLock(() => s.readLiveEntries(CTX)), code("ANCHOR_REFUSED"));
 });
 
-storeTest("only a null instance ID skips the entry lookup, and the pending entry is still read", t => {
+anchorStoreTest("only a null instance ID skips the entry lookup, and the pending entry is still read", t => {
   const dir = anchorDirectory(t); putPending(dir);
   const read = instanceId => createAnchorCoordinator(open(dir)).verifyRead({ kind: "authority", instanceId, contextKey: CTX,
     snapshot: { state: "absent" }, locked: true, prove() {} });
@@ -126,7 +125,7 @@ storeTest("only a null instance ID skips the entry lookup, and the pending entry
   assert.throws(() => read(null), code("ANCHOR_REFUSED"));
 });
 
-storeTest("a file replaced or removed around a read refuses", t => {
+anchorStoreTest("a file replaced or removed around a read refuses", t => {
   for (const after of [false, true, "keep"]) { // "keep": the old inode stays linked elsewhere, so only its path changed
     const dir = anchorDirectory(t); put(dir, 2);
     const file = fileOf(dir, "entry-"), real = fs.openSync;
@@ -149,7 +148,7 @@ storeTest("a file replaced or removed around a read refuses", t => {
   assert.throws(() => count(dir), error => error.code === "ANCHOR_REFUSED" && /missing/.test(error.cause.message));
 });
 
-storeTest("the directory must be private, real and ext4, and is never adopted", t => {
+anchorStoreTest("the directory must be private, real and ext4, and is never adopted", t => {
   const dir = anchorDirectory(t); put(dir, 2);
   assert.throws(() => createAnchorDirectory(dir), { code: "EEXIST" });
   fs.chmodSync(dir, 0o750);
@@ -169,7 +168,7 @@ test("tmpfs is refused", { skip: !tmpfs && "/dev/shm is not tmpfs" }, () => {
   assert.equal(fs.existsSync(dir), false);
 });
 
-storeTest("a fault at each write step is a clean failure or an unknown outcome, never success or absence", t => {
+anchorStoreTest("a fault at each write step is a clean failure or an unknown outcome, never success or absence", t => {
   const fail = () => { throw Object.assign(Error("EIO"), { code: "EIO" }); };
   const io = { fsyncSync: (...args) => fs.fsyncSync(...args), renameSync: (...args) => fs.renameSync(...args) }; // see the mocks below
   // Faults are armed inside the lock, so counts cover only the write itself.
@@ -220,7 +219,7 @@ storeTest("a fault at each write step is a clean failure or an unknown outcome, 
   assert.throws(() => count(dir), code("ANCHOR_LOCKED")); // left for the host
 });
 
-storeTest("lock contention fails fast, across processes and reentrantly, and a dead holder's lock stays", { timeout: 60000 }, async t => {
+anchorStoreTest("lock contention fails fast, across processes and reentrantly, and a dead holder's lock stays", { timeout: 60000 }, async t => {
   const dir = anchorDirectory(t); put(dir, 2);
   const url = new URL("../lib/strict-anchor-file-store.mjs", import.meta.url).href;
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
