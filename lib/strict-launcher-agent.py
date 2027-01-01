@@ -203,7 +203,7 @@ def make_phases(host=None):
         # Every stop needs a registered generation. From the first byte sent until the
         # client is released, any other end may leave one active, for an operator to settle.
         with context.mutation():
-            if (type(run.stops.register()) is not int or unready()
+            if (type(run.stops.register(context.remaining())) is not int or unready()
                     or context.release_agent(ns.release) is not True or not live(generation)):
                 raise RuntimeError("registered without a release")
         context.publish(run)
@@ -257,7 +257,7 @@ def make_phases(host=None):
                 run.stops.context, run.stops.sequence, path, proof, run.namespace.wrapper.returncode,
                 time.clock_gettime_ns(time.CLOCK_BOOTTIME))
             # The tombstone follows the worker's settled history: it lets the next launch register.
-            if (not run.drain(context) or run.stops.retire(observed) is not True
+            if (not run.drain(context) or run.stops.retire(observed, context.remaining()) is not True
                     or host.retire(context, run.generation) is not True
                     or context.remaining() <= 0):
                 raise RuntimeError("unsettled history")

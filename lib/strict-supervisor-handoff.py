@@ -518,9 +518,9 @@ def _writer_reply(enrollment, binding, request, *, before_send=None):
     return _host_reply(enrollment.node_path, _WRITER, [_compact(binding)], request, before_send)
 
 
-def _host_reply(node, worker, args, request, before_send=None):
+def _host_reply(node, worker, args, request, before_send=None, *, seconds=None):
     process = None
-    deadline = time.monotonic() + _WRITER_SECONDS
+    deadline = time.monotonic() + (_WRITER_SECONDS if seconds is None else seconds)
     try:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         with parent, child:
