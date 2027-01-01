@@ -32,7 +32,7 @@ _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # 
 _CODES = frozenset(("FINAL_INPUT", "FINAL_APPROVED", "FINAL_MEMBERS", "FINAL_SHAPE", "FINAL_LINK", "FINAL_MODE",
                     "FINAL_CHANGED", "FINAL_LIMIT", "FINAL_CONTENT", "FINAL_UNAVAILABLE"))
 _MAX_REPLY = 4096
-_canonical, _version, _end = _COPY["_canonical"], _COPY["_version"], _COPY["_end"]
+_canonical, _version, _end, _REAP_SECONDS = (_COPY[name] for name in ("_canonical", "_version", "_end", "_REAP_SECONDS"))
 
 
 def _line(data):
@@ -80,7 +80,8 @@ def make_final_capture(node, *, worker=_WORKER):
                 return {"outcome": "not-started", "code": "evidence-invalid"}
         except OSError:
             return {"outcome": "not-started", "code": "evidence-invalid"}
-        # Owned from fork to reap. Interruptions wait, for the phase's time and then _end's.
+        # Owned from fork to reap. Interruptions wait: for the start, the phase's time, and
+        # after a kill up to _REAP_SECONDS each for the worker's end and for its last words.
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
         try:
             try:
@@ -89,14 +90,18 @@ def make_final_capture(node, *, worker=_WORKER):
                                          stderr=subprocess.DEVNULL, env={}, cwd="/", pass_fds=(stage_fd,))
             except OSError:
                 return {"outcome": "not-started", "code": "step-failed"}
+            data, outlasted = None, False  # Without data the outcome is unknown.
             try:
                 data, _ = child.communicate(timeout=seconds)
             except subprocess.TimeoutExpired:
-                if not _end(child):
-                    return {"outcome": "unknown"}  # Still there, so what it wrote so far proves nothing.
-                data, _ = child.communicate()  # Whatever it wrote before the kill, including P.
+                outlasted = not _end(child)  # Then what it wrote so far proves nothing.
+                if not outlasted:
+                    try:  # Whatever it wrote before the kill, including P.
+                        data, _ = child.communicate(timeout=_REAP_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        pass  # Something else holds its pipe open.
             finally:
-                if child.returncode is None:
+                if child.returncode is None and not outlasted:
                     _end(child)
                 child.stdout.close()
             return _outcome(data, child.returncode)

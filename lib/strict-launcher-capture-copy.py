@@ -87,8 +87,8 @@ def make_materialize(node):
         if (not _canonical(captures) or not _canonical(stage) or not _version(review) or not _version(capture)
                 or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0):
             return None
-        # The worker is owned from fork to reap. Interruptions wait until then, for at
-        # most the phase's remaining time and _REAP_SECONDS. A worker that outlasts a
+        # The worker is owned from fork to reap. Interruptions wait until then: for the
+        # start, the phase's remaining time and _REAP_SECONDS. A worker that outlasts a
         # SIGKILL may still write to the stage, so the answer is the same refusal.
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
         try:

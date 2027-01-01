@@ -40,6 +40,17 @@ function fixture(t) {
 const stall = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
 process.exitCode = runFinalCapture(process.argv.slice(2), { ${{ before: 'beforePut', marker: 'afterMarker', after: 'afterPut' }[where]}: stall });\n`);
   }
+  // Signals the launcher just before the store write, then goes on.
+  stalls.ring = path.join(base, 'ring.mjs');
+  fs.writeFileSync(stalls.ring, `import { runFinalCapture } from ${JSON.stringify(pathToFileURL(lib + 'strict-launcher-final-capture.mjs').href)};
+process.exitCode = runFinalCapture(process.argv.slice(2), { beforePut: () => process.kill(process.ppid, 'SIGALRM') });\n`);
+  // Leaves its pipe open in another process, as the real worker never does.
+  stalls.pipe = path.join(base, 'pipe.mjs');
+  fs.writeFileSync(stalls.pipe, `import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+const held = spawn('/bin/sleep', ['40'], { stdio: ['ignore', 'inherit', 'ignore'] });
+fs.writeFileSync(${JSON.stringify(path.join(base, 'held.pid'))}, String(held.pid));
+setTimeout(() => {}, 60000);\n`);
   return { base, captures, scratch, approved, stalls };
 }
 
@@ -145,12 +156,11 @@ test('a kill before the store write is a failure, after it an unknown outcome', 
 
 test('a signal waits until the worker has ended and its capture is stored', t => {
   const f = fixture(t);
-  const out = run(f, { held: { edit: fill, before: String.raw`
+  const out = run(f, { held: { edit: fill, worker: f.stalls.ring, before: String.raw`
 import signal
 def ring(number, frame):
     raise Alarm()
-signal.signal(signal.SIGALRM, ring)
-signal.setitimer(signal.ITIMER_REAL, 0.02)  # Fires while the worker starts.
+signal.signal(signal.SIGALRM, ring)  # The worker sends it.
 `, then: String.raw`
 try:
     os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG)
@@ -175,7 +185,18 @@ took = time.monotonic() - began
 subprocess.Popen.kill = real
 alive = stuck[0].poll() is None
 real(stuck[0]); stuck[0].wait()
-assert alive and len(stuck) == 2 and took < 15, (alive, len(stuck), took)
+assert alive and len(stuck) == 1 and took < 15, (alive, len(stuck), took)
 ` } });
   assert.deepEqual(out.stuck, { outcome: 'unknown' });
+});
+
+test('a pipe that something else holds open is not waited for without limit', t => {
+  const f = fixture(t);
+  const out = run(f, { held: { edit: fill, worker: f.stalls.pipe, seconds: 3, before: 'import time\nbegan = time.monotonic()', then: String.raw`
+took = time.monotonic() - began
+with open(${JSON.stringify(path.join(f.base, 'held.pid'))}) as file:
+    os.kill(int(file.read()), 9)  # Still running: this is what held the pipe.
+assert took < 20, took
+` } });
+  assert.deepEqual(out.held, { outcome: 'unknown' });
 });
