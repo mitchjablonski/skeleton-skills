@@ -3,17 +3,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { strictPublishRequestId } from "../lib/strict-publish-request.mjs";
+import { pinnedNode } from "./fixtures/pinned-node.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
-const node = { path: process.execPath, sha256: createHash("sha256").update(fs.readFileSync(process.execPath)).digest("hex"),
-  version: process.version, allowSelfOwned: true };
+const node = { ...pinnedNode(), version: process.version };
 
 const PRELUDE = String.raw`
 import contextlib, json, os, runpy, signal, sys, time

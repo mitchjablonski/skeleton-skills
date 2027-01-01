@@ -18,8 +18,10 @@ The result is one of:
 - {"outcome": "not-started", "code": ...}: nothing ran. Nothing was written.
 - {"outcome": "refused", "word": "invalid", "request-mismatch" or "not-final"}: the helper
   refused before its first write.
-- {"outcome": "published", "published": pointer, "previous": pointer or None}: `current`
-  names this publication.
+- {"outcome": "published", "published": pointer, "previous": pointer or None}: this
+  request completed and the pointer is its publication. An exact retry gets the same answer
+  even after a later publication, so it doesn't say what `current` names now. Resolve that
+  separately.
 Anything else leaves context.mutation() by raising Unsettled, so the launcher reports
 store-outcome-unknown. Its `outcome` is {"outcome": "refused", "word": ...} for any other
 helper word, where files may remain, or {"outcome": "unknown"} for a timeout, a kill or a

@@ -4,16 +4,15 @@
 import { storeTest } from "./ext4-store-root.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { publishStores } from "./fixtures/strict-publish-stores.mjs";
+import { pinnedNode } from "./fixtures/pinned-node.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const test = (name, fn) => storeTest(name, { skip: process.platform !== "linux" && "the launcher is Linux only" }, fn);
-const node = { path: process.execPath, sha256: createHash("sha256").update(fs.readFileSync(process.execPath)).digest("hex"),
-  version: process.version, allowSelfOwned: true };
+const node = { ...pinnedNode(), version: process.version };
 const context = { projectId: "publish-example", sessionId: "session-1", reviewRoundId: "round-1" };
 
 // It serves the helper the request it read, and kills it right after the authority's record lands.
