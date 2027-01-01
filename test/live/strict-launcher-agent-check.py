@@ -317,7 +317,8 @@ def exercise(case, root):
             n = len(claims) + 1
             class Stops:
                 sequence, context = None, dict(projectId='project', sessionId='session', reviewRoundId='round')
-                def register(self):
+                def register(self, seconds):
+                    assert 0 < seconds <= 30
                     assert checks[-3:] == ['verify', *ready] and not handles[-1].release_attempted
                     checks.append('claim')
                     claims.append(n)
@@ -336,7 +337,8 @@ def exercise(case, root):
                         return None
                     self.sequence = n
                     return n
-                def retire(self, observed):
+                def retire(self, observed, seconds):
+                    assert 0 < seconds <= 30
                     assert events[-1] == 'drain' and runs[-1].authority.returncode == 0
                     events.append('tombstone')
                     retired.append(observed)

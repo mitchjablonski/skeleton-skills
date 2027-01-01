@@ -206,7 +206,7 @@ def make_phases(host=None):
         # Every stop needs a registered generation. From the first byte sent until the
         # client is released, any other end may leave one active, for an operator to settle.
         with context.mutation():
-            if (type(run.stops.register()) is not int or unready()
+            if (type(run.stops.register(context.remaining())) is not int or unready()
                     or context.release_agent(ns.release) is not True or not live(generation)):
                 raise RuntimeError("registered without a release")
         context.publish(run)
@@ -263,7 +263,8 @@ def make_phases(host=None):
                             finalization=_HANDOFF["FinalizationEnrollment"](*run.stops.enrollment()))
                 receipt = handoff.record_finalization(
                     run.namespace, close_admissions=lambda _: run.drain(context, ended=True), request_stop=request,
-                    prove_stopped=evidence, retain_capture=retain, retain_request=lambda _, sent: run.stops.retain(sent))
+                    prove_stopped=evidence, retain_capture=retain,
+                    retain_request=lambda _, sent: run.stops.retain(sent, context.remaining()))
             else:
                 handoff.own(run.namespace, run.namespace.wrapper)
                 receipt = handoff.stop_planned(run.namespace, request)
@@ -273,7 +274,7 @@ def make_phases(host=None):
                     run.stops.context, run.stops.sequence, path, proof, run.namespace.wrapper.returncode,
                     time.clock_gettime_ns(time.CLOCK_BOOTTIME))
                 # The tombstone follows the worker's settled history: it lets the next launch register.
-                if not run.drain(context) or run.stops.retire(observed) is not True:
+                if not run.drain(context) or run.stops.retire(observed, context.remaining()) is not True:
                     raise RuntimeError("unsettled history")
             if (host.retire(context, run.generation) is not True
                     or context.remaining() <= 0):
