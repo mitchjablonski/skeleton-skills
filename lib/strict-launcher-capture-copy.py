@@ -1,0 +1,106 @@
+"""The agent host's `materialize` for #75. Disabled: no launcher slot uses it.
+
+Copies the approved stored capture into the fresh stage through the fixed
+Node worker beside this file. Nothing comes from the project, argv or env.
+strictState stays unverified.
+"""
+import json
+import math
+import os
+from pathlib import Path, PosixPath
+import signal
+import subprocess
+
+_WORKER = str(Path(__file__).resolve().parent / "strict-launcher-capture-copy.mjs")
+_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
+_REFUSED = 23
+_MAX_REPLY = 1024 * 1024
+
+
+def _canonical(value):
+    return (type(value) is str and value.startswith("/") and len(value) > 1 and not value.endswith("/")
+            and not any(ord(c) < 32 or ord(c) == 127 or 0xd800 <= ord(c) <= 0xdfff for c in value)
+            and os.path.normpath(value) == value)
+
+
+def _version(value):
+    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _unique(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise ValueError(name)
+
+
+def _manifest(data):
+    """The worker's reply as tuples of path and mode, or None."""
+    if type(data) is not bytes or not 0 < len(data) <= _MAX_REPLY or not data.endswith(b"\n"):
+        return None
+    try:
+        reply = json.loads(data.decode("utf-8", "strict"), object_pairs_hook=_unique, parse_constant=_no_constant)
+    except ValueError:
+        return None
+    if type(reply) is not dict or set(reply) != {"manifest"} or type(reply["manifest"]) is not list:
+        return None
+    entries = reply["manifest"]
+    if not 1 <= len(entries) <= 256:
+        return None
+    manifest = []
+    for entry in entries:
+        if (type(entry) is not list or len(entry) != 2 or type(entry[0]) is not str
+                or type(entry[1]) is not str or entry[1] not in ("whole", "fenced")):
+            return None
+        manifest.append((entry[0], entry[1]))
+    if len({path for path, _ in manifest}) != len(manifest):
+        return None
+    return tuple(manifest)
+
+
+def make_materialize(node):
+    """Return materialize(context, captures, review, capture, path), or None for an
+    invalid node path. The result is the manifest, or None on any refusal. A
+    refused stage keeps whatever was written. Never reuse it.
+    """
+    if not _canonical(node):
+        return None
+
+    def materialize(context, captures, review, capture, path):
+        stage = str(path) if type(path) is PosixPath else path
+        seconds = context.remaining()
+        if (not _canonical(captures) or not _canonical(stage) or not _version(review) or not _version(capture)
+                or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0):
+            return None
+        # The worker is owned from fork to reap. Interruptions wait until it is
+        # reaped, which is bounded by the phase's remaining time.
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            try:
+                child = subprocess.Popen(
+                    [node, _WORKER, captures, stage, review, capture, f"{seconds:.3f}"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env={}, cwd="/", close_fds=True)
+            except OSError:
+                return None
+            try:
+                data, _ = child.communicate(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                return None
+            finally:
+                if child.returncode is None:
+                    child.kill()  # It inherited the blocked signals, so only SIGKILL.
+                    child.wait()
+                if child.stdout is not None:
+                    child.stdout.close()
+            if type(child.returncode) is not int or child.returncode != 0:
+                return None
+            return _manifest(data)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
+
+    return materialize
