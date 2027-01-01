@@ -1,0 +1,147 @@
+name: live
+
+# Opt-in live probes on a disposable GitHub-hosted runner: a real Linux, not WSL, never
+# the owner's desktop. No secrets. Nothing is uploaded; each probe prints its own JSON.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/live.yml
+      - test/live/strict-review-window-probe.py
+      - test/live/strict-launcher-browser-probe.py
+      - lib/strict-launcher-browser.py
+      - lib/strict-launcher-listener.py
+      - lib/strict-launcher-listener-worker.mjs
+      - lib/strict-decision-listener.mjs
+      - lib/strict-launcher-seat.py
+      - lib/strict-launcher-preflight.py
+      - lib/strict-pinned-exec.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # A fresh folder that only root can write, with root-owned ancestors, as the product demands.
+  LIVE_ROOT: /srv/skel-live
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per probe. A new one is a few lines here (#669 adds the agent stop check).
+        include:
+          - name: review window (live)
+            script: test/live/strict-review-window-probe.py
+            needs: /usr/bin/Xvfb   # Installed from `apt` if it's missing.
+            apt: xvfb
+            pass-node: true        # The probe's one argument is the absolute Node path.
+            extra: ""
+            chrome: true
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install ${{ matrix.apt }} if it's missing
+        if: matrix.apt != ''
+        shell: bash
+        env:
+          NEEDS: ${{ matrix.needs }}
+          APT: ${{ matrix.apt }}
+        run: |
+          set -euo pipefail
+          if [ ! -x "$NEEDS" ]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends "$APT"
+          fi
+          test -x "$NEEDS"
+
+      # The runner's Node lives under /opt/hostedtoolcache, which others may write to.
+      - name: Copy Node into a root-owned folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo install -d -o root -g root -m 0755 "$LIVE_ROOT" "$LIVE_ROOT/node" "$LIVE_ROOT/node/bin"
+          sudo install -o root -g root -m 0755 "$(command -v node)" "$LIVE_ROOT/node/bin/node"
+          "$LIVE_ROOT/node/bin/node" --version
+
+      # The probes look for Chrome only at fixed paths (CHROMES in
+      # test/live/strict-launcher-browser-probe.py), so the runner's folders are made safe
+      # in place: root-owned, and no folder at or above Chrome's writable by others.
+      - name: Make Chrome's folders root-owned and not writable by others
+        if: matrix.chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome=/opt/google/chrome/chrome
+          test -f "$chrome"
+          # Only what needs it, so a setuid helper that is already root's keeps its bit.
+          sudo find /opt/google/chrome ! -type l ! -user root -exec chown root:root {} +
+          sudo find /opt/google/chrome ! -type l -perm /022 -exec chmod go-w {} +
+          for dir in /opt/google /opt; do
+            sudo chown root:root "$dir"
+            sudo chmod go-w "$dir"
+          done
+
+      - name: Check that every folder the probe trusts is root's and not writable by others
+        shell: bash
+        env:
+          CHROME: ${{ matrix.chrome && '/opt/google/chrome/chrome' || '' }}
+        run: |
+          set -euo pipefail
+          bad=0
+          for file in "$LIVE_ROOT/node/bin/node" ${CHROME:+"$CHROME"}; do
+            dir=$file
+            while :; do
+              read -r owner mode < <(stat -c '%u %a' "$dir")
+              if [ "$owner" != 0 ] || [ $(( 8#$mode & 8#022 )) != 0 ]; then
+                echo "::error::$dir is owned by $owner with mode $mode"
+                bad=1
+              fi
+              [ "$dir" = / ] && break
+              dir=$(dirname "$dir")
+            done
+          done
+          exit "$bad"
+
+      # Ubuntu 23.10 and later limit unprivileged user namespaces through AppArmor, which
+      # Chrome's sandbox needs. The runner is disposable; the sandbox stays on (no --no-sandbox).
+      - name: Allow unprivileged user namespaces on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      # Exit 2 means "can't run here": on this runner that is a failure, never a quiet pass.
+      # The probe's JSON is printed as it is: it holds no titles, URLs or codes by design.
+      - name: Run ${{ matrix.script }}
+        shell: bash
+        env:
+          SCRIPT: ${{ matrix.script }}
+          PASS_NODE: ${{ matrix.pass-node }}
+          EXTRA: ${{ matrix.extra }}
+        run: |
+          set -uo pipefail
+          argv=()
+          if [ "$PASS_NODE" = true ]; then argv+=("$LIVE_ROOT/node/bin/node"); fi
+          if [ -n "$EXTRA" ]; then argv+=("$EXTRA"); fi
+          env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY /usr/bin/python3 -I -S -B "$SCRIPT" "${argv[@]}"
+          code=$?
+          case "$code" in
+            0) ;;
+            2) echo "::error::$SCRIPT says it can't run here (exit 2)"; exit 1 ;;
+            *) echo "::error::$SCRIPT failed (exit $code)"; exit 1 ;;
+          esac
