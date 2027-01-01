@@ -2,6 +2,7 @@
 // from one valid set of published values and changes exactly one thing. The preflight
 // record is the real adapter's, so a key it adds can't go unseen here. Not attached.
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -16,8 +17,11 @@ const linux = { skip: process.platform !== "linux" && "the launcher is Linux onl
 const CHECK = String.raw`
 import copy, io, json, os, runpy, subprocess, sys
 m = runpy.run_path("lib/strict-launcher-selectors.py")
-# What the real preflight adapter publishes, never a record written here.
-PREFLIGHT = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")["published"](json.loads(sys.stdin.read()))
+# What the real preflight adapters publish, never a record written here: the full one for
+# a fill, the approval command's own for a skeleton.
+records = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")
+NODE = json.loads(sys.stdin.read())
+PREFLIGHT = {"fill": records["published"](NODE), "skeleton": records["approval_published"](NODE)}
 class Popen(subprocess.Popen):
     def __init__(self):
         pass
@@ -48,7 +52,7 @@ def world(opens):
         authority["approvalPipe"] = reader()
     generation = Generation()
     generation.enrollment, generation.authority, generation.accept_input = enrollment, authority["process"], lambda: True
-    return {"preflight": copy.deepcopy(PREFLIGHT),
+    return {"preflight": copy.deepcopy(PREFLIGHT[opens]),
             "history": {"schema": "strict-launcher-history/v1", "enrollment": enrollment, "selection": selection,
                         "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1",
                         "lease": {}, "enrollmentIndex": "/index", "holdsLease": lambda: True},
@@ -92,6 +96,15 @@ for opens in ("fill", "skeleton"):
     case("node relative", lambda v: v["preflight"]["node"].__setitem__("path", "node"))
     case("node self-owned type", lambda v: v["preflight"]["node"].__setitem__("allowSelfOwned", 0))
     other = "fill" if opens == "skeleton" else "skeleton"
+    # Neither command takes the other's preflight, also when only its schema is changed.
+    case("other preflight", lambda v: v.__setitem__("preflight", copy.deepcopy(PREFLIGHT[other])))
+    case("other preflight schema", lambda v: v["preflight"].__setitem__("schema", PREFLIGHT[other]["schema"]))
+    if opens == "fill":
+        case("node no version", lambda v: v["preflight"]["node"].pop("version"))
+    else:
+        case("node version", lambda v: v["preflight"]["node"].__setitem__("version", "v22"))
+        for name in ("display", "seccomp", "runtimeReceipt"):
+            case("approval with " + name, lambda v, n=name: v["preflight"].__setitem__(n, PREFLIGHT["fill"][n]))
     case("other phase", lambda v: [v[p][k].__setitem__("phase", other) for p, k in (("history", "selection"), ("authority", "binding"))])
     case("revision type", lambda v: v["history"]["selection"].__setitem__("revision", True))
     case("enrollment extra", lambda v: v["history"]["enrollment"].__setitem__("extra", 1))
@@ -171,7 +184,7 @@ test("production selectors pass on published values only, and refuse anything el
 });
 
 test("the selectors take nothing from the environment, arguments or a test allowance", () => {
-  const source = spawnSync("/usr/bin/cat", ["lib/strict-launcher-selectors.py"], { cwd: ROOT, encoding: "utf8" }).stdout;
+  const source = readFileSync(`${ROOT}lib/strict-launcher-selectors.py`, "utf8");
   for (const banned of ["os.environ", "sys.argv", "getenv", "noninteractive", "allow_self_owned", "pendingNotes\": True"]) {
     assert.equal(source.includes(banned), false, banned);
   }
