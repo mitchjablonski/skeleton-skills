@@ -24,12 +24,12 @@ const T = { [G]: 'strict-protected-generation', [L]: 'strict-launcher', [C]: 'st
 const REAL = 'strict-launcher-authority', only = {
   claim: 'a launch claims the next receipt generation once', final: 'a stop finalizes only', ended: 'an ended session retires only' };
 const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR };
-function mutant(name, file, from, to, suite = T[file], pattern = '') {
+function mutant(name, file, from, to, suite = T[file], pattern = '', hangs = '') {
   test(`killed: ${name}`, () => {
     const dir = copy([[file, from, to]]);
     const r = spawnSync(process.execPath, ['--test', ...(pattern ? [`--test-name-pattern=${pattern}`] : []), `test/${suite}.test.mjs`], { cwd: dir, env, encoding: 'utf8' });
     // A timeout on a busy box is not a kill.
-    if (/ETIMEDOUT/.test(r.stdout)) assert.fail('INCONCLUSIVE');
+    if (/ETIMEDOUT/.test(r.stdout) && !(hangs && (r.stdout.match(/^not ok .*$/gm) ?? []).every(line => line.includes(hangs)))) assert.fail('INCONCLUSIVE');
     fs.rmSync(dir, { recursive: true, force: true });
     assert.notEqual(r.status, 0, 'SURVIVED');
   });
@@ -53,3 +53,15 @@ real('partial frame treated as none', A, 'ending not in ("absent", "ended")', 'F
 real('wrong retirement schema', A, '(_ENDED if ended else "strict-launcher-authority-retirement/v1")', '"strict-launcher-authority-retirement/v1"', 'final');
 real('capture outcome ignored', A, 'found["captureVersion"] if found["outcome"] == "captured" else None', 'found.get("captureVersion", "a" * 64)', 'final');
 real('request custody not confirmed', A, 'retain_request=lambda _, sent: run.stops.retain(sent)', 'retain_request=lambda _, sent: True', 'final');
+for (const pattern of Object.values(only)) test(`control again: ${pattern}`, () => {
+  const dir = copy([]);
+  const r = spawnSync(process.execPath, ['--test', `--test-name-pattern=${pattern}`, `test/${REAL}.test.mjs`], { cwd: dir, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout.slice(-3000));
+});
+test('control: strict-launcher-console', () => {
+  const r = spawnSync(process.execPath, ['--test', 'test/strict-launcher-console.test.mjs'], { cwd: copy([]), env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout.slice(-3000));
+});
+mutant('wrong bytes wait', G, 'elif not END_FRAME.startswith(self._data):', 'elif False:');
+mutant('frame does not stop', L, ' and not self.end_seen()', '', T[L], '', 'a confirmed end stops the session');
+mutant('generation without an end pipe', C, 'return callable(getattr(end, "final", None)) and _is_open_file(getattr(end, "reader", None))', 'return True');
