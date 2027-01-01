@@ -28,7 +28,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PREFLIGHT = {"schema", "runtimeFingerprintSha256", "runtimeReceipt", "node", "browser", "pins", "seccomp", "isolation"}
 _NODE = {"path", "sha256", "version", "allowSelfOwned"}
 _HISTORY_KEYS = {"schema", "enrollment", "selection", "projectIdentity", "captures",
-                 "lease", "enrollmentIndex"}
+                 "lease", "enrollmentIndex", "holdsLease"}
 _ENROLLMENT = {"authorityInstanceId", "authorityDirectory", "captureDirectory", "expectedContext"}
 _AUTHORITY = {"schema", "process", "stage", "binding", "updates", "retire"}
 _SELECTED = ("projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion", "captureVersion", "revision")
