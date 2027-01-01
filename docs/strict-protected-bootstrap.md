@@ -760,12 +760,11 @@ there is no second check. Once every exit is proven, the record closes at the st
 published: the `fill` after an approval, or the skeleton, recaptured or not. Then the next
 ordinary launch can open the `fill`.
 
+**When nothing was decided:** a failed capture, for example of a project that holds a link or an
+unreadable file, is refused as `capture-failed`, and `endSession` is rejected as
+`invalid-transition`. Neither writes anything, and the record closes unchanged.
+
 **What is still missing:**
-- **A failed capture is reported as `unavailable`,** though nothing was written. For example, the
-  project may hold a link or an unreadable file, or change while it is being captured. Only a
-  change made before the capture is refused as stale. This run can't approve after that, and the
-  record stays `open`.
-- **`endSession` is still accepted.** It revokes the session for good, and the record stays `open`.
 - **Nothing gives the person a code yet.**
 
 ### Retiring the authority
