@@ -1,16 +1,23 @@
 // #75: the production selectors for console, readiness and listener. Each case starts
-// from one valid set of published values and changes exactly one thing. Not attached.
+// from one valid set of published values and changes exactly one thing. The preflight
+// record is the real adapter's, so a key it adds can't go unseen here. Not attached.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { fixture, test as historyTest } from "./fixtures/strict-launcher-history.mjs";
+import { pinnedNode } from "./fixtures/pinned-node.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
 
 const CHECK = String.raw`
-import copy, io, json, os, runpy, subprocess
+import copy, io, json, os, runpy, subprocess, sys
 m = runpy.run_path("lib/strict-launcher-selectors.py")
+# What the real preflight adapter publishes, never a record written here.
+PREFLIGHT = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")["published"](json.loads(sys.stdin.read()))
 class Popen(subprocess.Popen):
     def __init__(self):
         pass
@@ -41,9 +48,7 @@ def world(opens):
         authority["approvalPipe"] = reader()
     generation = Generation()
     generation.enrollment, generation.authority, generation.accept_input = enrollment, authority["process"], lambda: True
-    return {"preflight": {"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": D, "runtimeReceipt": {},
-                          "node": {"path": "/usr/bin/node", "sha256": D, "version": "v22", "allowSelfOwned": False},
-                          "browser": {}, "pins": {}, "seccomp": {}, "isolation": {}},
+    return {"preflight": copy.deepcopy(PREFLIGHT),
             "history": {"schema": "strict-launcher-history/v1", "enrollment": enrollment, "selection": selection,
                         "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1",
                         "lease": {}, "enrollmentIndex": "/index", "holdsLease": lambda: True},
@@ -136,7 +141,10 @@ print(json.dumps(out))
 `;
 
 test("production selectors pass on published values only, and refuse anything else by name", linux, () => {
-  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", CHECK], { cwd: ROOT, encoding: "utf8", env: {} });
+  const node = { ...pinnedNode(), version: process.version };
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", CHECK],
+    { cwd: ROOT, encoding: "utf8", env: {}, input: JSON.stringify(node), timeout: 60_000, killSignal: "SIGKILL" });
+  assert.ifError(run.error);
   assert.equal(run.status, 0, run.stderr);
   const out = JSON.parse(run.stdout);
   const listener = ["captures", "generation", "node", "state", "updates"];
@@ -168,4 +176,65 @@ test("the selectors take nothing from the environment, arguments or a test allow
     assert.equal(source.includes(banned), false, banned);
   }
   assert.equal((source.match(/"pendingNotes": False/g) ?? []).length, 1);
+});
+
+// The records of the real preflight, history and authority phases, in one launch, read by
+// the selectors. On main only a fill's authority opens, so the approval command's records
+// (with its opening) are checked where that authority is built.
+historyTest("the selectors pass on what the real preflight, history and authority phases publish", t => {
+  const f = fixture(t, { approved: true }), { tools, store } = f.places;
+  const worker = path.join(tools, "worker.mjs");
+  fs.writeFileSync(worker, `import { mock } from "node:test";
+import { mockOperatorMetadata } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "test/fixtures/strict-operator-metadata.mjs")).href)};
+mockOperatorMetadata(mock, ${JSON.stringify(store)});
+await import(${JSON.stringify(pathToFileURL(path.join(ROOT, "lib/strict-launcher-authority-worker.mjs")).href)});
+`);
+  const found = f.python(String.raw`
+import socket
+a = runpy.run_path("lib/strict-launcher-authority.py")
+sel = runpy.run_path("lib/strict-launcher-selectors.py")
+stage_console = runpy.run_path("lib/strict-protected-generation.py")["stage_console"]
+RECORD = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")["published"]({**D["node"], "version": D["nodeVersion"]})
+launcher = m["rehearse_launcher"].__globals__
+launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
+made = a["make_authority"](worker=D["worker"])
+made.__globals__["_STOP_SECONDS"] = 6
+kept, seen = [], {}
+def real_preflight(c):
+    c.publish(RECORD)
+    return ok(c)
+def authority(c):
+    c.own(lambda: "scratch", lambda _: True)  # As the real directories phase does.
+    return made(c)
+def console(c):
+    stage = c.published("authority")["stage"]
+    generation = c.own_stream(lambda: stage_console(stage, lambda fds: kept.append(socket.socket(fileno=os.dup(fds[0]))),
+                                                    refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+    generation.accept_input = lambda: True  # The real console attaches its gate here.
+    c.publish(generation)
+    return ok(c)
+def readiness(c):
+    for opens in ("fill", "skeleton"):
+        for name in ("_console", "_readiness", "_listener"):
+            try:
+                seen[opens + name] = sorted(sel[name](opens)(c))
+            except sel["_Refused"] as refusal:
+                seen[opens + name] = refusal.code
+    seen["node"] = sel["_listener"]("fill")(c)["node"] is RECORD["node"]
+    return {"phase": c.phase, "ok": False, "code": "step-failed"}
+settle()
+try:
+    outcome = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "preflight": real_preflight, "directories": directories,
+        "history": adapter, "authority": authority, "console": console, "readiness": readiness}, {"authority": 15})
+finally:
+    for end in kept:
+        end.close()
+result = [[outcome[k] for k in ("phase", "code", "cleanup")], seen]`, { worker, nodeVersion: process.version });
+  assert.deepEqual(found, [["readiness", "step-failed", "stopped"], {
+    fill_console: ["stage", "terminal"],
+    fill_readiness: ["authority", "enrollment", "generation", "selection", "state"],
+    fill_listener: ["captures", "generation", "node", "state", "updates"],
+    // A fill's records never serve the approval command.
+    skeleton_console: "evidence-invalid", skeleton_readiness: "evidence-invalid", skeleton_listener: "evidence-invalid",
+    node: true }]);
 });
