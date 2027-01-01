@@ -134,9 +134,12 @@ test("unknown receipt lookup doesn't enroll pristine projects; known state remai
 });
 test("receipt keys preserve native-realpath-failure lexical identity without a JS retry", t => {
   const f = fixture(t, "config-hook.mjs"); f.receipt();
+  // The receipt is keyed by the real path, so the lexical fallback can only match when the root is
+  // spelled that way (macOS's temp dir is behind a link).
+  const root = fs.realpathSync.native(f.root);
   const spy = path.join(f.base, "realpath-fault.mjs");
-  fs.writeFileSync(spy, `import fs from 'node:fs';let js=0;const root=${JSON.stringify(f.root)},original=fs.realpathSync,native=fs.realpathSync.native;fs.realpathSync=function(p,...a){if(String(p)===root){js++;throw new Error('unexpected JS realpath')}return original.call(this,p,...a)};fs.realpathSync.native=function(p,...a){if(String(p)===root)throw Object.assign(new Error('native fault'),{code:'EACCES'});return native.call(this,p,...a)};process.once('exit',()=>process.stderr.write('JS_REALPATH='+js+'\\n'));`);
-  const result = f.run("PreToolUse", edit("a.js"), f.root, { NODE_OPTIONS: `--import=${pathToFileURL(spy).href}` });
+  fs.writeFileSync(spy, `import fs from 'node:fs';let js=0;const root=${JSON.stringify(root)},original=fs.realpathSync,native=fs.realpathSync.native;fs.realpathSync=function(p,...a){if(String(p)===root){js++;throw new Error('unexpected JS realpath')}return original.call(this,p,...a)};fs.realpathSync.native=function(p,...a){if(String(p)===root)throw Object.assign(new Error('native fault'),{code:'EACCES'});return native.call(this,p,...a)};process.once('exit',()=>process.stderr.write('JS_REALPATH='+js+'\\n'));`);
+  const result = f.run("PreToolUse", edit("a.js"), root, { CLAUDE_PROJECT_DIR: root, NODE_OPTIONS: `--import=${pathToFileURL(spy).href}` });
   assert.equal(result.decision, "deny");
   assert.match(result.stderr, /JS_REALPATH=0/);
 });

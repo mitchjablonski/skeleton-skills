@@ -1715,7 +1715,12 @@ test("review #10 (1): scanSkeleton rescues only this approval's fenced files; re
 test("review #10 (2): the config key is the real path, case-folded only on Windows", () => {
   const dir = tmp();
   assert.equal(projectKey(dir, "win32"), projectKey(dir.toUpperCase(), "win32"));
-  if (process.platform !== "win32") assert.notEqual(projectKey(dir, "linux"), projectKey(dir.toUpperCase(), "linux"));
+  const gone = path.join(dir, "No", "Such"); // nothing on disk to resolve: the folding alone
+  assert.equal(projectKey(gone, "win32"), projectKey(gone.toLowerCase(), "win32"));
+  for (const platform of ["linux", "darwin"]) assert.notEqual(projectKey(gone, platform), projectKey(gone.toLowerCase(), platform));
+  // A Mac volume usually folds case: both spellings are then one folder, which realpath spells one way, so one key.
+  const folds = process.platform === "darwin" && fs.existsSync(dir.toUpperCase());
+  if (process.platform !== "win32") assert[folds ? "equal" : "notEqual"](projectKey(dir, "linux"), projectKey(dir.toUpperCase(), "linux"));
   if (process.platform === "win32") {
     const flip = dir[0] === dir[0].toUpperCase() ? dir[0].toLowerCase() + dir.slice(1) : dir[0].toUpperCase() + dir.slice(1);
     assert.equal(storePath(flip, ".snapshot"), storePath(dir, ".snapshot"));
