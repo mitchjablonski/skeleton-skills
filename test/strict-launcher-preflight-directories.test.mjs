@@ -1415,3 +1415,55 @@ for extra in (0, 1):
         assert len(launch(private_parent=parent)[0][1]) == 50
 `, { base });
 });
+
+plainTest("directories takes only the preflight record its host names: a fill refuses the approval command's, and back", linux, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "dp-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  for (const name of ["store", "project", "runs"]) fs.mkdirSync(path.join(base, name), { mode: 0o700 });
+  runPy(String.raw`
+base, checked = DATA["base"], []
+approval_mod = runpy.run_path("lib/strict-launcher-approval-preflight.py")
+APPROVAL = "strict-launcher-approval-preflight/v1"
+class Stage:  # The real one refuses some test filesystems.
+    def __init__(self, scratch, stage): pass
+    def prepare(self): return True
+    def close(self): pass
+def make(**changes):
+    # The history check stands in for the store: it is where the first lock would be taken.
+    return dirs_mod["make_directories"](**{"store_parent": base + "/store", "project": base + "/project",
+        "scratch_parent": base + "/runs", "private_parent": base + "/runs", "check_history": lambda *a: checked.append(a),
+        "stage_factory": Stage, **changes})
+def approval_preflight():
+    return approval_mod["make_approval_preflight"](node_path=DATA["nodeBin"], node_sha256=DATA["nodeSha"],
+        browser_path=DATA["nodeBin"], allow_self_owned_node=True, allow_self_owned_browser=True)
+def history(c):
+    return {"phase": "history", "ok": False, "code": "step-failed"}
+def held():
+    return {fd: os.readlink("/proc/self/fd/" + fd) for fd in os.listdir("/proc/self/fd")
+            if os.path.lexists("/proc/self/fd/" + fd)}
+def passes(preflight, **changes):
+    checked.clear()
+    result = run_with({"preflight": preflight, "directories": make(**changes), "history": history})
+    assert result == refusal("history", "step-failed", "stopped"), result
+    assert len(checked) == 1 and os.listdir(base + "/runs") == [], (checked, os.listdir(base + "/runs"))
+def refused(preflight, **changes):
+    checked.clear()
+    before, fds = sorted(os.walk(base)), held()
+    result = run_with({"preflight": preflight, "directories": make(**changes), "history": history})
+    assert result == refusal("directories", "evidence-invalid", "not-started"), (changes, result)
+    assert sorted(os.walk(base)) == before and held() == fds and checked == [], changes
+
+# Each command's own record passes. The other's refuses before anything is made or checked.
+passes(make_ok_preflight())
+passes(approval_preflight(), preflight_schema=APPROVAL)
+refused(approval_preflight())
+refused(make_ok_preflight(), preflight_schema=APPROVAL)
+# Only the two known names. A host can't name another, even a record that would match it.
+for wrong in ("strict-launcher-preflight/v2", "", None, 1, ("strict-launcher-preflight/v1",)):
+    refused(make_ok_preflight(), preflight_schema=wrong)
+def renamed(c):
+    c.publish({"schema": "x/v1", "node": {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}})
+    return {"phase": "preflight", "ok": True}
+refused(renamed, preflight_schema="x/v1")
+`, { base });
+});
