@@ -639,6 +639,13 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
         return {"selection": history["selection"], "enrollment": history["enrollment"], "authority": authority["process"],
                 "state": authority["binding"], "generation": c.published("console")}
     phases = check["make_phases"](Host())
+    if how.get("slow_writer"):
+        # Killed at its limit, but not gone within the second it gets, as in a disk sync.
+        class Slow(subprocess.Popen):
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("writer", timeout)
+        writer = phases["stop"].__globals__["_HANDOFF"]["_host_reply"].__globals__
+        writer.update(_WRITER_SECONDS=0.01, subprocess=type("Patched", (), {**vars(subprocess), "Popen": Slow}))
     def agent(c):
         """The client works, then the person ends the session in the ways "ending" names."""
         answer = phases["agent"](c)
@@ -709,6 +716,8 @@ result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}$
     // The slot is taken before the reply is lost. No writer starts.
     ["both", { fault: 'const write = fs.writeSync; mock.method(fs, "writeSync", (fd, text) => { if (fd === 1 && text.includes("retained")) process.exit(1); return write(fd, text); });' },
       nothing, 1],
+    // The launcher owns that writer, so none is left behind when it returns.
+    ["both", { slow_writer: true }, nothing, 1],
   ]) {
     const name = `${ending} ${Object.keys(how)}`, got = run(ending, how);
     assert.deepEqual([got.found.slice(0, 2), got.started, got.lease], [["stop", "store-outcome-unknown"], 1, "open"], name);
@@ -886,13 +895,52 @@ def ask(call, *args):
 def unlimited():
     return reply(D["node"]["path"], store._worker, [], json.dumps({"operation": "claim", "plan": D["plan"],
                  "context": store.context, "instanceId": D["stops"]["instance"]}).encode())
-result = [fixed, ${call}]`);
+def double(**methods):
+    """A helper process with other methods, in this copy of the handoff only."""
+    Double = type("Double", (subprocess.Popen,), methods)
+    reply.__globals__["subprocess"] = type("Patched", (), {**vars(subprocess), "Popen": Double})
+def left():
+    """What the launcher still has to account for. Its own methods end it."""
+    (process,) = store.helpers
+    running = subprocess.Popen.poll(process) is None
+    process.kill()
+    return [running, subprocess.Popen.wait(process, 30)]
+def stuck():
+    """Killed, but not gone within the second it gets, as in a disk sync."""
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired("helper", timeout)
+    double(wait=wait)
+    try:
+        store.register(1)
+    except Exception as error:
+        return [str(error), left()[1]]
+def interrupted():
+    """A signal right after the fork, before anyone has the handle."""
+    class Deadline(BaseException):
+        pass
+    def expire(*_):
+        raise Deadline
+    def begin(self, *args, **options):
+        subprocess.Popen.__init__(self, *args, **options)
+        os.kill(os.getpid(), signal.SIGALRM)
+    previous = signal.signal(signal.SIGALRM, expire)
+    double(__init__=begin)
+    try:
+        store.register(40)
+    except Deadline:
+        return left()
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+result = [fixed, ${call}, len(store.helpers)]`);
     return [result, stops.read().activeGeneration];
   };
-  assert.deepEqual(claim("ask(store.register, 40), ask(store.register, 40)"), [[5, 1, "RuntimeError"], 1]);
-  assert.deepEqual(claim("ask(store.register, 1), ask(store.register, 40)")[0], [5, "StopUnproven", "RuntimeError"]);
+  assert.deepEqual(claim("ask(store.register, 40), ask(store.register, 40)"), [[5, 1, "RuntimeError", 0], 1]);
+  assert.deepEqual(claim("ask(store.register, 1), ask(store.register, 40)")[0], [5, "StopUnproven", "RuntimeError", 0]);
+  // Until its exit is proven, the launcher still has the helper to account for.
+  assert.deepEqual(claim("stuck()")[0], [5, ["stop-writer-cleanup-unproven", -9], 1]);
+  assert.deepEqual(claim("interrupted()")[0], [5, [true, -9], 1]);
   // Called without a limit, as the receipt writer does, it keeps the fixed one.
-  assert.deepEqual(claim("ask(unlimited)")[0], [5, "StopUnproven"]);
+  assert.deepEqual(claim("ask(unlimited)")[0], [5, "StopUnproven", 0]);
   const callers = fs.readdirSync(path.join(ROOT, "lib")).filter(name => name.endsWith(".py") &&
     fs.readFileSync(path.join(ROOT, "lib", name), "utf8").includes("_host_reply(") );
   assert.deepEqual(callers, ["strict-launcher-stop-store.py", "strict-supervisor-handoff.py"]);
