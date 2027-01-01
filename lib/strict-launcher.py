@@ -431,7 +431,16 @@ class _Supervisor:
         finally:
             restore, self.restore_terminal = self.restore_terminal, None
             if restore is not None:
-                self.attempt(restore)
+                self.attempt(self.in_background, restore)
+
+    def in_background(self, restore):
+        """Changing the mode of a terminal from the background stops the process, and no
+        timer ends that. With SIGTTOU blocked the kernel allows the change."""
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+        try:
+            restore()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
     def stop_and_release(self, keep):
         self.close_admissions()

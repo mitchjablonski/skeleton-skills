@@ -599,6 +599,40 @@ for name, restore in bad.items():
     assert run(restore)[0] == refusal("readiness", "step-failed", "stopped"), name
     assert time.monotonic() - began < 15, name
 
+# Also from the background of the person's own terminal, where a plain change stops the process.
+def background(act):
+    """act() in a background process group of a session on this terminal: how it ended."""
+    leader = os.fork()
+    if leader == 0:
+        os.setsid()
+        os.close(os.open(os.ttyname(slave), os.O_RDWR))  # Its controlling terminal.
+        tty.setraw(slave)
+        worker = os.fork()
+        if worker == 0:
+            os.setpgid(0, 0)
+            try:
+                act()
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+        _, status = os.waitpid(worker, os.WUNTRACED)
+        if os.WIFSTOPPED(status):
+            os.kill(worker, signal.SIGKILL)
+            os.waitpid(worker, 0)
+            os._exit(7)
+        os._exit(os.WEXITSTATUS(status))
+    return os.WEXITSTATUS(os.waitpid(leader, 0)[1])
+def behind(c):
+    c.restores_terminal(put_back)
+    c.own_child(object, lambda _: None, lambda _: None)
+    return ok(c)
+def launch():
+    assert rehearse(steps(console=behind, readiness=fail), exit_seconds=0.3) == unproven
+    assert termios.tcgetattr(slave) == cooked
+    assert signal.SIGTTOU not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+assert background(put_back) == 7, "the control: it stops"
+assert background(launch) == 0
+
 # One per launch, from the console phase, as a function. Each refusal changes nothing else.
 for phase in ("directories", "history", "authority", "readiness", "browser", "stop"):
     result = rehearse(steps(**{phase: lambda c: c.restores_terminal(put_back) or ok(c), "agent": lambda c: start(c, "agent").kill() or ok(c)}))

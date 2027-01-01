@@ -386,6 +386,8 @@ Otherwise a raw terminal would be left in the worst case, with a message that is
   It must not close, remove or stop anything else.
 - The launcher ignores its answer, error or timeout, so the report stays the same. A failed
   restore isn't reported.
+- It also works from a background process group: the launcher blocks `SIGTTOU` meanwhile, which
+  would otherwise stop it before it could report.
 - A process that survived may still read the terminal or change its mode again.
 
 **Refusal text.** Node renders it, from `/usr/bin/node` or `/usr/local/bin/node`
