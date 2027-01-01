@@ -537,6 +537,25 @@ finally:
     os.close(sfd)
     os.close(mfd)
 
+# 4. A PTY refused by clean-session validation keeps its queued input untouched.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+try:
+    os.write(mfd, b"unrelated-line\n")
+    assert select.select([sfd], [], [], 0.2)[0], "expected queued line on unrelated PTY"
+    try:
+        prepare(pts, context=PollContext(), preconsole=PRE)
+    except Err as err:
+        assert err.code == "terminal-session-not-clean", err.code
+    else:
+        raise AssertionError("expected clean-session refusal on unrelated PTY")
+    assert select.select([sfd], [], [], 0.05)[0], "queued input on refused PTY was flushed"
+    assert os.read(sfd, 64) == b"unrelated-line\n"
+finally:
+    os.close(sfd)
+    os.close(mfd)
+
 print("OK")
 `);
   assert.equal(out.trim(), "OK");

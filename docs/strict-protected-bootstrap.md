@@ -707,8 +707,10 @@ strict status remains `unverified`.
     runs these checks and prompts from `select(context)` through
     `context.wait_for_human(poll)` (never inside `open()`), so they stay off
     the console phase deadline and remain interruptible, and discards unread
-    input (`TCIFLUSH`) in `finally` before closing the descriptor on refusal,
-    timeout, and interruption alike without masking the original exception.
+    input (`TCIFLUSH`) in an inner `try/finally` around `run_preconsole_prompts`
+    only — after terminal validation and the clean-session check succeed — so
+    refusal, timeout, and interruption flush our terminal without masking the
+    original exception and without touching queued input on a refused terminal.
   - `BorrowedTerminal.open()` keeps a private `O_CLOEXEC` duplicate FD solely
     to flush unread raw-mode input (`TCIFLUSH` + `TCSAFLUSH`) and restore and
     verify all original `termios` attributes (`restored == original`) in
