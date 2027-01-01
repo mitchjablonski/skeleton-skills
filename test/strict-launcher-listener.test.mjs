@@ -570,11 +570,11 @@ launch(browser, deadlines={"browser": 60})`), { cwd: ROOT, env: {}, stdio: ["ign
   assert.ok(fs.existsSync(`/proc/${pid}`));
   child.kill("SIGKILL");
   await once(child, "exit");
-  // Its new parent may reap it late, so a zombie counts as dead.
-  const running = () => { try { return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
+  // Its new parent may reap it late, so a zombie (Z), or one being reaped (X), counts as dead.
+  const running = () => { try { return !/\) [ZX] /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
   const deadline = performance.now() + 5000;
-  while (running() && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
-  const left = running();
+  let left;
+  while ((left = running()) && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
   if (left) process.kill(pid, "SIGKILL"); // started by this test
   assert.equal(left, false);
 });
