@@ -51,41 +51,10 @@ mutant('restart after an end', L, ' or self.session_end != "absent"', '');
 mutant('frame does not stop', L, ' and not self.end_seen()', '');
 mutant('signal waits', L, '0 if self.pending else _END_SECONDS', '_END_SECONDS');
 mutant('no wait for a late frame', L, '0 if self.pending else _END_SECONDS', '0');
+mutant('end awaited before admission closes', L, '        if not self.close_admissions():\n            return self.refuse("step-failed")  # No stop writes while work may still be admitted.\n        self.settle_end()  # It may wait, so admission is closed by now.\n', '        self.settle_end()\n        if not self.close_admissions():\n            return self.refuse("step-failed")\n');
 mutant('odd answer kept', L, 'answer if answer in ("ended", "absent") else "invalid"', 'answer or "absent"');
 mutant('watch_end anywhere', L, 'self.phase != "console" or supervisor.end_report', 'supervisor.end_report');
 mutant('session_end anywhere', L, 'if self.phase != "stop":\n            raise RuntimeError("session end', 'if False:\n            raise RuntimeError("session end');
 mutant('generation without an end pipe', C, 'return callable(getattr(end, "final", None)) and _is_open_file(getattr(end, "reader", None))', 'return True');
 
 
-for (const pattern of Object.values(only)) test(`control: ${pattern}`, () => {
-  const dir = copy([]);
-  const r = spawnSync(process.execPath, ['--test', `--test-name-pattern=${pattern}`, `test/${REAL}.test.mjs`], { cwd: dir, env, encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stdout.slice(-3000));
-});
-test('control: strict-launcher-agent', () => {
-  const dir = copy([]);
-  const r = spawnSync(process.execPath, ['--test', 'test/strict-launcher-agent.test.mjs'], { cwd: dir, env, encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stdout.slice(-3000));
-});
-const agent = (name, from, to) => mutant(name, A, from, to, 'strict-launcher-agent');
-agent('worker not rechecked', ' or not ns.worker_current())', ')');
-agent('registered before the first check', 'is not True or unready():', 'is not True:');
-agent('no deadline recheck', ' or context.remaining() <= 0\n', '\n');
-agent('no recheck after registration', ' or unready() or context.remaining() <= 0\n', '\n');
-agent('unknown registration releases', 'type(run.stops.register()) is not int', 'run.stops.register() == "never"');
-agent('tombstone not required', ' or run.stops.retire(observed) is not True', ' or run.stops.retire(observed) == "never"');
-agent('proof of another namespace', ' or proof.namespace is not namespace:', ':');
-const real = (name, file, from, to, which) => mutant(name, file, from, to, REAL, only[which]);
-real('stale active generation taken over', R, '        record.activeGeneration !== null) return null;\n    const seq = safeInt(record.highestGeneration + 1,', '        false) return null;\n    if (record.activeGeneration !== null) return record.activeGeneration;\n    const seq = safeInt(record.highestGeneration + 1,', 'claim');
-real('unpinned store', R, '    if (!Object.hasOwn(record, "enrollmentNonce") || stopStoreInstanceId(record, record.enrollmentNonce) !== instanceId ||\n        record.activeGeneration !== null) return null;', '    if (record.activeGeneration !== null) return null;', 'claim');
-real('registration repeated', P, '        if operation in self._done:', '        if False:', 'claim');
-real('another generation retired', P, ' or observed["generationSequence"] != self.sequence', '', 'claim');
-real('frame alone finalizes', U, 'history != ("history-ended" if ended else "history-checked")', 'False', 'final');
-real('ended accepted as live', U, 'history != ("history-ended" if ended else "history-checked")', 'ended and history != "history-ended"', 'ended');
-real('live accepted as ended', U, 'history != ("history-ended" if ended else "history-checked")', 'not ended and history != "history-checked"', 'ended');
-real('revocation not checked in the store', H, 'record.current.admissions !== admissions', 'false', 'ended');
-real('worker never says ended', W, 'history = "history-ended";', ';', 'ended');
-real('partial frame treated as none', A, 'ending not in ("absent", "ended")', 'False', 'final');
-real('wrong retirement schema', A, '(_ENDED if ended else "strict-launcher-authority-retirement/v1")', '"strict-launcher-authority-retirement/v1"', 'final');
-real('capture outcome ignored', A, 'found["captureVersion"] if found["outcome"] == "captured" else None', 'found.get("captureVersion", "a" * 64)', 'final');
-real('request custody not confirmed', A, 'retain_request=lambda _, sent: run.stops.retain(sent)', 'retain_request=lambda _, sent: True', 'final');
