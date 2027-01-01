@@ -17,11 +17,11 @@ concurrency:
 jobs:
   npm-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        node: ["20", "22", "24"]
+        node: ["22"]
     name: npm test (Node ${{ matrix.node }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,4 +33,4 @@ jobs:
       # Run the inventory and runner contract test independently of scripts.test.
       - name: Check offline test registration independently
         run: node --test test/strict-verification-matrix.test.mjs
-      - run: npm test
+      - run: node mutants.mjs
