@@ -129,9 +129,10 @@ workspace)` before it returns the handle, with interruptions held. The init
 pin is `InitPin(pid, pidfd, started, pid_namespace, since)`, set by `verify`.
 `verify` must build it from `owner.InitPin`: each load of the file has its
 own class, and a pin of another class is refused. Codex may still change its shape.
-The client's pin is `owner.WorkerPin(pid, pidfd, started, pid_namespace)` in
-`namespace.worker`. The sandbox startup must set it while the client is alive
-and before it can do any work. It is optional for an ordinary stop.
+The client's pin is `namespace.worker`, with the fields `pid`, `pidfd`,
+`started` and `namespace_pid`. Only `namespace.pin_worker` sets it, before the
+client can do any work. Once pinned, both pidfds belong to the stop owner.
+Nobody else may close them. A pidfd that `pin_worker` refused stays the host's.
 
 - `exited` is the only reaper. It answers False while the wrapper runs. It
   answers None while the init's pidfd hasn't reported exit or the pid
@@ -161,6 +162,10 @@ and before it can do any work. It is optional for an ordinary stop.
   pidfds and releases the stage pins, once. It does not close the lease: only
   the history release does, after every exit is proven. After it,
   `request_stop` and `prove` refuse.
+- `discard(namespace)` closes the same pidfds for a launch that failed before
+  `retire`. `verify` must register it with `context.own_stream` before it pins,
+  so that the launcher calls it after every exit is proven. Whichever of the two
+  runs first closes them. The other closes nothing.
 - `current` is literal true only when each trusted observer (runtime, review
   window, listener) answers literal true.
 
