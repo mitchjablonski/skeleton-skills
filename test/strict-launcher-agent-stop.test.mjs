@@ -23,6 +23,7 @@ pid = os.fork()
 if pid == 0:
     time.sleep(60)
     os._exit(0)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 print(pid, flush=True)
 os.waitpid(pid, 0)
 '''
