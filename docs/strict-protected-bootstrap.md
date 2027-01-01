@@ -690,7 +690,9 @@ strict status remains `unverified`.
   implements Candidate A (borrowing the human's dedicated `/dev/pts/<N>` tab)
   without attaching any slot:
   - `check_clean_terminal_session(tty_fd)` scans `/proc` read-only (`stat` with
-    `errors="replace"`), requires our own `tty_nr` to match `tty_fd`, allows
+    `errors="replace"`), defaults to `require_foreground=True` (along with
+    `prepare_borrowed_terminal` and `BorrowedTerminal.open`), requires our own
+    `tty_nr` to match `tty_fd`, allows
     only our own process and our direct parent when that parent is the session
     leader (the normal case when started from an interactive shell tab), and
     refuses any other live process sharing the session or controlling TTY or
@@ -704,7 +706,9 @@ strict status remains `unverified`.
     and `isWindowPhrase()`). `prepare_borrowed_terminal(..., context=context)`
     runs these checks and prompts from `select(context)` through
     `context.wait_for_human(poll)` (never inside `open()`), so they stay off
-    the console phase deadline and remain interruptible.
+    the console phase deadline and remain interruptible, and discards unread
+    input (`TCIFLUSH`) in `finally` before closing the descriptor on refusal,
+    timeout, and interruption alike without masking the original exception.
   - `BorrowedTerminal.open()` keeps a private `O_CLOEXEC` duplicate FD solely
     to flush unread raw-mode input (`TCIFLUSH` + `TCSAFLUSH`) and restore and
     verify all original `termios` attributes (`restored == original`) in

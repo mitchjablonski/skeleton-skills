@@ -97,42 +97,49 @@ try:
         with open(os.path.join(p, "stat"), "wb") as f:
             f.write(f"{pid} (".encode() + comm + f") {state} {ppid} 1 {sid} {tty_nr} 0 0 0 0\n".encode())
 
-    # tcgetsid and allowed_pids are removed.
+    # tcgetsid and allowed_pids are removed; require_foreground defaults to True.
     assert "allowed_pids" not in check.__kwdefaults__
+    assert check.__kwdefaults__["require_foreground"] is True
+    assert mod["BorrowedTerminal"].open.__kwdefaults__["require_foreground"] is True
+    assert mod["prepare_borrowed_terminal"].__kwdefaults__["require_foreground"] is True
 
     # Missing own stat fails closed.
-    assert check(sfd, proc_root=tmp)["reason"] == "self-stat-unreadable"
+    assert check(sfd, proc_root=tmp, require_foreground=False)["reason"] == "self-stat-unreadable"
 
     # Own tty_nr must match tty_rdev.
     add_stat(my_pid, ppid=my_ppid, sid=my_sid, tty_nr=0)
-    assert check(sfd, proc_root=tmp)["reason"] == "not-controlling-tty"
+    assert check(sfd, proc_root=tmp, require_foreground=False)["reason"] == "not-controlling-tty"
     add_stat(my_pid, ppid=my_ppid, sid=my_sid, tty_nr=rdev + 1)
-    assert check(sfd, proc_root=tmp)["reason"] == "not-controlling-tty"
+    assert check(sfd, proc_root=tmp, require_foreground=False)["reason"] == "not-controlling-tty"
 
     # Clean session with unrelated process, zombie in our session, and direct parent == session leader.
     add_stat(my_pid, ppid=my_ppid, sid=my_ppid, tty_nr=rdev)
     add_stat(my_ppid, ppid=1, sid=my_ppid, tty_nr=rdev, comm=b"sh")
     add_stat(2001, sid=999998, comm=b"\xff\xfe")
     add_stat(2002, state="Z", sid=my_ppid, tty_nr=rdev)
-    res = check(sfd, proc_root=tmp)
+    res = check(sfd, proc_root=tmp, require_foreground=False)
     assert res["ok"] is True and res["sessionId"] == my_ppid, res
+
+    # With default require_foreground=True, a non-controlling/non-foreground PTY refuses.
+    res_fg = check(sfd, proc_root=tmp)
+    assert res_fg["ok"] is False and res_fg["code"] == "terminal-session-not-clean" and res_fg["reason"] in ("foreground-check-failed", "not-foreground"), res_fg
 
     # If direct parent is NOT the session leader, parent is refused.
     add_stat(my_pid, ppid=my_ppid, sid=777777, tty_nr=rdev)
     add_stat(my_ppid, ppid=1, sid=777777, tty_nr=rdev, comm=b"sh")
-    res_nonleader = check(sfd, proc_root=tmp)
+    res_nonleader = check(sfd, proc_root=tmp, require_foreground=False)
     assert res_nonleader["ok"] is False and res_nonleader["reason"] == "other-session-process", res_nonleader
 
     # Restore leader parent; extra live process sharing session refuses.
     add_stat(my_pid, ppid=my_ppid, sid=my_ppid, tty_nr=rdev)
     add_stat(my_ppid, ppid=1, sid=my_ppid, tty_nr=rdev, comm=b"sh")
     add_stat(2003, sid=my_ppid, tty_nr=0)
-    assert check(sfd, proc_root=tmp)["reason"] == "other-session-process"
+    assert check(sfd, proc_root=tmp, require_foreground=False)["reason"] == "other-session-process"
     os.unlink(os.path.join(tmp, "2003", "stat"))
 
     # Another live process holding the same tty_nr refuses even with different sid.
     add_stat(2004, sid=888888, tty_nr=rdev)
-    assert check(sfd, proc_root=tmp)["reason"] == "other-session-process"
+    assert check(sfd, proc_root=tmp, require_foreground=False)["reason"] == "other-session-process"
     os.unlink(os.path.join(tmp, "2004", "stat"))
 
     # Unreadable same-UID stat fails closed (non-root only).
@@ -141,13 +148,13 @@ try:
         sp = os.path.join(tmp, "2005", "stat")
         os.chmod(sp, 0o000)
         try:
-            assert check(sfd, proc_root=tmp)["code"] == "evidence-unreadable"
+            assert check(sfd, proc_root=tmp, require_foreground=False)["code"] == "evidence-unreadable"
         finally:
             os.chmod(sp, 0o600)
 
     # World-accessible PTY fails closed.
     os.fchmod(sfd, 0o606)
-    assert check(sfd, proc_root=tmp)["code"] == "real-desktop-invocation-invalid"
+    assert check(sfd, proc_root=tmp, require_foreground=False)["code"] == "real-desktop-invocation-invalid"
 finally:
     os.close(sfd)
     os.close(mfd)
@@ -216,6 +223,19 @@ bg_res = run_in_shell(
     f"kill $spid 2>/dev/null || true; wait $spid 2>/dev/null || true"
 )
 assert bg_res["ok"] is False and bg_res["reason"] == "other-session-process", bg_res
+
+CHILD_PY_NONFG = (
+    "import json, os, runpy\n"
+    "os.setpgrp()\n"
+    "mod = runpy.run_path('lib/strict-borrowed-terminal.py')\n"
+    "fd = os.open(os.ttyname(0), os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)\n"
+    "try:\n"
+    "    print(json.dumps(mod['check_clean_terminal_session'](fd)), flush=True)\n"
+    "finally:\n"
+    "    os.close(fd)\n"
+)
+nonfg_res = run_in_shell(f"/usr/bin/python3 -I -S -B -c {shlex.quote(CHILD_PY_NONFG)}")
+assert nonfg_res["ok"] is False and nonfg_res["reason"] == "not-foreground", nonfg_res
 print("OK")
 `);
   assert.equal(out.trim(), "OK");
@@ -420,6 +440,103 @@ try:
 finally:
     os.close(sfd)
     os.close(mfd)
+print("OK")
+`);
+  assert.equal(out.trim(), "OK");
+});
+
+test("prepare_borrowed_terminal flushes queued cooked input on refusal, timeout, and interruption", linux, () => {
+  const out = runPy(String.raw`
+import os, runpy, select, threading, time
+mod = runpy.run_path("lib/strict-borrowed-terminal.py")
+prepare = mod["prepare_borrowed_terminal"]
+Err = mod["BorrowedTerminalError"]
+ATTESTATIONS = mod["ATTESTATIONS"]
+PRE = {"phrase": "amber cedar harbor quartz", "capture_prefix": "deadbeef", "window_title": "Skeleton decision", "timeout_s": 1.0}
+
+class PollContext:
+    def wait_for_human(self, poll, seconds=1.0):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            res = poll()
+            if res is not None:
+                return res
+            time.sleep(0.01)
+        return False
+
+# 1. Refusal after two cooked lines: "no\nqueued-marker\n" leaves nothing readable.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+def feeder_two_lines():
+    try:
+        pending = b""
+        while b"Type yes to continue." not in pending:
+            chunk = os.read(mfd, 4096)
+            if not chunk:
+                return
+            pending += chunk
+        os.write(mfd, b"no\nqueued-marker\n")
+    except OSError:
+        pass
+t = threading.Thread(target=feeder_two_lines, daemon=True)
+t.start()
+try:
+    try:
+        prepare(pts, context=PollContext(), clean_session=False, preconsole=PRE)
+    except Err as err:
+        assert err.code == ATTESTATIONS[0][1], err.code
+    else:
+        raise AssertionError("expected BorrowedTerminalError on refusal")
+    t.join(timeout=2)
+    assert select.select([sfd], [], [], 0.05)[0] == [], "queued cooked line leaked after refusal"
+finally:
+    t.join(timeout=2)
+    os.close(sfd)
+    os.close(mfd)
+
+# 2. Timeout with queued cooked input leaves nothing readable.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+class TimeoutContext:
+    def wait_for_human(self, _poll, seconds=1.0):
+        os.write(mfd, b"queued-timeout\n")
+        assert select.select([sfd], [], [], 0.2)[0], "expected queued bytes before timeout"
+        return False
+try:
+    try:
+        prepare(pts, context=TimeoutContext(), clean_session=False, preconsole=PRE)
+    except Err as err:
+        assert err.code == ATTESTATIONS[0][1], err.code
+    else:
+        raise AssertionError("expected BorrowedTerminalError on timeout")
+    assert select.select([sfd], [], [], 0.05)[0] == [], "queued cooked line leaked after timeout"
+finally:
+    os.close(sfd)
+    os.close(mfd)
+
+# 3. Interruption (KeyboardInterrupt) propagates untouched and leaves nothing readable.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+class InterruptContext:
+    def wait_for_human(self, _poll, seconds=1.0):
+        os.write(mfd, b"queued-after-interrupt\n")
+        assert select.select([sfd], [], [], 0.2)[0], "expected queued bytes before interrupt"
+        raise KeyboardInterrupt("interrupted")
+try:
+    try:
+        prepare(pts, context=InterruptContext(), clean_session=False, preconsole=PRE)
+    except KeyboardInterrupt as exc:
+        assert str(exc) == "interrupted", exc
+    else:
+        raise AssertionError("expected KeyboardInterrupt to propagate")
+    assert select.select([sfd], [], [], 0.05)[0] == [], "queued cooked line leaked after interruption"
+finally:
+    os.close(sfd)
+    os.close(mfd)
+
 print("OK")
 `);
   assert.equal(out.trim(), "OK");

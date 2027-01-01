@@ -139,7 +139,7 @@ def _parse_proc_stat(raw):
     return state, ppid, proc_sid, tty_nr
 
 
-def check_clean_terminal_session(tty_fd, *, proc_root="/proc", require_foreground=False):
+def check_clean_terminal_session(tty_fd, *, proc_root="/proc", require_foreground=True):
     """Verify our controlling TTY is ``tty_fd`` and no other live process shares it.
 
     Allows only our own process and our direct parent when that parent is the
@@ -362,7 +362,7 @@ def prepare_borrowed_terminal(
     preconsole,
     clean_session=True,
     proc_root="/proc",
-    require_foreground=False,
+    require_foreground=True,
 ):
     """Run clean-session check and cooked-mode prompts from ``select(context)``.
 
@@ -391,6 +391,11 @@ def prepare_borrowed_terminal(
         if prompt_res.get("ok") is not True:
             raise BorrowedTerminalError(prompt_res.get("code", "evidence-invalid"))
     finally:
+        if fd is not None:
+            try:
+                termios.tcflush(fd, termios.TCIFLUSH)
+            except (OSError, termios.error):
+                pass
         _close_quiet(fd)
 
     return BorrowedTerminal.make_factory(
@@ -418,7 +423,7 @@ class BorrowedTerminal:
         *,
         clean_session=True,
         proc_root="/proc",
-        require_foreground=False,
+        require_foreground=True,
     ):
         if type(tty_path) is not str or not _PTS_RE.fullmatch(tty_path):
             raise BorrowedTerminalError("real-desktop-invocation-invalid", "invalid-tty-path")
