@@ -247,6 +247,9 @@ both inputs are complete. **Nothing calls it**, and the command's own table stay
 - **A terminal that is gone counts as released.** Closing it is how a person leaves without
   approving, and restoring it then fails with `EIO`. If `release` answers `False` for that, the
   command reports an unknown outcome although the record was closed.
+- **If an exit can't be proven, the terminal stays raw.** The launcher then releases nothing, so
+  `release` is never called, and the person has to type `reset`. This is the case after a commit
+  that nobody confirmed. It also has to change first.
 - **A failure after input opens leaves the record `open`.** The listener and the browser start
   after that point. So a missing display, a private parent that isn't on tmpfs, or a window
   closed before the page loads all need an operator, though nothing was decided. This has to

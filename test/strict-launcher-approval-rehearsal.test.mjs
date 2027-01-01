@@ -231,7 +231,7 @@ class Session:
     def close_terminal(self):
         os.close(self.master)
         self.master = None
-    def end(self):
+    def end(self, *, released=True):
         out, err = self.process.communicate(timeout=50)
         left = descendants()
         for pid in left:
@@ -239,13 +239,14 @@ class Session:
         assert left == [], left
         notes = saved("notes")
         assert notes is not None, err.decode()
-        for file in notes["descriptors"]:  # The phase keeps its profile open until the command exits.
-            assert re.fullmatch(re.escape(D["memory"]) + r"/p-[0-9a-f]{8}/b-\w+ \(deleted\)", file), notes["descriptors"]
-        assert len(notes["descriptors"]) <= 1, notes["descriptors"]
+        if released:
+            for file in notes["descriptors"]:  # The browser phase keeps its profile open until the command exits.
+                assert re.fullmatch(re.escape(D["memory"]) + r"/p-[0-9a-f]{8}/b-\w+ \(deleted\)", file), notes["descriptors"]
+            assert len(notes["descriptors"]) <= 1, notes["descriptors"]
         said = out.decode() + err.decode()
         assert self.phrase not in said and self.phrase not in json.dumps(notes), "the phrase is for the person only"
         if self.master is not None:
-            assert termios.tcgetattr(self.slave) == self.cooked, "the terminal is as it was"
+            assert (termios.tcgetattr(self.slave) == self.cooked) is released, "the terminal is as it was"
             os.close(self.master)
         os.close(self.slave)
         self.notes, self.kept = notes, sorted(name[:2] for place in (D["scratch"], D["memory"]) for name in os.listdir(place))
@@ -260,8 +261,8 @@ def stopped(session, expected, selection):
     assert found == expected, (found, session.notes, session.text)
     assert session.kept == [] and session.notes["refusal"] is None, (session.kept, session.notes["refusal"])
     assert (record()["status"], record()["selection"]) == ("closed", selection), record()
-def refused(session, phase, code, cleanup, *, status, kept):
-    exit_code, out, err = session.end()
+def refused(session, phase, code, cleanup, *, status, kept, released=True):
+    exit_code, out, err = session.end(released=released)
     assert (exit_code, out) == (1, "") and "Strict status remains unverified" in err, (exit_code, out, err)
     assert session.notes["refusal"] == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, session.notes["refusal"]
     assert session.kept == kept and (record()["status"], record()["selection"]) == (status, FIRST), (session.kept, record())
@@ -346,7 +347,7 @@ refused(s, "browser", "store-outcome-unknown", "retained", status="open", kept=[
 `);
 });
 
-test("a wrong phrase or code approves nothing, and the right code still works after it", t => {
+test("a wrong phrase or code approves nothing, and the next launch can still approve", t => {
   rehearse(t, String.raw`
 s = Session().start().ready()
 assert s.phrase != "amber river stone"
@@ -358,9 +359,17 @@ s.close_window()
 stopped(s, NOT_APPROVED, FIRST)
 again = Session().start().ready()
 assert again.phrase != s.phrase, "each launch makes its own"
-again.hear("approve " + wrong, "No approval was recorded")
 again.type("approve %s\r" % again.code)
 stopped(again, APPROVED, AFTER)
+`);
+});
+
+test("a wrong code ends nothing: the code that the page already showed still works", t => {
+  rehearse(t, String.raw`
+s = Session().start().ready()
+s.hear("approve " + ("0000-0000" if s.code != "0000-0000" else "1111-1111"), "1 attempt left")
+s.type("approve %s\r" % s.code)
+stopped(s, APPROVED, AFTER)
 `);
 });
 
@@ -402,7 +411,8 @@ test("a commit nobody confirmed is never reported as an approval, and the record
   rehearse(t, String.raw`
 s = Session().start().ready()
 s.type("approve %s\r" % s.code)
-refused(s, "stop", "store-outcome-unknown", "unproven", status="open", kept=["p-", "s-"])
+# With an exit unproven the launcher releases nothing, so a borrowed terminal stays raw.
+refused(s, "stop", "store-outcome-unknown", "unproven", status="open", kept=["p-", "s-"], released=False)
 `, { fault: `const rename = fs.renameSync;
 mock.method(fs, "renameSync", (from, to) => {
   rename(from, to);
