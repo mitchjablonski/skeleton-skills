@@ -17,10 +17,10 @@ InitPin, Owner = m['InitPin'], m['AgentStopOwner']
 # The wrapper starts the init, prints its pid and waits for it, as Bubblewrap does.
 WRAPPER = '''
 import os, signal, sys, time
+if sys.argv[1] == 'ignore':  # Before the fork, so the init never runs without it.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 pid = os.fork()
 if pid == 0:
-    if sys.argv[1] == 'ignore':
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     time.sleep(60)
     os._exit(0)
 print(pid, flush=True)
