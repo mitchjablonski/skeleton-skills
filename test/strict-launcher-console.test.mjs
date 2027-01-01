@@ -872,13 +872,13 @@ finally:
 base, sp, pj, sc, pr = make_dirs()
 _terms_mid, _rc_mid = [], []
 _enr_mid = object()
-def mid_stage_kill(stage, launch_console, *, refresh=False, launch_check=False):
+def mid_stage_kill(stage, launch_console, *, refresh=False, launch_check=False, end_report=False):
     def wrap(fds):
         p = launch_console(fds)
         os.kill(stage.authority.pid, signal.SIGKILL)
         assert wait_for_waitable_child(stage.authority.pid, timeout=5.0)
         return p
-    return stage_console(stage, wrap, refresh=refresh, launch_check=launch_check)
+    return stage_console(stage, wrap, refresh=refresh, launch_check=launch_check, end_report=end_report)
 def mid_select(c):
     def open_t():
         t = PrivateTerminal.open()
@@ -1110,30 +1110,30 @@ os.symlink(os.path.abspath("lib/strict-launcher-console-worker.mjs"), sym_worker
 r = rehearse(make_adapters(base, worker=sym_worker))
 assert (r["phase"], r["code"]) == ("console", "evidence-invalid"), r
 
-# stage_console passing wrong fd count (4 instead of 6)
+# stage_console passing wrong fd count (4 instead of 7)
 base, sp, pj, sc, pr = make_dirs()
-def bad_stage_4(stage, launch_console, *, refresh=False, launch_check=False):
-    assert refresh is True and launch_check is True
-    return stage_console(stage, lambda fds: launch_console(fds[:4]), refresh=True, launch_check=True)
+def bad_stage_4(stage, launch_console, *, refresh=False, launch_check=False, end_report=False):
+    assert refresh is True and launch_check is True and end_report is True
+    return stage_console(stage, lambda fds: launch_console(fds[:4]), refresh=True, launch_check=True, end_report=True)
 r = rehearse(make_adapters(base, stage_fn=bad_stage_4))
 assert (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), r
 
 # stage_console passing wrong fd type/mode (swap socket into pipe slot)
 base, sp, pj, sc, pr = make_dirs()
-def bad_stage_swap(stage, launch_console, *, refresh=False, launch_check=False):
-    return stage_console(stage, lambda fds: launch_console((fds[1], fds[0], *fds[2:])), refresh=True, launch_check=True)
+def bad_stage_swap(stage, launch_console, *, refresh=False, launch_check=False, end_report=False):
+    return stage_console(stage, lambda fds: launch_console((fds[1], fds[0], *fds[2:])), refresh=True, launch_check=True, end_report=True)
 r = rehearse(make_adapters(base, stage_fn=bad_stage_swap))
 assert (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), r
 
 # stage_console raising after spawn still stops console cleanly and leaks zero fds
 base, sp, pj, sc, pr = make_dirs()
 spawned_pids = []
-def raising_after_spawn(stage, launch_console, *, refresh=False, launch_check=False):
+def raising_after_spawn(stage, launch_console, *, refresh=False, launch_check=False, end_report=False):
     def wrap(fds):
         p = launch_console(fds)
         spawned_pids.append(p.pid)
         return p
-    gen = stage_console(stage, wrap, refresh=True, launch_check=True)
+    gen = stage_console(stage, wrap, refresh=True, launch_check=True, end_report=True)
     gen.close_reports()
     raise RuntimeError("boom after spawn")
 r = rehearse(make_adapters(base, stage_fn=raising_after_spawn))
@@ -1259,6 +1259,7 @@ def run_direct_gate(mode):
     rr_r, rr_w = os.pipe()
     ls_r, ls_w = os.pipe()
     lr_r, lr_w = os.pipe()
+    end_r, end_w = os.pipe()
     auth_proc = None
     worker_proc = None
     try:
@@ -1266,13 +1267,13 @@ def run_direct_gate(mode):
         auth_sock.close()
         worker_proc = subprocess.Popen(
             [DATA["nodeBin"], os.path.abspath("lib/strict-launcher-console-worker.mjs"),
-             *map(str, (con_sock.fileno(), init_w, rs_r, rr_w, ls_r, lr_w, term.slave.fileno(), gate_r))],
+             *map(str, (con_sock.fileno(), init_w, rs_r, rr_w, ls_r, lr_w, end_w, term.slave.fileno(), gate_r))],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            pass_fds=(con_sock.fileno(), init_w, rs_r, rr_w, ls_r, lr_w, term.slave.fileno(), gate_r),
+            pass_fds=(con_sock.fileno(), init_w, rs_r, rr_w, ls_r, lr_w, end_w, term.slave.fileno(), gate_r),
             cwd="/", env={}, start_new_session=True,
         )
         con_sock.close()
-        for fd in (init_w, rs_r, rr_w, ls_r, lr_w, gate_r):
+        for fd in (init_w, rs_r, rr_w, ls_r, lr_w, end_w, gate_r):
             os.close(fd)
         term.slave.close()
         # Drain initial report through EOF.
@@ -1353,7 +1354,7 @@ def run_direct_gate(mode):
         assert fionread(dup_slave) == 18, f"{mode} read terminal bytes"
         assert not os.path.exists(clog)
     finally:
-        for fd in (gate_w, init_r, rs_w, rr_r, ls_w, lr_r, dup_slave):
+        for fd in (gate_w, init_r, rs_w, rr_r, ls_w, lr_r, end_r, dup_slave):
             if fd is not None:
                 try:
                     os.close(fd)
@@ -1408,6 +1409,57 @@ assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);
 });
 
+t("only a confirmed end reaches the launcher, which then stops and never restarts", (node, base) => {
+  runPy(String.raw`
+STATE.update(phase="fill", revision=1, approvedVersion=STATE["reviewVersion"],
+             approvedCaptureVersion=STATE["captureVersion"])
+AUTH_STATE.update(STATE)
+SELECTION.update(phase="fill", revision=1)
+before = held_fds()
+
+def run(act):
+    base, sp, pj, sc, pr = make_dirs()
+    ptys, seen, launches = [], {}, []
+    def agent(c):
+        gen, fd = c.published("console"), ptys[-1].master.fileno()
+        launches.append(gen)
+        c.own_child(lambda: object(), lambda h: None, lambda h: seen.get("stopped", False))
+        read_until(fd, b"SKELETON STRICT CONTROL\r\n")
+        write_all(fd, b"end\r")
+        asked = read_until(fd, b"Type yes to continue")
+        assert b"have the launcher stop the agent?" in asked, asked
+        assert gen.end.poll(0.2) is None, "a question is not an answer"
+        if len(launches) == 1:
+            act(gen, fd)
+        else:
+            gen.console.kill()
+        return ok(c)
+    def stop(c):
+        seen.setdefault("ends", []).append(c.session_end())
+        seen["stopped"] = True
+        return ok(c)
+    def restart(c):
+        seen["stopped"] = False
+        c.publish("proof")
+        return ok(c)
+    ad = make_adapters(base, ptys=ptys, agent_fn=agent)
+    first = ad["directories"]
+    ad.update(stop=stop, restart=restart, directories=first if act is confirm else synth_dirs(sp, pj, sc, pr))
+    return rehearse(ad, restarts=1), seen["ends"], len(launches)
+
+def confirm(gen, fd):
+    write_all(fd, b"yes\r")
+    read_until(fd, b"the launcher has been asked to stop the agent")
+def cancel(gen, fd):
+    write_all(fd, b"no\r")
+    read_until(fd, b"Cancelled.")
+    gen.console.kill()
+assert run(confirm) == (None, ["ended"], 1)
+assert run(cancel) == (None, ["absent", "absent"], 2)
+assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
+`, node, base);
+});
+
 t("foreign PTY uid and invalid Generation objects refuse evidence-invalid", (node, base) => {
   runPy(String.raw`
 before = held_fds()
@@ -1439,8 +1491,8 @@ finally:
 # _validate_generation single-cause refusals via wrapped stage_fn.
 def bad_gen(name, mutate):
     base, sp, pj, sc, pr = make_dirs()
-    def wrap_stage(stage, launch_console, *, refresh=False, launch_check=False):
-        gen = stage_console(stage, launch_console, refresh=refresh, launch_check=launch_check)
+    def wrap_stage(stage, launch_console, *, refresh=False, launch_check=False, end_report=False):
+        gen = stage_console(stage, launch_console, refresh=refresh, launch_check=launch_check, end_report=end_report)
         return mutate(gen)
     res = rehearse(make_adapters(base, stage_fn=wrap_stage))
     assert (res["phase"], res["code"], res["cleanup"]) == ("console", "evidence-invalid", "stopped"), (name, res)
@@ -1453,6 +1505,7 @@ def _drop_close_reports(g):
         reader = g.reader
         restart = g.restart
         launch = g.launch
+        end = g.end
     g.close_reports()
     return _NoClose()
 
@@ -1465,6 +1518,12 @@ bad_gen("closed_restart_request", lambda g: (g.restart.request.close(), g)[1])
 bad_gen("closed_restart_reader", lambda g: (g.restart.reader.close(), g)[1])
 bad_gen("closed_launch_request", lambda g: (g.launch.request.close(), g)[1])
 bad_gen("closed_launch_reader", lambda g: (g.launch.reader.close(), g)[1])
+bad_gen("closed_end_reader", lambda g: (g.end.reader.close(), g)[1])
+def _drop_end(g):
+    g.end.close()
+    g.end = None
+    return g
+bad_gen("missing_end", _drop_end)
 
 assert held_fds() == before, (set(held_fds().items()) ^ set(before.items()))
 `, node, base);

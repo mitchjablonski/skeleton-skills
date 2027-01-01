@@ -315,9 +315,12 @@ Two limits on that proof:
   name it.
 
 **Lifecycle.** The first nine phases of `PHASES` are the startup trace. When an
-owned lasting child exits, or a signal arrives once the session is running, the
+owned lasting child exits, the person's confirmed end arrives, or a signal arrives once the session is running, the
 launcher closes admission and runs `stop`. It then proves every owned exit
-itself. `restart` runs only after that proof, and is followed by a new startup
+itself. Nothing restarts after a confirmed or unreadable end. A confirmed end also
+makes the listener exit, which the launcher may see first, so after a lost child it
+waits up to 1.5 seconds for the frame. After a signal it takes only a frame that is
+already there. `restart` runs only after that proof, and is followed by a new startup
 trace from `preflight`. If `restart` publishes no proof, it refuses with
 `evidence-invalid` before that. The proof will be a fresh, single-use
 `StopHandoff` binding. This replaces the whole generation, unlike the older
@@ -342,6 +345,7 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
 | Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
+| The person's end | The `console` phase calls `context.watch_end(report)` once. In `stop`, `context.session_end()` is `ended` only for the exact frame through end of file, `absent` for none, and `invalid` for anything else. It is fixed before `stop` runs. `ended` is the person's choice and not proof that the authority revoked: `stop` must check that separately. No slot uses it yet. |
 | Agent execution | `context.release_agent(send)` permits one separate attempt in the agent phase after the [waiting namespace checks](strict-launcher-agent.md). Both calls mark the outcome uncertain before sending. Only a proven stop settles it. A fresh generation gets new gates. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
 | Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
@@ -733,11 +737,11 @@ release — never falling through on a missing callback). It also
 allocates and owns a dedicated gate pipe plus a duplicate of the PTY slave
 descriptor for the readiness-side input admission signal (`#75` comment
 `7878656616`). It then calls `stage_console(stage, launch_console, refresh=True,
-launch_check=True)` and starts `strict-launcher-console-worker.mjs` through
+launch_check=True, end_report=True)` and starts `strict-launcher-console-worker.mjs` through
 `own_pinned_child(..., lasting=True)` with `make_pdeathsig_preexec()`
 (`PR_SET_PDEATHSIG` = `SIGKILL`), empty environment, `cwd="/"`, and only the
-six staging descriptors, the terminal descriptor, and the gate pipe read end
-inherited (8 descriptors total).
+seven staging descriptors, the terminal descriptor, and the gate pipe read end
+inherited (9 descriptors total).
 - **Published value:** the `Generation` returned by `stage_console`, with its
   initial report unread, both `restart` (readiness) and `launch` (agent
   admission) challenge pipes open, and a single-use zero-argument
@@ -767,6 +771,12 @@ inherited (8 descriptors total).
   (not a blocking `fs.createReadStream` threadpool read), so an idle console
   exits promptly when the authority dies or `finish()` runs, without requiring
   a keystroke. The `launch` challenge remains unused for `#604`.
+- **The confirmed end (`sts-rvsyl`):** the seventh staging descriptor is this
+  generation's own one-way pipe, which only the console can write. Once the
+  person confirmed `end` and the authority answered `admissions-revoked`, the
+  worker writes the fixed frame `end-confirmed` and a line feed, and closes the
+  pipe. Nothing else sends it, and no frame is sent after an unknown answer. The
+  adapter hands the reader to `context.watch_end`.
 
 **Terminal boundary checks.** The adapter requires an open, unbuffered
 `io.FileIO` wrapping a character device under `/dev/pts/<N>` (fd `> 2`,
