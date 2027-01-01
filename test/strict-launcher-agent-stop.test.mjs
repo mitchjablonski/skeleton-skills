@@ -445,7 +445,8 @@ def run(kind):
         o.own(ns, seen, Stage())
         c.own_child(lambda: ns, o.terminate, o.exited)
         if kind == 'unpinned':
-            pinned, ns.init = ns.init, None
+            # Nothing under test can reach this init now, so the test ends it below.
+            seen['spare'], ns.init = ns.init.pidfd, None
         c.own_stream(lambda: ns, o.discard)
         if kind not in ('init only', 'unpinned'):
             child = client(ns)
@@ -454,8 +455,6 @@ def run(kind):
         seen.update(ns=ns, fds=[pin.pidfd for pin in (ns.init, getattr(ns, 'worker', None)) if pin])
         if kind == 'malformed':
             ns.worker = ns.worker._replace(started=1)
-        if kind == 'unpinned':
-            real(pinned.pidfd)
         closes.clear()  # Starting the children closed pipes whose numbers a pidfd may have taken.
         return dict(phase=c.phase, ok=False, code='step-failed')
     def steps(p):
@@ -465,6 +464,9 @@ def run(kind):
         found = launcher['rehearse_launcher']({p: steps(p) for p in launcher['PHASES']}, exit_seconds=3)
     finally:
         os.close = real
+        if 'spare' in seen:
+            signal.pidfd_send_signal(seen['spare'], signal.SIGKILL)
+            real(seen['spare'])
     counts = [closes.count(fd) for fd in seen['fds']]
     closes.clear()
     again = o.discard(seen['ns'])
