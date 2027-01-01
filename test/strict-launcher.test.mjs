@@ -670,7 +670,7 @@ def late(c):
     c.watch_end(End("ended"))
 for other in ("readiness", "stop"):
     check(rehearse(steps(**{other: late, "agent": lambda c: (start(c, "agent").kill(), ok(c))[1]})), other, "step-failed",
-          "stopped" if other == "readiness" else "retained")
+          "stopped" if other == "readiness" else "unproven")
 `);
 });
 

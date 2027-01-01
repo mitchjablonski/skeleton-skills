@@ -15,7 +15,7 @@ from typing import BinaryIO, Callable
 MAX_REPORT = 512
 TIMEOUT = 6
 # What the console sends once the person's confirmed end was answered with
-# admissions-revoked. Also in strict-launcher-console-worker.mjs.
+# admissions-revoked. The console worker holds the same bytes.
 END_FRAME = b'end-confirmed\n'
 
 

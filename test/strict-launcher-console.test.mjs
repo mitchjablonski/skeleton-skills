@@ -1443,8 +1443,7 @@ def run(act):
         c.publish("proof")
         return ok(c)
     ad = make_adapters(base, ptys=ptys, agent_fn=agent)
-    first = ad["directories"]
-    ad.update(stop=stop, restart=restart, directories=first if act is confirm else synth_dirs(sp, pj, sc, pr))
+    ad.update(stop=stop, restart=restart)
     return rehearse(ad, restarts=1), seen["ends"], len(launches)
 
 def confirm(gen, fd):

@@ -94,7 +94,9 @@ def report(*writes, close=True):
         os.close(write_fd)
     end.close()
     return answer
-assert two().end is None
+plain = two()
+assert plain.end is None
+plain.close_reports()
 assert report(frame) == ("ended",) * 3
 assert report(frame[:3], frame[3:]) == ("ended",) * 3
 assert report() == ("absent",) * 3
