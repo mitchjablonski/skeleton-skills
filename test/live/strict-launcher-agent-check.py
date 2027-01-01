@@ -225,7 +225,7 @@ def exercise(case, root):
                 closed = False
                 def release(self):
                     assert ns.release_attempted and ns.init is not None and not self.closed
-                    assert checks[-6:] == ['verify', *ready, 'claim', *ready]
+                    assert checks[-8:] == ['verify', *ready, 'claim', *ready]
                     assert ns not in releases and not marker.exists()
                     releases.append(ns)
                     if case == 'truthy-release':

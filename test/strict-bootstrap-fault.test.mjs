@@ -577,6 +577,8 @@ print(json.dumps(rows))
       } else if (reqPhase === 'stop') {
         expectedCleanup = expectedCode === 'store-outcome-unknown' && probeState === 'retained'
           ? 'retained' : 'unproven';
+      } else if (reqPhase === 'agent' && expectedCode === 'store-outcome-unknown' && probeState === 'stopped') {
+        expectedCleanup = 'unproven'; // It can write, and by then the console may have too.
       } else if (reqPhase !== 'preflight' && (probeState === 'stopped' || probeState === 'retained')) {
         expectedCleanup = probeState;
       }
