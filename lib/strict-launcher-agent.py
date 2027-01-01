@@ -206,7 +206,7 @@ def make_phases(host=None):
         # Every stop needs a registered generation. From the first byte sent until the
         # client is released, any other end may leave one active, for an operator to settle.
         with context.mutation():
-            if (type(run.stops.register()) is not int or unready() or context.remaining() <= 0
+            if (type(run.stops.register()) is not int or unready()
                     or context.release_agent(ns.release) is not True or not live(generation)):
                 raise RuntimeError("registered without a release")
         context.publish(run)
