@@ -622,7 +622,9 @@ with open(child_script, "w", encoding="utf-8") as fh:
         "ad['readiness'] = readiness_mod['make_adapter'](lambda c: {'enrollment':enr,'selection':SEL,'authority':c.published('authority')['process'],'state':STATE,'generation':c.published('console')})\n"
         "def wait_here(c):\n"
         "    g = c.published('console')\n"
-        "    with open(info_path, 'w') as fh: fh.write(json.dumps({'console': g.console.pid, 'authority': g.authority.pid}))\n"
+        # The parent treats existence as readiness. Publish only after close.
+        "    with open(info_path + '.tmp', 'x') as fh: fh.write(json.dumps({'console': g.console.pid, 'authority': g.authority.pid}))\n"
+        "    os.replace(info_path + '.tmp', info_path)\n"
         "    time.sleep(30)\n"
         "ad['listener'] = wait_here\n"
         "launcher['rehearse_launcher'](ad)\n"
