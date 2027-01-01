@@ -417,7 +417,7 @@ is proven would let another launcher in too early.
 - **A close that fails** or takes more than 8.5 seconds. It is never retried. After a failed
   startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
   `unproven` cleanup.
-- **A close whose helper isn't proven gone.** The helper is registered with interrupts
+- **A close or lease check whose helper isn't proven gone.** Each helper is registered with interrupts
   blocked, so no signal can come between its start and its owner. After the close it is stopped
   and its exit checked, also with interrupts blocked. Without that proof, or if anything
   interrupted the release, the launcher releases nothing older and reports `unproven`. That
@@ -432,7 +432,22 @@ is proven would let another launcher in too early.
 | `enrollmentIndex` | The host's one directory of project enrollment records, outside the stores, the project and the scratch space. An earlier session's saved stop comes from the record, never from the caller |
 
 **Published:** `enrollment` (the object every later phase must pass on), `selection`,
-`projectIdentity`, `captures` (the checked capture store path), `lease` and `enrollmentIndex`.
+`projectIdentity`, `captures` (the checked capture store path), `lease`, `enrollmentIndex` and
+`holdsLease()`.
+
+**`holdsLease()`** runs the helper again, only to read the record. It returns `True` only if the
+record holds this launch's lease. After any other answer, an error, or none within 5 seconds:
+- it always answers `False` and never looks again;
+- the lease is never closed, whatever happens later.
+
+The 5 seconds cover the helper itself. Hashing the pinned Node file comes first and can't be cut
+short by them, so a very slow disk can take longer. The phase's own limit still applies.
+
+**What it doesn't promise:**
+- **One moment only.** It takes no lock, so nothing stops a change right after it. Other launchers
+  are kept out because they can't take an `open` record, not because of this check.
+- **Nothing about the history itself.** That is checked under its own lock, when it is opened.
+- **Nothing about programs that ignore the record.**
 
 | Refusal | Cause |
 | --- | --- |
@@ -561,8 +576,8 @@ Can wait:
 
 ## Authority phase
 
-`lib/strict-launcher-authority.py` is an unattached adapter. **Its slot is still empty**, and
-by default it only refuses, because no host supplies its inputs.
+`lib/strict-launcher-authority.py` is an unattached adapter. **Its slot is still empty.**
+It needs no host inputs: everything comes from the earlier phases.
 
 **What it does.** It creates the update pipe, then uses `stage_authority` to start
 `lib/strict-launcher-authority-worker.mjs` as an owned lasting child with no console. The
@@ -582,15 +597,12 @@ launch runs, so nothing is captured then:
   every time, because the enrollment record is still `open`.
 - **No operator command exists for either case.** Settling the record by hand is A3's open part.
 
-**Blocker before the slot can be attached:**
-- **A3, history lease and stop proof.** `history` holds the lease, but this phase doesn't check
-  it yet, at its own start or at admission.
+**The history lease** is checked with `holdsLease()` before the worker starts, and by the agent
+phase's `LaunchAdmission` before every start. A failed check refuses, isn't retried and leaves
+the enrollment record `open`. See "History phase" for what a check doesn't promise.
 
-**Host input.** `host(context)` returns exactly this:
-
-| Input | Value |
-| --- | --- |
-| `reconcileHistory` | The callback `stage_authority` takes |
+**Before the slot can be attached,** the open record needs an operator command. See "When the record
+stays open".
 
 **Published:** `schema` (`strict-launcher-authority/v1`), `stage` (the `AuthorityStage`, for
 `stage_console`), `process`, `binding` (as opened), `updates` (the read end of the pipe) and
@@ -650,10 +662,10 @@ worker. It returns exactly:
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No host inputs, an earlier phase's record is missing, or no Node |
-| `evidence-invalid` | A skeleton, malformed host inputs, another Node file, or Node inside the workspace or store |
+| `prerequisite-unavailable` | An earlier phase's record is missing, or no Node |
+| `evidence-invalid` | A skeleton, no lease check from `history`, another Node file, or Node inside the workspace or store |
 | `step-failed` | Node didn't start |
-| `store-outcome-unknown` | History wasn't shown to be settled, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
+| `store-outcome-unknown` | The lease check didn't answer yes, or the worker didn't open exactly the selection. Opening takes locks and syncs, so every failure there is unknown |
 
 ### Stopping an approval
 
@@ -929,7 +941,8 @@ been run with a stand-in browser that never opens a display.
   can still be swapped to disk.
 - **Closing the window** ends the session through the normal stop, if Chrome exits with
   its last window.
-- **Not checked yet:** that exactly one window opened, and that it is gone afterwards.
+- **Not checked yet** in the phase: that exactly one window opened, and that it is gone
+  afterwards. The review window probe below checks both on Xvfb, and hasn't run yet.
   WSLg's display has no password, so any program of the same user can read the page or
   imitate the window.
 
@@ -965,6 +978,81 @@ A machine without WSLg's mounts is `prerequisite-unavailable`. Everything else i
 - that nothing else changed and changed back between the two checks, or changed after the second;
 - that the window is visible, on the right screen, or the only one that looks like it;
 - who else uses the display, captures the screen, or watches from Windows.
+
+**Review window probe** (#231, opt-in). It runs only on a Linux that isn't WSL, normally
+the CI job "review window (live)" in `.github/workflows/live.yml`, and never on the owner's
+desktop. It runs the listener and this phase
+in window mode with real Chrome, on an Xvfb the probe starts itself, and watches that
+display through the X protocol. Every other phase is a stand-in.
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -I -S -B \
+  test/live/strict-review-window-probe.py <absolute node path>
+```
+
+- **Where it runs.** It exits 2 off Linux, with `DISPLAY` or `WAYLAND_DISPLAY` set, or on
+  WSL: if `/mnt/wslg`, `/run/WSL` or `WSLInterop` exists, or the kernel release names
+  Microsoft. It only stats those. It also exits 2 without `/usr/bin/Xvfb`, Chrome, a tmpfs
+  for the profile (`/dev/shm` or `/run/user/<uid>`), or X-Resource in Xvfb.
+- **Its own display.** It picks a number from 100 to 999 that has no lock file, socket file
+  or abstract socket, and starts Xvfb there with `-nolisten tcp` and a fresh cookie. It
+  connects only once the lock names its Xvfb's pid and that process holds a socket of the
+  display's name, and only if the connection's peer is that pid. It never uses `:0`. Chrome
+  gets `XAUTHORITY=/dev/null` from the phase, so the probe lets this user's local clients
+  in without the cookie (`localuser`), as on WSLg. So the display is **not
+  password-protected for this user**: any program of the same user can connect while the
+  probe runs. The cookie only keeps other users out.
+- **Not the product's seat check.** `lib/strict-launcher-seat.py` checks WSLg's `:0`, so the
+  probe gives the browser phase a stand-in that checks its own Xvfb instead. Nothing here
+  shows that the real seat check works on a real display.
+- **One window.** Once the page has loaded, exactly one window may be shown on the display.
+  The server's own record of which process made it (X-Resource) must be a process of the
+  browser, and its title must start with the page's. A window's `_NET_WM_PID` is only what
+  the window claims, so it is recorded but not trusted.
+- **The launches.** One each: a normal stop; a close as a window manager sends it
+  (`WM_DELETE_WINDOW`); Chrome's main process killed; a look-alike window with the page's
+  title that claims Chrome's pid, which the rule must refuse, and accept again once it is
+  gone; and the display killed. After each, no window, browser process or profile may be
+  left, and cleanup must be `stopped`.
+- **Cleanup.** It stops only its own Xvfb, by the child it started, and removes a lock or
+  socket file only if it is the same file that server made. Its folders are under one new
+  directory, which it removes.
+- **Signals.** `SIGTERM`, `SIGHUP` or `SIGINT` ends the run after the current launch: during
+  a launch the launcher handles it and tears the launch down, and the probe sees it
+  afterwards. It then stops its displays, removes its folders and exits 1 with
+  `interrupted`. A `SIGKILL` can't be handled: Xvfb and Chrome still die with the probe
+  (parent-death signal), but `/tmp/.X<n>-lock`, `/tmp/.X11-unix/X<n>` and the
+  two `skel-window-*` folders stay behind: one on tmpfs, with the cookie file, the Xvfb log
+  and the profiles, and one in `/var/tmp` or `/tmp` with the stores, which must be on ext4. An Xvfb that is
+  killed before the probe saw it listening can leave `/tmp/.X11-unix/X<n>`, and one killed
+  while it creates its lock can leave `/tmp/.tX<n>-lock`. Neither can be proven to be the
+  probe's, so it leaves them, and the operator may remove them.
+- **Output.** No window title is printed, only whether it starts with the page's title: a
+  window that is loading, or has no title, can be titled with its URL, and the review URL
+  holds a secret. An unexpected error in the probe itself is reported by its type and the
+  file and line of each frame, not its message, which could hold the URL; its display, lock
+  and folder are removed first, and it exits 1.
+- **Exit codes.** 2 only when it can't run, decided before the first launch. A refusal after
+  a launch has begun, such as the display hanging up, is a failure: exit 1.
+
+Not run yet. It needs a Linux without WSL, with `/usr/bin/python3` 3.9 or later (as the
+launcher), `/usr/bin/Xvfb` whose X-Resource is version 1.2 or later (it refuses otherwise),
+Google Chrome or Chromium at one of the paths of the headless probe, and the Node binary
+given on its command line. The probe installs nothing. The CI job, on a disposable
+GitHub-hosted runner with no secrets, provides them: it installs Xvfb if it's missing, copies
+Node into a fresh root-owned folder, makes Chrome's folders root-owned and not writable by
+others, and lifts Ubuntu's AppArmor limit on unprivileged user namespaces so Chrome's sandbox
+can start (it never passes `--no-sandbox`). Exit 2 fails the job, and only the probe's JSON
+is printed; nothing is uploaded. The offline test, `test/strict-review-window-probe.test.mjs`, runs its
+logic against a stand-in server, `test/fixtures/fake-x-server.py`, and a stand-in browser.
+
+**What it can't show:**
+- a real window manager, or that the window is visible on a real screen. Xvfb has neither;
+- WSLg. Its display has no password, and what any other program of the user can do there
+  isn't tested;
+- that the page shows the phrase. It reads no pixels and no page content;
+- a second window that Chrome opens itself, such as a new window from the keyboard;
+- what happens between its looks. It asks the server again only every 50 ms.
 
 **Stopping** doesn't rely on cooperation. The launcher wakes the scope (`SIGCONT`),
 hangs up, and waits 1.3 seconds. If the scope hasn't then exited with status 0, the
