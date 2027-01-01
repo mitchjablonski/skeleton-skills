@@ -46,7 +46,7 @@ def world(opens):
                           "browser": {}, "pins": {}, "seccomp": {}, "isolation": {}},
             "history": {"schema": "strict-launcher-history/v1", "enrollment": enrollment, "selection": selection,
                         "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1",
-                        "lease": {}, "enrollmentIndex": "/index"},
+                        "lease": {}, "enrollmentIndex": "/index", "holdsLease": lambda: True},
             "authority": authority, "console": generation}
 def code(choose, published):
     try:
