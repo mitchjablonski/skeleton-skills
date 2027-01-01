@@ -1090,17 +1090,17 @@ test("the approval authority writes one opening for the listener, closes it, and
 import fcntl
 selectors = runpy.run_path("lib/strict-launcher-selectors.py")
 listener = runpy.run_path("lib/strict-launcher-listener.py")
+records = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")
 class View:
-    """The real published values. Only preflight is filled out: this harness's stands in."""
+    """The real published values. Only preflight's is made here, by the approval command's own
+    adapter: this harness's stands in."""
     phase = "listener"
     def __init__(self, c):
         self.c = c
     def published(self, phase):
         if phase != "preflight":
             return self.c.published(phase)
-        shape = {name: {} for name in ("runtimeReceipt", "browser", "pins", "seccomp", "isolation")}
-        return {**shape, "schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": "0" * 64,
-                "node": {**self.c.published("preflight")["node"], "version": "v0"}}
+        return records["approval_published"](self.c.published("preflight")["node"])
 def use(c, made, console):
     pipe = made["approvalPipe"]
     mine = os.readlink("/proc/self/fd/%d" % pipe.fileno())
