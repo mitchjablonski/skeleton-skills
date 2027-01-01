@@ -207,8 +207,9 @@ def make_publish(*, helper=_HELPER):
         data = None
         with context.mutation():
             # Interruptions wait until the helper is reaped, bounded by the phase's time.
-            before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+            before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
             try:
+                signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
                 returncode, data, _stderr = _EXEC["run_pinned_helper"](
                     context, node["path"], node["sha256"], [helper], stdin_bytes=json.dumps(request).encode("utf-8"),
                     excluded_roots=roots, allow_self_owned=allow)

@@ -74,7 +74,7 @@ def main():
         ns, _ = launch(owner, generation, started)
         begin = time.monotonic()
         path = owner.request_stop(ns, begin, begin + 10)
-        print(f"stop path: {path}")  # Either one passes; a sleeping PID 1 ignores SIGTERM.
+        print(f"stop path: {path}")  # Either one passes. PID 1 is Bubblewrap's own init, which ignores SIGTERM.
         proved = owner.prove(ns, time.monotonic() + 5)
         deadline = time.monotonic() + 5
         while owner.exited(ns) is not True and time.monotonic() < deadline:

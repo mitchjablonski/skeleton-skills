@@ -90,8 +90,9 @@ def make_materialize(node):
         # The worker is owned from fork to reap. Interruptions wait until then: for the
         # start, the phase's remaining time and _REAP_SECONDS. A worker that outlasts a
         # SIGKILL may still write to the stage, so the answer is the same refusal.
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
             try:
                 child = subprocess.Popen(
                     [node, _WORKER, captures, stage, review, capture, f"{seconds:.3f}"],

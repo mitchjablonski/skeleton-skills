@@ -18,7 +18,9 @@ import signal
 import time
 
 InitPin = namedtuple("InitPin", "pid pidfd started pid_namespace since")
-_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
+# What the launcher handles. The call that blocks them may itself raise, for a signal that came
+# just before it. So it stands inside the try that restores the mask.
+_INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _NAMESPACE = re.compile(r"pid:\[[0-9]{1,20}\]")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 GRACE_SECONDS = 2.0
@@ -132,13 +134,13 @@ class AgentStopOwner:
                 or not _clock(grace_seconds) or grace_seconds <= 0 or not callable(census)):
             raise ValueError("invalid stop owner")
         self._observers, self._grace, self._census = observers, grace_seconds, census
-        self._owned = []  # [namespace, generation, workspace, proven, retired]
+        self._owned = []  # [namespace, generation, workspace, proven, retired, pins closed]
 
     def own(self, namespace, generation, workspace):
         """Called by start, with interruptions held, before it returns the handle."""
         if any(entry[0] is namespace for entry in self._owned):
             raise RuntimeError("namespace already owned")
-        self._owned.append([namespace, generation, workspace, False, False])
+        self._owned.append([namespace, generation, workspace, False, False, False])
 
     def _entry(self, namespace):
         for entry in self._owned:
@@ -198,8 +200,9 @@ class AgentStopOwner:
         except (OSError, ValueError, Unproven):
             return None
         # The namespace is empty. Reap and latch together.
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
             code = wrapper.poll()
             if type(code) is not int:
                 return None
@@ -280,18 +283,21 @@ class AgentStopOwner:
                     os.close(pinned.pidfd)
             except OSError:
                 settled = False
+        entry[5] = settled
         return settled
 
     def discard(self, namespace):
         """Close the pins of a launch that never reached `retire`. The host's `verify`
         registers it with context.own_stream before it pins, so that the launcher
-        calls it once every exit is proven. After `retire` it only answers True."""
+        calls it once every exit is proven. Once the pins were closed, here or in `retire`,
+        it closes nothing and repeats whether that succeeded."""
         entry = self._entry(namespace)
         if entry is None or not entry[3]:
             return False
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
-            return entry[4] or self._close_pins(entry)
+            signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+            return entry[5] if entry[4] else self._close_pins(entry)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
@@ -305,10 +311,11 @@ class AgentStopOwner:
         if not entries or not _clock(remaining) or remaining <= 0:
             return False
         settled = True
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
             for entry in entries:
-                namespace, _, workspace, proven, retired = entry
+                namespace, _, workspace, proven, retired, _ = entry
                 pin = _pin(namespace)
                 if retired or not proven or pin is None or namespace.wrapper.returncode is None:
                     settled = False

@@ -1056,6 +1056,26 @@ finally:
 `);
 });
 
+test("cleanup looks again when its first look finds a file, and gives up only when time is out", linux, (t) => {
+  python(setup(t), String.raw`
+own = private + "/own"
+os.mkdir(own, 0o700)
+folder, real, locks, late = b["_open_root"](own), os.fchmod, [], 1
+def fchmod(fd, mode):
+    if mode == 0o500:  # Emptied, and about to be locked: here a survivor can still write.
+        locks.append(fd)
+        if len(locks) <= late:
+            open(own + "/History", "w").close()
+    real(fd, mode)
+os.fchmod = fchmod
+b["_forget"].__globals__["_EMPTY_SECONDS"] = 60
+assert b["_forget"](folder) is True and len(locks) == 2 and os.listdir(own) == [], locks
+late, b["_forget"].__globals__["_EMPTY_SECONDS"] = 1000, 0.05
+assert b["_forget"](folder) is False and os.listdir(own) == ["History"]
+os.chmod(own, 0o700)  # So that the test can remove it.
+`);
+});
+
 test("a killed launcher leaves no browser or helper running", linux, async (t) => {
   const given = setup(t);
   const child = spawn("/usr/bin/python3", args(given, String.raw`

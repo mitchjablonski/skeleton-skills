@@ -132,8 +132,12 @@ class _Project:
 
     def __init__(self, identity):
         self.fd = os.open(identity["path"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        found = os.fstat(self.fd)
-        self.enrolled = (found.st_dev, found.st_ino) == (identity["dev"], identity["ino"])
+        try:
+            found = os.fstat(self.fd)
+            self.enrolled = (found.st_dev, found.st_ino) == (identity["dev"], identity["ino"])
+        except BaseException:
+            self.close()  # Nobody else knows this descriptor yet.
+            raise
 
     def close(self):
         fd, self.fd = self.fd, None
@@ -162,6 +166,9 @@ def make_authority(opens="fill", *, worker=_WORKER):
     """`opens` is the only phase a selection may be in: "fill" for an ordinary launch,
     "skeleton" for the approval command. Each command's table fixes it, never an input.
     Everything else comes from the earlier phases. `worker` is for tests."""
+    if opens not in ("fill", "skeleton"):
+        raise ValueError("invalid authority phase")
+
     def adapter(context):
         def refuse(code):
             return {"phase": "authority", "ok": False, "code": code}
