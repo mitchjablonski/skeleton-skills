@@ -168,7 +168,7 @@ test('a worker that outlasts its kill is unknown, and is not waited for without 
   const out = run(f, { stuck: { edit: fill, worker: f.stalls.before, seconds: 1, before: String.raw`
 import subprocess, time
 real, stuck = subprocess.Popen.kill, []
-subprocess.Popen.kill = stuck.append
+subprocess.Popen.kill = lambda child: stuck.append(child)
 began = time.monotonic()
 `, then: String.raw`
 took = time.monotonic() - began

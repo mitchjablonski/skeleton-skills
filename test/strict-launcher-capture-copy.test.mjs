@@ -211,9 +211,9 @@ print(json.dumps({'raised': raised, 'seen': seen, 'staged': sorted(os.listdir(st
 test('a copy worker that outlasts its kill refuses, and is not waited for without limit', t => {
   const f = fixture(t);
   const out = python(f, String.raw`
-import time
+import subprocess
 real, stuck = subprocess.Popen.kill, []
-subprocess.Popen.kill = stuck.append  # As if the worker were stuck in the kernel.
+subprocess.Popen.kill = lambda child: stuck.append(child)  # As if the worker were stuck in the kernel.
 m = make(node)
 stall = os.path.join(os.path.dirname(stage), 'stall.mjs')
 with open(stall, 'w') as file:
