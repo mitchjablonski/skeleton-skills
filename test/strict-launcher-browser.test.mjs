@@ -374,7 +374,7 @@ make = b["make_window_adapter"]
 fake_seat = lambda *args, **how: seats.append((args, how)) or made_up
 b["_SEAT"]["Seat"] = fake_seat
 seats, made_up = [], type("MadeUp", (), {"check": lambda self: None})()  # The real one would look at this machine.
-assert str(inspect.signature(b["make_adapter"])) == "()" and str(inspect.signature(make)) == "(phrase)"
+assert str(inspect.signature(b["make_adapter"])) == "()" and str(inspect.signature(make)) == "(phrase, seat=None)" and str(inspect.signature(b["make_seat"])) == "()"
 check(launch(browser_phase=make(phrase)), "browser", "step-failed")
 assert asked == [":0"] and seats == [((), {})], "both are fixed: no caller names them"
 # Nor does the environment choose one, whether it is read on loading or later.

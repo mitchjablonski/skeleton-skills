@@ -241,7 +241,7 @@ class Session:
     def close_terminal(self):
         os.close(self.master)
         self.master = None
-    def end(self, *, released=True):
+    def end(self, *, released=True, unused_profile=False):
         out, err = self.process.communicate(timeout=50)
         left = descendants()
         for pid in left:
@@ -251,7 +251,7 @@ class Session:
         assert notes is not None, err.decode()
         if released:
             for file in notes["descriptors"]:  # The browser phase keeps its profile open until the command exits.
-                assert re.fullmatch(re.escape(D["memory"]) + r"/p-[0-9a-f]{8}/b-\w+ \(deleted\)", file), notes["descriptors"]
+                assert re.fullmatch(re.escape(D["memory"]) + r"/p-[0-9a-f]{8}/b-\w+" + ("" if unused_profile else r" \(deleted\)"), file), notes["descriptors"]
             assert len(notes["descriptors"]) <= 1, notes["descriptors"]
         said = out.decode() + err.decode()
         assert self.phrase is None or self.phrase not in said and self.phrase not in json.dumps(notes), "the phrase is for the person only"
@@ -271,8 +271,8 @@ def stopped(session, expected, selection):
     assert found == expected, (found, session.notes, session.text)
     assert session.kept == [] and session.notes["refusal"] is None, (session.kept, session.notes["refusal"])
     assert (record()["status"], record()["selection"]) == ("closed", selection), record()
-def refused(session, phase, code, cleanup, *, status, kept, released=True):
-    exit_code, out, err = session.end(released=released)
+def refused(session, phase, code, cleanup, *, status, kept, **how):
+    exit_code, out, err = session.end(**how)
     assert (exit_code, out) == (1, "") and "Strict status remains unverified" in err, (exit_code, out, err)
     assert session.notes["refusal"] == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, session.notes["refusal"]
     assert session.kept == kept and (record()["status"], record()["selection"]) == (status, FIRST), (session.kept, record())
@@ -385,7 +385,8 @@ test("a display that changed after preflight still refuses in the browser phase,
 s = Session(seat=[None, "evidence-invalid"])
 s.begin()
 s.type("yes\n")
-refused(s, "browser", "store-outcome-unknown", "retained", status="open", kept=["p-", "s-"])
+# No scope ran to remove its profile, so the empty one is kept with the rest.
+refused(s, "browser", "store-outcome-unknown", "retained", status="open", kept=["p-", "s-"], unused_profile=True)
 assert saved("window") is None, "nothing was started on it"
 `);
 });
