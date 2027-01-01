@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { strictPublishRequestId } from "../lib/strict-publish-request.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const linux = { skip: process.platform !== "linux" && "the launcher is Linux only" };
@@ -64,9 +65,9 @@ def run(body, finalization=receipt, context=None, output="/host/output", publica
         return helper(body)(context, finalization, output, publication), context
     except p["Unsettled"] as error:
         return {"raised": True, **error.outcome}, context
-ids = p["publication_ids"](selection, 2)
+publication_id = p["publication_id"](selection, 2)
 def pointer(**changes):
-    return {"projectId": "project", "publicationId": ids[1], "sequence": 1, "outputVersion": V("f"), **changes}
+    return {"projectId": "project", "publicationId": publication_id, "sequence": 1, "outputVersion": V("f"), **changes}
 def done(previous=None, **changes):
     return {"published": pointer(**changes), "previous": previous}
 `;
@@ -89,8 +90,8 @@ result, context = run(reply(done()))
 got = seen()
 older = {"projectId": "project", "publicationId": "publication:older", "sequence": 3, "outputVersion": V("9")}
 later, _ = run(reply(done(older, sequence=4)))
-print(json.dumps({"result": result, "later": later, "starts": context.starts, "writing": context.writing, **got, "ids": ids}))`);
-  assert.deepEqual(out.result, { outcome: "published", published: { projectId: "project", publicationId: out.ids[1],
+print(json.dumps({"result": result, "later": later, "starts": context.starts, "writing": context.writing, **got, "id": publication_id}))`);
+  assert.deepEqual(out.result, { outcome: "published", published: { projectId: "project", publicationId: out.id,
     sequence: 1, outputVersion: "f".repeat(64) }, previous: null });
   assert.deepEqual([out.later.outcome, out.later.previous.sequence], ["published", 3]);
   assert.deepEqual([out.starts, out.writing, out.cwd, out.env], [[true], false, "/", []], "inside mutation, empty env, cwd /");
@@ -98,17 +99,49 @@ print(json.dumps({"result": result, "later": later, "starts": context.starts, "w
     captureDirectory: "/s/history-v1/captures-v1", stopDirectory: "/host/stop", outputDirectory: "/host/output",
     publicationDirectory: "/host/publication", context: { projectId: "project", sessionId: "session", reviewRoundId: "round" },
     generationSequence: 2, captureChain: ["c".repeat(64), "d".repeat(64)], fills: [{ path: "plan.js", fenceId: "1" }],
-    coveragePolicyVersion: "e".repeat(64), requestId: out.ids[0], publicationId: out.ids[1] });
-  assert.match(out.ids[0], /^publish-request:[a-f0-9]{64}$/);
-  assert.match(out.ids[1], /^publication:[a-f0-9]{64}$/);
+    coveragePolicyVersion: "e".repeat(64), requestId: strictPublishRequestId(out.request), publicationId: out.id });
+  assert.match(out.id, /^publication:[a-f0-9]{64}$/);
 });
 
-test("the ids are the same for the same pinned state in another process, and change with the generation", linux, () => {
+/** request_id for each request, with no launcher context. Runs on any host with Python. */
+function requestIds(requests) {
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", String.raw`
+import json, runpy, sys
+p = runpy.run_path("lib/strict-launcher-publish.py")
+def derive(request):
+    try:
+        return p["request_id"](request)
+    except UnicodeEncodeError:
+        return None
+print(json.dumps([derive(request) for request in json.loads(sys.stdin.read())]))`],
+  { cwd: ROOT, encoding: "utf8", env: {}, timeout: 60_000, input: JSON.stringify(requests) });
+  assert.equal(run.status, 0, run.stderr);
+  return JSON.parse(run.stdout);
+}
+
+test("the request id matches the helper's vector, and every bound field changes it", { skip: process.platform === "win32" }, () => {
+  const { request, requestId } = JSON.parse(fs.readFileSync(path.join(ROOT, "test/fixtures/strict-publish-request-vector.json"), "utf8"));
+  const [one, two] = request.fills, [approved, middle, final] = request.captureChain, zero = "0".repeat(64);
+  const changed = [
+    ...["projectId", "sessionId", "reviewRoundId"].map(name => ({ context: { ...request.context, [name]: "other" } })),
+    { generationSequence: 13 }, { captureChain: [zero, middle, final] }, { captureChain: [approved, zero, final] },
+    { captureChain: [approved, middle, zero] }, { fills: [{ ...one, path: "other.js" }, two] },
+    { fills: [one, { ...two, fenceId: "3" }] }, { fills: [two, one] }, { coveragePolicyVersion: zero },
+    { publicationId: "publication:other" }, { fills: [{ path: "ab", fenceId: "c" }] }, { fills: [{ path: "a", fenceId: "bc" }] },
+  ].map(change => ({ ...request, ...change }));
+  const ids = requestIds([request, ...changed]);
+  assert.equal(ids[0], requestId);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(ids, [request, ...changed].map(strictPublishRequestId), "both languages agree");
+  assert.deepEqual(requestIds([{ ...request, fills: [{ path: "\ud800", fenceId: "1" }, two] }]), [null]);
+});
+
+test("the publication id is the same for the same pinned state in another process, and change with the generation", linux, () => {
   const ids = () => python(String.raw`
-changed = [p["publication_ids"]({**selection, name: value}, 2) for name, value in
+changed = [p["publication_id"]({**selection, name: value}, 2) for name, value in
            (("projectId", "other"), ("sessionId", "other"), ("reviewRoundId", "other"), ("authorityInstanceId", V("9")))]
-print(json.dumps({"same": p["publication_ids"](dict(reversed(list(selection.items()))), 2), "next": p["publication_ids"](selection, 3),
-                  "changed": changed, "unused": p["publication_ids"]({**selection, "revision": 7, "captureVersion": V("8")}, 2)}))`);
+print(json.dumps({"same": p["publication_id"](dict(reversed(list(selection.items()))), 2), "next": p["publication_id"](selection, 3),
+                  "changed": changed, "unused": p["publication_id"]({**selection, "revision": 7, "captureVersion": V("8")}, 2)}))`);
   const first = ids(), second = ids();
   assert.deepEqual(first, second, "two processes derive the same ids");
   assert.deepEqual(first.unused, first.same, "only the project, session, round, instance and generation count");
@@ -116,11 +149,11 @@ print(json.dumps({"same": p["publication_ids"](dict(reversed(list(selection.item
   assert.equal(new Set(all).size, all.length, "a changed generation or pin gives other ids");
 });
 
-test("only the two words returned before any write leave the mutation; every other word raises", linux, () => {
-  const words = ["invalid", "publication-refused", "not-final", "authority-refused", "output-refused", "unsettled", "locked", "storage-error"];
+test("only the three words returned before any write leave the mutation; every other word raises", linux, () => {
+  const words = ["invalid", "request-mismatch", "publication-refused", "not-final", "authority-refused", "output-refused", "unsettled", "locked", "storage-error"];
   const out = python(String.raw`
 print(json.dumps([run(reply(word))[0] for word in ${JSON.stringify([...words, "published", "refused", "Locked"])}]))`);
-  const early = ["invalid", "not-final"];
+  const early = ["invalid", "request-mismatch", "not-final"];
   assert.deepEqual(out, [...words.map(word => early.includes(word) ? { outcome: "refused", word } : { raised: true, outcome: "refused", word }),
     ...Array(3).fill({ raised: true, outcome: "unknown" })]);
 });
@@ -160,7 +193,8 @@ test("without a finalizing stop's receipt, or with one that doesn't fit, nothing
 body = reply(done())
 def bad(**changes):
     return {**receipt, **changes}
-cases = [None, {}, bad(extra=1), bad(generationSequence=True), bad(generationSequence=0), bad(captureChain=[V("d"), V("c")]),
+cases = [None, {}, bad(extra=1), bad(requestId="publish-1"), bad(publicationId="publication:x"),
+         bad(fills=[{"path": "\ud800", "fenceId": "1"}]), bad(generationSequence=True), bad(generationSequence=0), bad(captureChain=[V("d"), V("c")]),
          bad(captureChain=[V("c")], fills=[]), bad(fills=[]), bad(fills=[{"path": "", "fenceId": "1"}]),
          bad(stopDirectory="host/stop"), bad(coveragePolicyVersion="e"), bad(stopDirectory="/host/output")]
 out = [run(body, finalization)[0] for finalization in cases]

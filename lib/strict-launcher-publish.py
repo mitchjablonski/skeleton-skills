@@ -10,13 +10,14 @@ Everything in the request comes from what preflight and history published, the
 finalizing stop's receipt and the two host directories. Where the finished work goes,
 and whether or when it is published, is the host's decision: nothing here picks a
 directory. Without a finalizing stop's receipt it refuses, so an ordinary stop never
-publishes. The request and publication ids are derived from pinned state, so a retry
-after a crash sends the identical request and saves no file of its own.
+publishes. The publication id is derived from pinned state, and the request id from the
+request itself, so a retry after a crash sends the identical request and saves no file of
+its own. The caller can't choose either id.
 
 The result is one of:
 - {"outcome": "not-started", "code": ...}: nothing ran. Nothing was written.
-- {"outcome": "refused", "word": "invalid" or "not-final"}: the helper refused before its
-  first write.
+- {"outcome": "refused", "word": "invalid", "request-mismatch" or "not-final"}: the helper
+  refused before its first write.
 - {"outcome": "published", "published": pointer, "previous": pointer or None}: `current`
   names this publication.
 Anything else leaves context.mutation() by raising Unsettled, so the launcher reports
@@ -37,9 +38,9 @@ _EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
 _HISTORY = runpy.run_path(str(_LIB / "strict-launcher-history.py"))
 _HELPER = str(_LIB / "strict-launcher-publish-helper.mjs")
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
-_WORDS = frozenset(("invalid", "publication-refused", "not-final", "authority-refused", "output-refused",
-                    "unsettled", "locked", "storage-error"))
-_BEFORE_WRITE = frozenset(("invalid", "not-final"))  # The helper returns these before its first write.
+_WORDS = frozenset(("invalid", "request-mismatch", "publication-refused", "not-final", "authority-refused",
+                    "output-refused", "unsettled", "locked", "storage-error"))
+_BEFORE_WRITE = frozenset(("invalid", "request-mismatch", "not-final"))  # The helper returns these before its first write.
 _RECEIPT = {"stopDirectory", "generationSequence", "captureChain", "fills", "coveragePolicyVersion"}
 _POINTER = {"projectId", "publicationId", "sequence", "outputVersion"}
 _CONTEXT = ("projectId", "sessionId", "reviewRoundId")
@@ -57,15 +58,47 @@ def _id(value):
             and all(c.isascii() and (c.isalnum() or c in "._:-") for c in value))
 
 
-def publication_ids(selection, generation):
-    """The request id and publication id for one generation of one pinned selection."""
+def publication_id(selection, generation):
+    """The publication id for one generation of one pinned selection."""
     pinned = {**{name: selection[name] for name in (*_CONTEXT, "authorityInstanceId")}, "generationSequence": generation}
+    text = json.dumps({"purpose": "skeleton/publication/v1", **pinned}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return "publication:" + hashlib.sha256(text.encode("ascii")).hexdigest()
 
-    def derive(purpose):
-        text = json.dumps({"purpose": purpose, **pinned}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return hashlib.sha256(text.encode("ascii")).hexdigest()
-    return ("publish-request:" + derive("skeleton/publish-request/v1"),
-            "publication:" + derive("skeleton/publication/v1"))
+
+def request_id(request):
+    """The id the helper requires: a digest of the request except its directories.
+
+    The encoding is described in strict-publish-request.mjs. Both must match the vector in
+    test/fixtures/strict-publish-request-vector.json.
+    """
+    chain, fills = request["captureChain"], request["fills"]
+    fields = [
+        "skel/strict-publish-request/v1",
+        request["context"]["projectId"],
+        request["context"]["sessionId"],
+        request["context"]["reviewRoundId"],
+        str(request["generationSequence"]),
+        str(len(chain)), *chain,
+        str(len(fills)), *(text for fill in fills for text in (fill["path"], fill["fenceId"])),
+        request["coveragePolicyVersion"],
+        request["publicationId"],
+    ]
+    digest = hashlib.sha256()
+    for field in fields:
+        data = field.encode("utf-8", "strict")  # A lone surrogate raises.
+        digest.update(len(data).to_bytes(4, "big") + data)
+    return "publish-request:" + digest.hexdigest()
+
+
+def _text(value):
+    """Non-empty text that has a UTF-8 form."""
+    if type(value) is not str or not value:
+        return False
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _receipt(value, selection):
@@ -79,8 +112,8 @@ def _receipt(value, selection):
             or type(fills) is not list or len(fills) != len(chain) - 1):
         return None
     for fill in fills:
-        if (type(fill) is not dict or set(fill) != {"path", "fenceId"} or type(fill["path"]) is not str
-                or not fill["path"] or type(fill["fenceId"]) is not str or not fill["fenceId"]):
+        if (type(fill) is not dict or set(fill) != {"path", "fenceId"}
+                or not _text(fill["path"]) or not _text(fill["fenceId"])):
             return None
     return value
 
@@ -151,14 +184,14 @@ def make_publish(*, helper=_HELPER):
                  output_directory, publication_directory)
         if not all(_canonical(root) for root in roots) or len(set(roots)) != len(roots):
             return refuse("evidence-invalid")
-        request_id, publication_id = publication_ids(selection, receipt["generationSequence"])
         request = {"step": "publish", "authorityDirectory": roots[0], "captureDirectory": roots[1],
                    "stopDirectory": roots[2], "outputDirectory": roots[3], "publicationDirectory": roots[4],
                    "context": {name: selection[name] for name in _CONTEXT},
                    "generationSequence": receipt["generationSequence"], "captureChain": list(receipt["captureChain"]),
                    "fills": [dict(fill) for fill in receipt["fills"]],
                    "coveragePolicyVersion": receipt["coveragePolicyVersion"],
-                   "requestId": request_id, "publicationId": publication_id}
+                   "publicationId": publication_id(selection, receipt["generationSequence"])}
+        request["requestId"] = request_id(request)
         allow = node.get("allowSelfOwned", False)
         try:  # Before anything runs: the same Node file preflight saw.
             _EXEC["open_pinned_executable"](node["path"], node["sha256"], excluded_roots=roots,

@@ -86,7 +86,7 @@ function stores(t) {
 
 test("published, its identical retry, and a kill after the authority's record settled by the same request", t => {
   const first = stores(t);
-  // The two words that leave the mutation normally come before the helper's first write.
+  // Words that leave the mutation normally, because they come before the helper's first write.
   const untouched = [first.snapshot(), fs.readdirSync(first.dir("output"))];
   assert.deepEqual(first.publish(false, { generationSequence: 2 }), { outcome: "refused", word: "not-final" });
   const invalid = spawnSync(process.execPath, [path.join(ROOT, "lib/strict-launcher-publish-helper.mjs")],
@@ -102,6 +102,14 @@ test("published, its identical retry, and a kill after the authority's record se
   const [, request, retry] = first.requests();
   assert.equal(retry, request);
   assert.equal("previous" in JSON.parse(Buffer.from(request, "base64")), false);
+  // A receipt with another generation or fill list never gets the recorded success, and the
+  // identical request still does once the stop receipt is gone.
+  const refused = { raised: true, outcome: "refused", word: "authority-refused" };
+  assert.deepEqual(first.publish(false, { generationSequence: 2 }), refused);
+  assert.deepEqual(first.publish(false, { fills: [{ path: "another-é.js", fenceId: "999" }] }), refused);
+  fs.rmSync(first.dir("stop"), { recursive: true });
+  assert.deepEqual(first.publish(), done);
+  assert.deepEqual(first.snapshot(), after);
 
   const second = stores(t);
   const before = second.snapshot();
