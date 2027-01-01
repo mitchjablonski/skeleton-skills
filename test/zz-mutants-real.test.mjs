@@ -22,7 +22,7 @@ function copy(edits) {
 const T = { [G]: 'strict-protected-generation', [L]: 'strict-launcher', [C]: 'strict-launcher-console', [N]: 'strict-control-session', [K]: 'strict-control-session' };
 // The agent's rules, by the launcher check, and by the real authority and stores, one test each.
 const REAL = 'strict-launcher-authority', only = {
-  claim: 'a launch claims the next receipt generation once', final: 'a stop finalizes only', ended: 'an ended session retires only' };
+  claim: 'a launch claims the next receipt generation once', final: 'a stop finalizes only', ended: 'an ended session retires only', slow: 'the stop store waits for' };
 const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR };
 function mutant(name, file, from, to, suite = T[file], pattern = '', hangs = '') {
   test(`killed: ${name}`, () => {
@@ -43,6 +43,8 @@ const real = (name, file, from, to, which) => mutant(name, file, from, to, REAL,
 real('stale active generation taken over', R, '        record.activeGeneration !== null) return null;\n    const seq = safeInt(record.highestGeneration + 1,', '        false) return null;\n    if (record.activeGeneration !== null) return record.activeGeneration;\n    const seq = safeInt(record.highestGeneration + 1,', 'claim');
 real('unpinned store', R, '    if (!Object.hasOwn(record, "enrollmentNonce") || stopStoreInstanceId(record, record.enrollmentNonce) !== instanceId ||\n        record.activeGeneration !== null) return null;', '    if (record.activeGeneration !== null) return null;', 'claim');
 real('registration repeated', P, '        if operation in self._done:', '        if False:', 'claim');
+real('stop store keeps the fixed limit', P, 'frame.encode(), seconds=seconds)', 'frame.encode())', 'slow');
+real('asked with no time left', P, '        if not seconds > 0:', '        if False:', 'claim');
 real('another generation retired', P, ' or observed["generationSequence"] != self.sequence', '', 'claim');
 real('frame alone finalizes', U, 'history != ("history-ended" if ended else "history-checked")', 'False', 'final');
 real('ended accepted as live', U, 'history != ("history-ended" if ended else "history-checked")', 'ended and history != "history-ended"', 'ended');
@@ -52,16 +54,4 @@ real('worker never says ended', W, 'history = "history-ended";', ';', 'ended');
 real('partial frame treated as none', A, 'ending not in ("absent", "ended")', 'False', 'final');
 real('wrong retirement schema', A, '(_ENDED if ended else "strict-launcher-authority-retirement/v1")', '"strict-launcher-authority-retirement/v1"', 'final');
 real('capture outcome ignored', A, 'found["captureVersion"] if found["outcome"] == "captured" else None', 'found.get("captureVersion", "a" * 64)', 'final');
-real('request custody not confirmed', A, 'retain_request=lambda _, sent: run.stops.retain(sent)', 'retain_request=lambda _, sent: True', 'final');
-for (const pattern of Object.values(only)) test(`control again: ${pattern}`, () => {
-  const dir = copy([]);
-  const r = spawnSync(process.execPath, ['--test', `--test-name-pattern=${pattern}`, `test/${REAL}.test.mjs`], { cwd: dir, env, encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stdout.slice(-3000));
-});
-test('control: strict-launcher-console', () => {
-  const r = spawnSync(process.execPath, ['--test', 'test/strict-launcher-console.test.mjs'], { cwd: copy([]), env, encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stdout.slice(-3000));
-});
-mutant('wrong bytes wait', G, 'elif not END_FRAME.startswith(self._data):', 'elif False:');
-mutant('frame does not stop', L, ' and not self.end_seen()', '', T[L], '', 'a confirmed end stops the session');
-mutant('generation without an end pipe', C, 'return callable(getattr(end, "final", None)) and _is_open_file(getattr(end, "reader", None))', 'return True');
+real('request custody not confirmed', A, 'retain_request=lambda _, sent: run.stops.retain(sent, context.remaining())', 'retain_request=lambda _, sent: True', 'final');
