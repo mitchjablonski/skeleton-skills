@@ -141,8 +141,9 @@ test('candidate authority modules stay isolated from runtime entrypoints',()=>{
    if (file === 'strict-launcher-authority.py') source = source.replace('"strict-launcher-authority-worker.mjs"', '');
    assert.doesNotMatch(source, candidateImport, `${directory}/${file}`);
    assert.doesNotMatch(source, /strict-launcher-first-enrollment/, `${directory}/${file}`);
-   // Unattached until the publish phase (R2) starts it.
-   assert.doesNotMatch(source, /strict-launcher-publish-helper/, `${directory}/${file}`);
+   // Unattached. Only the publish adapter (R2) may start it.
+   if (!(directory === 'lib' && file === 'strict-launcher-publish.py'))
+    assert.doesNotMatch(source, /strict-launcher-publish-helper/, `${directory}/${file}`);
   }
  }
 });
