@@ -28,7 +28,7 @@ client gate closed and retain both pidfds. The observer checks for a live
 direct child of the pinned PID 1 in the same PID namespace. It returns
 the host PID, start tick and nested PID. Refuse on `None` or a changed
 identity. This check alone cannot establish which program is waiting or
-authorize a release. The launcher does not call it yet.
+authorize a release. The gated adapter calls it during pinning and again before release. No production slot is enabled.
 
 This is one observation of a waiting process. The count cannot identify
 the installed filter. The host still has to pin the program it supplies,
@@ -91,7 +91,7 @@ The following synchronous operations belong to the trusted host.
 | `materialize(context, captures, review, capture, path)` | Copy the validated stored pair into a fresh private stage and return the immutable manifest as tuples of path and mode. Never read bytes from the working project. |
 | `current(context, generation)` | Return literal true only with current runtime, enrollment, window and listener evidence for this generation. Maintain writer exclusion and detect loss through spawn. |
 | `start(generation, workspace)` | Spawn a wrapper with the client blocked and immediately return `GatedNamespace(wrapper, gate)`. Keep all pins through exec. If spawn raises, the host must close the gate and account for any child it created. |
-| `verify(context, namespace)` | After registration, pin the waiting init in `namespace.init`. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
+| `verify(context, namespace)` | After wrapper registration, pin the waiting init in `namespace.init`. Identify the trusted waiting stub and require `namespace.pin_worker(pid, pidfd)` to return true. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
 | `terminate(namespace)`, `exited(namespace)` | Force physical cleanup without cooperation and independently account for the wrapper and all descendants. An unknown outcome must never count as proven exit. |
 
 The launcher registers the wrapper before it waits for evidence. Until
@@ -99,10 +99,17 @@ the wrapper start tick and init are pinned, `wrapper_started` and `init`
 can be `None`. The stop owner must handle partial startup and must refuse
 to certify exit if it cannot account for the namespace.
 
+The host retains the worker pidfd through stop and closes it after exit
+accounting. The namespace borrows it and exposes the immutable `worker`
+pin for the stop owner. An unsuccessful start can leave either pin absent.
+A restart uses a new namespace and must establish both pins again.
+
 The host receives the phase deadline through `context.remaining()`. After
 verification the adapter rechecks the lease, current window and runtime,
-workspace digest, wrapper identity and peer liveness. It marks the outcome
-uncertain **before** the one permitted `gate.release()` call. An interruption
+workspace digest, wrapper and worker identities and peer liveness. It marks the outcome
+uncertain **before** the one permitted `gate.release()` call. Inside that
+boundary the namespace checks the worker against the same init once more.
+Even if this last check refuses, the launcher retains evidence. An interruption
 or any answer except literal true prevents restart and retains evidence.
 Only a proven stop can settle a possible release. The launcher calls
 `gate.close()` even after a failed check. Closing an unreleased gate must

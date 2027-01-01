@@ -17,6 +17,24 @@ def load(name):
 
 launcher, generation, gate = (load(name) for name in ('launcher', 'protected-generation', 'launch-admission'))
 adapter = load('launcher-agent')
+# The fixture's ordinary child stands in for both the wrapper and the gated
+# worker. Simulate the namespace fields only in this test module.
+def observe_worker(init, pid, pidfd):
+    init.samples += 1
+    if init.samples == 3 and init.drop_at_release:
+        return None
+    if init.pid != pid or init.fd != pidfd or init.gone:
+        return None
+    return dict(pid=pid, started=init.started, namespacePid=2)
+
+
+def pin_fixture(ns):
+    ns.init = SimpleNamespace(pid=ns.wrapper.pid, fd=ns.wrapper.pid, started=ns.wrapper_started, gone=False,
+                              samples=0, drop_at_release=False)
+    return ns.pin_worker(ns.init.pid, ns.init.fd)
+
+
+adapter['GatedNamespace'].pin_worker.__globals__['_worker_identity'] = observe_worker
 make_phases = adapter['make_phases']
 readiness = load('launcher-readiness')['make_adapter']
 manifest = (('source', 'whole'),)
@@ -198,6 +216,12 @@ def exercise(case, root):
         def current(self, c, g):
             if handles and not handles[-1].release_attempted:
                 checks.append('current')
+                if case == 'worker-gone':
+                    handles[-1].init.gone = True
+                if case == 'worker-changed':
+                    handles[-1].init.started += 1
+                if case == 'worker-new-init':
+                    handles[-1].init = SimpleNamespace(**vars(handles[-1].init))
                 if case == 'stale-window':
                     return False
                 if case == 'stale-workspace':
@@ -264,7 +288,12 @@ def exercise(case, root):
                 raise OSError('init unavailable')
             if case == 'missing-init':
                 return True
-            ns.init = object()  # Stand-in for the pinned init identity.
+            if case == 'missing-worker' or (case == 'restart-missing-worker' and len(handles) == 2):
+                ns.init = object()
+                return True
+            assert pin_fixture(ns)
+            ns.init.drop_at_release = case == 'worker-lost-at-release'
+            assert ns.pin_worker(ns.init.pid, ns.init.fd) is False
             if case == 'invalid-latch':
                 ns.release_attempted = 0  # Falsey is not a fresh gate.
             if case == 'failed-identity':
@@ -413,6 +442,15 @@ def exercise(case, root):
         assert result['phase'] == 'agent' and events == cycle[:4], (case, result, events)
         assert len(handles) == 1 and not releases and not handles[0].release_attempted, case
         assert not (root / 'ran-0').exists() and result['cleanup'] == 'stopped', (case, result)
+    elif case == 'worker-lost-at-release':
+        assert result['phase'] == 'agent' and result['code'] == 'store-outcome-unknown', result
+        assert result['cleanup'] == 'retained' and len(handles) == 1 and not releases
+        assert not (root / 'ran-0').exists() and not handles[0].release_attempted
+        workspaces[0].close()
+    elif case == 'restart-missing-worker':
+        assert result['phase'] == 'agent' and result['cleanup'] == 'stopped', result
+        assert len(handles) == 2 and releases == handles[:1] and not handles[1].release_attempted
+        assert (root / 'ran-0').exists() and not (root / 'ran-1').exists()
     elif case in bad_close:
         assert result['phase'] == 'stop' and result['code'] == 'store-outcome-unknown', result
         assert result['cleanup'] == 'unproven' and events == cycle[:4] + ['force'], (result, events)
@@ -458,7 +496,8 @@ def exercise(case, root):
         assert events == cycle[:1 if case in before_copy else 2 if case == 'unsettled' else 3], events
 
 
-blocked = ('interrupt-spawn', 'failed-verify', 'missing-init', 'truthy-verify', 'invalid-latch', 'peer-during-verify',
+blocked = ('missing-worker', 'worker-gone', 'worker-changed', 'worker-new-init',
+           'interrupt-spawn', 'failed-verify', 'missing-init', 'truthy-verify', 'invalid-latch', 'peer-during-verify',
            'interrupt-verify', 'late-verify', 'lost-lease', 'stale-window', 'stale-workspace', 'failed-identity')
 bad_close = ('failed-close', 'truthy-close')
 uncertain_release = ('truthy-release', 'lost-release', 'interrupt-before-send', 'interrupt-after-send')
@@ -469,7 +508,7 @@ bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'cha
 
 if __name__ == '__main__':
     assert all(launcher['_ADAPTERS'][phase] is None for phase in make_phases())
-    for scenario in ('good', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
+    for scenario in ('good', 'worker-lost-at-release', 'restart-missing-worker', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
                      'window-lost', 'peer-loss', 'active-loss', *bad_exits, 'bad-stop', 'unknown', 'lost-ack',
                      'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', 'truthy-current',
                      'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', 'outside-reap',

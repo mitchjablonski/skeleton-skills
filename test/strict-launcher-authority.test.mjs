@@ -590,8 +590,7 @@ def attempt(restarts=0, change_in=None):
                     return True
             return check["adapter"]["GatedNamespace"](wrapper, Gate())
         def verify(self, c, namespace):
-            namespace.init = object()  # Stands in for the pinned init.
-            return True
+            return check["pin_fixture"](namespace)
         def terminate(self, namespace):
             namespace.wrapper.kill()
         def exited(self, namespace):
