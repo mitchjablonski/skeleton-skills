@@ -3,17 +3,27 @@
 Stdlib-only module designed to run under ``/usr/bin/python3 -I -S``.
 
 Provides:
-- ``generate_discriminating_phrase()``: CSPRNG per-run phrase for visual comparison.
-- ``check_clean_terminal_session()``: read-only ``/proc`` check that no other live
-  process shares the terminal's session or controlling TTY.
+- ``generate_discriminating_phrase()``: CSPRNG per-run phrase of 3 to 5
+  space-separated lowercase ASCII words matching ``strict-launcher-browser.py``
+  ``_PHRASE`` and ``isWindowPhrase()``.
+- ``check_clean_terminal_session()``: read-only ``/proc`` check that our own
+  controlling TTY matches ``tty_fd`` and no other live process (other than our
+  direct parent when it is the session leader) shares the terminal's session or
+  controlling TTY.
 - ``run_preconsole_prompts()``: cooked-mode operator attestations (exact ``yes``
-  only) and comparison block (window title, capture prefix, phrase) printed
-  before entering raw mode or spawning the console worker.
+  only, flushing type-ahead with ``TCIFLUSH`` before each question) and
+  comparison block printed before entering raw mode or spawning the console
+  worker. Supports non-blocking polling through ``context.wait_for_human(poll)``
+  so questions run off the console phase deadline and remain interruptible.
+- ``prepare_borrowed_terminal()``: runs the clean-session check and preconsole
+  attestations from ``select(context)`` (never inside ``open()``), then returns
+  a zero-argument terminal factory for ``make_console()``.
 - ``BorrowedTerminal``: opens a dedicated ``/dev/pts/<N>`` descriptor, saves and
   verifies raw-mode transition, keeps a private ``O_CLOEXEC`` duplicate FD solely
-  for restoring original ``termios`` attributes on every exit path (even after
-  ``closeAfterSpawn`` closes the child-facing stream), and exposes the exact
-  descriptor contract expected by the console phase adapter.
+  for flushing unread input and restoring/verifying full original ``termios``
+  attributes on every exit path (even after ``closeAfterSpawn`` closes the
+  child-facing stream), and exposes the exact descriptor contract expected by
+  the console phase adapter.
 
 Strict status remains ``unverified``: operator attestations are the operator's
 word and do not rule out Windows-side capture, UI Automation, clipboard sync,
@@ -32,6 +42,7 @@ import time
 import tty
 
 _PTS_RE = re.compile(r"^/dev/pts/[0-9]+$")
+_PHRASE_RE = re.compile(r"[a-z]{3,12}(?: [a-z]{3,12}){2,4}")
 _RAW_FORBIDDEN_LFLAG = termios.ECHO | termios.ICANON | termios.ISIG
 _MAX_YES_BYTES = len(b"yes\r\n") + 1
 
@@ -74,16 +85,16 @@ class BorrowedTerminalError(OSError):
 
 
 def generate_discriminating_phrase(words=4):
-    """Return a hyphen-joined CSPRNG phrase of distinct lowercase ASCII words."""
-    if type(words) is not int or words < 2 or words > len(_PHRASE_WORDS):
-        raise ValueError("words must be an int between 2 and 32")
+    """Return a space-separated CSPRNG phrase of 3 to 5 distinct lowercase ASCII words."""
+    if type(words) is not int or words < 3 or words > 5:
+        raise ValueError("words must be an int between 3 and 5")
     pool = list(_PHRASE_WORDS)
     chosen = []
     for _ in range(words):
         word = secrets.choice(pool)
         pool.remove(word)
         chosen.append(word)
-    return "-".join(chosen)
+    return " ".join(chosen)
 
 
 def _is_safe_single_line(value):
@@ -119,26 +130,40 @@ def _validate_pts_fd(tty_fd, *, expected_path=None):
     return pts_path, st.st_rdev
 
 
-def check_clean_terminal_session(tty_fd, *, allowed_pids=None, proc_root="/proc", require_foreground=False):
-    """Verify no other live process shares this terminal's session or controlling TTY."""
+def _parse_proc_stat(raw):
+    fields = raw[raw.rindex(")") + 2:].split()
+    state = fields[0]
+    ppid = int(fields[1])
+    proc_sid = int(fields[3])
+    tty_nr = int(fields[4])
+    return state, ppid, proc_sid, tty_nr
+
+
+def check_clean_terminal_session(tty_fd, *, proc_root="/proc", require_foreground=False):
+    """Verify our controlling TTY is ``tty_fd`` and no other live process shares it.
+
+    Allows only our own process and our direct parent when that parent is the
+    session leader (the normal case when started from an interactive shell tab).
+    """
     try:
         pts_path, tty_rdev = _validate_pts_fd(tty_fd)
     except BorrowedTerminalError as exc:
         return {"ok": False, "code": exc.code, "reason": exc.reason}
 
-    if allowed_pids is None:
-        allowed = {os.getpid()}
-    elif type(allowed_pids) in (list, tuple, set, frozenset) and all(type(p) is int and p > 0 for p in allowed_pids):
-        allowed = set(allowed_pids) | {os.getpid()}
-    else:
-        return {"ok": False, "code": "evidence-invalid", "reason": "invalid-allowed-pids"}
-
+    self_pid = os.getpid()
     try:
-        target_sid = os.tcgetsid(tty_fd)
-    except (AttributeError, OSError) as exc:
-        if isinstance(exc, OSError) and exc.errno not in (errno.ENOTTY, errno.EINVAL):
-            return {"ok": False, "code": "evidence-unreadable", "reason": "tcgetsid-failed"}
-        target_sid = os.getsid(os.getpid())
+        with open(f"{proc_root}/{self_pid}/stat", encoding="utf-8", errors="replace") as source:
+            self_raw = source.read(4096)
+        _, my_ppid, target_sid, my_tty_nr = _parse_proc_stat(self_raw)
+    except (OSError, ValueError, IndexError):
+        return {"ok": False, "code": "evidence-unreadable", "reason": "self-stat-unreadable"}
+
+    if my_tty_nr == 0 or my_tty_nr != tty_rdev:
+        return {"ok": False, "code": "terminal-session-not-clean", "reason": "not-controlling-tty"}
+
+    allowed = {self_pid}
+    if my_ppid > 1 and my_ppid == target_sid:
+        allowed.add(my_ppid)
 
     if require_foreground:
         try:
@@ -177,10 +202,7 @@ def check_clean_terminal_session(tty_fd, *, allowed_pids=None, proc_root="/proc"
                 return {"ok": False, "code": "evidence-unreadable", "reason": "proc-unreadable"}
             continue
         try:
-            fields = raw[raw.rindex(")") + 2:].split()
-            state = fields[0]
-            proc_sid = int(fields[3])
-            tty_nr = int(fields[4])
+            state, _ppid, proc_sid, tty_nr = _parse_proc_stat(raw)
         except (ValueError, IndexError):
             return {"ok": False, "code": "evidence-unreadable", "reason": "stat-malformed"}
         if state in ("Z", "X"):
@@ -201,9 +223,36 @@ def _write_all(fd, payload):
         sent += written
 
 
+def _make_yes_poller(fd):
+    """Return a non-blocking poll() returning None (pending), True (exact yes), or False."""
+    buf = bytearray()
+
+    def poll():
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0)
+            if not ready:
+                return None
+            chunk = os.read(fd, _MAX_YES_BYTES - len(buf))
+            if not chunk:
+                return False
+            buf.extend(chunk)
+            if len(buf) > _MAX_YES_BYTES:
+                return False
+            nl = buf.find(b"\n")
+            if nl != -1:
+                if nl != len(buf) - 1:
+                    return False
+                line = bytes(buf[:nl])
+                return line in (b"yes", b"yes\r")
+            if len(buf) == _MAX_YES_BYTES:
+                return False
+
+    return poll
+
+
 def _read_exact_yes(fd, timeout_s):
     deadline = time.monotonic() + timeout_s
-    buf = bytearray()
+    poll = _make_yes_poller(fd)
     while True:
         left = deadline - time.monotonic()
         if left <= 0:
@@ -211,20 +260,18 @@ def _read_exact_yes(fd, timeout_s):
         ready, _, _ = select.select([fd], [], [], left)
         if not ready:
             return False
-        chunk = os.read(fd, _MAX_YES_BYTES - len(buf))
-        if not chunk:
-            return False
-        buf.extend(chunk)
-        if len(buf) > _MAX_YES_BYTES:
-            return False
-        nl = buf.find(b"\n")
-        if nl != -1:
-            if nl != len(buf) - 1:
-                return False
-            line = bytes(buf[:nl])
-            return line in (b"yes", b"yes\r")
-        if len(buf) == _MAX_YES_BYTES:
-            return False
+        result = poll()
+        if result is not None:
+            return result
+
+
+def _flush_and_restore(fd, original):
+    """Discard unread input and restore all termios attributes."""
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except (OSError, termios.error):
+        pass
+    termios.tcsetattr(fd, termios.TCSAFLUSH, original)
 
 
 def run_preconsole_prompts(
@@ -233,11 +280,22 @@ def run_preconsole_prompts(
     phrase,
     capture_prefix,
     window_title,
+    context=None,
     timeout_s=120.0,
     attestations=ATTESTATIONS,
 ):
-    """Run cooked-mode operator attestations and print the comparison block."""
-    if not (_is_safe_single_line(phrase) and _is_safe_single_line(capture_prefix) and _is_safe_single_line(window_title)):
+    """Run cooked-mode operator attestations and print the comparison block.
+
+    When ``context`` is provided, each answer is polled non-blockingly through
+    ``context.wait_for_human(poll, seconds=timeout_s)`` so it runs off the phase
+    deadline and remains interruptible. Never catches ``BaseException``.
+    """
+    if (
+        type(phrase) is not str
+        or not _PHRASE_RE.fullmatch(phrase)
+        or not _is_safe_single_line(capture_prefix)
+        or not _is_safe_single_line(window_title)
+    ):
         return {"ok": False, "code": "evidence-invalid"}
     if type(timeout_s) not in (int, float) or timeout_s <= 0:
         return {"ok": False, "code": "evidence-invalid"}
@@ -245,12 +303,24 @@ def run_preconsole_prompts(
     for prompt_text, refusal_code in attestations:
         try:
             _validate_pts_fd(tty_fd)
+            termios.tcflush(tty_fd, termios.TCIFLUSH)
             _write_all(tty_fd, f"{prompt_text} Type yes to continue.\n".encode("ascii"))
-            accepted = _read_exact_yes(tty_fd, timeout_s)
         except BorrowedTerminalError as exc:
             return {"ok": False, "code": exc.code}
-        except OSError:
+        except (OSError, termios.error):
             return {"ok": False, "code": refusal_code}
+
+        if context is not None:
+            poll = _make_yes_poller(tty_fd)
+            try:
+                accepted = context.wait_for_human(poll, seconds=timeout_s)
+            except OSError:
+                return {"ok": False, "code": refusal_code}
+        else:
+            try:
+                accepted = _read_exact_yes(tty_fd, timeout_s)
+            except OSError:
+                return {"ok": False, "code": refusal_code}
         if not accepted:
             return {"ok": False, "code": refusal_code}
 
@@ -285,6 +355,52 @@ def _close_quiet(fd):
         pass
 
 
+def prepare_borrowed_terminal(
+    tty_path,
+    *,
+    context,
+    preconsole,
+    clean_session=True,
+    proc_root="/proc",
+    require_foreground=False,
+):
+    """Run clean-session check and cooked-mode prompts from ``select(context)``.
+
+    Uses ``context.wait_for_human`` so questions do not burn the console phase
+    deadline and remain interruptible. Returns a zero-argument factory for
+    ``make_console()`` that opens the terminal in raw mode without re-prompting.
+    """
+    if type(tty_path) is not str or not _PTS_RE.fullmatch(tty_path):
+        raise BorrowedTerminalError("real-desktop-invocation-invalid", "invalid-tty-path")
+    if type(preconsole) is not dict:
+        raise BorrowedTerminalError("evidence-invalid", "invalid-preconsole")
+
+    fd = None
+    try:
+        fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        _validate_pts_fd(fd, expected_path=tty_path)
+        if clean_session:
+            clean = check_clean_terminal_session(
+                fd,
+                proc_root=proc_root,
+                require_foreground=require_foreground,
+            )
+            if clean.get("ok") is not True:
+                raise BorrowedTerminalError(clean.get("code", "terminal-session-not-clean"), clean.get("reason"))
+        prompt_res = run_preconsole_prompts(fd, context=context, **preconsole)
+        if prompt_res.get("ok") is not True:
+            raise BorrowedTerminalError(prompt_res.get("code", "evidence-invalid"))
+    finally:
+        _close_quiet(fd)
+
+    return BorrowedTerminal.make_factory(
+        tty_path,
+        clean_session=clean_session,
+        proc_root=proc_root,
+        require_foreground=require_foreground,
+    )
+
+
 class BorrowedTerminal:
     """Borrowed control terminal wrapper with guaranteed termios restoration."""
 
@@ -301,10 +417,8 @@ class BorrowedTerminal:
         tty_path,
         *,
         clean_session=True,
-        allowed_pids=None,
         proc_root="/proc",
         require_foreground=False,
-        preconsole=None,
     ):
         if type(tty_path) is not str or not _PTS_RE.fullmatch(tty_path):
             raise BorrowedTerminalError("real-desktop-invocation-invalid", "invalid-tty-path")
@@ -317,30 +431,28 @@ class BorrowedTerminal:
         try:
             fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
             _validate_pts_fd(fd, expected_path=tty_path)
-            original = termios.tcgetattr(fd)
+            try:
+                original = termios.tcgetattr(fd)
+            except termios.error as exc:
+                raise BorrowedTerminalError("step-failed", f"termios-failed: {exc}") from exc
 
             if clean_session:
                 clean = check_clean_terminal_session(
                     fd,
-                    allowed_pids=allowed_pids,
                     proc_root=proc_root,
                     require_foreground=require_foreground,
                 )
                 if clean.get("ok") is not True:
                     raise BorrowedTerminalError(clean.get("code", "terminal-session-not-clean"), clean.get("reason"))
 
-            if preconsole is not None:
-                if type(preconsole) is not dict:
-                    raise BorrowedTerminalError("evidence-invalid", "invalid-preconsole")
-                prompt_res = run_preconsole_prompts(fd, **preconsole)
-                if prompt_res.get("ok") is not True:
-                    raise BorrowedTerminalError(prompt_res.get("code", "evidence-invalid"))
-
             restore_fd = os.dup(fd)
             os.set_inheritable(restore_fd, False)
-            tty.setraw(fd, termios.TCSAFLUSH)
             entered_raw = True
-            current = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd, termios.TCSAFLUSH)
+                current = termios.tcgetattr(fd)
+            except termios.error as exc:
+                raise BorrowedTerminalError("step-failed", f"termios-failed: {exc}") from exc
             if current[3] & _RAW_FORBIDDEN_LFLAG:
                 raise BorrowedTerminalError("step-failed", "raw-mode-not-entered")
 
@@ -351,7 +463,7 @@ class BorrowedTerminal:
             target = restore_fd if restore_fd is not None else (fd if fd is not None else None)
             if entered_raw and original is not None and target is not None:
                 try:
-                    termios.tcsetattr(target, termios.TCSANOW, original)
+                    _flush_and_restore(target, original)
                 except (OSError, termios.error):
                     pass
             if tty_file is not None:
@@ -378,9 +490,9 @@ class BorrowedTerminal:
         ok = True
         if self._restore_fd is not None:
             try:
-                termios.tcsetattr(self._restore_fd, termios.TCSANOW, self.original)
+                _flush_and_restore(self._restore_fd, self.original)
                 restored = termios.tcgetattr(self._restore_fd)
-                if (restored[3] & _RAW_FORBIDDEN_LFLAG) != (self.original[3] & _RAW_FORBIDDEN_LFLAG):
+                if restored != self.original:
                     ok = False
             except (OSError, termios.error):
                 ok = False
