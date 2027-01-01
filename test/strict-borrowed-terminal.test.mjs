@@ -537,6 +537,27 @@ finally:
     os.close(sfd)
     os.close(mfd)
 
+# 4. A terminal the session check refuses may be somebody else's: its input is left alone.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+class NeverAsked:
+    def wait_for_human(self, _poll, seconds=1.0):
+        raise AssertionError("prompted on a refused terminal")
+try:
+    os.write(mfd, b"not-ours\n")
+    try:
+        prepare(pts, context=NeverAsked(), preconsole=PRE)
+    except Err as err:
+        assert err.code == "terminal-session-not-clean", err.code
+    else:
+        raise AssertionError("expected the session check to refuse")
+    assert select.select([sfd], [], [], 0.2)[0], "the refused terminal lost its input"
+    assert os.read(sfd, 64) == b"not-ours\n"
+finally:
+    os.close(sfd)
+    os.close(mfd)
+
 print("OK")
 `);
   assert.equal(out.trim(), "OK");

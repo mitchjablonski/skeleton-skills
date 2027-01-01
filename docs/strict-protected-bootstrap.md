@@ -706,9 +706,11 @@ strict status remains `unverified`.
     and `isWindowPhrase()`). `prepare_borrowed_terminal(..., context=context)`
     runs these checks and prompts from `select(context)` through
     `context.wait_for_human(poll)` (never inside `open()`), so they stay off
-    the console phase deadline and remain interruptible, and discards unread
-    input (`TCIFLUSH`) in `finally` before closing the descriptor on refusal,
-    timeout, and interruption alike without masking the original exception.
+    the console phase deadline and remain interruptible. Once the prompts have
+    started it discards unread input (`TCIFLUSH`) on refusal, timeout, and
+    interruption alike without masking the original exception. If the path or
+    session check refuses first, the terminal may not be ours, so its input
+    stays as it was.
   - `BorrowedTerminal.open()` keeps a private `O_CLOEXEC` duplicate FD solely
     to flush unread raw-mode input (`TCIFLUSH` + `TCSAFLUSH`) and restore and
     verify all original `termios` attributes (`restored == original`) in
