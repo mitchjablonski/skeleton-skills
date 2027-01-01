@@ -557,6 +557,7 @@ check = runpy.run_path("test/live/strict-launcher-agent-check.py")
 launcher = m["rehearse_launcher"].__globals__
 launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
 phase.__globals__["_STOP_SECONDS"] = 6
+times = {}
 def child(c, args, fds=()):
     return c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=subprocess.DEVNULL), subprocess.Popen.kill, lambda p: p.poll() is not None)
 def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
@@ -602,7 +603,9 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
             return True
         def start(self, generation, workspace):
             # The client "runs" once the gate opens: the wrapper reads its end of the pipe and exits.
-            wrapper = subprocess.Popen(["/bin/head", "-c1"], env={}, stdin=subprocess.PIPE,
+            # One that "stays" runs until it is killed.
+            args = ["/bin/sh", "-c", "read x; exec /bin/sleep 120"] if how.get("stays") else ["/bin/head", "-c1"]
+            wrapper = subprocess.Popen(args, env={}, stdin=subprocess.PIPE,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             started.append(wrapper)
             class Gate:
@@ -619,15 +622,18 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
             return open_stops(c.published("preflight")["node"]["path"], c.published("directories")["storePlan"],
                               c.published("history")["selection"], D["stops"]["instance"], worker=D["stops"]["worker"])
         def terminate(self, namespace):
+            times.setdefault("killed", (time.monotonic(), namespace.wrapper.poll()))
             namespace.wrapper.kill()
         def exited(self, namespace):
             return namespace.wrapper.poll() is not None
         def request_stop(self, namespace, begun, deadline):
             return "graceful"
         def final_capture(self, c, exit_proven, stage, captures, approved):
+            times["captured"] = True
             assert exit_proven is True and namespace_gone(started)
             return final(c, exit_proven, stage, captures, "0" * 64 if how.get("other_capture") else approved)
         def prove_finalization(self, namespace, deadline, proof, member):
+            times.setdefault("proof", deadline - time.monotonic())
             if how.get("no_client"):
                 return None
             return proof(namespace, "12345678-1234-4234-8234-123456789abc", "pid:[123]", 1, namespace.wrapper.pid,
@@ -663,8 +669,11 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
             os.close(ends[1])
             ends[0].socket.close()
         return answer
+    def stop(c):
+        times["stop"] = (time.monotonic(), c.remaining())
+        return phases["stop"](c)
     steps = {"preflight": preflight, "directories": directories, "history": adapter, "authority": phase, "console": console,
-             "readiness": check["readiness"](select, noninteractive=True), "listener": peer, "browser": peer, **phases, "agent": agent}
+             "readiness": check["readiness"](select, noninteractive=True), "listener": peer, "browser": peer, **phases, "agent": agent, "stop": stop}
     result = m["rehearse_launcher"](steps, restarts=restarts)
     assert children() == [], (result, [(pid, open("/proc/%s/stat" % pid).read().split(") ")[-1][0], open("/proc/%s/cmdline" % pid).read()) for pid in children()])
     with open(D["record"]) as file:
@@ -683,6 +692,26 @@ result = [attempt(refuse_in=1), attempt(), attempt(restarts=1), attempt(change_i
   assert.deepEqual([highestGeneration, activeGeneration, receipts], [4, null, []]);
   assert.deepEqual(retiredGenerations.map(r => [r.generationSequence, r.retirementKind, r.quiescenceKind, r.wrapperExit.code]),
     [1, 2, 3, 4].map(n => [n, "checkpoint-restart", "non-finalizing-graceful", 0]));
+});
+
+test("an authority that never answers holds a finalizing stop for a third of its time at most", t => {
+  const f = authority(t), stops = f.stops();
+  // It revokes, then hangs instead of saying what it settled.
+  f.worker(`const write = fs.writeSync; mock.method(fs, "writeSync", (fd, text) => {
+    if (fd === 0 && text.includes('"history":')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    return write(fd, text); });`);
+  const [[found, started, lease], times] = f.launch(String.raw`${FILL}
+result = [attempt(restarts=1, ending="both", stays=True), times]`);
+  // The authority had to be killed, so its exit proves nothing about what it left.
+  assert.deepEqual([found, started, lease], [["stop", "store-outcome-unknown", "unproven"], 1, "open"]);
+  const [[begun, left], [killed, exit]] = [times.stop, times.killed], waited = killed - begun;
+  assert.equal(exit, null); // The agent was running until then.
+  assert.ok(waited > left / 3 - 1 && waited < left / 2, `waited ${waited} of ${left}`);
+  // The stop's share is two thirds of what was left, not of the whole phase.
+  assert.ok(times.proof > 0 && times.proof <= (left - waited) * 2 / 3 + 0.1, `${times.proof} after ${waited} of ${left}`);
+  const { highestGeneration, activeGeneration, receipts, retiredGenerations } = stops.read();
+  assert.deepEqual([highestGeneration, activeGeneration, receipts, retiredGenerations], [1, 1, [], []]);
+  assert.deepEqual([fs.readdirSync(stops.requests), times.captured], [[], undefined]);
 });
 
 test("a stop finalizes only for a confirmed end and a revoked authority together, and only once", t => {

@@ -263,6 +263,15 @@ def make_phases(host=None):
                                        run.captures, run.selection["captureVersion"])
             return found["captureVersion"] if found["outcome"] == "captured" else None
 
+        def close(_):
+            # The agent still runs here, so drain() caps this wait. Any answer
+            # but True is a fault stop at once. Either stop gets its share of
+            # what is left now.
+            try:
+                return run.drain(context, ended=True)
+            finally:
+                handoff.limit_stop(context.remaining() * 2 / 3)
+
         # The writers may still be committing. If physical stop fails, forced
         # teardown cannot tell us what landed. Reserve a third of the budget
         # for retirement without extending the launcher's absolute deadline.
@@ -274,7 +283,7 @@ def make_phases(host=None):
                 handoff.own(run.namespace, run.namespace.wrapper,
                             finalization=_HANDOFF["FinalizationEnrollment"](*run.stops.enrollment()))
                 receipt = handoff.record_finalization(
-                    run.namespace, close_admissions=lambda _: run.drain(context, ended=True), request_stop=request,
+                    run.namespace, close_admissions=close, request_stop=request,
                     prove_stopped=evidence, retain_capture=retain,
                     retain_request=lambda _, sent: run.stops.retain(sent, context.remaining()))
             else:
@@ -325,7 +334,8 @@ class _Fill:
         # the selection copied at admission, never to the worker's live dict.
         given = context.published("authority")
         worker = self.peers[0]
-        seconds = context.remaining()
+        # An ended session's agent is still running: a stuck authority may hold its stop only this long.
+        seconds = context.remaining() / 3 if ended else context.remaining()
         if (worker is not self.generation.authority or worker is not given["process"]
                 or given["retire"] is not self.retire or seconds <= 0):
             return False

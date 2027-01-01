@@ -340,7 +340,7 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Earlier results | `context.publish(value)` once; later phases read `context.published(phase)`. After a restart only `context.reopen_proof()` remains. |
 | Children | `context.own_child(start, stop, exited, lasting=True)`. `stop` must force the exit. `exited` returns exactly `True` only for a proven exit, descendants included, and `False` while running. Use `lasting=False` for a helper that should finish. |
 | Admission | `context.own_admission(close)`, registered before it opens. `close` invalidates local admission synchronously and returns exactly `True`. It must not wait on a durable `endSession`. After any other answer, error or timeout the launcher skips `stop` and `restart`, forces teardown and keeps scratch as `unproven`. |
-| Stop | The `stop` adapter starts the physical stop itself, and never waits for revocation to do it. |
+| Stop | The `stop` adapter starts the physical stop itself. An ordinary stop never waits for the authority first. A [finalizing stop](strict-launcher-agent.md#the-finalizing-stop) first confirms the revocation, for at most a third of the time left, and then stops the agent whatever the answer. |
 | Scratch, mounts, descriptors | `context.own(acquire, release)`. `release` returns exactly `True` once the resource is gone; anything else is `retained`. |
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
