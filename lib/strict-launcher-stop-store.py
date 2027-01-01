@@ -24,6 +24,7 @@ class StopStore:
         self._node, self._plan, self._context = node, plan, context
         self._instance, self._worker = instance_id, Path(worker)
         self._done, self.sequence = set(), None
+        self.helpers = []  # Those not proven gone. The launcher must own this before the first call.
 
     @property
     def context(self):
@@ -36,7 +37,7 @@ class StopStore:
             raise RuntimeError("no time left to ask the stop store")
         self._done.add(operation)  # Before the call, so an interruption uses it up too.
         frame = json.dumps({"operation": operation, "plan": self._plan, "context": self._context, **rest})
-        return json.loads(_host_reply(self._node, self._worker, [], frame.encode(), seconds=seconds))
+        return json.loads(_host_reply(self._node, self._worker, [], frame.encode(), seconds=seconds, helpers=self.helpers))
 
     def register(self, seconds):
         """The generation that is now active for this launch, or an exception."""

@@ -40,6 +40,15 @@ def _started(pid):
     return int(fields[19])
 
 
+def _kill_all(helpers):
+    for process in helpers:
+        process.kill()  # Does nothing to one that was already reaped.
+
+
+def _all_gone(helpers):
+    return all(process.poll() is not None for process in helpers)
+
+
 class GatedNamespace:
     """The stop owner's handle, including while the wrapper is still starting."""
     def __init__(self, wrapper, gate):
@@ -200,6 +209,8 @@ def make_phases(host=None):
         if host.verify(context, ns) is not True or unready():
             return _result(context, "evidence-invalid")
         run.stops = host.stop_store(context)
+        # Owned before the first call. Until every helper is gone, teardown releases nothing.
+        context.own_child(lambda: run.stops.helpers, _kill_all, _all_gone, lasting=False)
         # Every stop needs a registered generation. From the first byte sent until the
         # client is released, any other end may leave one active, for an operator to settle.
         with context.mutation():

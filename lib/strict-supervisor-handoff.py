@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -518,15 +519,28 @@ def _writer_reply(enrollment, binding, request, *, before_send=None):
     return _host_reply(enrollment.node_path, _WRITER, [_compact(binding)], request, before_send)
 
 
-def _host_reply(node, worker, args, request, before_send=None, *, seconds=None):
-    process = None
+def _spawn_kept(helpers, start):
+    """Nothing interrupts this between the fork and the append, or nobody would own the
+    helper. It inherits the blocked signals, but is only ever stopped with SIGKILL."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+    try:
+        helpers.append(start())
+        return helpers[-1]
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
+
+
+def _host_reply(node, worker, args, request, before_send=None, *, seconds=None, helpers=None):
+    """`helpers` is the caller's list. It holds the process from its start until its exit
+    is proven: a killed one can outlive this call, for example in a disk sync."""
+    process, helpers = None, [] if helpers is None else helpers
     deadline = time.monotonic() + (_WRITER_SECONDS if seconds is None else seconds)
     try:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         with parent, child:
-            process = subprocess.Popen([node, str(worker), *args],
-                                       stdin=child, stdout=child, stderr=subprocess.DEVNULL,
-                                       cwd=worker.parent, env={}, close_fds=True)
+            process = _spawn_kept(helpers, lambda: subprocess.Popen(
+                [node, str(worker), *args], stdin=child, stdout=child, stderr=subprocess.DEVNULL,
+                cwd=worker.parent, env={}, close_fds=True))
             child.close()
             parent.settimeout(_remaining(deadline))
             if before_send is not None:
@@ -556,6 +570,8 @@ def _host_reply(node, worker, args, request, before_send=None, *, seconds=None):
                 process.wait(timeout=1)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise StopUnproven('stop-writer-cleanup-unproven') from exc
+        if process is not None:
+            helpers.remove(process)
 
 
 @dataclass(frozen=True, eq=False)

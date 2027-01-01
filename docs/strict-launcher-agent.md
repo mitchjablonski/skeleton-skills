@@ -128,6 +128,9 @@ that registered a generation may use it. `registerGeneration(n)` would accept
 such a record, so the launcher never calls it. A launch refused before
 registration leaves no gap. Each launch asks once and never repeats a lost reply.
 It waits for as long as the phase has left, and sends nothing if that is over.
+A helper that was killed but is not gone, for example in a disk sync, stays owned
+by the launcher. If teardown can't prove its exit, cleanup is `unproven` and
+nothing is released.
 
 From then on, anything but a release reports `store-outcome-unknown`, and the
 launcher stops the gated sandbox without releasing it. Generation n may then
