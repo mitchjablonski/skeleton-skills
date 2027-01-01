@@ -365,7 +365,7 @@ class Probe:
         try:
             # The probe may look at once, so all the windows are there first: between the
             # first and the second it would rightly answer "one".
-            assert select.select([scope.stdout], [], [], 10)[0] and scope.stdout.readline() == b"ready\\n"
+            assert select.select([scope.stdout], [], [], 10)[0] and scope.stdout.readline() == b"ready\n"
             return {**agent(context), "cleanup": "stopped"}
         finally:
             scope.stdout.close()
