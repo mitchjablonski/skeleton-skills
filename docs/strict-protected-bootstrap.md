@@ -232,6 +232,7 @@ is empty, so it stops at `preflight`.
 
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
+- The approval command has its own preflight, `lib/strict-launcher-approval-preflight.py` (not attached). It publishes exactly `{"schema": "strict-launcher-approval-preflight/v1", "node": {"path", "sha256", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}}` after the full preflight's own Node and browser checks. It runs no X13, isolation or display check and takes no receipt, because no agent runs in that command: those checks ask whether the agent's sandbox can reach something. The selectors take this record only for the approval command and the full one only for a fill, so the lighter check never stands before an agent. The directories phase takes one schema too, `preflight_schema`, the full one unless the approval host names its own, so a fill refuses this record at the second phase, before anything is created.
 - **Display isolation (`#231` slice 4).** `lib/strict-desktop-display.py` provides two stdlib-only checks:
   - `evaluate_display_preflight(observation)` (wired into `preflight` via `observe_display`, required before publishing `strict-launcher-preflight/v1`) requires Linux, proven `cleanup == "stopped"` (`"unproven"` poisons launcher teardown to `"unproven"`), zero leaked display/desktop environment variables with a matching positive control, `ENOENT`/`ENOTDIR` on `/tmp/.X11-unix` and `/mnt/wslg` with `control_present == True`, and `ECONNREFUSED` on a synthetic abstract listener with `control_result == "connected"`.
   - `check_agent_display_isolation(pid, *, allowed_socket_inodes=())` and `check_agent_sandbox_display(pids, *, allowed_socket_inodes=())` inspect `/proc/<pid>` read-only (`readlink`, `lstat`, `dir_fd` + `O_NOFOLLOW` path walks, `environ`, `fdinfo`, `mountinfo`, and `net/*` tables — **never** connecting to any live WSLg, X11, Wayland, Pulse, or session-bus socket) to confirm separate `net` and `mnt` namespaces, absent display/desktop env vars, absent `/tmp/.X11-unix`, `/mnt/wslg`, `/run/WSL`, and `/proc/sys/fs/binfmt_misc/WSLInterop` paths in `/proc/<pid>/root` without following intermediate symlinks (any symlink along those paths refuses), no open descriptors on those paths (including ` (deleted)` suffixes) or their ancestor directories (`/`, `/tmp`, `/mnt`, `/run`, `/proc`, `/proc/sys`, `/proc/sys/fs`, `/proc/sys/fs/binfmt_misc`), no foreign-mount directory descriptors (checking `fdinfo/<n>` `mnt_id` against `/proc/<pid>/mountinfo`), and no socket descriptors absent from the agent's own `/proc/<pid>/net/*` tables unless explicitly allowlisted by inode in `allowed_socket_inodes`.
@@ -543,6 +544,55 @@ A lost reply or `store-outcome-unknown` requires outside-host reconciliation.
 Never expire locks or infer success from a subsequent read. A release can fail
 after its lock disappears. The host still needs to carry this uncertainty
 across processes before attaching the adapter.
+
+#### Enrollment reconciliation (read-only, unattached)
+
+`lib/strict-launcher-reconcile.mjs` provides `inspectLauncherReconciliation`
+and `formatReconciliationReport` for outside-host diagnostics only.
+`RECONCILE_MUTATION_ENABLED` is `false`: no mutation, lock removal, directory
+creation, storage repair, or `fsync` runs during inspection, and mutating
+actions stay disabled until Claude and Codex agree how host shutdown proof
+binds the exact observed attempt/lease and processes.
+
+- An unobservable lock (`locked: null` or failed directory check) is reported
+  as `unknown`, never inferred unlocked, and fails closed.
+- After inspecting project identity, history, locks, and authority, the
+  enrollment record and its lock are read a second time. If either changed
+  (or the second read failed), inspection returns `changed-during-inspection`
+  with retry guidance instead of reporting two moments as one. Even two
+  matching reads do not prove shutdown or authorize a write.
+- A held history lock (`.authority-lock` or `.approval-lock`) on a pinned
+  enrolling, `closed`, `open`, or `ended` record is reported as
+  `hold-history-locked` (a writer may be in progress; retry without removing
+  locks) rather than a drift or mismatch. Unpinned `enrolling` records with
+  existing `history-v1` continue to report `block-abort-unpinned-history`.
+- Unreadable enrollment records advise trying the inspection again before
+  treating the result as an incident, because a healthy write may be in
+  progress. Absent-history observations use `observed-*` names
+  (`observed-unpinned-enrollment-absent-history`,
+  `observed-pinned-enrollment-absent-history`) and say "observed absent"
+  rather than implying permission to act.
+- Matching `closed` and pinned `enrolling` states are factual observations
+  only (`observed-closed-match`, `observed-pinned-enrollment-match`). An
+  unlocked exact match never proves the last write or lock release was
+  acknowledged and does not verify mount approval, capture bytes, or
+  predecessor stop receipts; launch still requires independent host
+  confirmation and locked protected-history verification.
+- Any existing `storeParent/history-v1` entry (including an empty directory,
+  file, or symlink) or uncertain absence blocks abort while the enrolling
+  record continues to block new enrollment. Preserve the index and history
+  untouched and seek outside-host recovery; never adopt, move, rename, or
+  delete them.
+- `ended` states remain diagnostic (`observed-ended-revoked-match`,
+  `diagnostic-ended-authority-mismatch`, `diagnostic-ended-mismatch`).
+  Mismatched revoked authority identity or selection context is distinguished,
+  and successor enrollment still requires independent verification of durable
+  stop evidence against `stopPins`.
+- For successor attempts, `savedStop` is not the previous `ended` record;
+  recommendations never promise rollback to it.
+- For an `open` lease, a newer authority revision is never inferred as settled;
+  those cases stay diagnostic pending a separate recovery proof.
+- `strictState` remains `unverified`.
 
 **Questions for Codex.** The numbers are fixed, because #75 refers to them.
 
