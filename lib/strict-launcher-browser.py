@@ -382,13 +382,31 @@ def make_adapter():
     return _adapter(None, None, None)
 
 
-def make_window_adapter(phrase):
+def make_seat():
+    """For a caller that checks the seat before this phase, and passes the same one on."""
+    return _SEAT["Seat"]()
+
+
+def in_memory(directory):
+    """Whether this real directory is on tmpfs, as a window's profile must be."""
+    try:
+        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except (OSError, TypeError, ValueError):
+        return False
+    try:
+        return _on_tmpfs(folder)
+    finally:
+        os.close(folder)
+
+
+def make_window_adapter(phrase, seat=None):
     """Show the page in a window on the person's display. The page shows `phrase`, which the
     caller has printed in the person's terminal. It stays the same if the launcher restarts.
-    Only code chooses this mode: there is no argument, variable or published value for it."""
+    Only code chooses this mode: there is no argument, variable or published value for it.
+    `seat` is from make_seat(). Without one, the first look at the display is made here."""
     if type(phrase) is not str or not _PHRASE.fullmatch(phrase):
         raise ValueError("invalid window phrase")
-    return _adapter(_WINDOW_DISPLAY, phrase, _SEAT["Seat"]())
+    return _adapter(_WINDOW_DISPLAY, phrase, seat or make_seat())
 
 
 def _adapter(display, phrase, seat):
