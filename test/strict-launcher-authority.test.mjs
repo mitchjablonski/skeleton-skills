@@ -639,6 +639,13 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
         return {"selection": history["selection"], "enrollment": history["enrollment"], "authority": authority["process"],
                 "state": authority["binding"], "generation": c.published("console")}
     phases = check["make_phases"](Host())
+    if how.get("slow_writer"):
+        # Killed at its limit, but not gone within the second it gets, as in a disk sync.
+        class Slow(subprocess.Popen):
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("writer", timeout)
+        writer = phases["stop"].__globals__["_HANDOFF"]["_host_reply"].__globals__
+        writer.update(_WRITER_SECONDS=0.01, subprocess=type("Patched", (), {**vars(subprocess), "Popen": Slow}))
     def agent(c):
         """The client works, then the person ends the session in the ways "ending" names."""
         answer = phases["agent"](c)
@@ -709,6 +716,8 @@ result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}$
     // The slot is taken before the reply is lost. No writer starts.
     ["both", { fault: 'const write = fs.writeSync; mock.method(fs, "writeSync", (fd, text) => { if (fd === 1 && text.includes("retained")) process.exit(1); return write(fd, text); });' },
       nothing, 1],
+    // The launcher owns that writer, so none is left behind when it returns.
+    ["both", { slow_writer: true }, nothing, 1],
   ]) {
     const name = `${ending} ${Object.keys(how)}`, got = run(ending, how);
     assert.deepEqual([got.found.slice(0, 2), got.started, got.lease], [["stop", "store-outcome-unknown"], 1, "open"], name);

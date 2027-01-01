@@ -268,7 +268,8 @@ def make_phases(host=None):
         # for retirement without extending the launcher's absolute deadline.
         with context.mutation():
             handoff = run.handoff = _HANDOFF["StopHandoff"](
-                host.terminate, lambda ns, deadline: evidence(ns, deadline) is not None, context.remaining() * 2 / 3)
+                host.terminate, lambda ns, deadline: evidence(ns, deadline) is not None, context.remaining() * 2 / 3,
+                helpers=run.stops.helpers)
             if ending == "ended":
                 handoff.own(run.namespace, run.namespace.wrapper,
                             finalization=_HANDOFF["FinalizationEnrollment"](*run.stops.enrollment()))
