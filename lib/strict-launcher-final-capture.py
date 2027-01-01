@@ -82,7 +82,7 @@ def make_final_capture(node, *, worker=_WORKER):
             return {"outcome": "not-started", "code": "evidence-invalid"}
         # Owned from fork to reap. Interruptions wait: for the start, the phase's time, and
         # after a kill up to _REAP_SECONDS each for the worker's end and for its last words.
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
             try:
                 child = subprocess.Popen([node, worker, captures, approved, str(stage_fd)],
