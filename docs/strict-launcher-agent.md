@@ -99,8 +99,8 @@ the wrapper start tick and init are pinned, `wrapper_started` and `init`
 can be `None`. The stop owner must handle partial startup and must refuse
 to certify exit if it cannot account for the namespace.
 
-The host retains the worker pidfd through stop and closes it after exit
-accounting. The namespace borrows it and exposes the immutable `worker`
+The host keeps the worker pidfd open through stop, and its stop owner closes
+it after exit accounting. The namespace borrows it and exposes the immutable `worker`
 pin for the stop owner. An unsuccessful start can leave either pin absent.
 A restart uses a new namespace and must establish both pins again.
 

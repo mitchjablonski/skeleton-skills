@@ -285,9 +285,8 @@ out['own'] = o.request_stop(ns, start, start + 5)
 
 const FINAL = String.raw`
 h = runpy.run_path(sys.argv[1] + 'strict-supervisor-handoff.py')
-from collections import namedtuple
 Proof, Member = h['FinalizationProof'], h['FinalizationMember']
-WorkerPin = namedtuple('WorkerPin', 'pid pidfd started namespace_pid')  # As the adapter's pin_worker builds it.
+WorkerPin = runpy.run_path(sys.argv[1] + 'strict-launcher-agent.py')['WorkerPin']  # What pin_worker sets.
 def client(ns, **kw):
     # A separate process of ours stands in for the client that startup will pin.
     child = subprocess.Popen(['/bin/sleep', '60'], env={})
