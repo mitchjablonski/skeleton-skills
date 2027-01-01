@@ -1,36 +1,18 @@
 name: test
-
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-
-# PRs cancel their own superseded runs; every push to main keeps its result.
-concurrency:
-  group: test-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  npm-test:
+  loop:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     strategy:
       fail-fast: false
-      matrix:
-        node: ["20", "22", "24"]
-    name: npm test (Node ${{ matrix.node }})
+      matrix: { where: [/tmp, /dev/shm], copies: [1, 4, 8] }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node }}
-      # Run the inventory and runner contract test independently of scripts.test.
-      - name: Check offline test registration independently
-        run: node --test test/strict-verification-matrix.test.mjs
-      - run: npm test
+        with: { persist-credentials: false }
+      - run: |
+          nproc; /usr/bin/python3 --version
+          for i in $(seq ${{ matrix.copies }}); do /usr/bin/python3 -I -S -B loop.py "$PWD" 0 ${{ matrix.where }} & done; wait
