@@ -3,6 +3,8 @@
 `lib/strict-launcher.py` still has None in its authority slot. This phase checks the
 history lease before it starts anything, and the agent phase checks it again at every
 admission. It opens approved fills only, and never observes the workspace.
+The approval-only command's slot is None too. Its phase, approval_authority, opens
+skeletons only, and can observe the enrolled project directory.
 See docs/strict-protected-bootstrap.md, "Authority phase".
 
 It publishes the AuthorityStage that the console phase passes to stage_console(), and
@@ -125,6 +127,21 @@ class _Worker:
         return True if not self.opened or self.retire(_STOP_SECONDS)["settled"] else None
 
 
+class _Project:
+    """The enrolled project directory itself. Renaming or replacing it later changes nothing here."""
+
+    def __init__(self, identity):
+        self.fd = os.open(identity["path"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        found = os.fstat(self.fd)
+        self.enrolled = (found.st_dev, found.st_ino) == (identity["dev"], identity["ino"])
+
+    def close(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+        return True
+
+
 def _is_binding(value):
     return type(value) is dict and set(value) == _STATE_KEYS
 
@@ -141,8 +158,10 @@ def _close_both(files):
     return True
 
 
-def make_authority(*, worker=_WORKER):
-    """It takes everything from the earlier phases. `worker` is for tests."""
+def make_authority(opens="fill", *, worker=_WORKER):
+    """`opens` is the only phase a selection may be in: "fill" for an ordinary launch,
+    "skeleton" for the approval command. Each command's table fixes it, never an input.
+    Everything else comes from the earlier phases. `worker` is for tests."""
     def adapter(context):
         def refuse(code):
             return {"phase": "authority", "ok": False, "code": code}
@@ -153,9 +172,9 @@ def make_authority(*, worker=_WORKER):
         except KeyError:
             return refuse("prerequisite-unavailable")
         plan, selection = directories["storePlan"], history["selection"]
-        # An agent starts after this phase. A skeleton is approved in a separate step with
-        # no agent, so this rule is the phase's and not the worker's.
-        if selection["phase"] != "fill":
+        # An agent starts after a fill is opened. A skeleton is approved in a separate command
+        # with no agent, so this rule is the phase's and not the worker's.
+        if selection["phase"] != opens:
             return refuse("evidence-invalid")
         holds_lease = history.get("holdsLease")
         if not callable(holds_lease):
@@ -163,6 +182,21 @@ def make_authority(*, worker=_WORKER):
 
         def reconcile(enrollment):  # LaunchAdmission calls this too, before every start.
             return enrollment is history["enrollment"] and holds_lease() is True
+
+        project = None
+        if opens == "skeleton":
+            def open_project():
+                try:
+                    return _Project(history["projectIdentity"])
+                except OSError:
+                    raise context.NotAcquired("evidence-invalid") from None
+            try:
+                project = context.own_stream(open_project, _Project.close)
+            except context.NotAcquired as error:
+                return refuse(str(error))
+            if not project.enrolled:
+                return refuse("evidence-invalid")
+        inherited = () if project is None else (project.fd,)
 
         # Made first, so no commit can fall between the binding and the first update.
         updates, writer = context.own_stream(_open_pipe, _close_both)
@@ -174,7 +208,7 @@ def make_authority(*, worker=_WORKER):
                 return _EXEC["spawn_pinned_executable"](
                     node["path"], node["sha256"], [worker], allow_self_owned=node.get("allowSelfOwned", False),
                     excluded_roots=(plan["storeParent"], plan["project"], plan["scratch"], directories["privatePath"]),
-                    stdin=owned.theirs, pass_fds=(control, writer.fileno()),
+                    stdin=owned.theirs, pass_fds=(control, writer.fileno(), *inherited),
                     preexec_fn=_EXEC["make_pdeathsig_preexec"](), not_acquired=context.NotAcquired)
             controls.append(control)
             owned.process = context.own_child(start, owned.stop, owned.exited)
@@ -195,12 +229,15 @@ def make_authority(*, worker=_WORKER):
         pipe = writer.fileno()
         writer.close()  # The worker has the only copy now, so its death ends the updates.
         owned.theirs.close()
+        request = {"op": "open", "plan": plan, "selection": selection, "control": controls[0], "updates": pipe}
+        if project is not None:
+            request["project"] = project.fd
+            project.close()  # Only the worker's copy is left, under the same number.
 
         try:
             # Opening takes the store's locks and syncs. Any other end leaves that unknown.
             with context.mutation():
-                binding = owned.open({"op": "open", "plan": plan, "selection": selection,
-                                      "control": controls[0], "updates": pipe}, context.remaining())
+                binding = owned.open(request, context.remaining())
                 if not _is_binding(binding) or any(binding[name] != selection[name] for name in _SELECTED):
                     raise RuntimeError("the authority opened another state")
         except Exception:
@@ -213,3 +250,4 @@ def make_authority(*, worker=_WORKER):
 
 
 authority = make_authority()
+approval_authority = make_authority("skeleton")
