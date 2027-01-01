@@ -360,12 +360,14 @@ rehearse({**{p: ok for p in PHASES}, "agent": agent}, deadlines={"agent": 60})
     child.kill("SIGKILL");
     await once(child, "exit");
     const running = () => {
-      try { return !/\) Z /.test(fs.readFileSync(`/proc/${targetPid}/stat`, "utf8")); }
+      // Z: dead, not reaped yet. X: being reaped right now.
+      try { return !/\) [ZX] /.test(fs.readFileSync(`/proc/${targetPid}/stat`, "utf8")); }
       catch { return false; }
     };
     const deadline = performance.now() + 5000;
-    while (running() && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(running(), false, `child pid ${targetPid} survived launcher SIGKILL`);
+    let alive;
+    while ((alive = running()) && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(alive, false, `child pid ${targetPid} survived launcher SIGKILL`);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     if (targetPid) {

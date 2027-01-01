@@ -302,7 +302,7 @@ print(json.dumps(out))
 // whose child makes one window on the fake display, the way Chrome would, and exits when its
 // connection ends. Shows the scenario code itself runs and judges as intended.
 const DRY = String.raw`
-import signal, subprocess, tempfile, types
+import select, signal, subprocess, tempfile, types
 BP0 = runpy.run_path(D["root"] + "/test/live/strict-launcher-browser-probe.py")
 CHROME = """
 import os, runpy, socket, sys
@@ -313,6 +313,7 @@ s.connect("\\0%s/.X11-unix/X%s" % (tmp, number))
 x = P["XClient"](s, open(auth, "rb").read()[-16:])
 for _ in range(int(count)):
     x.look_alike(P["TITLE"] + " - Chromium", os.getpid())
+print("ready", flush=True)  # The server has answered for every window.
 while s.recv(1):
     pass
 """
@@ -358,11 +359,16 @@ class Probe:
             signal.signal(number, previous)
         server = adapter.display
         scope = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", SCOPE, CHROME, D["probe"],
-                                  str(server.number), server.tmp, server.authority, str(D["windows"])])
+                                  str(server.number), server.tmp, server.authority, str(D["windows"])],
+                                 stdout=subprocess.PIPE)
         context = types.SimpleNamespace(phase="agent", published=lambda name: types.SimpleNamespace(process=scope))
         try:
+            # The probe may look at once, so all the windows are there first: between the
+            # first and the second it would rightly answer "one".
+            assert select.select([scope.stdout], [], [], 10)[0] and scope.stdout.readline() == b"ready\n"
             return {**agent(context), "cleanup": "stopped"}
         finally:
+            scope.stdout.close()
             os.rmdir(profile)
             for pid in BP0["family"](scope.pid) - {scope.pid}:
                 os.kill(pid, signal.SIGKILL)

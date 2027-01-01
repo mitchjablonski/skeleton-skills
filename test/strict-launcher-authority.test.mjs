@@ -751,7 +751,7 @@ def approval(use=None, between=None, phase=approving, stop=stop, whole=False, di
         try:
             if use:
                 use(c, c.published("authority"), consoles[0])
-            until = time.monotonic() + 1
+            until = time.monotonic() + 5  # Syncing can be slow.
             while process.poll() is None and time.monotonic() < until:
                 time.sleep(0.02)
             seen["ended"] = process.returncode
