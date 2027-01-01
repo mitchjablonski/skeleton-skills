@@ -32,6 +32,7 @@ _DIGESTS = ("reviewVersion", "captureVersion", "authorityInstanceId")
 _MAX_INT = 2 ** 53 - 1
 _LAUNCHER_SECONDS = 10  # How long the release asks the launcher to wait: the most it allows.
 _RELEASE_SECONDS = 8.5  # The helper's own limit. The rest is for stopping it and proving its exit.
+_CHECK_SECONDS = 5
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 # Refusals known before anything is written. Any other word is an unknown outcome.
 _INSPECTED = {
@@ -94,15 +95,16 @@ def _valid_stop(value, private):
             and not any(_overlaps(value["storeParent"], place) for place in private))
 
 
-class _AfterPhases:
-    """What run_pinned_helper needs of a context, for a release. The phases are over then,
-    so the launcher owns no new child, and this one is stopped and proven gone here."""
+class _OwnTime:
+    """What run_pinned_helper needs of a context, outside the history phase: in a later phase
+    or in a release. The launcher doesn't own this child, so it is stopped and proven gone here."""
 
     class NotAcquired(Exception):
         pass
 
-    def __init__(self):
-        self._until, self._child, self._lost = time.monotonic() + _RELEASE_SECONDS, None, False
+    def __init__(self, seconds):
+        self._until, self._child, self._lost = time.monotonic() + seconds, None, False
+        self.gone = False  # Set by finish() while signals are blocked, so nothing can skip it.
 
     def remaining(self):
         return max(0, self._until - time.monotonic())
@@ -123,8 +125,17 @@ class _AfterPhases:
         return self._child[0]
 
     def finish(self):
-        """True only if no helper started or its exit is proven. Never interrupted."""
+        """True only if no helper started or its exit is proven. The answer is also kept in
+        `gone` before the mask is restored: a signal that waited may raise as it is."""
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            self.gone = self._proven()
+            self._child = None  # The launch keeps this record to the end, but not the helper's pipes.
+            return self.gone
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+    def _proven(self):
         try:
             if not self._child:
                 return not self._lost
@@ -135,8 +146,6 @@ class _AfterPhases:
             return exited(process) is True
         except Exception:
             return False
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def make_history(pins=None, *, helper=_HELPER):
@@ -198,19 +207,44 @@ def make_history(pins=None, *, helper=_HELPER):
                     and value["storeParent"] == plan["storeParent"]
                     and _valid_stop(value["savedStop"], (*private, index)))
 
+        doubted = []
+
+        helpers = []  # Every later helper of this launch, kept before it starts.
+
+        def ask_later(step, seconds, lease):
+            own_time = _OwnTime(seconds)
+            helpers.append(own_time)
+            try:
+                return ask(step, own_time, lease=lease)
+            finally:
+                own_time.finish()
+
+        def holds_lease():
+            """True only if the project's record holds this launch's lease right now. After any
+            other answer, or none, it is never asked again, and the lease is never closed."""
+            if doubted:
+                return False
+            doubted.append(True)  # Also if a deadline interrupts this.
+            try:
+                held = ask_later("check", _CHECK_SECONDS, opened["lease"]) == "held"
+            except Exception:
+                return False
+            if held:
+                doubted.clear()
+            return held
+
         def give_back(lease):
             """The launcher calls this only if every exit is proven and no write is uncertain.
             Any answer but `closed` leaves the record open, or unknown. It is never retried."""
-            after, closed = _AfterPhases(), False
-            try:
-                closed = ask("close", after, lease=lease) == "closed"
-            except Exception:
-                pass
-            finally:
-                gone = after.finish()
-            # False tells the launcher that the helper is gone. Any other answer that isn't True
-            # keeps everything older too, and the cleanup is unproven.
-            return closed if gone else "unproven"
+            closed = False
+            if not doubted:
+                try:
+                    closed = ask_later("close", _RELEASE_SECONDS, lease) == "closed"
+                except Exception:
+                    pass
+            # False tells the launcher that no helper of this launch is left. Any other answer
+            # that isn't True keeps everything older too, and the cleanup is unproven.
+            return closed if all(own_time.gone for own_time in helpers) else "unproven"
 
         try:
             found = ask("inspect")  # Reads only, so a failed run leaves nothing in doubt.
@@ -256,6 +290,7 @@ def make_history(pins=None, *, helper=_HELPER):
             "captures": history["captures"],
             "lease": json.loads(json.dumps(opened["lease"])),
             "enrollmentIndex": index,
+            "holdsLease": holds_lease,
         })
         return {"phase": "history", "ok": True}
 

@@ -54,7 +54,7 @@ def world(opens):
     return {"preflight": copy.deepcopy(PREFLIGHT[opens]),
             "history": {"schema": "strict-launcher-history/v1", "enrollment": enrollment, "selection": selection,
                         "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1",
-                        "lease": {}, "enrollmentIndex": "/index"},
+                        "lease": {}, "enrollmentIndex": "/index", "holdsLease": lambda: True},
             "authority": authority, "console": generation}
 def code(choose, published):
     try:
@@ -209,7 +209,7 @@ stage_console = runpy.run_path("lib/strict-protected-generation.py")["stage_cons
 RECORD = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")["published"]({**D["node"], "version": D["nodeVersion"]})
 launcher = m["rehearse_launcher"].__globals__
 launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
-made = a["make_authority"](lambda c: {"reconcileHistory": lambda e: e is c.published("history")["enrollment"]}, worker=D["worker"])
+made = a["make_authority"](worker=D["worker"])
 made.__globals__["_STOP_SECONDS"] = 6
 kept, seen = [], {}
 def real_preflight(c):

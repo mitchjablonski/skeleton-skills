@@ -34,7 +34,7 @@ _NODE = {"path", "sha256", "version", "allowSelfOwned"}
 # The approval command's preflight: no receipt, so no version.
 _APPROVAL_PREFLIGHT, _APPROVAL_NODE = {"schema", "node", "browser"}, {"path", "sha256", "allowSelfOwned"}
 _HISTORY_KEYS = {"schema", "enrollment", "selection", "projectIdentity", "captures",
-                 "lease", "enrollmentIndex"}
+                 "lease", "enrollmentIndex", "holdsLease"}
 _ENROLLMENT = {"authorityInstanceId", "authorityDirectory", "captureDirectory", "expectedContext"}
 _AUTHORITY = {"schema", "process", "stage", "binding", "updates", "retire"}
 _SELECTED = ("projectId", "sessionId", "reviewRoundId", "phase", "reviewVersion", "captureVersion", "revision")
