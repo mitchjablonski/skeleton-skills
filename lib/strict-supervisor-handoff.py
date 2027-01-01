@@ -522,6 +522,8 @@ def _writer_reply(enrollment, binding, request, *, before_send=None):
 def _spawn_kept(helpers, start):
     """Nothing interrupts this between the fork and the append, or nobody would own the
     helper. It inherits the blocked signals, but is only ever stopped with SIGKILL."""
+    if helpers is None:
+        return start()
     before = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
     try:
         helpers.append(start())
@@ -531,9 +533,9 @@ def _spawn_kept(helpers, start):
 
 
 def _host_reply(node, worker, args, request, before_send=None, *, seconds=None, helpers=None):
-    """`helpers` is the caller's list. It holds the process from its start until its exit
-    is proven: a killed one can outlive this call, for example in a disk sync."""
-    process, helpers = None, [] if helpers is None else helpers
+    """`helpers` is the caller's list, if any. It holds the process from its start until its
+    exit is proven: a killed one can outlive this call, for example in a disk sync."""
+    process = None
     deadline = time.monotonic() + (_WRITER_SECONDS if seconds is None else seconds)
     try:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -570,7 +572,7 @@ def _host_reply(node, worker, args, request, before_send=None, *, seconds=None, 
                 process.wait(timeout=1)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise StopUnproven('stop-writer-cleanup-unproven') from exc
-        if process is not None:
+        if process is not None and helpers is not None:
             helpers.remove(process)
 
 
