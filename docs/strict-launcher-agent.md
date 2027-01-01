@@ -99,8 +99,8 @@ the wrapper start tick and init are pinned, `wrapper_started` and `init`
 can be `None`. The stop owner must handle partial startup and must refuse
 to certify exit if it cannot account for the namespace.
 
-The host retains the worker pidfd through stop and closes it after exit
-accounting. The namespace borrows it and exposes the immutable `worker`
+The host keeps the worker pidfd open through stop, and its stop owner closes
+it after exit accounting. The namespace borrows it and exposes the immutable `worker`
 pin for the stop owner. An unsuccessful start can leave either pin absent.
 A restart uses a new namespace and must establish both pins again.
 
@@ -166,6 +166,10 @@ workspace)` before it returns the handle, with interruptions held. The init
 pin is `InitPin(pid, pidfd, started, pid_namespace, since)`, set by `verify`.
 `verify` must build it from `owner.InitPin`: each load of the file has its
 own class, and a pin of another class is refused. Codex may still change its shape.
+The client's pin is `namespace.worker`, with the fields `pid`, `pidfd`,
+`started` and `namespace_pid`. Only `namespace.pin_worker` sets it, before the
+client can do any work. Once pinned, both pidfds belong to the stop owner.
+Nobody else may close them. A pidfd that `pin_worker` refused stays the host's.
 
 - `exited` is the only reaper. It answers False while the wrapper runs. It
   answers None while the init's pidfd hasn't reported exit or the pid
@@ -177,16 +181,28 @@ own class, and a pin of another class is refused. Codex may still change its sha
   reached and the stop stays unproven. Once exit is latched it does nothing,
   because after `retire` the pidfd number may belong to something else. If
   the init signal fails, it still signals the wrapper, then reports the error.
-- `request_stop` sends SIGTERM through the init's pidfd. It answers
+- `request_stop` sends SIGTERM through the client's pidfd, or through the
+  init's without a client pin. It answers
   "graceful" only if exit is proven within the grace period, otherwise it
-  forces the stop and answers "forced". A PID 1 without a handler ignores
-  SIGTERM, so forced is the usual answer.
+  forces the stop through the init and answers "forced". A PID 1 without a
+  handler ignores SIGTERM, so without a client pin forced is the usual answer.
 - `prove` waits for the init's exit and an empty namespace by the deadline.
   It never reaps.
-- `retire(context, generation)` needs the latched exit. It closes the init's
-  pidfd and releases the stage pins, once. It does not close the lease: only
+- `prove_finalization(namespace, deadline, proof, member)` needs everything
+  `prove` needs, the client's pin and its own exit, and the wrapper's start
+  tick. It returns the handoff's `FinalizationProof` with the members `init`
+  and `worker`, or None. Without a client pin it is always None, so the stop
+  can be proven but not finalized. Nothing calls it yet. A client that ends on
+  SIGTERM with a nonzero status is a graceful stop that the receipt format
+  refuses, so that stop can't be finalized either.
+- `retire(context, generation)` needs the latched exit. It closes the pinned
+  pidfds and releases the stage pins, once. It does not close the lease: only
   the history release does, after every exit is proven. After it,
   `request_stop` and `prove` refuse.
+- `discard(namespace)` closes the same pidfds for a launch that failed before
+  `retire`. `verify` must register it with `context.own_stream` before it pins,
+  so that the launcher calls it after every exit is proven. Whichever of the two
+  runs first closes them. The other closes nothing.
 - `current` is literal true only when each trusted observer (runtime, review
   window, listener) answers literal true.
 
