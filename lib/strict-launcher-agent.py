@@ -4,6 +4,7 @@ Use one make_phases() result per launcher run. The trusted host supplies the
 stored-capture copier, last runtime/window check, namespace owner and durable
 writer retirement. None of those capabilities comes from the project or CLI.
 """
+from collections import namedtuple
 import os
 from pathlib import Path
 import runpy
@@ -13,6 +14,8 @@ _LIB = Path(__file__).resolve().parent
 _ADMISSION = runpy.run_path(str(_LIB / "strict-launch-admission.py"))
 _HANDOFF = runpy.run_path(str(_LIB / "strict-supervisor-handoff.py"))
 _selection_ok = runpy.run_path(str(_LIB / "strict-launcher-history.py"))["_valid_selection"]
+_worker_identity = runpy.run_path(str(_LIB / "strict-launcher-init.py"))["worker_identity"]
+WorkerPin = namedtuple("WorkerPin", "pid pidfd started namespace_pid")
 _STATE = ("phase", "revision", "reviewVersion", "captureVersion")
 
 
@@ -43,9 +46,33 @@ class GatedNamespace:
         self.wrapper, self.gate = wrapper, gate
         self.wrapper_started = self.init = None
         self.release_attempted = False
+        self._worker = self._worker_init = None
+
+    @property
+    def worker(self):
+        return self._worker
+
+    def pin_worker(self, pid, pidfd):
+        """Borrow a waiting worker from the host. Keep the original pin through teardown."""
+        if (self._worker is not None or self.release_attempted is not False
+                or self.wrapper_started is None or self.init is None):
+            return False
+        observed = _worker_identity(self.init, pid, pidfd)
+        if observed is None:
+            return False
+        self._worker_init = self.init
+        self._worker = WorkerPin(pid, pidfd, observed["started"], observed["namespacePid"])
+        return True
+
+    def worker_current(self):
+        pin = self._worker
+        return (pin is not None and self.init is self._worker_init
+                and _worker_identity(self.init, pin.pid, pin.pidfd) == {
+                    "pid": pin.pid, "started": pin.started, "namespacePid": pin.namespace_pid})
 
     def release(self):
-        if self.release_attempted or self.init is None or self.wrapper_started is None:
+        if (self.release_attempted is not False or self.wrapper_started is None
+                or not self.worker_current()):
             raise RuntimeError("agent gate unavailable")
         self.release_attempted = True  # A lost reply may mean the client ran.
         return self.gate.release()
@@ -84,7 +111,7 @@ def _selected(history, authority, generation, listener, readiness):
 
 def make_phases(host=None):
     """host.start returns a GatedNamespace immediately after spawn. host.verify
-    must pin its init and verify isolation under the phase deadline. host.exited
+    must pin its init and waiting worker and verify isolation under the phase deadline. host.exited
     must account for descendants independently, even on a failed start.
     host.retire settles the remaining writers after authority exit.
     Only history release closes the lease once every exit is proven.
@@ -153,18 +180,19 @@ def make_phases(host=None):
         if ns is None:
             return _result(context, "evidence-invalid")
         wrapper = ns.wrapper
-        if (ns is not run.namespace or ns.release_attempted or ns.init is not None
+        if (ns is not run.namespace or ns.release_attempted or ns.init is not None or ns.worker is not None
                 or ns.wrapper_started is not None or any(wrapper.pid == p.pid for p in peers)
                 or not _alive(wrapper) or not live(generation)):
             return _result(context, "step-failed")
         ns.wrapper_started = _started(wrapper.pid)
         # No wait, inspection or release until the launcher owns the child.
-        if (host.verify(context, ns) is not True or ns.init is None or ns.release_attempted is not False
+        if (host.verify(context, ns) is not True or ns.init is None or ns.worker is None
+                or ns.release_attempted is not False
                 or generation.reconcile_history(history["enrollment"]) is not True
                 or host.current(context, generation) is not True
                 or workspace.capture_ready() is not True or not gate.bound_to(generation)
                 or ns.wrapper is not wrapper or ns.wrapper_started != _started(wrapper.pid)
-                or not _alive(wrapper) or not live(generation)):
+                or not _alive(wrapper) or not live(generation) or not ns.worker_current()):
             return _result(context, "evidence-invalid")
         if context.release_agent(ns.release) is not True or not live(generation):
             return _result(context, "step-failed")
