@@ -2,6 +2,7 @@
 // from one valid set of published values and changes exactly one thing. The preflight
 // record is the real adapter's, so a key it adds can't go unseen here. Not attached.
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -183,7 +184,7 @@ test("production selectors pass on published values only, and refuse anything el
 });
 
 test("the selectors take nothing from the environment, arguments or a test allowance", () => {
-  const source = spawnSync("/usr/bin/cat", ["lib/strict-launcher-selectors.py"], { cwd: ROOT, encoding: "utf8" }).stdout;
+  const source = readFileSync(`${ROOT}lib/strict-launcher-selectors.py`, "utf8");
   for (const banned of ["os.environ", "sys.argv", "getenv", "noninteractive", "allow_self_owned", "pendingNotes\": True"]) {
     assert.equal(source.includes(banned), false, banned);
   }
