@@ -770,6 +770,43 @@ are provisional adapters (**`sts-r6in`**). **`lib/strict-launcher.py` still
 has `None` in its `console` slot**, nothing in `skel` imports them, and
 strict status remains `unverified`.
 
+- **Borrowed terminal (`#231` slice 3).** `lib/strict-borrowed-terminal.py`
+  implements Candidate A (borrowing the human's dedicated `/dev/pts/<N>` tab)
+  without attaching any slot:
+  - `check_clean_terminal_session(tty_fd)` scans `/proc` read-only (`stat` with
+    `errors="replace"`), defaults to `require_foreground=True` (along with
+    `prepare_borrowed_terminal` and `BorrowedTerminal.open`), requires our own
+    `tty_nr` to match `tty_fd`, allows
+    only our own process and our direct parent when that parent is the session
+    leader (the normal case when started from an interactive shell tab), and
+    refuses any other live process sharing the session or controlling TTY or
+    any unreadable same-UID metadata.
+  - `run_preconsole_prompts(tty_fd, ..., context=...)` flushes type-ahead
+    (`TCIFLUSH`) before each question, runs the 7 cooked-mode operator
+    attestations (`yes\n` / `yes\r\n` only, matching
+    `docs/strict-real-desktop-launcher.md` section 4), and prints the window
+    title, capture prefix, and CSPRNG discriminating phrase (3 to 5
+    space-separated words matching `strict-launcher-browser.py`'s `_PHRASE`
+    and `isWindowPhrase()`). `prepare_borrowed_terminal(..., context=context)`
+    runs these checks and prompts from `select(context)` through
+    `context.wait_for_human(poll)` (never inside `open()`), so they stay off
+    the console phase deadline and remain interruptible, and discards unread
+    input (`TCIFLUSH`) in an inner `try/finally` around `run_preconsole_prompts`
+    only — after terminal validation and the clean-session check succeed — so
+    refusal, timeout, and interruption flush our terminal without masking the
+    original exception and without touching queued input on a refused terminal.
+  - `BorrowedTerminal.open()` keeps a private `O_CLOEXEC` duplicate FD solely
+    to flush unread raw-mode input (`TCIFLUSH` + `TCSAFLUSH`) and restore and
+    verify all original `termios` attributes (`restored == original`) in
+    `release()` — even after `closeAfterSpawn` closes the child-facing stream —
+    and returns the exact descriptor dict `make_console()` expects
+    (`acquireCtty: False`, `closeAfterSpawn: True`, idempotent `release`). It
+    sets `entered_raw = True` before `tty.setraw`, converts `termios.error` to
+    `BorrowedTerminalError` (an `OSError` subclass), and flushes/restores on
+    every setup error before re-raising.
+  - Operator attestations are the operator's word, not independent proof.
+    Strict status remains `unverified`.
+
 **What it does.** It validates the published `preflight` Node pin, `directories`
 excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
 `stage_console` from `#602` in `lib/strict-protected-generation.py`), and a
