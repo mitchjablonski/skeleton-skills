@@ -91,6 +91,13 @@ with the capture store's own `put` and reads it back.
 It writes a marker line just before the store write. A timeout, kill or
 odd reply after that marker is an unknown outcome, never a failure that
 says nothing was saved. Without the marker, nothing reached the store.
+A worker that hasn't ended 2 seconds after SIGKILL is unknown too.
+
+A kill during the store write can leave that version with two links. The
+store then refuses every read and write of it, so trying again fails the
+same way until an operator removes the leftover temporary file.
+The worker checks files, not folders: an empty folder that the agent added
+isn't noticed. Publishing must not assume that the folders were checked.
 Only a captured version may go back to `record_finalization`, which
 expects the digest. Anything else leaves that callback unacknowledged.
 

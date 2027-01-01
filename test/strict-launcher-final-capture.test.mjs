@@ -53,6 +53,8 @@ lib, node, captures, scratch, review, approved, cases = sys.argv[1:8]
 copy = runpy.run_path(lib + 'strict-launcher-capture-copy.py')['make_materialize'](node)
 final = runpy.run_path(lib + 'strict-launcher-final-capture.py')['make_final_capture']
 admission = runpy.run_path(lib + 'strict-launch-admission.py')
+class Alarm(Exception):
+    pass
 class Ctx:
     def __init__(self, seconds=20.0):
         self.seconds = seconds
@@ -68,10 +70,15 @@ for name, spec in json.loads(cases).items():
         fd = os.open(stage.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             exec(spec['edit'], {'stage': stage.path, 'os': os})
+            exec(spec.get('before', ''), globals())
             worker = spec.get('worker')
             capture = final(node, worker=worker) if worker else final(node)
             proven = spec.get('proven', True)
-            out[name] = capture(Ctx(spec.get('seconds', 20.0)), proven, fd, captures, approved)
+            try:
+                out[name] = capture(Ctx(spec.get('seconds', 20.0)), proven, fd, captures, approved)
+            except Alarm:
+                out[name] = {'outcome': 'interrupted'}
+            exec(spec.get('then', ''), globals())
         finally:
             os.close(fd)
     finally:
@@ -134,4 +141,41 @@ test('a kill before the store write is a failure, after it an unknown outcome', 
   const later = run(f, { after: { edit: fill, worker: f.stalls.after, seconds: 3 } });
   assert.deepEqual(later.after, { outcome: 'unknown' });
   assert.equal(fs.readdirSync(f.captures).length, 2);
+});
+
+test('a signal waits until the worker has ended and its capture is stored', t => {
+  const f = fixture(t);
+  const out = run(f, { held: { edit: fill, before: String.raw`
+import signal
+def ring(number, frame):
+    raise Alarm()
+signal.signal(signal.SIGALRM, ring)
+signal.setitimer(signal.ITIMER_REAL, 0.02)  # Fires while the worker starts.
+`, then: String.raw`
+try:
+    os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG)
+    raise AssertionError('a worker is left')
+except ChildProcessError:
+    pass
+` } });
+  assert.deepEqual(out.held, { outcome: 'interrupted' });
+  assert.equal(fs.readdirSync(f.captures).length, 2, 'the worker finished first');
+});
+
+test('a worker that outlasts its kill is unknown, and is not waited for without limit', t => {
+  const f = fixture(t);
+  // SIGKILL can't be resisted here, so it is withheld, as if the worker were stuck in the kernel.
+  const out = run(f, { stuck: { edit: fill, worker: f.stalls.before, seconds: 1, before: String.raw`
+import subprocess, time
+real, stuck = subprocess.Popen.kill, []
+subprocess.Popen.kill = stuck.append
+began = time.monotonic()
+`, then: String.raw`
+took = time.monotonic() - began
+subprocess.Popen.kill = real
+alive = stuck[0].poll() is None
+real(stuck[0]); stuck[0].wait()
+assert alive and len(stuck) == 2 and took < 15, (alive, len(stuck), took)
+` } });
+  assert.deepEqual(out.stuck, { outcome: 'unknown' });
 });

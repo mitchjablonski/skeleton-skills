@@ -13,6 +13,7 @@ import subprocess
 
 _WORKER = str(Path(__file__).resolve().parent / "strict-launcher-capture-copy.mjs")
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
+_REAP_SECONDS = 2.0  # After a SIGKILL. A worker stuck in the kernel, on a hung disk say, may outlast it.
 _REFUSED = 23
 _MAX_REPLY = 1024 * 1024
 
@@ -62,6 +63,16 @@ def _manifest(data):
     return tuple(manifest)
 
 
+def _end(child):
+    """Kill and reap within a fixed time. False if it still hasn't ended."""
+    child.kill()  # It inherited the blocked signals, so only SIGKILL.
+    try:
+        child.wait(_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
 def make_materialize(node):
     """Return materialize(context, captures, review, capture, path), or None for an
     invalid node path. The result is the manifest, or None on any refusal. A
@@ -76,8 +87,9 @@ def make_materialize(node):
         if (not _canonical(captures) or not _canonical(stage) or not _version(review) or not _version(capture)
                 or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0):
             return None
-        # The worker is owned from fork to reap. Interruptions wait until it is
-        # reaped, which is bounded by the phase's remaining time.
+        # The worker is owned from fork to reap. Interruptions wait until then, for at
+        # most the phase's remaining time and _REAP_SECONDS. A worker that outlasts a
+        # SIGKILL may still write to the stage, so the answer is the same refusal.
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
         try:
             try:
@@ -93,8 +105,7 @@ def make_materialize(node):
                 return None
             finally:
                 if child.returncode is None:
-                    child.kill()  # It inherited the blocked signals, so only SIGKILL.
-                    child.wait()
+                    _end(child)
                 if child.stdout is not None:
                     child.stdout.close()
             if type(child.returncode) is not int or child.returncode != 0:

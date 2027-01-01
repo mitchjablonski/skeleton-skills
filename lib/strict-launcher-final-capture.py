@@ -9,10 +9,12 @@ The result is one of:
 - {"outcome": "not-started", "code": ...}: nothing ran.
 - {"outcome": "refused", "code": FINAL_...}: the worker refused before the store.
 - {"outcome": "failed"}: the worker ended before the store write began.
-- {"outcome": "unknown"}: the store write may have begun. Never says nothing was saved.
+- {"outcome": "unknown"}: the store write may have begun, or the worker outlasted its kill
+  and may still be running. Never says nothing was saved.
 - {"outcome": "captured", "captureVersion": V}: stored and read back.
 For record_finalization, pass on only a captured version; anything else
-leaves its retain-capture callback unacknowledged. Strict stays unverified.
+leaves its retain-capture callback unacknowledged. A signal that arrives meanwhile
+is held, and its handler may raise instead of a result. Strict stays unverified.
 """
 import json
 import math
@@ -30,7 +32,7 @@ _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # 
 _CODES = frozenset(("FINAL_INPUT", "FINAL_APPROVED", "FINAL_MEMBERS", "FINAL_SHAPE", "FINAL_LINK", "FINAL_MODE",
                     "FINAL_CHANGED", "FINAL_LIMIT", "FINAL_CONTENT", "FINAL_UNAVAILABLE"))
 _MAX_REPLY = 4096
-_canonical, _version = _COPY["_canonical"], _COPY["_version"]
+_canonical, _version, _end = _COPY["_canonical"], _COPY["_version"], _COPY["_end"]
 
 
 def _line(data):
@@ -78,7 +80,7 @@ def make_final_capture(node, *, worker=_WORKER):
                 return {"outcome": "not-started", "code": "evidence-invalid"}
         except OSError:
             return {"outcome": "not-started", "code": "evidence-invalid"}
-        # Owned from fork to reap. Interruptions wait, bounded by the phase's time.
+        # Owned from fork to reap. Interruptions wait, for the phase's time and then _end's.
         before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
         try:
             try:
@@ -90,12 +92,13 @@ def make_final_capture(node, *, worker=_WORKER):
             try:
                 data, _ = child.communicate(timeout=seconds)
             except subprocess.TimeoutExpired:
-                child.kill()  # It inherited the blocked signals, so only SIGKILL.
+                if not _end(child):
+                    return {"outcome": "unknown"}  # Still there, so what it wrote so far proves nothing.
                 data, _ = child.communicate()  # Whatever it wrote before the kill, including P.
             finally:
                 if child.returncode is None:
-                    child.kill()
-                    child.wait()
+                    _end(child)
+                child.stdout.close()
             return _outcome(data, child.returncode)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.

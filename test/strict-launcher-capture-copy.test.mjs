@@ -208,6 +208,27 @@ print(json.dumps({'raised': raised, 'seen': seen, 'staged': sorted(os.listdir(st
   assert.equal(out.timed, null);
 });
 
+test('a copy worker that outlasts its kill refuses, and is not waited for without limit', t => {
+  const f = fixture(t);
+  const out = python(f, String.raw`
+import time
+real, stuck = subprocess.Popen.kill, []
+subprocess.Popen.kill = stuck.append  # As if the worker were stuck in the kernel.
+m = make(node)
+stall = os.path.join(os.path.dirname(stage), 'stall.mjs')
+with open(stall, 'w') as file:
+    file.write('setTimeout(() => {}, 60000);')
+m.__globals__['_WORKER'] = stall
+began = time.monotonic()
+result = m(Context(1.0), captures, review, capture, stage)
+took = time.monotonic() - began
+alive = stuck[0].poll() is None
+real(stuck[0]); stuck[0].wait()
+print(json.dumps({'result': result, 'alive': alive, 'quick': took < 15}))
+`);
+  assert.deepEqual(out, { result: null, alive: true, quick: true });
+});
+
 test('joins the real admission stage: prepare, copy, materialized, bind and capture_ready', t => {
   const f = fixture(t);
   const out = python(f, String.raw`
