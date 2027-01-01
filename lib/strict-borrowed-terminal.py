@@ -4,8 +4,8 @@ Stdlib-only module designed to run under ``/usr/bin/python3 -I -S``.
 
 Provides:
 - ``generate_discriminating_phrase()``: CSPRNG per-run phrase of 3 to 5
-  space-separated lowercase ASCII words matching the browser phase's window
-  phrase and ``isWindowPhrase()``.
+  space-separated lowercase ASCII words matching ``strict-launcher-browser.py``
+  ``_PHRASE`` and ``isWindowPhrase()``.
 - ``check_clean_terminal_session()``: read-only ``/proc`` check that our own
   controlling TTY matches ``tty_fd`` and no other live process (other than our
   direct parent when it is the session leader) shares the terminal's session or
@@ -387,17 +387,15 @@ def prepare_borrowed_terminal(
             )
             if clean.get("ok") is not True:
                 raise BorrowedTerminalError(clean.get("code", "terminal-session-not-clean"), clean.get("reason"))
-        # Only now is the terminal proven ours, so only now may its input be dropped.
-        try:
-            prompt_res = run_preconsole_prompts(fd, context=context, **preconsole)
-        finally:
+        prompt_res = run_preconsole_prompts(fd, context=context, **preconsole)
+        if prompt_res.get("ok") is not True:
+            raise BorrowedTerminalError(prompt_res.get("code", "evidence-invalid"))
+    finally:
+        if fd is not None:
             try:
                 termios.tcflush(fd, termios.TCIFLUSH)
             except (OSError, termios.error):
                 pass
-        if prompt_res.get("ok") is not True:
-            raise BorrowedTerminalError(prompt_res.get("code", "evidence-invalid"))
-    finally:
         _close_quiet(fd)
 
     return BorrowedTerminal.make_factory(
