@@ -7,7 +7,9 @@ command. Never take it from argv, the environment, a project or a published valu
 
 Readiness is always interactive. Only the approval command gives the listener an
 opening, and it always declares that no notes are pending, because no agent runs.
-A launcher selection never carries one. A missing published value refuses with
+A launcher selection never carries one. Each command takes its own preflight's record
+and refuses the other's: the approval command's lighter preflight, which checks no agent
+sandbox, never stands before an agent. A missing published value refuses with
 prerequisite-unavailable. An extra, absent or wrong-typed field refuses with
 evidence-invalid, before the phase starts anything. Strict stays unverified.
 """
@@ -29,6 +31,8 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PREFLIGHT = {"schema", "runtimeFingerprintSha256", "runtimeReceipt", "node", "browser", "pins", "seccomp",
               "display", "isolation"}
 _NODE = {"path", "sha256", "version", "allowSelfOwned"}
+# The approval command's preflight: no receipt, so no version.
+_APPROVAL_PREFLIGHT, _APPROVAL_NODE = {"schema", "node", "browser"}, {"path", "sha256", "allowSelfOwned"}
 _HISTORY_KEYS = {"schema", "enrollment", "selection", "projectIdentity", "captures",
                  "lease", "enrollmentIndex", "holdsLease"}
 _ENROLLMENT = {"authorityInstanceId", "authorityDirectory", "captureDirectory", "expectedContext"}
@@ -59,11 +63,15 @@ def _published(context, phase, keys, schema):
     return value
 
 
-def _preflight(context):
-    node = _published(context, "preflight", _PREFLIGHT, "strict-launcher-preflight/v1")["node"]
-    _require(type(node) is dict and set(node) == _NODE and _canonical(node["path"])
-             and type(node["sha256"]) is str and _DIGEST.fullmatch(node["sha256"]) is not None
-             and type(node["version"]) is str and type(node["allowSelfOwned"]) is bool)
+def _preflight(context, opens):
+    if opens == "fill":
+        node = _published(context, "preflight", _PREFLIGHT, "strict-launcher-preflight/v1")["node"]
+        _require(type(node) is dict and set(node) == _NODE and type(node["version"]) is str)
+    else:
+        node = _published(context, "preflight", _APPROVAL_PREFLIGHT, "strict-launcher-approval-preflight/v1")["node"]
+        _require(type(node) is dict and set(node) == _APPROVAL_NODE)
+    _require(_canonical(node["path"]) and type(node["sha256"]) is str and _DIGEST.fullmatch(node["sha256"]) is not None
+             and type(node["allowSelfOwned"]) is bool)
     return node
 
 
@@ -145,7 +153,7 @@ def _readiness(opens):
 
 def _listener(opens):
     def choose(context):
-        node, history = _preflight(context), _history(context, opens)
+        node, history = _preflight(context, opens), _history(context, opens)
         authority = _authority(context, opens, history["selection"])
         chosen = {"node": node, "captures": history["captures"], "state": authority["binding"],
                   "generation": _generation(context, history, authority), "updates": authority["updates"]}
