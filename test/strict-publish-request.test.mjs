@@ -41,7 +41,7 @@ test("every bound field changes the id, and no two field lists share one", () =>
   // Text moved across a field boundary, and a fill moved into the next one.
   for (const fills of [[{ path: "ab", fenceId: "c" }], [{ path: "a", fenceId: "bc" }], [{ path: "a", fenceId: "b" }, { path: "c", fenceId: "d" }],
     [{ path: "a\0b", fenceId: "c" }], [{ path: "a", fenceId: "b\0c" }]]) ids.push(strictPublishRequestId({ ...request, fills }));
-  assert.equal(new Set([requestId, ...ids]).size, ids.length + 1);
+  assert.equal(new Set([strictPublishRequestId(request), ...ids]).size, ids.length + 1);
   for (const path of ["\ud800", "a\udc00"]) assert.throws(() => strictPublishRequestId({ ...request, fills: [{ path, fenceId: "1" }] }), TypeError);
 });
 
