@@ -45,6 +45,16 @@ function makeFakeBwrap(dir, name, scriptBody) {
 }
 
 const BASE_SANDBOX_ARGS = `
+class ProbeCtx:
+    class NotAcquired(Exception):
+        pass
+    def __init__(self, rem=20.0):
+        self._rem = rem
+    def remaining(self):
+        return self._rem
+    def own_child(self, start, _stop, _exited, lasting=False):
+        return start()
+
 def base_sandbox_args():
     args = [
         "--unshare-user-try", "--unshare-ipc", "--unshare-pid", "--unshare-uts",
@@ -69,7 +79,7 @@ import runpy
 obs = runpy.run_path("lib/strict-launcher-observers.py")
 val = obs["validate_sandbox_args"]
 assert val(["--unshare-net", "--clearenv"]) == ("--unshare-net", "--clearenv")
-for bad in ([], (), "str", ["--"], ["--seccomp"], [""], ["--foo\x00bar"], [123]):
+for bad in ([], (), "str", ["--"], ["--seccomp"], ["--args"], ["--add-seccomp-fd"], ["--seccomp=3"], ["--args=3"], ["--add-seccomp-fd=3"], [""], ["--foo\x00bar"], [123]):
     try:
         val(bad)
     except ValueError:
@@ -93,9 +103,12 @@ test("bwrap and python pinning refuse mismatched digest, non-ELF, excluded path,
 import hashlib, json, os, runpy, sys
 D = json.loads(sys.stdin.read())
 obs = runpy.run_path("lib/strict-launcher-observers.py")
-run_probe = obs["run_sandbox_probe"]
+run_probe = obs_mod["run_sandbox_probe"] if "obs_mod" in globals() else obs["run_sandbox_probe"]
 class Ctx:
+    class NotAcquired(Exception):
+        pass
     def remaining(self): return 10.0
+    def own_child(self, start, _stop, _exited, lasting=False): return start()
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 args = ("--unshare-net", "--clearenv")
 py = os.path.realpath("/usr/bin/python3")
@@ -120,6 +133,19 @@ assert r4["status"] == "unavailable" and r4["code"] == "prerequisite-unavailable
 # Wrong python digest
 r5 = run_probe(Ctx(), bwrap_path=D["elf"], bwrap_sha256=sha(D["elf"]), sandbox_args=args, worker_code="pass", plan={}, python_path=py, python_sha256="0" * 64, allow_self_owned_bwrap=True)
 assert r5["status"] == "failed" and r5["code"] == "evidence-invalid", r5
+
+# Missing own_child / NotAcquired refuses before running anything.
+class BareCtx:
+    def remaining(self): return 10.0
+r6 = run_probe(BareCtx(), bwrap_path=D["elf"], bwrap_sha256=sha(D["elf"]), sandbox_args=args, worker_code="pass", plan={}, allow_self_owned_bwrap=True)
+assert r6["status"] == "failed" and r6["code"] == "evidence-invalid" and r6["cleanup"] == "stopped", r6
+
+# Non-NotAcquired error from own_child reports cleanup == "unproven".
+class BoomCtx(Ctx):
+    def own_child(self, _start, _stop, _exited, lasting=False):
+        raise RuntimeError("boom after possible spawn")
+r7 = run_probe(BoomCtx(), bwrap_path=D["elf"], bwrap_sha256=sha(D["elf"]), sandbox_args=args, worker_code="pass", plan={}, allow_self_owned_bwrap=True)
+assert r7["status"] == "failed" and r7["code"] == "step-failed" and r7["cleanup"] == "unproven", r7
 
 assert not os.path.exists(os.path.join(D["dir"], "ran")), "unverified binary executed"
 print("OK")
@@ -146,15 +172,12 @@ args = base_sandbox_args()
 observe_seccomp = obs_mod["make_seccomp_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
 observe_isolation = obs_mod["make_isolation_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
 
-class Ctx:
-    def remaining(self): return 20.0
-
-s_obs = observe_seccomp(Ctx())
+s_obs = observe_seccomp(ProbeCtx(20.0))
 s_eval = seccomp_mod["evaluate_x13_preflight"](s_obs)
 assert s_eval == {"check": "x13-seccomp", "ok": True}, (s_obs, s_eval)
 
 before_tmp = {n for n in os.listdir("/tmp") if n.startswith("skel-iso-")}
-iso_obs = observe_isolation(Ctx())
+iso_obs = observe_isolation(ProbeCtx(20.0))
 after_tmp = {n for n in os.listdir("/tmp") if n.startswith("skel-iso-")}
 assert after_tmp == before_tmp, after_tmp - before_tmp
 assert iso_obs == {k: {"ok": True} for k in preflight_mod["HOST_ISOLATION_CHECKS"]}, iso_obs
@@ -247,27 +270,24 @@ seccomp_mod = runpy.run_path("lib/strict-desktop-seccomp.py")
 ${BASE_SANDBOX_ARGS}
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 args = base_sandbox_args()
-class Ctx:
-    def remaining(self): return 10.0
-
 # 1. Fake bwrap drops --seccomp -> control delta fails -> step-failed.
 drop_obs = obs_mod["make_seccomp_observer"](
     bwrap_path=D["drop"], bwrap_sha256=sha(D["drop"]), sandbox_args=args, allow_self_owned_bwrap=True
-)(Ctx())
+)(ProbeCtx(10.0))
 res_drop = seccomp_mod["evaluate_x13_preflight"](drop_obs)
 assert res_drop == {"check": "x13-seccomp", "ok": False, "code": "step-failed"}, (drop_obs, res_drop)
 
 # 1b. Filtered & unfiltered probes both report identical Seccomp_filters -> control delta catches it.
 same_obs = obs_mod["make_seccomp_observer"](
     bwrap_path=D["sameFilters"], bwrap_sha256=sha(D["sameFilters"]), sandbox_args=args, allow_self_owned_bwrap=True
-)(Ctx())
+)(ProbeCtx(10.0))
 assert same_obs["probe"]["status"] == "failed" and same_obs["probe"]["cleanup"] == "stopped", same_obs
 assert seccomp_mod["evaluate_x13_preflight"](same_obs) == {"check": "x13-seccomp", "ok": False, "code": "step-failed"}
 
 # 2. Timeout kills and reaps sleeper cleanly.
 to_obs = obs_mod["make_seccomp_observer"](
     bwrap_path=D["sleeper"], bwrap_sha256=sha(D["sleeper"]), sandbox_args=args, allow_self_owned_bwrap=True, timeout_s=0.4
-)(Ctx())
+)(ProbeCtx(10.0))
 res_to = seccomp_mod["evaluate_x13_preflight"](to_obs)
 assert res_to == {"check": "x13-seccomp", "ok": False, "code": "deadline-exceeded"}, (to_obs, res_to)
 spid_file = os.path.join(D["dir"], "sleeper.pid")
@@ -290,7 +310,7 @@ obs_mod["make_seccomp_observer"].__globals__["_make_group_controls"] = unproven_
 try:
     u_obs = obs_mod["make_seccomp_observer"](
         bwrap_path=bwrap_path, bwrap_sha256=sha(bwrap_path), sandbox_args=args, timeout_s=0.3
-    )(Ctx())
+    )(ProbeCtx(10.0))
 finally:
     obs_mod["make_seccomp_observer"].__globals__["_make_group_controls"] = orig_controls
 assert u_obs["probe"]["cleanup"] == "unproven", u_obs
@@ -309,7 +329,7 @@ obs_mod["make_seccomp_observer"].__globals__["run_sandbox_probe"] = fake_unprove
 try:
     u2_obs = obs_mod["make_seccomp_observer"](
         bwrap_path=bwrap_path, bwrap_sha256=sha(bwrap_path), sandbox_args=args
-    )(Ctx())
+    )(ProbeCtx(10.0))
 finally:
     obs_mod["make_seccomp_observer"].__globals__["run_sandbox_probe"] = orig_run_probe
 assert u2_obs["probe"]["cleanup"] == "unproven", u2_obs
@@ -367,28 +387,25 @@ sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 bwrap_path = os.path.realpath("/usr/bin/bwrap")
 bwrap_sha = sha(bwrap_path)
 base = base_sandbox_args()
-class Ctx:
-    def remaining(self): return 20.0
-
 # 1. Leaked /mnt -> mnt fails step-failed.
 if os.path.isdir("/mnt"):
     r_mnt = obs_mod["make_isolation_observer"](
         bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*base, "--ro-bind", "/mnt", "/mnt")
-    )(Ctx())
+    )(ProbeCtx(20.0))
     assert r_mnt["mnt"] == {"ok": False, "code": "step-failed"}, r_mnt
 
 # 1b. Leaked /run/WSL (with --clearenv intact) -> interop fails step-failed.
 if os.path.isdir("/run/WSL"):
     r_rw = obs_mod["make_isolation_observer"](
         bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*base, "--ro-bind", "/run/WSL", "/run/WSL")
-    )(Ctx())
+    )(ProbeCtx(20.0))
     assert r_rw["interop"] == {"ok": False, "code": "step-failed"}, r_rw
 
 # 2. Missing --clearenv -> env-gated checks fail step-failed.
 no_clr = tuple(a for a in base if a != "--clearenv")
 r_env = obs_mod["make_isolation_observer"](
     bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=no_clr
-)(Ctx())
+)(ProbeCtx(20.0))
 for k in ("interop", "session_bus", "browser_opener"):
     assert r_env[k] == {"ok": False, "code": "step-failed"}, (k, r_env)
 
@@ -396,29 +413,116 @@ for k in ("interop", "session_bus", "browser_opener"):
 no_net = tuple(a for a in base if a != "--unshare-net")
 r_net = obs_mod["make_isolation_observer"](
     bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=no_net
-)(Ctx())
+)(ProbeCtx(20.0))
 for k in ("session_bus", "browser_opener"):
     assert r_net[k] == {"ok": False, "code": "step-failed"}, (k, r_net)
 
 # 4. Broken bind positive control -> all 4 fail closed.
 r_cb = obs_mod["make_isolation_observer"](
     bwrap_path=D["stripBinds"], bwrap_sha256=sha(D["stripBinds"]), sandbox_args=base, allow_self_owned_bwrap=True
-)(Ctx())
+)(ProbeCtx(20.0))
 assert all(v == {"ok": False, "code": "step-failed"} for v in r_cb.values()), r_cb
 
 # 5. Broken net positive control -> session_bus and browser_opener fail closed.
 r_cn = obs_mod["make_isolation_observer"](
     bwrap_path=D["forceNet"], bwrap_sha256=sha(D["forceNet"]), sandbox_args=base, allow_self_owned_bwrap=True
-)(Ctx())
+)(ProbeCtx(20.0))
 for k in ("session_bus", "browser_opener"):
     assert r_cn[k] == {"ok": False, "code": "step-failed"}, (k, r_cn)
 
 # 6. Broken env positive control -> env-gated checks fail closed.
 r_ce = obs_mod["make_isolation_observer"](
     bwrap_path=D["forceClearenv"], bwrap_sha256=sha(D["forceClearenv"]), sandbox_args=base, allow_self_owned_bwrap=True
-)(Ctx())
+)(ProbeCtx(20.0))
 for k in ("interop", "session_bus", "browser_opener"):
     assert r_ce[k] == {"ok": False, "code": "step-failed"}, (k, r_ce)
+
+# 7. WSLInterop F vs non-F, WSLInterop-late, unreadable, and malformed handlers.
+import errno, shutil, tempfile
+bm = tempfile.mkdtemp(prefix="obs-bm-")
+try:
+    fake_interp = os.path.join(bm, "fake-init")
+    open(fake_interp, "wb").write(b"1")
+    with_f = os.path.join(bm, "WSLInterop-F")
+    open(with_f, "w").write(f"enabled\ninterpreter {fake_interp}\nflags: PF\n")
+    no_f = os.path.join(bm, "WSLInterop-noF")
+    open(no_f, "w").write(f"enabled\ninterpreter {fake_interp}\nflags: P\n")
+    late_no_f = os.path.join(bm, "WSLInterop-late")
+    open(late_no_f, "w").write(f"enabled\ninterpreter {fake_interp}\nflags: P\n")
+    bad_hdr = os.path.join(bm, "WSLInterop-bad")
+    open(bad_hdr, "w").write("corrupt\n")
+    no_interp = os.path.join(bm, "WSLInterop-nointerp")
+    open(no_interp, "w").write("enabled\nflags: PF\n")
+
+    leaked_interp = (*base, "--ro-bind", fake_interp, fake_interp)
+    # With F flag set, interpreter presence inside sandbox is not counted as failure.
+    r_f = obs_mod["make_isolation_observer"](
+        bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=leaked_interp, binfmt_paths=(with_f,)
+    )(ProbeCtx(20.0))
+    assert r_f["interop"] == {"ok": True}, r_f
+
+    # Without F flag, leaked interpreter fails interop.
+    r_nf = obs_mod["make_isolation_observer"](
+        bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=leaked_interp, binfmt_paths=(no_f,)
+    )(ProbeCtx(20.0))
+    assert r_nf["interop"] == {"ok": False, "code": "step-failed"}, r_nf
+
+    # WSLInterop-late without F flag also fails interop when interpreter is leaked.
+    r_late = obs_mod["make_isolation_observer"](
+        bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=leaked_interp, binfmt_paths=(late_no_f,)
+    )(ProbeCtx(20.0))
+    assert r_late["interop"] == {"ok": False, "code": "step-failed"}, r_late
+
+    # Malformed handlers fail interop closed.
+    for bp in (bad_hdr, no_interp):
+        r_m = obs_mod["make_isolation_observer"](
+            bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base, binfmt_paths=(bp,)
+        )(ProbeCtx(20.0))
+        assert r_m["interop"] == {"ok": False, "code": "step-failed"}, (bp, r_m)
+
+    # Unreadable handler fails interop closed (non-root only).
+    if os.geteuid() != 0:
+        unr = os.path.join(bm, "WSLInterop-unreadable")
+        open(unr, "w").write(f"enabled\ninterpreter {fake_interp}\nflags: PF\n")
+        os.chmod(unr, 0o000)
+        try:
+            r_u = obs_mod["make_isolation_observer"](
+                bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base, binfmt_paths=(unr,)
+            )(ProbeCtx(20.0))
+            assert r_u["interop"] == {"ok": False, "code": "step-failed"}, r_u
+        finally:
+            os.chmod(unr, 0o600)
+finally:
+    shutil.rmtree(bm, ignore_errors=True)
+
+# 8. Host stat EACCES on /mnt refuses mnt fail-closed (exercises real _host_stat_kind).
+orig_os_stat = obs_mod["make_isolation_observer"].__globals__["os"].stat
+def eacces_os_stat(p, *a, **kw):
+    if p == "/mnt":
+        raise PermissionError(errno.EACCES, "denied", p)
+    return orig_os_stat(p, *a, **kw)
+obs_mod["make_isolation_observer"].__globals__["os"].stat = eacces_os_stat
+try:
+    r_ea = obs_mod["make_isolation_observer"](
+        bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base
+    )(ProbeCtx(20.0))
+finally:
+    obs_mod["make_isolation_observer"].__globals__["os"].stat = orig_os_stat
+assert r_ea["mnt"] == {"ok": False, "code": "step-failed"}, r_ea
+
+# 9. Temp dir cleanup failure refuses all 4 checks fail-closed.
+orig_rmtree = obs_mod["make_isolation_observer"].__globals__["shutil"].rmtree
+def boom_rmtree(path):
+    orig_rmtree(path)
+    raise OSError(errno.EACCES, "simulated cleanup failure")
+obs_mod["make_isolation_observer"].__globals__["shutil"].rmtree = boom_rmtree
+try:
+    r_rm = obs_mod["make_isolation_observer"](
+        bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base
+    )(ProbeCtx(20.0))
+finally:
+    obs_mod["make_isolation_observer"].__globals__["shutil"].rmtree = orig_rmtree
+assert all(v == {"ok": False, "code": "step-failed"} for v in r_rm.values()), r_rm
 
 print("OK")
 `, { stripBinds, forceNet: forceUnshareNet, forceClearenv });

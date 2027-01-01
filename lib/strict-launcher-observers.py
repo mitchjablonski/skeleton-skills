@@ -74,7 +74,12 @@ _ECONNREFUSED = errno.ECONNREFUSED
 _INTEROP_ENV = ("WSL_INTEROP", "WSLENV")
 _BUS_ENV = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
 _OPENER_ENV = ("BROWSER", "DISPLAY", "WAYLAND_DISPLAY", *_BUS_ENV, *_INTEROP_ENV)
-_WSLINTEROP_PATH = "/proc/sys/fs/binfmt_misc/WSLInterop"
+_WSLINTEROP_PATHS = (
+    "/proc/sys/fs/binfmt_misc/WSLInterop",
+    "/proc/sys/fs/binfmt_misc/WSLInterop-late",
+)
+_FORBIDDEN_SANDBOX_FLAGS = frozenset(("--", "--seccomp", "--args", "--add-seccomp-fd"))
+_FORBIDDEN_SANDBOX_PREFIXES = ("--seccomp=", "--args=", "--add-seccomp-fd=")
 
 _SECCOMP_WORKER = r"""
 import ctypes, json, os, resource, socket, sys
@@ -142,14 +147,14 @@ print(json.dumps(out, separators=(",", ":")))
 
 
 def validate_sandbox_args(sandbox_args):
-    """Validate caller-supplied Bubblewrap args; refuse separators or ``--seccomp``."""
+    """Validate caller-supplied Bubblewrap args; refuse separators and hidden seccomp flags."""
     if type(sandbox_args) not in (tuple, list) or len(sandbox_args) == 0:
         raise ValueError("sandbox_args must be a non-empty tuple or list")
     out = []
     for item in sandbox_args:
         if type(item) is not str or not item or "\x00" in item:
             raise ValueError("sandbox_args items must be non-empty strings without NUL")
-        if item in ("--", "--seccomp"):
+        if item in _FORBIDDEN_SANDBOX_FLAGS or item.startswith(_FORBIDDEN_SANDBOX_PREFIXES):
             raise ValueError(f"forbidden item in sandbox_args: {item}")
         out.append(item)
     return tuple(out)
@@ -263,6 +268,13 @@ def run_sandbox_probe(
         return _probe_result("failed", "evidence-invalid", None, "stopped")
     if not callable(getattr(context, "remaining", None)):
         return _probe_result("failed", "evidence-invalid", None, "stopped")
+    not_acquired = getattr(context, "NotAcquired", None)
+    if (
+        not callable(getattr(context, "own_child", None))
+        or not isinstance(not_acquired, type)
+        or not issubclass(not_acquired, Exception)
+    ):
+        return _probe_result("failed", "evidence-invalid", None, "stopped")
     rem = context.remaining()
     if not _positive_finite(rem):
         return _probe_result("timeout", "deadline-exceeded", None, "stopped")
@@ -293,7 +305,6 @@ def run_sandbox_probe(
 
     stop, exited = _make_group_controls()
     argv_rest = (*base_args, *extra, "--", py_path, "-I", "-S", "-B", "-c", worker_code, plan_json)
-    use_own = callable(getattr(context, "own_child", None)) and hasattr(context, "NotAcquired")
 
     try:
         def start():
@@ -312,14 +323,14 @@ def run_sandbox_probe(
                     env=env,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
-                if use_own:
-                    raise context.NotAcquired("spawn-failed") from exc
-                raise
+                raise not_acquired("spawn-failed") from exc
 
         try:
-            proc = context.own_child(start, stop, exited, lasting=False) if use_own else start()
-        except Exception:
+            proc = context.own_child(start, stop, exited, lasting=False)
+        except not_acquired:
             return _probe_result("failed", "step-failed", None, "stopped")
+        except Exception:
+            return _probe_result("failed", "step-failed", None, "unproven")
     finally:
         pinned_bwrap.close()
 
@@ -374,7 +385,13 @@ def make_seccomp_observer(
     allow_self_owned_python=False,
     timeout_s=10.0,
 ):
-    """Build ``observe_seccomp(context)`` matching ``evaluate_x13_preflight``."""
+    """Build ``observe_seccomp(context)`` matching ``evaluate_x13_preflight``.
+
+    On hosts whose kernel lacks ``AF_VSOCK`` or ``io_uring``, the unfiltered
+    control returns the same errnos, so ``filtered_filters > control_filters``
+    establishes that ``--seccomp`` attached a new filter layer while the
+    filtered probe's errnos confirm refusal under that filter.
+    """
     validated_args = validate_sandbox_args(sandbox_args)
 
     def observe_seccomp(context):
@@ -472,25 +489,55 @@ def make_seccomp_observer(
 
 
 def _host_stat_kind(path):
+    """Return ``("socket"|"present", None)``, ``("absent", None)``, or ``("error", "step-failed")``."""
     try:
         st = os.stat(path)
-        return "socket" if stat.S_ISSOCK(st.st_mode) else "present"
-    except OSError:
-        return None
+        return ("socket" if stat.S_ISSOCK(st.st_mode) else "present"), None
+    except OSError as exc:
+        if exc.errno in ABSENT_ERRNOS:
+            return "absent", None
+        return "error", "step-failed"
 
 
-def _parse_wslinterop_interpreter(path=_WSLINTEROP_PATH):
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read(MAX_BINFMT_BYTES)
-    except OSError:
-        return None
-    for line in raw.splitlines():
-        if line.startswith("interpreter "):
-            interp = line.split(" ", 1)[1].strip()
-            if _is_canonical_abs(interp):
-                return interp
-    return None
+def _inspect_wslinterop(paths=_WSLINTEROP_PATHS):
+    """Read binfmt_misc WSLInterop entries without executing any Windows binary.
+
+    Only ``FileNotFoundError``/``NotADirectoryError`` means absent; unreadable
+    or malformed entries fail closed. When flag ``F`` (fix-binary) is set, the
+    kernel holds an open handle to the interpreter from registration time, so
+    path absence inside a sandbox is not evidence of isolation.
+    """
+    entries = []
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read(MAX_BINFMT_BYTES)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return {"ok": False, "code": "step-failed"}
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if not lines or lines[0] not in ("enabled", "disabled"):
+            return {"ok": False, "code": "step-failed"}
+        if lines[0] == "disabled":
+            continue
+        interp = None
+        flag_str = ""
+        for line in lines[1:]:
+            if line.startswith("interpreter "):
+                candidate = line.split(" ", 1)[1].strip()
+                if not _is_canonical_abs(candidate):
+                    return {"ok": False, "code": "step-failed"}
+                interp = candidate
+            elif line.startswith("flags:"):
+                val = line.split(":", 1)[1].strip()
+                if val and not (val.isascii() and val.isalpha()):
+                    return {"ok": False, "code": "step-failed"}
+                flag_str = val
+        if interp is None:
+            return {"ok": False, "code": "step-failed"}
+        entries.append({"path": path, "interpreter": interp, "fix_binary": "F" in flag_str})
+    return {"ok": True, "entries": entries}
 
 
 def _parse_dbus_unix_path(addr):
@@ -543,6 +590,7 @@ def make_isolation_observer(
     excluded_roots=(),
     allow_self_owned_bwrap=False,
     allow_self_owned_python=False,
+    binfmt_paths=_WSLINTEROP_PATHS,
     timeout_s=10.0,
 ):
     """Build ``observe_isolation(context)`` for ``HOST_ISOLATION_CHECKS``."""
@@ -558,6 +606,7 @@ def make_isolation_observer(
         no_clearenv_args = _derive_no_clearenv(validated_args)
         shared_net_args = _derive_shared_net(validated_args)
         tmp = None
+        tmp_removed = True
         path_listener = None
         abs_listener = None
         try:
@@ -582,7 +631,7 @@ def make_isolation_observer(
             abs_listener.bind("\0" + abs_addr[1:])
             abs_listener.listen(8)
 
-            interp_path = _parse_wslinterop_interpreter()
+            wsl = _inspect_wslinterop(binfmt_paths)
             uid = os.getuid()
             home = os.environ.get("HOME", "")
             bus_candidates = [f"/run/user/{uid}/bus"]
@@ -595,9 +644,15 @@ def make_isolation_observer(
                 for rel in (".config/google-chrome", ".config/chromium", ".mozilla"):
                     opener_candidates.append(f"{home}/{rel}")
 
-            interop_check_paths = [_WSLINTEROP_PATH, "/run/WSL", interop_sentinel]
-            if interp_path:
-                interop_check_paths.append(interp_path)
+            interop_check_paths = ["/run/WSL", interop_sentinel]
+            if wsl["ok"] is True:
+                for entry in wsl["entries"]:
+                    interop_check_paths.append(entry["path"])
+                    # With F (fix-binary), the kernel holds the interpreter open from
+                    # registration time, so path absence inside the sandbox proves nothing.
+                    if not entry["fix_binary"]:
+                        interop_check_paths.append(entry["interpreter"])
+            interop_check_paths = list(dict.fromkeys(interop_check_paths))
             mnt_check_paths = ["/mnt", mnt_sentinel]
             bus_check_paths = list(dict.fromkeys(bus_candidates))
             opener_check_paths = list(dict.fromkeys([*opener_candidates, opener_sentinel]))
@@ -610,11 +665,14 @@ def make_isolation_observer(
             ]))
 
             bind_targets = {}
+            stat_errors = set()
             for p in all_stat_paths:
                 if p.startswith("/proc/"):
                     continue
-                kind = _host_stat_kind(p)
-                if kind is not None:
+                kind, err = _host_stat_kind(p)
+                if err is not None:
+                    stat_errors.add(p)
+                elif kind != "absent":
                     bind_targets[p] = kind
 
             bind_args = []
@@ -734,17 +792,21 @@ def make_isolation_observer(
 
             checks = {
                 "interop": (
-                    not (s_env & set(_INTEROP_ENV))
+                    wsl["ok"] is True
+                    and not (stat_errors & set(interop_check_paths))
+                    and not (s_env & set(_INTEROP_ENV))
                     and _all_absent(s_stat, interop_check_paths)
                     and env_ok and set(_INTEROP_ENV).issubset(ce_keys)
                     and bind_ok and _all_present(cb_stat, interop_bind, bind_targets)
                 ),
                 "mnt": (
-                    _all_absent(s_stat, mnt_check_paths)
+                    not (stat_errors & set(mnt_check_paths))
+                    and _all_absent(s_stat, mnt_check_paths)
                     and bind_ok and _all_present(cb_stat, mnt_bind, bind_targets)
                 ),
                 "session_bus": (
-                    not (s_env & set(_BUS_ENV))
+                    not (stat_errors & set(bus_check_paths))
+                    and not (s_env & set(_BUS_ENV))
                     and _all_absent(s_stat, bus_check_paths)
                     and s_conn.get("bus-sock") in ABSENT_ERRNOS
                     and s_conn.get("abs-sock") == _ECONNREFUSED
@@ -754,7 +816,8 @@ def make_isolation_observer(
                     and net_ok
                 ),
                 "browser_opener": (
-                    not (s_env & set(_OPENER_ENV))
+                    not (stat_errors & set(opener_check_paths))
+                    and not (s_env & set(_OPENER_ENV))
                     and _all_absent(s_stat, opener_check_paths)
                     and s_conn.get("abs-sock") == _ECONNREFUSED
                     and env_ok and set(_OPENER_ENV).issubset(ce_keys)
@@ -762,7 +825,7 @@ def make_isolation_observer(
                     and net_ok
                 ),
             }
-            return {
+            result = {
                 key: {"ok": True} if passed else {"ok": False, "code": "step-failed"}
                 for key, passed in checks.items()
             }
@@ -772,6 +835,12 @@ def make_isolation_observer(
             if path_listener is not None:
                 path_listener.close()
             if tmp is not None:
-                shutil.rmtree(tmp, ignore_errors=True)
+                try:
+                    shutil.rmtree(tmp)
+                except OSError:
+                    tmp_removed = False
+        if not tmp_removed:
+            return _refuse_all("step-failed")
+        return result
 
     return observe_isolation
