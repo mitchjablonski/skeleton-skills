@@ -141,6 +141,12 @@ function clone(t, f) {
   const root = fs.mkdtempSync(path.join(storeRoot(), "skel-publish-clone-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.cpSync(f.root, root, { recursive: true });
+  // Node 22.23.5's cpSync makes every folder 0755, and the stores refuse one that isn't private.
+  for (const entry of fs.readdirSync(f.root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const from = path.join(entry.parentPath, entry.name);
+    fs.chmodSync(path.join(root, path.relative(f.root, from)), fs.statSync(from).mode & 0o777);
+  }
   const swap = value => typeof value === "string" && value.startsWith(f.root + "/") ? root + value.slice(f.root.length) : value;
   const request = Object.fromEntries(Object.entries(f.request).map(([key, value]) => [key, swap(value)]));
   const snapshot = () => ["authority/human-authority.json", "publication/publication-journal", "publication/current.json"]
