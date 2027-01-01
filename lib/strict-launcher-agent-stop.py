@@ -1,8 +1,7 @@
 """The agent host's stop owner for #75. Disabled: no launcher slot uses it.
 
-Supplies `current`, `terminate`, `exited`, `request_stop`, `prove` and
-`retire` for make_phases(host), and `prove_finalization` for a finalizing
-stop, which nothing calls yet. The host's `start` registers each
+Supplies `current`, `pinned`, `terminate`, `exited`, `request_stop`,
+`prove_finalization` and `retire` for make_phases(host). The host's `start` registers each
 GatedNamespace with `own` before it returns it. `exited` is the only reaper.
 Until `ns.init` holds an InitPin, no exit can be proven and the stop stays
 unproven. The lease is not ours: only the history release closes it.
@@ -150,6 +149,18 @@ class AgentStopOwner:
         try:
             return all(observer(context, generation) is True for observer in self._observers)
         except (OSError, ValueError, RuntimeError):
+            return False
+
+    def pinned(self, namespace):
+        """True while both pinned processes, init and client, are still alive."""
+        pins = _pin(namespace), _worker(namespace)
+        try:
+            if self._entry(namespace) is None or None in pins:
+                return False
+            for pin in pins:
+                signal.pidfd_send_signal(pin.pidfd, 0)  # Raises unless it is still a pidfd.
+            return not any(_gone(pin.pidfd) for pin in pins)
+        except (OSError, ValueError):
             return False
 
     def terminate(self, namespace):

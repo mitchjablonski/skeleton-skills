@@ -6,8 +6,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { canonicalAnchorJson } from "../lib/strict-anchor-head.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
-import { ROOT, fixture, key, temporary, test } from "./fixtures/strict-launcher-history.mjs";
+import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
+import { ROOT, fixture, key, sha256, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
 const url = name => JSON.stringify(pathToFileURL(path.join(ROOT, name)).href);
 const PRELUDE = String.raw`
@@ -131,6 +133,17 @@ await import(${url("lib/strict-launcher-authority-worker.mjs")});
     const shim = fs.readFileSync(extra.worker, "utf8");
     assert.ok(shim.includes(url(name)));
     fs.writeFileSync(extra.worker, shim.replace(url(name), JSON.stringify(pathToFileURL(copy).href)));
+  };
+  // This round's enrolled stop store, and the real one-shot helper that writes it.
+  f.stops = () => {
+    const context = { projectId: state.projectId, sessionId: state.sessionId, reviewRoundId: state.reviewRoundId };
+    const parent = path.join(store, "stop-v1"), dir = path.join(parent, sha256(canonicalAnchorJson(context)));
+    fs.mkdirSync(parent, { mode: 0o700 });
+    const handle = createStrictStopReceiptStore(dir, context), worker = path.join(tools, "stops.mjs");
+    fs.writeFileSync(worker, fs.readFileSync(extra.worker, "utf8").replace(url("lib/strict-launcher-authority-worker.mjs"),
+      url("lib/strict-launcher-stop-store.mjs")));
+    Object.assign(extra, { stops: { worker, instance: handle.readInstanceIdentity().instanceId } });
+    return { handle, dir, context, read: () => JSON.parse(fs.readFileSync(path.join(dir, "stop-evidence.json"), "utf8")) };
   };
   f.launch = (python, changes = {}) => f.python(`${PRELUDE}\n${python}`, { ...extra, ...changes });
   return Object.assign(f, { extra });
@@ -531,16 +544,17 @@ result += [launch(use, cleanup="retained"), record()["status"], seen]`),
 });
 
 test("the real agent phase starts nothing unless the lease is still held, also after a restart", t => {
-  const f = authority(t);
+  const f = authority(t), stops = f.stops();
   assert.deepEqual(f.launch(String.raw`
 import shutil, types
+open_stops = runpy.run_path("lib/strict-launcher-stop-store.py")["open_stop_store"]
 check = runpy.run_path("test/live/strict-launcher-agent-check.py")
 launcher = m["rehearse_launcher"].__globals__
 launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
 phase.__globals__["_STOP_SECONDS"] = 6
 def child(c, args, fds=()):
     return c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=subprocess.DEVNULL), subprocess.Popen.kill, lambda p: p.poll() is not None)
-def attempt(restarts=0, change_in=None):
+def attempt(restarts=0, change_in=None, refuse_in=None):
     """What the launcher reports, how many agents started, the record's status, and if it was left as changed."""
     settle()
     launches, started, changed = [], [], []
@@ -590,16 +604,22 @@ def attempt(restarts=0, change_in=None):
                     return True
             return check["adapter"]["GatedNamespace"](wrapper, Gate())
         def verify(self, c, namespace):
-            namespace.init = object()  # Stands in for the pinned init.
+            namespace.init, namespace.worker = object(), object()  # Stand in for the pins.
+            return len(launches) != refuse_in
+        def pinned(self, namespace):
             return True
+        def stop_store(self, c):
+            return open_stops(c.published("preflight")["node"]["path"], c.published("directories")["storePlan"],
+                              c.published("history")["selection"], D["stops"]["instance"], worker=D["stops"]["worker"])
         def terminate(self, namespace):
             namespace.wrapper.kill()
         def exited(self, namespace):
             return namespace.wrapper.poll() is not None
         def request_stop(self, namespace, begun, deadline):
             return "graceful"
-        def prove(self, namespace, deadline):
-            return True
+        def prove_finalization(self, namespace, deadline, proof, member):
+            return proof(namespace, "12345678-1234-4234-8234-123456789abc", "pid:[123]", 1, namespace.wrapper.pid,
+                         namespace.wrapper_started, (member("init", 11, 2), member("worker", 12, 3)))
         def retire(self, c, generation):
             return True
     def select(c):
@@ -613,9 +633,63 @@ def attempt(restarts=0, change_in=None):
     with open(D["record"]) as file:
         same = file.read() == changed[0] if changed else None
     return [result and [result[name] for name in ("phase", "code", "cleanup")], len(started), record()["status"], same]
-result = [attempt(), attempt(restarts=1), attempt(change_in=1), attempt(restarts=1, change_in=2)]`),
-  [[null, 1, "closed", null], [null, 2, "closed", null],
+result = [attempt(refuse_in=1), attempt(), attempt(restarts=1), attempt(change_in=1), attempt(restarts=1, change_in=2)]`),
+  [[["agent", "evidence-invalid", "stopped"], 1, "closed", null], [null, 1, "closed", null], [null, 2, "closed", null],
     [["agent", "evidence-invalid", "retained"], 0, "open", true], [["agent", "evidence-invalid", "retained"], 1, "open", true]]);
+  // The launches refused before registration left no gap, and every stopped one its tombstone.
+  const { highestGeneration, activeGeneration, retiredGenerations, receipts } = stops.read();
+  assert.deepEqual([highestGeneration, activeGeneration, receipts], [4, null, []]);
+  assert.deepEqual(retiredGenerations.map(r => [r.generationSequence, r.retirementKind, r.quiescenceKind, r.wrapperExit.code]),
+    [1, 2, 3, 4].map(n => [n, "checkpoint-restart", "non-finalizing-graceful", 0]));
+});
+
+test("a launch claims the next receipt generation once, and never one that is already active", t => {
+  const f = authority(t), stops = f.stops();
+  const python = body => f.launch(String.raw`
+open_stops = runpy.run_path("lib/strict-launcher-stop-store.py")["open_stop_store"]
+retirement = runpy.run_path("lib/strict-supervisor-handoff.py")
+def opened(**changes):
+    return open_stops(D["node"]["path"], D["plan"], {**D["binding"], **changes.pop("selection", {})},
+                      changes.pop("instance", D["stops"]["instance"]), worker=D["stops"]["worker"])
+def refused(call, *args):
+    try:
+        return call(*args)
+    except Exception as error:
+        return type(error).__name__
+def observed(store, **changes):
+    member = retirement["FinalizationMember"]
+    proof = retirement["FinalizationProof"](None, "12345678-1234-4234-8234-123456789abc", "pid:[123]", 1, 40, 2,
+                                            (member("init", 41, 3), member("worker", 42, 4)))
+    return {**retirement["generation_retirement"](store.context, store.sequence or 1, "graceful", proof, 143, 5), **changes}
+${body}`);
+  const before = stops.read();
+  // Not the pinned store, another round, or nothing registered: nothing is written.
+  assert.deepEqual(python(String.raw`
+result = [refused(opened(instance="0" * 64).register), refused(opened(selection={"reviewRoundId": "other"}).register),
+          refused(lambda: (lambda s: s.retire(observed(s)))(opened()))]`), ["StopUnproven", "StopUnproven", false]);
+  assert.deepEqual(stops.read(), before);
+  // One claim per launch, and only its own generation can be retired.
+  assert.deepEqual(python(String.raw`
+store = opened()
+result = [store.register(), refused(store.register), refused(store.retire, observed(store, generationSequence=2))]`),
+  [1, "RuntimeError", false]);
+  const stale = stops.read();
+  assert.equal(stale.activeGeneration, 1);
+  // registerGeneration(1) would accept this stale record as its own. A fresh launch must not.
+  assert.deepEqual(stops.handle.registerGeneration(1), { generationSequence: 1, active: true });
+  assert.equal(python("result = refused(opened().register)"), "StopUnproven");
+  assert.deepEqual(stops.read(), stale);
+  // Once it is settled, the next number follows the stored highest one.
+  assert.deepEqual(python(String.raw`
+store = opened()
+store.sequence = 1
+done = store.retire(observed(store))
+after = opened()
+result = [done, after.register(), refused(after.retire, observed(after, members=[]))]`),
+  [true, 2, "StopUnproven"]);
+  const last = stops.read();
+  assert.deepEqual([last.highestGeneration, last.activeGeneration, last.retiredGenerations.length], [2, 2, 1]);
+  assert.equal(last.retiredGenerations[0].wrapperExit.code, 143);
 });
 
 test("a deadline stops the phase with everything proven gone, and a dead authority never gets a console", t => {

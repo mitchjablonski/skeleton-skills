@@ -430,3 +430,24 @@ out['proof'] = prove(o, ns) is not None
 `);
   assert.deepEqual(out, { path: 'forced', client: -15, proof: true });
 });
+
+test('both pins count only while their own live processes hold them', linux, () => {
+  const out = python(FINAL + String.raw`
+o = owner()
+ns = launch('ignore')
+out['unowned'] = o.pinned(ns)
+o.own(ns, object(), Stage())
+out['no_client'] = o.pinned(ns)
+child = client(ns)
+out['both'] = o.pinned(ns)
+worker = ns.worker
+file = os.open('/dev/null', os.O_RDONLY)
+ns.worker = worker._replace(pidfd=file)
+out['other_file'] = o.pinned(ns)
+ns.worker = worker
+child.kill()
+os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+out['dead_client'] = o.pinned(ns)
+`);
+  assert.deepEqual(out, { unowned: false, no_client: false, both: true, other_file: false, dead_client: false });
+});
