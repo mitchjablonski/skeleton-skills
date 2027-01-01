@@ -16,6 +16,8 @@ on:
       - lib/strict-launcher-seat.py
       - lib/strict-launcher-preflight.py
       - lib/strict-pinned-exec.py
+      - test/live/strict-launcher-agent-stop-check.py
+      - lib/strict-launcher-agent-stop.py
 
 permissions:
   contents: read
@@ -35,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One entry per probe. A new one is a few lines here (#669 adds the agent stop check).
+        # One entry per probe. A new one is a few lines here.
         include:
           - name: review window (live)
             script: test/live/strict-review-window-probe.py
@@ -44,6 +46,13 @@ jobs:
             pass-node: true        # The probe's one argument is the absolute Node path.
             extra: ""
             chrome: true
+          - name: agent stop (live, Bubblewrap)
+            script: test/live/strict-launcher-agent-stop-check.py
+            needs: /usr/bin/bwrap
+            apt: bubblewrap
+            pass-node: false
+            extra: --run
+            chrome: false
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,7 +134,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
 
-      # Exit 2 means "can't run here": on this runner that is a failure, never a quiet pass.
+      # Exit 2 ("can't run here") or 77 (skipped): on this runner a failure, never a quiet pass.
       # The probe's JSON is printed as it is: it holds no titles, URLs or codes by design.
       - name: Run ${{ matrix.script }}
         shell: bash
@@ -143,5 +152,6 @@ jobs:
           case "$code" in
             0) ;;
             2) echo "::error::$SCRIPT says it can't run here (exit 2)"; exit 1 ;;
+            77) echo "::error::$SCRIPT skipped (exit 77)"; exit 1 ;;
             *) echo "::error::$SCRIPT failed (exit $code)"; exit 1 ;;
           esac
