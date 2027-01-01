@@ -1,0 +1,777 @@
+"""Production preflight observers for #75 (sts-21k3k PR 1).
+
+Stdlib-only module designed to run under ``/usr/bin/python3 -I -S``.
+Unattached: no launcher slots are modified. Strict status remains ``unverified``.
+
+Provides:
+- ``validate_sandbox_args(sandbox_args)``: validates caller-supplied Bubblewrap
+  namespace/mount arguments so probes test the exact sandbox configuration the
+  launcher uses without duplicating a second copy.
+- ``run_sandbox_probe(...)``: shared headless Bubblewrap probe runner that
+  verifies both ``bwrap`` and the inner Python binary through
+  ``strict-pinned-exec.py`` before execution, bounds waits to
+  ``context.remaining()``, and proves process-group teardown (surfacing
+  ``cleanup: "unproven"`` instead of masking it).
+- ``make_seccomp_observer(...)``: returns ``observe_seccomp(context)`` producing
+  exact ``evaluate_x13_preflight`` observations, including an unfiltered
+  positive control confirming ``filtered_filters > control_filters``.
+- ``make_isolation_observer(...)``: returns ``observe_isolation(context)`` for
+  the four ``HOST_ISOLATION_CHECKS`` keys (``interop``, ``mnt``,
+  ``session_bus``, ``browser_opener``) with fail-closed positive controls.
+
+SAFETY:
+- Never connects to any live WSLg, X11, Wayland, Pulse, or session-bus socket;
+  real host paths and sockets are inspected with ``stat()`` only, and connect
+  probes target only synthetic listeners owned by the observer.
+- Never executes any Windows (MZ) binary, not even as a positive control;
+  interop checks read ``/proc/sys/fs/binfmt_misc/WSLInterop`` and ``stat()``
+  ``/run/WSL`` and the parsed interpreter path only.
+- Never catches ``BaseException``.
+"""
+
+import errno
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import runpy
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import tempfile
+import time
+
+_LIB = Path(__file__).resolve().parent
+_SECCOMP = runpy.run_path(str(_LIB / "strict-desktop-seccomp.py"))
+_EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
+_PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))
+
+_seccomp_program_for_arch = _SECCOMP["seccomp_program_for_arch"]
+_AF_VSOCK = _SECCOMP["AF_VSOCK"]
+_NR_IO_URING_SETUP = _SECCOMP["NR_IO_URING_SETUP"]
+_EAFNOSUPPORT = _SECCOMP["EAFNOSUPPORT"]
+_ENOSYS = _SECCOMP["ENOSYS"]
+
+_open_pinned_executable = _EXEC["open_pinned_executable"]
+_spawn_open_pinned = _EXEC["spawn_open_pinned"]
+_writable_parent = _EXEC["writable_parent"]
+_digest_now = _EXEC["digest_now"]
+_is_canonical_abs = _EXEC["is_canonical_abs"]
+_is_digest = _EXEC["is_digest"]
+_PinnedExecError = _EXEC["PinnedExecError"]
+_make_group_controls = _EXEC["_make_group_controls"]
+_io_without_reap = _EXEC["_io_without_reap"]
+
+HOST_ISOLATION_CHECKS = _PREFLIGHT["HOST_ISOLATION_CHECKS"]
+MAX_PROBE_BYTES = 65536
+MAX_BINFMT_BYTES = 4096
+ABSENT_ERRNOS = frozenset((errno.ENOENT, errno.ENOTDIR))
+_ECONNREFUSED = errno.ECONNREFUSED
+
+_INTEROP_ENV = ("WSL_INTEROP", "WSLENV")
+_BUS_ENV = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+_OPENER_ENV = ("BROWSER", "DISPLAY", "WAYLAND_DISPLAY", *_BUS_ENV, *_INTEROP_ENV)
+_WSLINTEROP_PATH = "/proc/sys/fs/binfmt_misc/WSLInterop"
+
+_SECCOMP_WORKER = r"""
+import ctypes, json, os, resource, socket, sys
+resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+plan = json.loads(sys.argv[1])
+mode, filters = -1, -1
+try:
+    with open("/proc/self/status", "r", encoding="ascii", errors="replace") as fh:
+        for line in fh.read(65536).splitlines():
+            if line.startswith("Seccomp:"):
+                mode = int(line.split(":", 1)[1].strip())
+            elif line.startswith("Seccomp_filters:"):
+                filters = int(line.split(":", 1)[1].strip())
+except (OSError, ValueError):
+    pass
+try:
+    s = socket.socket(plan["afVsock"], socket.SOCK_STREAM)
+    s.close()
+    vsock_err = 0
+except OSError as exc:
+    vsock_err = exc.errno if exc.errno is not None else -1
+libc = ctypes.CDLL(None, use_errno=True)
+rc = libc.syscall(plan["nrIoUringSetup"], 1, ctypes.c_void_p(0))
+if rc >= 0:
+    os.close(rc)
+    uring_err = 0
+else:
+    uring_err = ctypes.get_errno()
+print(json.dumps({
+    "seccomp_mode": mode,
+    "probe_filters": filters,
+    "vsock_errno": vsock_err,
+    "io_uring_errno": uring_err,
+}, separators=(",", ":")))
+"""
+
+_ISOLATION_WORKER = r"""
+import errno, json, os, resource, socket, stat, sys
+resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+plan = json.loads(sys.argv[1])
+out = {
+    "env": sorted(k for k in plan["envKeys"] if k in os.environ),
+    "stat": {},
+    "connect": {},
+}
+for p in plan["stat"]:
+    try:
+        st = os.stat(p)
+        out["stat"][p] = "socket" if stat.S_ISSOCK(st.st_mode) else "present"
+    except OSError as exc:
+        out["stat"][p] = exc.errno if exc.errno is not None else -1
+for label, kind, addr in plan["connect"]:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(1.0)
+    try:
+        target = ("\0" + addr[1:]) if kind == "abstract" else addr
+        sock.connect(target)
+        out["connect"][label] = "connected"
+    except OSError as exc:
+        out["connect"][label] = exc.errno if exc.errno is not None else -1
+    finally:
+        sock.close()
+print(json.dumps(out, separators=(",", ":")))
+"""
+
+
+def validate_sandbox_args(sandbox_args):
+    """Validate caller-supplied Bubblewrap args; refuse separators or ``--seccomp``."""
+    if type(sandbox_args) not in (tuple, list) or len(sandbox_args) == 0:
+        raise ValueError("sandbox_args must be a non-empty tuple or list")
+    out = []
+    for item in sandbox_args:
+        if type(item) is not str or not item or "\x00" in item:
+            raise ValueError("sandbox_args items must be non-empty strings without NUL")
+        if item in ("--", "--seccomp"):
+            raise ValueError(f"forbidden item in sandbox_args: {item}")
+        out.append(item)
+    return tuple(out)
+
+
+def _valid_extra_args(extra_args):
+    if type(extra_args) not in (tuple, list):
+        return None
+    for item in extra_args:
+        if type(item) is not str or not item or "\x00" in item or item == "--":
+            return None
+    return tuple(extra_args)
+
+
+def _positive_finite(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _read_status_filters(path="/proc/self/status"):
+    try:
+        with open(path, "r", encoding="ascii", errors="replace") as fh:
+            raw = fh.read(65536)
+        for line in raw.splitlines():
+            if line.startswith("Seccomp_filters:"):
+                val = int(line.split(":", 1)[1].strip())
+                return val if val >= 0 else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _prove_stopped(proc, stop, exited):
+    if exited(proc) is True:
+        return True
+    deadline = time.monotonic() + 0.25
+    while time.monotonic() < deadline:
+        if exited(proc) is True:
+            return True
+        time.sleep(0.01)
+    stop(proc)
+    return exited(proc) is True
+
+
+def _probe_result(status, code, data, cleanup):
+    return {"status": status, "code": code, "data": data, "cleanup": cleanup}
+
+
+def _resolve_python_path(python_path):
+    return os.path.realpath("/usr/bin/python3") if python_path is None else python_path
+
+
+def _verify_pinned(exe_path, expected_sha256, *, excluded_roots, allow_self_owned):
+    if not _is_canonical_abs(exe_path) or not _is_digest(expected_sha256):
+        return None, _probe_result("failed", "evidence-invalid", None, "stopped")
+    if _writable_parent(exe_path, allow_self_owned):
+        return None, _probe_result("failed", "evidence-invalid", None, "stopped")
+    try:
+        pinned = _open_pinned_executable(
+            exe_path,
+            expected_sha256,
+            excluded_roots=excluded_roots,
+            allow_self_owned=allow_self_owned is True,
+        )
+    except _PinnedExecError as err:
+        if err.code == "prerequisite-unavailable":
+            return None, _probe_result("unavailable", "prerequisite-unavailable", None, "stopped")
+        return None, _probe_result("failed", "evidence-invalid", None, "stopped")
+    if not pinned.is_elf:
+        pinned.close()
+        return None, _probe_result("failed", "evidence-invalid", None, "stopped")
+    return pinned, None
+
+
+def run_sandbox_probe(
+    context,
+    *,
+    bwrap_path,
+    bwrap_sha256,
+    sandbox_args,
+    worker_code,
+    plan,
+    extra_bwrap_args=(),
+    python_path=None,
+    python_sha256=None,
+    env=None,
+    pass_fds=(),
+    excluded_roots=(),
+    allow_self_owned_bwrap=False,
+    allow_self_owned_python=False,
+    timeout_s=10.0,
+):
+    """Run one headless Bubblewrap probe using pinned ``bwrap`` and ``python3``.
+
+    Returns ``{"status": "ok"|"failed"|"timeout"|"unavailable", "code": ...,
+    "data": dict|None, "cleanup": "stopped"|"unproven"}``. Never catches
+    ``BaseException``.
+    """
+    try:
+        base_args = validate_sandbox_args(sandbox_args)
+    except ValueError:
+        return _probe_result("failed", "evidence-invalid", None, "stopped")
+    extra = _valid_extra_args(extra_bwrap_args)
+    if (
+        extra is None
+        or type(worker_code) is not str
+        or type(plan) is not dict
+        or not _positive_finite(timeout_s)
+        or type(allow_self_owned_bwrap) is not bool
+        or type(allow_self_owned_python) is not bool
+    ):
+        return _probe_result("failed", "evidence-invalid", None, "stopped")
+    if not callable(getattr(context, "remaining", None)):
+        return _probe_result("failed", "evidence-invalid", None, "stopped")
+    rem = context.remaining()
+    if not _positive_finite(rem):
+        return _probe_result("timeout", "deadline-exceeded", None, "stopped")
+    try:
+        plan_json = json.dumps(plan, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return _probe_result("failed", "evidence-invalid", None, "stopped")
+
+    py_path = _resolve_python_path(python_path)
+    py_sha = python_sha256 if python_sha256 is not None else (_digest_now(py_path) if _is_canonical_abs(py_path) else "")
+    pinned_py, err = _verify_pinned(
+        py_path, py_sha, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned_python
+    )
+    if err is not None:
+        return err
+    pinned_py.close()
+
+    pinned_bwrap, err = _verify_pinned(
+        bwrap_path, bwrap_sha256, excluded_roots=excluded_roots, allow_self_owned=allow_self_owned_bwrap
+    )
+    if err is not None:
+        return err
+
+    budget = min(timeout_s, context.remaining())
+    if not _positive_finite(budget):
+        pinned_bwrap.close()
+        return _probe_result("timeout", "deadline-exceeded", None, "stopped")
+
+    stop, exited = _make_group_controls()
+    argv_rest = (*base_args, *extra, "--", py_path, "-I", "-S", "-B", "-c", worker_code, plan_json)
+    use_own = callable(getattr(context, "own_child", None)) and hasattr(context, "NotAcquired")
+
+    try:
+        def start():
+            try:
+                return _spawn_open_pinned(
+                    pinned_bwrap.fd,
+                    argv_rest,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    pass_fds=pass_fds,
+                    cwd="/",
+                    start_new_session=True,
+                    preexec_fn=None,
+                    cloexec_exe=True,
+                    env=env,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                if use_own:
+                    raise context.NotAcquired("spawn-failed") from exc
+                raise
+
+        try:
+            proc = context.own_child(start, stop, exited, lasting=False) if use_own else start()
+        except Exception:
+            return _probe_result("failed", "step-failed", None, "stopped")
+    finally:
+        pinned_bwrap.close()
+
+    try:
+        stdout, _stderr = _io_without_reap(proc, b"", max(0.05, min(budget, context.remaining())))
+    except subprocess.TimeoutExpired:
+        stop(proc)
+        clean = _prove_stopped(proc, stop, exited)
+        return _probe_result("timeout", "deadline-exceeded", None, "stopped" if clean else "unproven")
+
+    if not _prove_stopped(proc, stop, exited):
+        return _probe_result("failed", "step-failed", None, "unproven")
+    if proc.returncode != 0 or not stdout or len(stdout) > MAX_PROBE_BYTES:
+        return _probe_result("failed", "step-failed", None, "stopped")
+    try:
+        parsed = json.loads(stdout.decode("utf-8", "strict"))
+    except (UnicodeError, ValueError):
+        return _probe_result("failed", "step-failed", None, "stopped")
+    if type(parsed) is not dict:
+        return _probe_result("failed", "step-failed", None, "stopped")
+    return _probe_result("ok", None, parsed, "stopped")
+
+
+def _seccomp_obs(plat, arch, filter_bytes, supported, status, cleanup,
+                 mode=-1, parent_filters=0, probe_filters=0, vsock_errno=-1, uring_errno=-1):
+    return {
+        "platform": plat,
+        "arch": arch,
+        "filter_bytes": filter_bytes,
+        "seccomp_supported": supported,
+        "probe": {
+            "status": status,
+            "seccomp_mode": mode,
+            "parent_filters": parent_filters,
+            "probe_filters": probe_filters,
+            "vsock_errno": vsock_errno,
+            "io_uring_errno": uring_errno,
+            "cleanup": cleanup,
+        },
+    }
+
+
+def make_seccomp_observer(
+    *,
+    bwrap_path,
+    bwrap_sha256,
+    sandbox_args,
+    python_path=None,
+    python_sha256=None,
+    excluded_roots=(),
+    allow_self_owned_bwrap=False,
+    allow_self_owned_python=False,
+    timeout_s=10.0,
+):
+    """Build ``observe_seccomp(context)`` matching ``evaluate_x13_preflight``."""
+    validated_args = validate_sandbox_args(sandbox_args)
+
+    def observe_seccomp(context):
+        plat = platform.system()
+        arch = platform.machine()
+        expected = _seccomp_program_for_arch(arch)
+        if plat != "Linux" or expected is None:
+            return _seccomp_obs(plat, arch, expected, False, "unavailable", "stopped")
+        parent_filters = _read_status_filters()
+        if parent_filters is None:
+            return _seccomp_obs(plat, arch, expected, False, "unavailable", "stopped")
+
+        plan = {"afVsock": _AF_VSOCK, "nrIoUringSetup": _NR_IO_URING_SETUP}
+        r_fd, w_fd = os.pipe()
+        try:
+            view = memoryview(expected)
+            sent = 0
+            while sent < len(view):
+                n = os.write(w_fd, view[sent:])
+                if n <= 0:
+                    return _seccomp_obs(plat, arch, expected, True, "failed", "stopped", parent_filters=parent_filters)
+                sent += n
+            os.close(w_fd)
+            w_fd = None
+            filtered = run_sandbox_probe(
+                context,
+                bwrap_path=bwrap_path,
+                bwrap_sha256=bwrap_sha256,
+                sandbox_args=validated_args,
+                extra_bwrap_args=("--seccomp", str(r_fd)),
+                worker_code=_SECCOMP_WORKER,
+                plan=plan,
+                python_path=python_path,
+                python_sha256=python_sha256,
+                pass_fds=(r_fd,),
+                excluded_roots=excluded_roots,
+                allow_self_owned_bwrap=allow_self_owned_bwrap,
+                allow_self_owned_python=allow_self_owned_python,
+                timeout_s=timeout_s,
+            )
+        finally:
+            if w_fd is not None:
+                os.close(w_fd)
+            os.close(r_fd)
+
+        if filtered["status"] != "ok" or filtered["cleanup"] != "stopped":
+            supported = filtered["status"] != "unavailable"
+            return _seccomp_obs(
+                plat, arch, expected, supported, filtered["status"], filtered["cleanup"],
+                parent_filters=parent_filters,
+            )
+
+        control = run_sandbox_probe(
+            context,
+            bwrap_path=bwrap_path,
+            bwrap_sha256=bwrap_sha256,
+            sandbox_args=validated_args,
+            worker_code=_SECCOMP_WORKER,
+            plan=plan,
+            python_path=python_path,
+            python_sha256=python_sha256,
+            excluded_roots=excluded_roots,
+            allow_self_owned_bwrap=allow_self_owned_bwrap,
+            allow_self_owned_python=allow_self_owned_python,
+            timeout_s=timeout_s,
+        )
+        if control["cleanup"] != "stopped":
+            return _seccomp_obs(plat, arch, expected, True, "failed", "unproven", parent_filters=parent_filters)
+        if control["status"] != "ok":
+            return _seccomp_obs(plat, arch, expected, True, control["status"], "stopped", parent_filters=parent_filters)
+
+        fd = filtered["data"]
+        cd = control["data"]
+        f_mode = fd.get("seccomp_mode")
+        f_filters = fd.get("probe_filters")
+        c_filters = cd.get("probe_filters")
+        f_vsock = fd.get("vsock_errno")
+        f_uring = fd.get("io_uring_errno")
+        if not all(type(v) is int for v in (f_mode, f_filters, c_filters, f_vsock, f_uring)):
+            return _seccomp_obs(plat, arch, expected, True, "failed", "stopped", parent_filters=parent_filters)
+        # Positive control: --seccomp must genuinely add a filter layer above the unfiltered sandbox.
+        if f_filters <= c_filters:
+            return _seccomp_obs(plat, arch, expected, True, "failed", "stopped", parent_filters=parent_filters)
+
+        return _seccomp_obs(
+            plat, arch, expected, True, "ok", "stopped",
+            mode=f_mode,
+            parent_filters=parent_filters,
+            probe_filters=f_filters,
+            vsock_errno=f_vsock,
+            uring_errno=f_uring,
+        )
+
+    return observe_seccomp
+
+
+def _host_stat_kind(path):
+    try:
+        st = os.stat(path)
+        return "socket" if stat.S_ISSOCK(st.st_mode) else "present"
+    except OSError:
+        return None
+
+
+def _parse_wslinterop_interpreter(path=_WSLINTEROP_PATH):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(MAX_BINFMT_BYTES)
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        if line.startswith("interpreter "):
+            interp = line.split(" ", 1)[1].strip()
+            if _is_canonical_abs(interp):
+                return interp
+    return None
+
+
+def _parse_dbus_unix_path(addr):
+    if type(addr) is not str or not addr.startswith("unix:path="):
+        return None
+    candidate = addr[len("unix:path="):].split(",", 1)[0]
+    return candidate if _is_canonical_abs(candidate) else None
+
+
+def _derive_no_clearenv(args):
+    if "--clearenv" not in args:
+        return None
+    return tuple(item for item in args if item != "--clearenv")
+
+
+def _derive_shared_net(args):
+    has_net = "--unshare-net" in args
+    has_all = "--unshare-all" in args
+    if not has_net and not has_all:
+        return None
+    out = tuple(item for item in args if item != "--unshare-net")
+    return (*out, "--share-net") if has_all else out
+
+
+def _map_probe_code(probe):
+    if probe["status"] == "timeout":
+        return "deadline-exceeded"
+    if probe["status"] == "unavailable":
+        return "prerequisite-unavailable"
+    if probe["code"] == "evidence-invalid":
+        return "evidence-invalid"
+    return "step-failed"
+
+
+def _all_absent(stat_map, paths):
+    return all(stat_map.get(p) in ABSENT_ERRNOS for p in paths)
+
+
+def _all_present(stat_map, paths, expected_kinds):
+    return all(stat_map.get(p) == expected_kinds[p] for p in paths)
+
+
+def make_isolation_observer(
+    *,
+    bwrap_path,
+    bwrap_sha256,
+    sandbox_args,
+    python_path=None,
+    python_sha256=None,
+    excluded_roots=(),
+    allow_self_owned_bwrap=False,
+    allow_self_owned_python=False,
+    timeout_s=10.0,
+):
+    """Build ``observe_isolation(context)`` for ``HOST_ISOLATION_CHECKS``."""
+    validated_args = validate_sandbox_args(sandbox_args)
+
+    def _refuse_all(code):
+        return {key: {"ok": False, "code": code} for key in HOST_ISOLATION_CHECKS}
+
+    def observe_isolation(context):
+        if platform.system() != "Linux":
+            return _refuse_all("prerequisite-unavailable")
+
+        no_clearenv_args = _derive_no_clearenv(validated_args)
+        shared_net_args = _derive_shared_net(validated_args)
+        tmp = None
+        path_listener = None
+        abs_listener = None
+        try:
+            tmp = tempfile.mkdtemp(prefix="skel-iso-", dir="/tmp")
+            os.chmod(tmp, 0o700)
+            interop_sentinel = os.path.join(tmp, "interop-sentinel")
+            mnt_sentinel = os.path.join(tmp, "mnt-sentinel")
+            opener_sentinel = os.path.join(tmp, "opener-sentinel")
+            for sp in (interop_sentinel, mnt_sentinel, opener_sentinel):
+                with open(sp, "wb") as fh:
+                    fh.write(b"1")
+                os.chmod(sp, 0o600)
+
+            bus_sock = os.path.join(tmp, "bus.sock")
+            path_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            path_listener.bind(bus_sock)
+            os.chmod(bus_sock, 0o600)
+            path_listener.listen(8)
+
+            abs_addr = f"@skel-iso-{secrets.token_hex(8)}"
+            abs_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            abs_listener.bind("\0" + abs_addr[1:])
+            abs_listener.listen(8)
+
+            interp_path = _parse_wslinterop_interpreter()
+            uid = os.getuid()
+            home = os.environ.get("HOME", "")
+            bus_candidates = [f"/run/user/{uid}/bus"]
+            dbus_from_env = _parse_dbus_unix_path(os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""))
+            if dbus_from_env and dbus_from_env not in bus_candidates:
+                bus_candidates.append(dbus_from_env)
+
+            opener_candidates = ["/run/WSL", "/tmp/.X11-unix", "/mnt/wslg", f"/run/user/{uid}"]
+            if _is_canonical_abs(home):
+                for rel in (".config/google-chrome", ".config/chromium", ".mozilla"):
+                    opener_candidates.append(f"{home}/{rel}")
+
+            interop_check_paths = [_WSLINTEROP_PATH, "/run/WSL", interop_sentinel]
+            if interp_path:
+                interop_check_paths.append(interp_path)
+            mnt_check_paths = ["/mnt", mnt_sentinel]
+            bus_check_paths = list(dict.fromkeys(bus_candidates))
+            opener_check_paths = list(dict.fromkeys([*opener_candidates, opener_sentinel]))
+
+            all_stat_paths = list(dict.fromkeys([
+                *interop_check_paths,
+                *mnt_check_paths,
+                *bus_check_paths,
+                *opener_check_paths,
+            ]))
+
+            bind_targets = {}
+            for p in all_stat_paths:
+                if p.startswith("/proc/"):
+                    continue
+                kind = _host_stat_kind(p)
+                if kind is not None:
+                    bind_targets[p] = kind
+
+            bind_args = []
+            for p in bind_targets:
+                bind_args.extend(("--ro-bind", p, p))
+            bind_args.extend(("--bind", bus_sock, bus_sock))
+
+            probe_env = {
+                "WSL_INTEROP": "/run/WSL/1_interop",
+                "WSLENV": "SENTINEL",
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_sock}",
+                "XDG_RUNTIME_DIR": tmp,
+                "BROWSER": "/bin/false",
+                "DISPLAY": ":99",
+                "WAYLAND_DISPLAY": "wayland-99",
+            }
+            strict_plan = {
+                "envKeys": list(_OPENER_ENV),
+                "stat": all_stat_paths,
+                "connect": [["bus-sock", "path", bus_sock], ["abs-sock", "abstract", abs_addr]],
+            }
+            strict = run_sandbox_probe(
+                context,
+                bwrap_path=bwrap_path,
+                bwrap_sha256=bwrap_sha256,
+                sandbox_args=validated_args,
+                worker_code=_ISOLATION_WORKER,
+                plan=strict_plan,
+                python_path=python_path,
+                python_sha256=python_sha256,
+                env=probe_env,
+                excluded_roots=excluded_roots,
+                allow_self_owned_bwrap=allow_self_owned_bwrap,
+                allow_self_owned_python=allow_self_owned_python,
+                timeout_s=timeout_s,
+            )
+            if strict["status"] != "ok" or strict["cleanup"] != "stopped":
+                return _refuse_all(_map_probe_code(strict))
+
+            if no_clearenv_args is not None:
+                ctrl_env = run_sandbox_probe(
+                    context,
+                    bwrap_path=bwrap_path,
+                    bwrap_sha256=bwrap_sha256,
+                    sandbox_args=no_clearenv_args,
+                    worker_code=_ISOLATION_WORKER,
+                    plan={"envKeys": list(_OPENER_ENV), "stat": [], "connect": []},
+                    python_path=python_path,
+                    python_sha256=python_sha256,
+                    env=probe_env,
+                    excluded_roots=excluded_roots,
+                    allow_self_owned_bwrap=allow_self_owned_bwrap,
+                    allow_self_owned_python=allow_self_owned_python,
+                    timeout_s=timeout_s,
+                )
+            else:
+                ctrl_env = _probe_result("failed", "step-failed", None, "stopped")
+
+            ctrl_bind = run_sandbox_probe(
+                context,
+                bwrap_path=bwrap_path,
+                bwrap_sha256=bwrap_sha256,
+                sandbox_args=validated_args,
+                extra_bwrap_args=bind_args,
+                worker_code=_ISOLATION_WORKER,
+                plan={
+                    "envKeys": [],
+                    "stat": list(bind_targets),
+                    "connect": [["bus-sock", "path", bus_sock]],
+                },
+                python_path=python_path,
+                python_sha256=python_sha256,
+                excluded_roots=excluded_roots,
+                allow_self_owned_bwrap=allow_self_owned_bwrap,
+                allow_self_owned_python=allow_self_owned_python,
+                timeout_s=timeout_s,
+            )
+
+            if shared_net_args is not None:
+                ctrl_net = run_sandbox_probe(
+                    context,
+                    bwrap_path=bwrap_path,
+                    bwrap_sha256=bwrap_sha256,
+                    sandbox_args=shared_net_args,
+                    worker_code=_ISOLATION_WORKER,
+                    plan={"envKeys": [], "stat": [], "connect": [["abs-sock", "abstract", abs_addr]]},
+                    python_path=python_path,
+                    python_sha256=python_sha256,
+                    excluded_roots=excluded_roots,
+                    allow_self_owned_bwrap=allow_self_owned_bwrap,
+                    allow_self_owned_python=allow_self_owned_python,
+                    timeout_s=timeout_s,
+                )
+            else:
+                ctrl_net = _probe_result("failed", "step-failed", None, "stopped")
+
+            sd = strict["data"]
+            s_env = set(sd.get("env", ()))
+            s_stat = sd.get("stat", {})
+            s_conn = sd.get("connect", {})
+
+            env_ok = ctrl_env["status"] == "ok" and ctrl_env["cleanup"] == "stopped"
+            ce_keys = set(ctrl_env["data"].get("env", ())) if env_ok else set()
+            bind_ok = ctrl_bind["status"] == "ok" and ctrl_bind["cleanup"] == "stopped"
+            cb_stat = ctrl_bind["data"].get("stat", {}) if bind_ok else {}
+            cb_conn = ctrl_bind["data"].get("connect", {}) if bind_ok else {}
+            net_ok = (
+                ctrl_net["status"] == "ok"
+                and ctrl_net["cleanup"] == "stopped"
+                and ctrl_net["data"].get("connect", {}).get("abs-sock") == "connected"
+            )
+
+            interop_bind = [p for p in interop_check_paths if p in bind_targets]
+            mnt_bind = [p for p in mnt_check_paths if p in bind_targets]
+            bus_bind = [p for p in bus_check_paths if p in bind_targets]
+            opener_bind = [p for p in opener_check_paths if p in bind_targets]
+
+            checks = {
+                "interop": (
+                    not (s_env & set(_INTEROP_ENV))
+                    and _all_absent(s_stat, interop_check_paths)
+                    and env_ok and set(_INTEROP_ENV).issubset(ce_keys)
+                    and bind_ok and _all_present(cb_stat, interop_bind, bind_targets)
+                ),
+                "mnt": (
+                    _all_absent(s_stat, mnt_check_paths)
+                    and bind_ok and _all_present(cb_stat, mnt_bind, bind_targets)
+                ),
+                "session_bus": (
+                    not (s_env & set(_BUS_ENV))
+                    and _all_absent(s_stat, bus_check_paths)
+                    and s_conn.get("bus-sock") in ABSENT_ERRNOS
+                    and s_conn.get("abs-sock") == _ECONNREFUSED
+                    and env_ok and set(_BUS_ENV).issubset(ce_keys)
+                    and bind_ok and _all_present(cb_stat, bus_bind, bind_targets)
+                    and cb_conn.get("bus-sock") == "connected"
+                    and net_ok
+                ),
+                "browser_opener": (
+                    not (s_env & set(_OPENER_ENV))
+                    and _all_absent(s_stat, opener_check_paths)
+                    and s_conn.get("abs-sock") == _ECONNREFUSED
+                    and env_ok and set(_OPENER_ENV).issubset(ce_keys)
+                    and bind_ok and _all_present(cb_stat, opener_bind, bind_targets)
+                    and net_ok
+                ),
+            }
+            return {
+                key: {"ok": True} if passed else {"ok": False, "code": "step-failed"}
+                for key, passed in checks.items()
+            }
+        finally:
+            if abs_listener is not None:
+                abs_listener.close()
+            if path_listener is not None:
+                path_listener.close()
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    return observe_isolation
