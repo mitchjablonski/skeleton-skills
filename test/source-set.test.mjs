@@ -535,6 +535,23 @@ test("skel's own stores inside the project aren't source", () => {
   assert.match(p.ok(["done"], env), /STEP 1 done/);
 });
 
+test("skel's own stores aren't source when the variables name the project through a link", { skip: noLinks }, () => {
+  const p = project({ ignore: ".skeleton/\n" });
+  const link = path.join(tmp("skel-link-"), "project");
+  fs.symlinkSync(p.dir, link);
+  const env = { env: { XDG_STATE_HOME: path.join(link, "state"), XDG_CONFIG_HOME: path.join(link, "config") } };
+  p.ok(["approve"], env);
+  p.ok(["start", "1"], env);
+  p.write("config/skel/note.json", "{}");
+  p.write("state-other.ts", PLAIN); // only the stores are left out, not what sits beside them
+  p.write("src/a.ts", FILLED);
+  const r = p.refused(["done"], env);
+  assert.match(r, /state-other\.ts: new since approval/);
+  assert.doesNotMatch(r, /(state|config)\/skel\//);
+  fs.rmSync(p.abs("state-other.ts"));
+  assert.match(p.ok(["done"], env), /STEP 1 done/);
+});
+
 test("a member swapped for a link out is named, and the target isn't read", { skip: noLinks }, () => {
   const outside = tmp("skel-out-");
   fs.writeFileSync(path.join(outside, "plain.ts"), PLAIN);
