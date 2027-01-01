@@ -78,6 +78,27 @@ def _check_browser(path, excluded_roots, allow_self_owned):
     return {"path": path, "sha256": sha256, "allowSelfOwned": allow_self_owned}
 
 
+def _check_node(path, sha256, excluded_roots, allow_self_owned):
+    """Return None if `path` is the pinned Node file, or a refusal code. Every folder
+    above it must be safe, and its open descriptor must have this digest."""
+    if _is_canonical_abs(path) and _writable_parent(path, allow_self_owned):
+        return "evidence-invalid"
+    pinned = None
+    try:
+        pinned = _open_pinned_executable(
+            path,
+            sha256,
+            excluded_roots=excluded_roots,
+            allow_self_owned=allow_self_owned is True,
+        )
+    except _PinnedExecError as err:
+        return err.code if err.code in _REFUSAL_CODES else "evidence-invalid"
+    finally:
+        if pinned is not None:
+            pinned.close()
+    return None
+
+
 def make_preflight(
     *,
     expected_receipt=None,
@@ -197,21 +218,9 @@ def make_preflight(
         # Downstream phases re-verify and execute from one open descriptor via strict-pinned-exec.py.
         if context.remaining() <= 0:
             return _refuse("deadline-exceeded")
-        if _is_canonical_abs(node_path) and _writable_parent(node_path, allow_self_owned_node):
-            return _refuse("evidence-invalid")
-        pinned = None
-        try:
-            pinned = _open_pinned_executable(
-                node_path,
-                desc["node_sha256"],
-                excluded_roots=excluded_roots,
-                allow_self_owned=allow_self_owned_node is True,
-            )
-        except _PinnedExecError as err:
-            return _refuse(err.code if err.code in _REFUSAL_CODES else "evidence-invalid")
-        finally:
-            if pinned is not None:
-                pinned.close()
+        code = _check_node(node_path, desc["node_sha256"], excluded_roots, allow_self_owned_node)
+        if code is not None:
+            return _refuse(code)
 
         # 5. Check the browser binary, and tie it to this launch.
         if context.remaining() <= 0:

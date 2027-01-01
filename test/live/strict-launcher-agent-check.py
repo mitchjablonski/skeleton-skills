@@ -17,6 +17,24 @@ def load(name):
 
 launcher, generation, gate = (load(name) for name in ('launcher', 'protected-generation', 'launch-admission'))
 adapter = load('launcher-agent')
+# The fixture's ordinary child stands in for both the wrapper and the gated
+# worker. Simulate the namespace fields only in this test module.
+def observe_worker(init, pid, pidfd):
+    init.samples += 1
+    if init.samples == 4 and init.drop_at_release:
+        return None
+    if init.pid != pid or init.fd != pidfd or init.gone:
+        return None
+    return dict(pid=pid, started=init.started, namespacePid=2)
+
+
+def pin_fixture(ns):
+    ns.init = SimpleNamespace(pid=ns.wrapper.pid, fd=ns.wrapper.pid, started=ns.wrapper_started, gone=False,
+                              samples=0, drop_at_release=False)
+    return ns.pin_worker(ns.init.pid, ns.init.fd)
+
+
+adapter['GatedNamespace'].pin_worker.__globals__['_worker_identity'] = observe_worker
 make_phases = adapter['make_phases']
 readiness = load('launcher-readiness')['make_adapter']
 manifest = (('source', 'whole'),)
@@ -201,6 +219,12 @@ def exercise(case, root):
         def current(self, c, g):
             if handles and not handles[-1].release_attempted:
                 checks.append('current')
+                if case == 'worker-gone' or case == 'late-pin' and claims:
+                    handles[-1].init.gone = True
+                if case == 'worker-changed':
+                    handles[-1].init.started += 1
+                if case == 'worker-new-init':
+                    handles[-1].init = SimpleNamespace(**vars(handles[-1].init))
                 if case == 'stale-window':
                     return False
                 if case == 'late-window' and claims:
@@ -225,7 +249,7 @@ def exercise(case, root):
                 closed = False
                 def release(self):
                     assert ns.release_attempted and ns.init is not None and not self.closed
-                    assert checks[-8:] == ['verify', *ready, 'claim', *ready]
+                    assert checks[-6:] == ['verify', *ready, 'claim', *ready]
                     assert ns not in releases and not marker.exists()
                     releases.append(ns)
                     if case == 'truthy-release':
@@ -269,9 +293,12 @@ def exercise(case, root):
                 raise OSError('init unavailable')
             if case == 'missing-init':
                 return True
-            ns.init = object()  # Stand-ins for the pinned identities.
-            if case != 'missing-worker':
-                ns.worker = object()
+            if case == 'missing-worker' or (case == 'restart-missing-worker' and len(handles) == 2):
+                ns.init = object()
+                return True
+            assert pin_fixture(ns)
+            ns.init.drop_at_release = case == 'worker-lost-at-release'
+            assert ns.pin_worker(ns.init.pid, ns.init.fd) is False
             if case == 'invalid-latch':
                 ns.release_attempted = 0  # Falsey is not a fresh gate.
             if case == 'failed-identity':
@@ -285,17 +312,13 @@ def exercise(case, root):
                 os.kill(os.getpid(), signal.SIGALRM)
             return 1 if case == 'truthy-verify' else True
 
-        def pinned(self, ns):
-            checks.append('pins')
-            return not (case == 'dead-pin' or case == 'late-pin' and claims)
-
         def stop_store(self, c):
             assert c.phase == 'agent' and not handles[-1].release_attempted
             n = len(claims) + 1
             class Stops:
                 sequence, context = None, dict(projectId='project', sessionId='session', reviewRoundId='round')
                 def register(self):
-                    assert checks[-4:] == ['verify', *ready] and not handles[-1].release_attempted
+                    assert checks[-3:] == ['verify', *ready] and not handles[-1].release_attempted
                     checks.append('claim')
                     claims.append(n)
                     if case == 'claim-raises':
@@ -308,7 +331,7 @@ def exercise(case, root):
                         listeners[-1].kill()
                         listeners[-1].wait(timeout=2)
                     if case == 'claim-swaps-pin':
-                        handles[-1].worker = object()
+                        handles[-1].init = SimpleNamespace(**vars(handles[-1].init))
                     if case == 'claim-unknown':
                         return None
                     self.sequence = n
@@ -471,6 +494,16 @@ def exercise(case, root):
         assert len(handles) == 1 and not releases and not handles[0].release_attempted, case
         assert not (root / 'ran-0').exists()
         workspaces[0].close()
+    elif case == 'worker-lost-at-release':
+        assert result['phase'] == 'agent' and result['code'] == 'store-outcome-unknown', result
+        assert result['cleanup'] == 'retained' and len(handles) == 1 and not releases
+        assert not (root / 'ran-0').exists() and not handles[0].release_attempted
+        assert claims == [1] and not retired
+        workspaces[0].close()
+    elif case == 'restart-missing-worker':
+        assert result['phase'] == 'agent' and result['cleanup'] == 'stopped', result
+        assert len(handles) == 2 and claims == [1] and len(retired) == 1 and releases == handles[:1] and not handles[1].release_attempted
+        assert (root / 'ran-0').exists() and not (root / 'ran-1').exists()
     elif case in bad_close:
         assert result['phase'] == 'stop' and result['code'] == 'store-outcome-unknown', result
         assert result['cleanup'] == 'unproven' and events == cycle[:4] + ['force'], (result, events)
@@ -518,11 +551,12 @@ def exercise(case, root):
         assert events == cycle[:1 if case in before_copy else 2 if case == 'unsettled' else 3], events
 
 
-blocked = ('interrupt-spawn', 'failed-verify', 'missing-init', 'truthy-verify', 'invalid-latch', 'peer-during-verify',
-           'missing-worker', 'dead-pin', 'interrupt-verify', 'late-verify', 'lost-lease', 'stale-window', 'stale-workspace', 'failed-identity')
+blocked = ('missing-worker', 'worker-gone', 'worker-changed', 'worker-new-init',
+           'interrupt-spawn', 'failed-verify', 'missing-init', 'truthy-verify', 'invalid-latch', 'peer-during-verify',
+           'interrupt-verify', 'late-verify', 'lost-lease', 'stale-window', 'stale-workspace', 'failed-identity')
 bad_close = ('failed-close', 'truthy-close')
 uncertain_release = ('truthy-release', 'lost-release', 'interrupt-before-send', 'interrupt-after-send')
-ready = ['lease', 'current', 'pins']
+ready = ['lease', 'current']
 # The generation is registered, or may be, and the client never ran.
 claimed = ('claim-unknown', 'claim-raises', 'claim-late', 'claim-interrupted', 'claim-peer-loss', 'claim-swaps-pin',
            'late-lease', 'late-window', 'late-pin')
@@ -534,7 +568,7 @@ bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'cha
 
 if __name__ == '__main__':
     assert all(launcher['_ADAPTERS'][phase] is None for phase in make_phases())
-    for scenario in ('good', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
+    for scenario in ('good', 'worker-lost-at-release', 'restart-missing-worker', 'wrong-approval', 'drift', 'unsettled', 'wrong-copy', 'late-change',
                      'window-lost', 'peer-loss', 'active-loss', *bad_exits, 'bad-stop', 'unknown', 'lost-ack',
                      'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', 'truthy-current',
                      'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', 'outside-reap',

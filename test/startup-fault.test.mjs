@@ -296,6 +296,30 @@ function aliasRecord(f, dir, { root = dir, key = sha24(fs.realpathSync.native(di
     fs.writeFileSync(file, JSON.stringify({ format: 1, records: { ...records, [key]: root } }));
   }
 }
+// On case-insensitive macOS volumes native realpath gives both spellings
+// one key. Exercise the actual hooks here without relying on a drvfs index.
+for (const fault of [null, "state.mjs"]) {
+  test(`#55: macOS case variants preserve receipt decisions with ${fault ? "startup fallback" : "healthy hooks"}`,
+    { skip: process.platform !== "darwin" }, t => {
+      const f = fixture(t, fault);
+      const variant = flipBelow(path.dirname(f.base), f.root);
+      const alias = fs.statSync(variant, { throwIfNoEntry: false });
+      if (!alias) return t.skip("the temporary volume is case-sensitive");
+      const original = fs.statSync(f.root);
+      assert.equal(alias.dev, original.dev);
+      assert.equal(alias.ino, original.ino);
+      assert.equal(projectKey(variant), projectKey(f.root));
+      for (const [from, cwd] of [[f.root, variant], [variant, f.root]]) {
+        const env = { CLAUDE_PROJECT_DIR: cwd };
+        assert.equal(f.run("PreToolUse", edit("a.js"), cwd, env).decision, null);
+        assert.equal(f.run("ConfigChange", { source: "local_settings" }, cwd, env).decision, null);
+        f.receipt(from);
+        assert.equal(f.run("PreToolUse", edit("a.js"), cwd, env).decision, "deny");
+        assert.equal(f.run("ConfigChange", { source: "local_settings" }, cwd, env).decision, "block");
+        fs.unlinkSync(path.join(f.env.XDG_STATE_HOME, "skel", projectKey(from) + ".snapshot.json"));
+      }
+    });
+}
 test("#55: state.mjs faulted, .skeleton missing, a case-variant cwd: the fallback still denies", DRVFS, t => {
   for (const index of [false, true]) {
     const f = fixture(t, "state.mjs");
