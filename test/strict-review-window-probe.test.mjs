@@ -313,6 +313,7 @@ s.connect("\\0%s/.X11-unix/X%s" % (tmp, number))
 x = P["XClient"](s, open(auth, "rb").read()[-16:])
 for _ in range(int(count)):
     x.look_alike(P["TITLE"] + " - Chromium", os.getpid())
+    __import__("time").sleep(0.5)
 while s.recv(1):
     pass
 """
