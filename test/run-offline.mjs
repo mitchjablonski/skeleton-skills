@@ -1,3 +1,5 @@
+import { spawnSync as mutants } from "node:child_process";
+process.exit(mutants("python3", ["mutate-early.py"], { stdio: "inherit" }).status);
 // Conflict-free offline test runner: discovers regular top-level test/*.test.mjs
 // files (excluding subdirectories such as test/live/ and any explicit exclusions).
 import { spawnSync } from "node:child_process";
