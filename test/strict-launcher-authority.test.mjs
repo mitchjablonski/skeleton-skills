@@ -734,7 +734,8 @@ def use(c, made, console):
     assert made["process"].returncode == 0
     plain = made["retire"](10)
     assert (plain["settled"], plain["binding"], plain["schema"]) == (False, None, "strict-launcher-authority-retirement/v1"), plain
-assert launch(use) == "opened", "teardown expects the ended answer too"
+# "unproven" would mean that teardown did not take the ended answer. Only the lease is left.
+assert launch(use, cleanup="retained") == "opened" and record()["status"] == "open", record()
 result = None`);
   python(String.raw`found = made["retire"](10, ended=True)
     assert (found["settled"], found["binding"], found["code"]) == (False, None, "history-unsettled"), found`);
