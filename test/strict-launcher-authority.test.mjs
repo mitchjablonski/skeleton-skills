@@ -604,10 +604,7 @@ def attempt(restarts=0, change_in=None, refuse_in=None):
                     return True
             return check["adapter"]["GatedNamespace"](wrapper, Gate())
         def verify(self, c, namespace):
-            namespace.init, namespace.worker = object(), object()  # Stand in for the pins.
-            return len(launches) != refuse_in
-        def pinned(self, namespace):
-            return True
+            return check["pin_fixture"](namespace) and len(launches) != refuse_in
         def stop_store(self, c):
             return open_stops(c.published("preflight")["node"]["path"], c.published("directories")["storePlan"],
                               c.published("history")["selection"], D["stops"]["instance"], worker=D["stops"]["worker"])

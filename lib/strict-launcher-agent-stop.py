@@ -1,6 +1,6 @@
 """The agent host's stop owner for #75. Disabled: no launcher slot uses it.
 
-Supplies `current`, `pinned`, `terminate`, `exited`, `request_stop`,
+Supplies `current`, `terminate`, `exited`, `request_stop`,
 `prove_finalization` and `retire` for make_phases(host). The host's `start` registers each
 GatedNamespace with `own` before it returns it. `exited` is the only reaper.
 Until `ns.init` holds an InitPin, no exit can be proven and the stop stays
@@ -17,7 +17,6 @@ import signal
 import time
 
 InitPin = namedtuple("InitPin", "pid pidfd started pid_namespace since")
-WorkerPin = namedtuple("WorkerPin", "pid pidfd started pid_namespace")
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 _NAMESPACE = re.compile(r"pid:\[[0-9]{1,20}\]")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -43,12 +42,13 @@ def _pin(namespace):
 
 
 def _worker(namespace):
-    """The pinned client, or None. It must be another process than the init and
-    the wrapper, in the init's namespace, and no older than the init."""
+    """The pinned client, or None. `pin_worker` set it, and proved that it shares
+    the init's namespace. Its class is the adapter's, so only its fields count:
+    another process than the init and the wrapper, and no older than the init."""
     init, pin = _pin(namespace), getattr(namespace, "worker", None)
-    if (init is None or type(pin) is not WorkerPin or not _int(pin.pid, 2) or not _int(pin.pidfd, 0)
-            or not _int(pin.started, init.started) or pin.pid_namespace != init.pid_namespace
-            or pin.pid in (init.pid, namespace.wrapper.pid) or pin.pidfd == init.pidfd):
+    pid, pidfd, started, inner = (getattr(pin, name, None) for name in ("pid", "pidfd", "started", "namespace_pid"))
+    if (init is None or not _int(pid, 2) or not _int(pidfd, 0) or not _int(started, init.started)
+            or not _int(inner, 2) or pid in (init.pid, namespace.wrapper.pid) or pidfd == init.pidfd):
         return None
     return pin
 
@@ -120,11 +120,11 @@ def scan(pid_namespace, since):
 class AgentStopOwner:
     """One per launcher run. `observers` are the host's trusted checks, each
     called as observer(context, generation) and counted only if literally true:
-    the runtime, the review window and the listener. The pins `namespace.init`
-    and `namespace.worker` must be built from `owner.InitPin` and
-    `owner.WorkerPin`: each runpy load of this file has its own classes."""
+    the runtime, the review window and the listener. `namespace.init` must be
+    built from `owner.InitPin`: each runpy load of this file has its own class.
+    Once pinned, both pidfds are this owner's to close, and nobody else's."""
 
-    InitPin, WorkerPin = InitPin, WorkerPin
+    InitPin = InitPin
 
     def __init__(self, observers, *, grace_seconds=GRACE_SECONDS, census=scan):
         if (type(observers) is not tuple or not observers or not all(callable(o) for o in observers)
@@ -149,18 +149,6 @@ class AgentStopOwner:
         try:
             return all(observer(context, generation) is True for observer in self._observers)
         except (OSError, ValueError, RuntimeError):
-            return False
-
-    def pinned(self, namespace):
-        """True while both pinned processes, init and client, are still alive."""
-        pins = _pin(namespace), _worker(namespace)
-        try:
-            if self._entry(namespace) is None or None in pins:
-                return False
-            for pin in pins:
-                signal.pidfd_send_signal(pin.pidfd, 0)  # Raises unless it is still a pidfd.
-            return not any(_gone(pin.pidfd) for pin in pins)
-        except (OSError, ValueError):
             return False
 
     def terminate(self, namespace):
@@ -279,6 +267,33 @@ class AgentStopOwner:
         return proof(namespace, boot, init.pid_namespace, init.since, outer, started,
                      (member("init", init.pid, init.started), member("worker", worker.pid, worker.started)))
 
+    @staticmethod
+    def _close_pins(entry):
+        namespace, entry[4] = entry[0], True  # Before the close, so a descriptor is never closed twice.
+        worker = _worker(namespace)
+        # A malformed pin's descriptor can't be told apart from another one.
+        settled = worker is not None or getattr(namespace, "worker", None) is None
+        for pinned in (_pin(namespace), worker):
+            try:
+                if pinned is not None:
+                    os.close(pinned.pidfd)
+            except OSError:
+                settled = False
+        return settled
+
+    def discard(self, namespace):
+        """Close the pins of a launch that never reached `retire`. The host's `verify`
+        registers it with context.own_stream before it pins, so that the launcher
+        calls it once every exit is proven. After `retire` it only answers True."""
+        entry = self._entry(namespace)
+        if entry is None or not entry[3]:
+            return False
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            return entry[4] or self._close_pins(entry)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
     def retire(self, context, generation):
         """Settle what this owner holds for the generation after its exit is
         proven: close the pinned pidfds and release the stage pins. The copy
@@ -297,16 +312,7 @@ class AgentStopOwner:
                 if retired or not proven or pin is None or namespace.wrapper.returncode is None:
                     settled = False
                     continue
-                entry[4] = True  # Before the close, so a descriptor is never closed twice.
-                worker = _worker(namespace)
-                if worker is None and getattr(namespace, "worker", None) is not None:
-                    settled = False  # Its descriptor can't be told apart from another one.
-                for pinned in (pin, worker):
-                    try:
-                        if pinned is not None:
-                            os.close(pinned.pidfd)
-                    except OSError:
-                        settled = False
+                settled = self._close_pins(entry) and settled
                 try:
                     if workspace.close() is not None:
                         settled = False

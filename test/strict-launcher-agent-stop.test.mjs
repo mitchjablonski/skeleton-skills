@@ -285,14 +285,15 @@ out['own'] = o.request_stop(ns, start, start + 5)
 
 const FINAL = String.raw`
 h = runpy.run_path(sys.argv[1] + 'strict-supervisor-handoff.py')
-Proof, Member, WorkerPin = h['FinalizationProof'], h['FinalizationMember'], m['WorkerPin']
+Proof, Member = h['FinalizationProof'], h['FinalizationMember']
+WorkerPin = runpy.run_path(sys.argv[1] + 'strict-launcher-agent.py')['WorkerPin']  # What pin_worker sets.
 def client(ns, **kw):
     # A separate process of ours stands in for the client that startup will pin.
     child = subprocess.Popen(['/bin/sleep', '60'], env={})
     started_here.append(child)
     members.append(child.pid)
     ns.wrapper_started = m['_started'](ns.wrapper.pid)
-    fields = dict(pid=child.pid, pidfd=os.pidfd_open(child.pid), started=6, pid_namespace='pid:[4026531836]')
+    fields = dict(pid=child.pid, pidfd=os.pidfd_open(child.pid), started=6, namespace_pid=2)
     fields.update(kw)
     ns.worker = WorkerPin(**fields)
     return child
@@ -353,11 +354,10 @@ o.own(ns, g, Stage())
 child = client(ns)
 good = ns.worker
 finished(o, ns, child)
-foreign = runpy.run_path(sys.argv[1] + 'strict-launcher-agent-stop.py')['WorkerPin']
-bad = dict(missing=None, plain=tuple(good), foreign=foreign(*good), init_pid=good._replace(pid=ns.init.pid),
+bad = dict(missing=None, plain=tuple(good), init_pid=good._replace(pid=ns.init.pid),
            wrapper_pid=good._replace(pid=ns.wrapper.pid), init_fd=good._replace(pidfd=ns.init.pidfd),
            older=good._replace(started=4), boolean=good._replace(started=True),
-           elsewhere=good._replace(pid_namespace='pid:[1]'))
+           as_init=good._replace(namespace_pid=1))
 out['finalized'] = []
 for name, pin in bad.items():
     ns.worker = pin
@@ -431,23 +431,65 @@ out['proof'] = prove(o, ns) is not None
   assert.deepEqual(out, { path: 'forced', client: -15, proof: true });
 });
 
-test('both pins count only while their own live processes hold them', linux, () => {
+test('a start that fails in the real launcher closes each pin exactly once, and so does a full stop', linux, () => {
   const out = python(FINAL + String.raw`
-o = owner()
-ns = launch('ignore')
-out['unowned'] = o.pinned(ns)
-o.own(ns, object(), Stage())
-out['no_client'] = o.pinned(ns)
-child = client(ns)
-out['both'] = o.pinned(ns)
-worker = ns.worker
-file = os.open('/dev/null', os.O_RDONLY)
-ns.worker = worker._replace(pidfd=file)
-out['other_file'] = o.pinned(ns)
-ns.worker = worker
-child.kill()
-os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
-out['dead_client'] = o.pinned(ns)
+launcher = runpy.run_path(sys.argv[1] + 'strict-launcher.py')
+closes, real = [], os.close
+def counting(fd):
+    closes.append(fd)
+    real(fd)
+def run(kind):
+    o, seen = owner(), {}
+    def agent(c):
+        ns = launch('ignore')
+        o.own(ns, seen, Stage())
+        c.own_child(lambda: ns, o.terminate, o.exited)
+        if kind == 'unpinned':
+            pinned, ns.init = ns.init, None
+        c.own_stream(lambda: ns, o.discard)
+        if kind not in ('init only', 'unpinned'):
+            child = client(ns)
+            child.kill()
+            child.wait()
+        seen.update(ns=ns, fds=[pin.pidfd for pin in (ns.init, getattr(ns, 'worker', None)) if pin])
+        if kind == 'malformed':
+            ns.worker = ns.worker._replace(started=1)
+        if kind == 'unpinned':
+            real(pinned.pidfd)
+        closes.clear()  # Starting the children closed pipes whose numbers a pidfd may have taken.
+        return dict(phase=c.phase, ok=False, code='step-failed')
+    def steps(p):
+        return agent if p == 'agent' else lambda c: dict(phase=c.phase, ok=True)
+    os.close = counting
+    try:
+        found = launcher['rehearse_launcher']({p: steps(p) for p in launcher['PHASES']}, exit_seconds=3)
+    finally:
+        os.close = real
+    counts = [closes.count(fd) for fd in seen['fds']]
+    closes.clear()
+    again = o.discard(seen['ns'])
+    return [found['phase'], found['cleanup'], counts, again]
+out['both'], out['init only'] = run('both'), run('init only')
+out['malformed'], out['unpinned'] = run('malformed')[1:3], run('unpinned')[1:3]
+# discard first or retire first: one of them closes, once.
+for first in ('retire', 'discard'):
+    o, g = owner(), object()
+    ns = launch('ignore')
+    o.own(ns, g, Stage())
+    child = client(ns)
+    early = o.discard(ns)
+    finished(o, ns, child)
+    until = time.monotonic() + 5
+    while o.exited(ns) is not True and time.monotonic() < until:
+        time.sleep(0.01)
+    os.close = counting
+    answers = [o.retire(Ctx(), g), o.discard(ns)] if first == 'retire' else [o.discard(ns), o.retire(Ctx(), g)]
+    os.close = real
+    out[first] = [early, answers, [closes.count(pin.pidfd) for pin in (ns.init, ns.worker)]]
+    closes.clear()
+out['stranger'] = owner().discard(ns)
 `);
-  assert.deepEqual(out, { unowned: false, no_client: false, both: true, other_file: false, dead_client: false });
+  assert.deepEqual(out, { both: ['agent', 'stopped', [1, 1], true], 'init only': ['agent', 'stopped', [1], true],
+    malformed: ['retained', [1, 0]], unpinned: ['unproven', []],
+    retire: [false, [true, true], [1, 1]], discard: [false, [true, false], [1, 1]], stranger: false });
 });

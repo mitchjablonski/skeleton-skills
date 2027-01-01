@@ -22,6 +22,14 @@ evidence contains the number of additional filters, the environment
 verdict and the three descriptor labels. No environment values or names
 of unexpected open files are reported.
 
+The same module offers `worker_identity(init, pid, pidfd)` for the next
+barrier. The launcher must identify the trusted waiting stub, keep its
+client gate closed and retain both pidfds. The observer checks for a live
+direct child of the pinned PID 1 in the same PID namespace. It returns
+the host PID, start tick and nested PID. Refuse on `None` or a changed
+identity. This check alone cannot establish which program is waiting or
+authorize a release. The gated adapter calls it during pinning and again before release. No production slot is enabled.
+
 This is one observation of a waiting process. The count cannot identify
 the installed filter. The host still has to pin the program it supplies,
 verify ancestry, mounts and isolation, keep the client gated and account
@@ -42,6 +50,28 @@ descriptors. On a host with shared `/dev`, Bubblewrap's six device binds
 changes. The comparison expects slave propagation on those six binds in
 that case. The host must maintain the checked layout through use.
 
+### Copying the approved capture
+
+`lib/strict-launcher-capture-copy.py` provides `make_materialize(node)`,
+the host's `materialize`. No launcher slot uses it yet. It runs the fixed
+worker `lib/strict-launcher-capture-copy.mjs` with an empty environment and
+the phase's remaining time. The worker reads only the enrolled capture store.
+The stored copy must match the approved capture version, and its shape must
+match the review version.
+
+The worker creates the stage itself, so an existing name refuses. Folders
+are 0700. Files are new, keep their stored mode and are written without
+following links. Set-id and sticky modes refuse. Every created folder and
+file stays open until the end, and the worker then checks that the stage
+holds exactly what it wrote. It measures the copy again before it replies
+with the manifest, taken from the stored copy. Any refusal, including the
+deadline, returns None and leaves what was written. Never reuse that stage.
+`WorkspaceStage.bind_capture` measures the bytes again for admission.
+
+Interruptions are held from the worker's start until it is reaped. The
+phase's remaining time bounds the wait. Like the capture store, this does
+not defend against another process of the same user racing on the paths.
+
 ### Handing off to the agent
 
 The adapters consume the history selection and enrollment, the authority's
@@ -61,8 +91,7 @@ The following synchronous operations belong to the trusted host.
 | `materialize(context, captures, review, capture, path)` | Copy the validated stored pair into a fresh private stage and return the immutable manifest as tuples of path and mode. Never read bytes from the working project. |
 | `current(context, generation)` | Return literal true only with current runtime, enrollment, window and listener evidence for this generation. Maintain writer exclusion and detect loss through spawn. |
 | `start(generation, workspace)` | Spawn a wrapper with the client blocked and immediately return `GatedNamespace(wrapper, gate)`. Keep all pins through exec. If spawn raises, the host must close the gate and account for any child it created. |
-| `verify(context, namespace)` | Once the launcher owns the wrapper, pin the waiting init in `namespace.init` and the waiting client in `namespace.worker`. Without both, no client is released. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
-| `pinned(namespace)` | Return literal true only while both pinned processes are alive. |
+| `verify(context, namespace)` | After wrapper registration, pin the waiting init in `namespace.init`. Identify the trusted waiting stub and require `namespace.pin_worker(pid, pidfd)` to return true. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
 | `stop_store(context)` | Return this launch's own `StopStore` from `lib/strict-launcher-stop-store.py`, opened with the host's pin of the enrolled stop store. |
 | `terminate(namespace)`, `exited(namespace)` | Force physical cleanup without cooperation and independently account for the wrapper and all descendants. An unknown outcome must never count as proven exit. |
 
@@ -71,13 +100,20 @@ the wrapper start tick and init are pinned, `wrapper_started` and `init`
 can be `None`. The stop owner must handle partial startup and must refuse
 to certify exit if it cannot account for the namespace.
 
+The host keeps the worker pidfd open through stop, and its stop owner closes
+it after exit accounting. The namespace borrows it and exposes the immutable `worker`
+pin for the stop owner. An unsuccessful start can leave either pin absent.
+A restart uses a new namespace and must establish both pins again.
+
 The host receives the phase deadline through `context.remaining()`. After
 verification the adapter rechecks the lease, current window and runtime,
-workspace digest, wrapper identity, both pins and peer liveness. It then
+workspace digest, wrapper and worker identities and peer liveness. It then
 registers this launch's stop receipt generation, while the client is still
 gated, and makes every one of those checks again right before the release.
-It marks the outcome
-uncertain **before** the one permitted `gate.release()` call. An interruption
+From before the registration on, the outcome counts as uncertain. There is
+one permitted `gate.release()` call. Right before it, the namespace checks the
+worker against the same init once more. Even if this last check refuses, the
+launcher retains evidence. An interruption
 or any answer except literal true prevents restart and retains evidence.
 Only a proven stop can settle a possible release. The launcher calls
 `gate.close()` even after a failed check. Closing an unreleased gate must
@@ -157,9 +193,10 @@ workspace)` before it returns the handle, with interruptions held. The init
 pin is `InitPin(pid, pidfd, started, pid_namespace, since)`, set by `verify`.
 `verify` must build it from `owner.InitPin`: each load of the file has its
 own class, and a pin of another class is refused. Codex may still change its shape.
-The client's pin is `owner.WorkerPin(pid, pidfd, started, pid_namespace)` in
-`namespace.worker`. The sandbox startup must set it while the client is alive
-and before it can do any work. Without it nothing is released.
+The client's pin is `namespace.worker`, with the fields `pid`, `pidfd`,
+`started` and `namespace_pid`. Only `namespace.pin_worker` sets it, before the
+client can do any work. Once pinned, both pidfds belong to the stop owner.
+Nobody else may close them. A pidfd that `pin_worker` refused stays the host's.
 
 - `exited` is the only reaper. It answers False while the wrapper runs. It
   answers None while the init's pidfd hasn't reported exit or the pid
@@ -185,11 +222,14 @@ and before it can do any work. Without it nothing is released.
   settles nothing. A client that ends on
   SIGTERM with a nonzero status is a graceful stop that the receipt format
   refuses, so that stop can't be finalized. A tombstone accepts it.
-- `pinned` is literal true while both pinned processes are alive.
 - `retire(context, generation)` needs the latched exit. It closes the pinned
   pidfds and releases the stage pins, once. It does not close the lease: only
   the history release does, after every exit is proven. After it,
   `request_stop` and `prove` refuse.
+- `discard(namespace)` closes the same pidfds for a launch that failed before
+  `retire`. `verify` must register it with `context.own_stream` before it pins,
+  so that the launcher calls it after every exit is proven. Whichever of the two
+  runs first closes them. The other closes nothing.
 - `current` is literal true only when each trusted observer (runtime, review
   window, listener) answers literal true.
 
