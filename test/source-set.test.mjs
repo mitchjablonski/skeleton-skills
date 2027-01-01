@@ -552,6 +552,27 @@ test("skel's own stores aren't source when the variables name the project throug
   assert.match(p.ok(["done"], env), /STEP 1 done/);
 });
 
+test("a link inside the project at or above a store never hides the source it leads to", { skip: noLinks }, (t) => {
+  const old = process.env.XDG_CONFIG_HOME;
+  t.after(() => { if (old === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = old; });
+  const source = ["src/a.ts", "src/skel/b.ts"];
+  for (const git of [true, false]) {
+    // The store itself is a link, its parent is, and the parent leads back to the project.
+    for (const [at, to] of [["config/skel", "../src"], ["config", "src"], ["config", "."]]) {
+      const p = project({ git, files: { "src/skel/b.ts": PLAIN, "skel/c.ts": PLAIN } });
+      const alias = path.join(tmp("skel-link-"), "project");
+      fs.symlinkSync(p.dir, alias);
+      fs.mkdirSync(path.dirname(p.abs(at)), { recursive: true });
+      fs.symlinkSync(to, p.abs(at), "dir");
+      for (const base of [p.dir, alias]) {
+        process.env.XDG_CONFIG_HOME = path.join(base, "config");
+        const { eligible } = discoverSource(p.dir, { mode: git ? "git" : "walk" });
+        for (const rel of [...source, "skel/c.ts"]) assert.ok(eligible.has(rel), `${at} -> ${to}, git ${git}, ${base}: ${rel}`);
+      }
+    }
+  }
+});
+
 test("a member swapped for a link out is named, and the target isn't read", { skip: noLinks }, () => {
   const outside = tmp("skel-out-");
   fs.writeFileSync(path.join(outside, "plain.ts"), PLAIN);
