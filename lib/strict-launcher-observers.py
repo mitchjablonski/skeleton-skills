@@ -1371,6 +1371,10 @@ def make_runtime_observer(
         raise ValueError("sandbox_args must include --clearenv")
     if ("--unshare-net" not in validated_args and "--unshare-all" not in validated_args) or "--share-net" in validated_args:
         raise ValueError("sandbox_args must unshare network without --share-net")
+    if "--die-with-parent" not in validated_args:
+        raise ValueError("sandbox_args must include --die-with-parent")
+    if "--unshare-pid" not in validated_args and "--unshare-all" not in validated_args:
+        raise ValueError("sandbox_args must unshare PID namespace")
     if client_role not in ("pinned-cli", "node-channel-control"):
         raise ValueError(f"invalid client_role: {client_role!r}")
     for label, p in (

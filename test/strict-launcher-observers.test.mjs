@@ -754,6 +754,7 @@ assert sys.argv[1:] == ["--version"], sys.argv
 # --chdir / sets PWD and Python 3 PEP 538 may inject LC_CTYPE=C.UTF-8; no caller/leaked vars may survive.
 assert "LEAKED_VAR" not in os.environ and set(os.environ) <= {"PWD", "LC_CTYPE"}, os.environ
 assert os.listdir("/home") == [], os.listdir("/home")
+assert os.listdir("/tmp") == [], os.listdir("/tmp")
 sock_name = os.path.basename(${JSON.stringify(path.join(dir, "sock-placeholder"))})
 addr_file = ${JSON.stringify(path.join(dir, "abs.addr"))}
 if os.path.exists(addr_file):
@@ -769,13 +770,26 @@ if os.path.exists(addr_file):
         s.close()
 print("fake-client 1.2.3")
 `);
+  const markedClientScript = path.join(dir, "marked-client.py");
   const markedClient = makeFakeBwrap(dir, "marked-client", String.raw`
-open(${JSON.stringify(markerPath)}, "a").write("client\n")
+import os
+p = ${JSON.stringify(markerPath)}
+if os.path.isdir(os.path.dirname(p)):
+    open(p, "a").write("client\n")
 print("marked-client 0.0.1")
 `);
   const markedFindmnt = makeFakeBwrap(dir, "marked-findmnt", String.raw`
 open(${JSON.stringify(markerPath)}, "a").write("findmnt\n")
 print('{"filesystems":[{"fstype":"ext4","source":"dev","options":"rw"}]}')
+`);
+  const fmOne = makeFakeBwrap(dir, "fm-one", String.raw`
+print('{"filesystems":[{"fstype":"ext4","source":"/dev/fake0","options":"rw,relatime"}]}')
+`);
+  const fmTwo = makeFakeBwrap(dir, "fm-two", String.raw`
+print('{"filesystems":[{"fstype":"ext4","source":"/dev/a","options":"rw"},{"fstype":"ext4","source":"/dev/b","options":"ro"}]}')
+`);
+  const fmNull = makeFakeBwrap(dir, "fm-null", String.raw`
+print('{"filesystems":[{"fstype":"ext4","source":null,"options":"rw"}]}')
 `);
 
   const out = runPy(String.raw`
@@ -795,10 +809,14 @@ PIN_FIELDS = obs_mod["_PIN_FIELDS"]
 # 1. Factory config validation.
 no_clr = tuple(a for a in base if a != "--clearenv")
 no_net = tuple(a for a in base if a != "--unshare-net")
+no_dwp = tuple(a for a in base if a != "--die-with-parent")
+no_pid = tuple(a for a in base if a != "--unshare-pid")
 shared_net = (*base, "--share-net")
 for bad_kw in (
     {"sandbox_args": no_clr},
     {"sandbox_args": no_net},
+    {"sandbox_args": no_dwp},
+    {"sandbox_args": no_pid},
     {"sandbox_args": shared_net},
     {"client_role": "bad-role"},
     {"client_path": "relative/client"},
@@ -846,6 +864,35 @@ for bad_pins in (None, {}, *({**marked_pins, k: "0" * 64} for k in PIN_FIELDS)):
         raise AssertionError(f"accepted bad pins {bad_pins!r}")
 assert not os.path.exists(D["marker"]), "command ran before pins matched"
 
+# 2b. Wrong findmnt_sha256 with good pins refuses BEFORE running findmnt.
+obs_bad_fm = mk(
+    client_path=D["markedClient"], client_entrypoint=D["epGood"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["markedFindmnt"], findmnt_sha256="0" * 64,
+    store_parent=D["dir"], sandbox_args=(*base, "--ro-bind", D["markedClientScript"], D["markedClientScript"]),
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)
+try:
+    obs_bad_fm(marked_pins, ProbeCtx(10.0))
+except ReceiptUnavailable:
+    pass
+else:
+    raise AssertionError("wrong findmnt_sha256 accepted")
+assert not os.path.exists(D["marker"]), "findmnt ran despite mismatched findmnt_sha256"
+
+# 2c. Positive control: matching pins + findmnt_sha256 lets marked findmnt write its marker.
+obs_marked_ok = mk(
+    client_path=D["markedClient"], client_entrypoint=D["epGood"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["markedFindmnt"], findmnt_sha256=sha(D["markedFindmnt"]),
+    store_parent=D["dir"], sandbox_args=(*base, "--ro-bind", D["markedClientScript"], D["markedClientScript"]),
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)
+rec_ok = obs_marked_ok(marked_pins, ProbeCtx(10.0))
+assert rec_ok["descriptor"]["client_version"] == "marked-client 0.0.1", rec_ok
+assert os.path.exists(D["marker"]), "positive control: marked findmnt did not write marker"
+os.unlink(D["marker"])
+
 # 3. Group-writable entrypoint refuses before exec.
 writable_pins = {**marked_pins, "client_entrypoint_sha256": sha(D["epWritable"])}
 obs_writable = mk(
@@ -892,11 +939,46 @@ try:
     }
     rec1 = obs_sbx(sbx_pins, ProbeCtx(20.0))
     assert rec1["descriptor"]["client_version"] == "fake-client 1.2.3", rec1
+    assert rec1["descriptor"]["node_version"].startswith("v"), rec1
+    assert "bubblewrap" in rec1["descriptor"]["bwrap_version"], rec1
     # Verify distinct fresh invocation produces matching canonical receipt (no stale cache).
     rec2 = obs_sbx(sbx_pins, ProbeCtx(20.0))
     assert rec2 == rec1, (rec1, rec2)
 finally:
     listener.close()
+
+# 5. Controlled fake findmnt JSON checks exact field hashes and refuses two mounts or null source.
+node_pins = {
+    "client_sha256": D["nodeSha"],
+    "client_entrypoint_sha256": sha(D["epGood"]),
+    "node_sha256": D["nodeSha"],
+    "bwrap_sha256": bwrap_sha,
+}
+rec_fm = mk(
+    client_path=D["nodeBin"], client_entrypoint=D["epGood"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["fmOne"], findmnt_sha256=sha(D["fmOne"]),
+    store_parent=D["dir"], sandbox_args=base,
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)(node_pins, ProbeCtx(20.0))
+assert rec_fm["descriptor"]["filesystem_type"] == "ext4", rec_fm
+assert rec_fm["descriptor"]["filesystem_source_sha256"] == hashlib.sha256(b"/dev/fake0").hexdigest(), rec_fm
+assert rec_fm["descriptor"]["mount_options_sha256"] == hashlib.sha256(b"rw,relatime").hexdigest(), rec_fm
+
+for bad_fm_key in ("fmTwo", "fmNull"):
+    obs_fm_bad = mk(
+        client_path=D["nodeBin"], client_entrypoint=D["epGood"],
+        node_path=D["nodeBin"], bwrap_path=bwrap_path,
+        findmnt_path=D[bad_fm_key], findmnt_sha256=sha(D[bad_fm_key]),
+        store_parent=D["dir"], sandbox_args=base,
+        allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+    )
+    try:
+        obs_fm_bad(node_pins, ProbeCtx(20.0))
+    except ReceiptUnavailable:
+        pass
+    else:
+        raise AssertionError(f"bad findmnt accepted: {bad_fm_key}")
 
 print("OK")
 `, {
@@ -910,7 +992,11 @@ print("OK")
     clientScript: clientScriptPath,
     fakeClient,
     markedClient,
+    markedClientScript,
     markedFindmnt,
+    fmOne,
+    fmTwo,
+    fmNull,
   });
   assert.equal(out.trim(), "OK");
 });
@@ -1054,7 +1140,7 @@ obs_slp = mk(
     node_path=D["nodeBin"], bwrap_path=bwrap_path,
     store_parent=D["dir"],
     sandbox_args=(*base, "--ro-bind", D["sleeperScript"], D["sleeperScript"]),
-    allow_self_owned_client=True, allow_self_owned_node=True, timeout_s=0.4,
+    allow_self_owned_client=True, allow_self_owned_node=True, timeout_s=1.0,
 )
 slp_pins = {**pins, "client_sha256": sha(D["sleeper"])}
 rc = RecordingCtx(10.0)
