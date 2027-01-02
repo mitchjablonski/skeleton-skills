@@ -153,10 +153,11 @@ await import(${url("lib/strict-launcher-authority-worker.mjs")});
   return Object.assign(f, { extra });
 }
 
-test("the authority slot is empty, and nothing else in the product names the adapter or its worker", () => {
+test("the authority slot is empty, and only the unattached approval table names the adapter", () => {
   const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
   for (const file of ["lib/strict-launcher.py", "lib/strict-launcher-approve.py"]) assert.match(read(file), /"authority": None,/, file);
-  const own = ["lib/strict-launcher-authority.py", "lib/strict-launcher-authority-worker.mjs"];
+  const own = ["lib/strict-launcher-authority.py", "lib/strict-launcher-authority-worker.mjs",
+    "lib/strict-launcher-approval-table.py"]; // It builds the approval command's table. Nothing calls it.
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
       const file = path.relative(ROOT, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join("/");

@@ -26,6 +26,7 @@ _CONSOLE, _HISTORY = _load("console"), _load("history")
 _make_readiness, _make_listener = _load("readiness")["make_adapter"], _load("listener")["make_adapter"]
 _canonical = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))["is_canonical_abs"]
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_CAPTURE_PREFIX = 12  # What the page shows: CAPTURE_PREFIX_LENGTH in strict-decision-codes.mjs.
 
 # Exactly what the preflight publishes. The tests take that record from the adapter itself.
 _PREFLIGHT = {"schema", "runtimeFingerprintSha256", "runtimeReceipt", "node", "browser", "pins", "seccomp",
@@ -134,10 +135,13 @@ def _generation(context, history, authority):
     return generation
 
 
-def _console(opens):
+def _console(opens, terminal=None):
     def choose(context):
-        authority = _authority(context, opens, _history(context, opens)["selection"])
-        return {"stage": authority["stage"], "terminal": _CONSOLE["PrivateTerminal"].open}
+        selection = _history(context, opens)["selection"]
+        authority = _authority(context, opens, selection)
+        factory = _CONSOLE["PrivateTerminal"].open if terminal is None else terminal(
+            context, selection["captureVersion"][:_CAPTURE_PREFIX])
+        return {"stage": authority["stage"], "terminal": factory}
     return choose
 
 
@@ -174,10 +178,12 @@ def _wrap(make, choose):
     return adapter
 
 
-def make_selected(opens):
-    """The console, readiness and listener adapters for one command, or None."""
-    if type(opens) is not str or opens not in ("fill", "skeleton"):
+def make_selected(opens, terminal=None):
+    """The console, readiness and listener adapters for one command, or None.
+    terminal(context, capture) may wait for the person, then returns the factory for their
+    own terminal, or None to refuse. Without it the console gets one that nobody can see."""
+    if type(opens) is not str or opens not in ("fill", "skeleton") or not (terminal is None or callable(terminal)):
         return None
-    return Selected(_wrap(lambda select: _CONSOLE["make_console"](select), _console(opens)),
+    return Selected(_wrap(lambda select: _CONSOLE["make_console"](select), _console(opens, terminal)),
                     _wrap(_make_readiness, _readiness(opens)),
                     _wrap(_make_listener, _listener(opens)))
