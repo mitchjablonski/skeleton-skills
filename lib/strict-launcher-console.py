@@ -199,13 +199,13 @@ def _validate_terminal_tty(tty_file, *, acquire_ctty, excluded_roots):
 
 
 def _validate_console_fds(console_fds, terminal_fd, gate_read_fd):
-    if type(console_fds) is not tuple or len(console_fds) != 6:
+    if type(console_fds) is not tuple or len(console_fds) != 7:
         return False
     if any(type(fd) is not int or fd <= 2 for fd in console_fds):
         return False
     if type(gate_read_fd) is not int or gate_read_fd <= 2:
         return False
-    if len(set(console_fds)) != 6 or terminal_fd in console_fds:
+    if len(set(console_fds)) != 7 or terminal_fd in console_fds:
         return False
     if gate_read_fd == terminal_fd or gate_read_fd in console_fds:
         return False
@@ -216,6 +216,7 @@ def _validate_console_fds(console_fds, terminal_fd, gate_read_fd):
         (stat.S_ISFIFO, os.O_WRONLY), # restart (readiness) response write
         (stat.S_ISFIFO, os.O_RDONLY), # launch request read
         (stat.S_ISFIFO, os.O_WRONLY), # launch response write
+        (stat.S_ISFIFO, os.O_WRONLY), # confirmed end write
     )
     for fd, (check_kind, access_mode) in zip(console_fds, expected):
         try:
@@ -254,7 +255,8 @@ def _validate_generation(generation, stage, spawned_proc):
             return False
         if not _is_open_file(getattr(challenge, "reader", None)):
             return False
-    return True
+    end = getattr(generation, "end", None)
+    return callable(getattr(end, "final", None)) and _is_open_file(getattr(end, "reader", None))
 
 
 def _child_exited_non_destructive(proc):
@@ -479,7 +481,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
             return proc
 
         try:
-            generation = stage_fn(stage, launch_console, refresh=True, launch_check=True)
+            generation = stage_fn(stage, launch_console, refresh=True, launch_check=True, end_report=True)
         except _EvidenceInvalid:
             return _refuse("evidence-invalid")
         except _PinnedExecError as err:
@@ -546,6 +548,7 @@ def make_console(select=None, *, stage_console=None, worker=str(_WORKER)):
                             pass
 
         generation.accept_input = accept_input
+        context.watch_end(generation.end)
         context.publish(generation)
         return {"phase": "console", "ok": True}
 
