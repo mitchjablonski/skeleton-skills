@@ -33,7 +33,7 @@ export function temporary(t, name) {
 }
 
 // One enrolled session under its own store parent, and the host's pins for it.
-export function enroll(plan, sessionId, { approved = true } = {}) {
+export function enroll(plan, sessionId, { approved = true, caps = {} } = {}) {
   const source = path.join(plan.project, "plan.js");
   const observe = () => {
     const fd = fs.openSync(plan.project, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -49,7 +49,7 @@ export function enroll(plan, sessionId, { approved = true } = {}) {
     captures = createCaptureStore(layout.captures);
     captures.put(capture);
     authority = createHumanAuthorityStore(layout.authority, { state, policy: { policyVersion: HUMAN_AUTHORITY_POLICY,
-      roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10 } },
+      roundMismatchCap: 2, sessionMismatchCap: 4, commandCap: 20, authorityCap: 10, ...caps } },
     { captureStore: captures, observeUnderLock: observe, keyBytes: () => key });
     record = path.join(layout.authority, "human-authority.json");
     return true;

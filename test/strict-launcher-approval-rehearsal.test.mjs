@@ -278,6 +278,7 @@ def refused(session, phase, code, cleanup, *, status, kept, **how):
     assert session.kept == kept and (record()["status"], record()["selection"]) == (status, FIRST), (session.kept, record())
     files = [name for place in (D["scratch"], D["memory"]) for _, _, names in os.walk(place) for name in names]
     assert files == [], ("no file is kept, so no review address", files)
+    return err
 AFTER = {**FIRST, "phase": "fill", "revision": 1}
 `;
 
@@ -414,6 +415,30 @@ s = Session().start().ready()
 s.hear("approve " + ("0000-0000" if s.code != "0000-0000" else "1111-1111"), "1 attempt left")
 s.type("approve %s\r" % s.code)
 stopped(s, APPROVED, AFTER)
+`);
+});
+
+test("used-up codes: the next launch says so, asks nothing, and leaves the record closed and unchanged", t => {
+  rehearse(t, String.raw`
+s = Session().start().ready()
+wrong = "approve " + ("0000-0000" if s.code != "0000-0000" else "1111-1111")
+s.hear(wrong, "1 attempt left")
+s.hear(wrong, "This session accepts no more codes")
+s.close_terminal()
+stopped(s, NOT_APPROVED, FIRST)
+def files():
+    found = []
+    for name in (D["record"], D["plan"]["storeParent"] + "/history-v1/authority-v1/human-authority.json"):
+        with open(name, "rb") as file:
+            found.append((os.stat(name).st_ino, os.stat(name).st_mtime_ns, file.read()))
+    return found
+before, code = files(), s.code
+for _ in range(2):  # It is as true the next time.
+    s = Session()
+    err = refused(s, "history", "prerequisite-unavailable", "stopped", status="closed", kept=[])
+    assert err.startswith("The approval codes for this session are used up. Only a new session can be approved.\n"), err
+    assert code not in err and "again" not in err, err
+    assert s.text == "" and saved("window") is None and files() == before, (s.text, files(), before)
 `);
 });
 

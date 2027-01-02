@@ -46,11 +46,13 @@ _INSPECTED = {
     "not-closed": "evidence-invalid",
     "not-approved": "prerequisite-unavailable",
     "already-approved": "prerequisite-unavailable",
+    "codes-used-up": "prerequisite-unavailable",
 }
-# The refusal's code can't say which command to run, so this phase does.
+# The refusal's code can't say what to do next, so this phase does.
 _ADVICE = {
     "not-approved": b"This project's skeleton is not approved yet. Approve it with the approval-only command first.\n",
     "already-approved": b"This project's skeleton is already approved. Start an ordinary launch.\n",
+    "codes-used-up": b"The approval codes for this session are used up. Only a new session can be approved.\n",
 }
 # Refusals by "open" that hold no lease and leave nothing in doubt.
 _NOT_TAKEN = {

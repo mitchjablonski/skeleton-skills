@@ -151,6 +151,55 @@ test("a leftover lock, a saved stop request and a store that can't be read each 
   assert.equal(f.run(), EVIDENCE, "an ended session");
 });
 
+test("a session whose codes are used up refuses an approval by reading alone, whichever cap it reached", t => {
+  const miss = f => assert.equal(f.authority.verifyAndCommit({ action: "approve", requestId: "last", code: "00000000" }).kind, "mismatch");
+  const again = f => assert.equal(f.authority.recapture({ requestId: "last" }).changed, false);
+  for (const [cap, last] of [["roundMismatchCap", miss], ["sessionMismatchCap", miss], ["commandCap", again], ["authorityCap", again]]) {
+    const f = fixture(t, { approved: false, caps: { [cap]: 1 } }), steps = path.join(f.places.tools, "steps");
+    assert.equal(f.run(), "opened", `${cap}: one is left`);
+    last(f);
+    f.shim(`fs.appendFileSync(${JSON.stringify(steps)}, step + " ");`);
+    const before = [f.data.record, f.record].map(file => fs.readFileSync(file, "utf8"));
+    assert.equal(f.run(), UNAVAILABLE, cap);
+    assert.equal(fs.readFileSync(steps, "utf8"), "inspect ", "refused before it takes the lease");
+    assert.deepEqual([f.data.record, f.record].map(file => fs.readFileSync(file, "utf8")), before);
+  }
+});
+
+test("used-up codes hide no doubt, and nothing else is called used up", t => {
+  const f = fixture(t, { approved: false, caps: { roundMismatchCap: 1 } }), authority = path.join(f.root, "authority-v1");
+  f.authority.verifyAndCommit({ action: "approve", requestId: "last", code: "00000000" });
+  const lock = path.join(authority, ".authority-lock"), requests = path.join(f.places.store, "stop-requests-v1");
+  for (const [dir, inside] of [[lock], [requests, "a.request"]]) {
+    fs.mkdirSync(dir, { mode: 0o700 });
+    if (inside) fs.writeFileSync(path.join(dir, inside), "partial");
+    assert.equal(f.run(), UNKNOWN, dir);
+    fs.rmSync(dir, { recursive: true });
+  }
+  f.shim(`const list = fs.readdirSync;
+mock.method(fs, "readdirSync", (name, ...args) => {
+  if (name.endsWith("authority-v1")) throw Object.assign(Error(), { code: "EIO" });
+  return list(name, ...args);
+});`);
+  assert.equal(f.run(), UNKNOWN, "a failed read");
+  f.shim();
+  assert.equal(f.run(f.pins({ selection: { ...f.pin, revision: 1 } })), EVIDENCE, "another selection");
+  const saved = fs.readFileSync(f.record, "utf8"), changed = JSON.parse(saved);
+  changed.current.roundMismatchCount = 0;
+  fs.writeFileSync(f.record, JSON.stringify(changed) + "\n");
+  assert.equal(f.run(), EVIDENCE, "a count that its own commands contradict");
+  fs.writeFileSync(f.record, saved);
+  const lease = f.index.take({ selection: f.pin, projectIdentity: f.data.pins.projectIdentity, storeParent: f.places.store });
+  assert.equal(f.run(), EVIDENCE, "an open record");
+  assert.equal(f.index.close(lease, f.pin), true);
+  assert.equal(f.run(), UNAVAILABLE, "the control");
+  // An approved history whose record still says skeleton.
+  const moved = fixture(t, { approved: false }), { authorityInstanceId, ...state } = moved.pin;
+  const code = deriveHumanCode({ ...state, protocolVersion: 2, approvedVersion: null, approvedCaptureVersion: null }, "approve", key);
+  assert.equal(moved.authority.verifyAndCommit({ action: "approve", requestId: "approve", code }).kind, "committed");
+  assert.equal(moved.run(moved.pins({ selection: { ...moved.pin, phase: "fill", revision: 1 } })), EVIDENCE);
+});
+
 test("the mount must be the operator's approved one", t => {
   const f = fixture(t);
   f.shim(`state.observed = "/dev/other";`);
