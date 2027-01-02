@@ -135,7 +135,7 @@ class Process:
 final = {"skeleton": state("skeleton", 0), "fill": state("fill", 1), "other": state("fill", 0)}["${final}"]
 def ok(c):
     if c.phase == "history":
-        c.publish({"selection": {**first, "authorityInstanceId": "c" * 64}})
+        c.publish({"selection": {**first, "authorityInstanceId": "c" * 64}, "closeAt": lambda final: None})
     if c.phase == "authority":
         c.publish({"binding": state("skeleton", 0), "process": Process, "retire": lambda _: {
             "schema": "strict-launcher-authority-retirement/v1", "settled": True, "binding": final, "code": None}})

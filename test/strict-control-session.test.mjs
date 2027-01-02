@@ -61,3 +61,31 @@ test("the host session imports only its crypto and pure control layers", () => {
     assert.throws(() => checkImports(`import "${path}";\n${source}`));
   }
 });
+
+test("the end is reported once, before its text, and only after the authority confirmed it", async () => {
+  const at = "2026-11-14T03:00:00.000Z";
+  const run = async (replies, lines, options = {}) => {
+    const log = [];
+    const session = createControlSession({
+      write: text => log.push(text.trimEnd()),
+      onEnd: () => { log.push("END"); if (options.fail) throw new Error("pipe closed"); },
+      authority: { endSession: async ({ requestId }) => {
+        const reply = replies.shift();
+        if (options.hangup) void session.end();
+        return { ...reply, requestId };
+      } },
+    });
+    for (const line of lines) await session.push(Buffer.from(`${line}\r`));
+    return { log, session };
+  };
+  const revoked = { kind: "admissions-revoked", at };
+  const { log } = await run([{ kind: "unavailable" }, { kind: "journal-full" }, { ...revoked, at: "soon" }, revoked],
+    ["end", "no", "end", "yes", "end", "yes", "end", "yes", "end", "yes", "end", "status"]);
+  assert.equal(log.filter(line => line === "END").length, 1);
+  assert.match(log[log.indexOf("END") + 1], /^New decisions are now closed for this session, and the launcher has been asked/);
+  assert.ok(log.indexOf("END") > log.lastIndexOf(C.endUnknown));
+  assert.match(log[0], /^Close new decisions for this strict session and have the launcher stop the agent\?/);
+  await assert.rejects(run([revoked], ["end", "yes"], { fail: true }), /pipe closed/);
+  assert.deepEqual((await run([revoked], ["end", "yes"], { hangup: true })).log.filter(line => line === "END"), []);
+  assert.throws(() => createControlSession({ write() {}, authority: {}, onEnd: true }), TypeError);
+});

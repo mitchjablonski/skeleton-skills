@@ -40,6 +40,15 @@ def _started(pid):
     return int(fields[19])
 
 
+def _kill_all(helpers):
+    for process in helpers:
+        process.kill()  # Does nothing to one that was already reaped.
+
+
+def _all_gone(helpers):
+    return all(process.poll() is not None for process in helpers)
+
+
 class GatedNamespace:
     """The stop owner's handle, including while the wrapper is still starting."""
     def __init__(self, wrapper, gate):
@@ -111,7 +120,8 @@ def _selected(history, authority, generation, listener, readiness):
 
 def make_phases(host=None):
     """host.start returns a GatedNamespace immediately after spawn. host.verify
-    must pin its init and waiting worker and verify isolation under the phase deadline. host.exited
+    must pin its init and waiting worker and verify isolation under the phase deadline.
+    host.stop_store gives this launch's StopStore (strict-launcher-stop-store.py). host.exited
     must account for descendants independently, even on a failed start.
     host.retire settles the remaining writers after authority exit.
     Only history release closes the lease once every exit is proven.
@@ -185,17 +195,28 @@ def make_phases(host=None):
                 or not _alive(wrapper) or not live(generation)):
             return _result(context, "step-failed")
         ns.wrapper_started = _started(wrapper.pid)
+
+        def unready():
+            return (ns.init is None or ns.worker is None
+                    or ns.release_attempted is not False
+                    or generation.reconcile_history(history["enrollment"]) is not True
+                    or host.current(context, generation) is not True
+                    or workspace.capture_ready() is not True or not gate.bound_to(generation)
+                    or ns.wrapper is not wrapper or ns.wrapper_started != _started(wrapper.pid)
+                    or not _alive(wrapper) or not live(generation) or not ns.worker_current())
+
         # No wait, inspection or release until the launcher owns the child.
-        if (host.verify(context, ns) is not True or ns.init is None or ns.worker is None
-                or ns.release_attempted is not False
-                or generation.reconcile_history(history["enrollment"]) is not True
-                or host.current(context, generation) is not True
-                or workspace.capture_ready() is not True or not gate.bound_to(generation)
-                or ns.wrapper is not wrapper or ns.wrapper_started != _started(wrapper.pid)
-                or not _alive(wrapper) or not live(generation) or not ns.worker_current()):
+        if host.verify(context, ns) is not True or unready():
             return _result(context, "evidence-invalid")
-        if context.release_agent(ns.release) is not True or not live(generation):
-            return _result(context, "step-failed")
+        run.stops = host.stop_store(context)
+        # Owned before the first call. Until every helper is gone, teardown releases nothing.
+        context.own_child(lambda: run.stops.helpers, _kill_all, _all_gone, lasting=False)
+        # Every stop needs a registered generation. From the first byte sent until the
+        # client is released, any other end may leave one active, for an operator to settle.
+        with context.mutation():
+            if (type(run.stops.register(context.remaining())) is not int or unready()
+                    or context.release_agent(ns.release) is not True or not live(generation)):
+                raise RuntimeError("registered without a release")
         context.publish(run)
         return _result(context)
 
@@ -206,14 +227,20 @@ def make_phases(host=None):
         if not run.closed or run.handoff is not None:
             return _result(context, "evidence-invalid")
 
+        path = proof = None
+
         def request(namespace, started, deadline):
+            nonlocal path
             path = host.request_stop(namespace, started, deadline)
             if path not in ("graceful", "forced"):
                 raise RuntimeError("unproven stop disposition")
             return path
 
         def prove(namespace, deadline):
-            if host.prove(namespace, deadline) is not True:
+            nonlocal proof
+            proof = host.prove_finalization(namespace, deadline, _HANDOFF["FinalizationProof"],
+                                            _HANDOFF["FinalizationMember"])
+            if type(proof) is not _HANDOFF["FinalizationProof"] or proof.namespace is not namespace:
                 return False
             # The registered owner must reap and latch group exit first.
             # StopHandoff.wait() can then only read the cached return code.
@@ -237,7 +264,12 @@ def make_phases(host=None):
             receipt = handoff.stop_planned(run.namespace, request)
             # Check before intentional retirement. Peer loss forbids restart.
             run.can_restart = all(_alive(peer) for peer in run.peers)
-            if (not run.drain(context) or host.retire(context, run.generation) is not True
+            observed = _HANDOFF["generation_retirement"](
+                run.stops.context, run.stops.sequence, path, proof, run.namespace.wrapper.returncode,
+                time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+            # The tombstone follows the worker's settled history: it lets the next launch register.
+            if (not run.drain(context) or run.stops.retire(observed, context.remaining()) is not True
+                    or host.retire(context, run.generation) is not True
                     or context.remaining() <= 0):
                 raise RuntimeError("unsettled history")
         context.publish(receipt)
@@ -267,7 +299,7 @@ class _Fill:
         self.project = dict(history["projectIdentity"])
         self.captures = history["captures"]
         self.closed, self.can_restart = False, False
-        self.handoff, self.namespace = None, None
+        self.handoff, self.namespace, self.stops = None, None, None
 
     def drain(self, context):
         # A cached acknowledgement belongs to this worker only. Compare to

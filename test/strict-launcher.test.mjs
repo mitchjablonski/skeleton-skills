@@ -731,3 +731,89 @@ sys.exit(m["_finish"](rehearse({**steps(), "authority": ok, "console": waiting},
   assert.ok(!fs.existsSync(`/proc/${pid}`));
   assert.match(stderr, /^Launcher status unavailable during console\./);
 });
+
+test("a confirmed end stops the session, is fixed before stop runs, and rules out a restart", linux, () => {
+  python(String.raw`
+class End:
+    """Answers None until after seconds have passed, then answer."""
+    def __init__(self, answer, after=0):
+        self.answer, self.at, self.waits = answer, time.monotonic() + after, []
+    def poll(self, seconds=0):
+        return self.answer if time.monotonic() >= self.at else None
+    def final(self, seconds=0):
+        assert admission == ["closed"], "still open while the end is awaited"
+        self.waits.append(seconds)
+        until = time.monotonic() + seconds
+        while self.poll() is None and time.monotonic() < until:
+            time.sleep(0.01)
+        if self.answer == "raise":
+            raise OSError("pipe")
+        return self.poll() or "absent"
+seen, ends, admission = [], [], []
+def run(end, *, lost=False):
+    log.clear(); seen.clear(); ends.clear()
+    def console(c):
+        ends.append(end() if not ends else End("absent"))
+        c.watch_end(ends[-1])
+        for misuse in (lambda: c.watch_end(ends[-1]), c.session_end):
+            try:
+                misuse()
+            except RuntimeError:
+                continue
+            raise AssertionError("accepted")
+        return ok(c)
+    def agent(c):
+        admission[:] = ["open"]
+        c.own_admission(lambda: admission.__setitem__(0, "closed") is None)
+        child = start(c, "agent")
+        if lost or len(ends) > 1:
+            child.kill()
+        return ok(c)
+    def stop(c):
+        seen.append(c.session_end())
+        return ok(c)
+    def restart(c):
+        c.publish("proof")
+        return ok(c)
+    return rehearse(steps(console=console, agent=agent, stop=stop, restart=restart), restarts=1), list(seen)
+# The frame alone ends the session: no child was lost and no signal came.
+assert run(lambda: End("ended")) == (None, ["ended"]) and "restart" not in log, log
+assert run(lambda: End("invalid")) == (None, ["invalid"]) and "restart" not in log, log
+# The listener can go first. The frame then still counts, if it comes soon.
+assert run(lambda: End("ended", 1), lost=True) == (None, ["ended"]) and "restart" not in log, log
+assert 1 < ends[0].waits[0] < m["_CALL_SECONDS"], ends[0].waits
+assert run(lambda: End("ended", 60), lost=True) == (None, ["absent", "absent"]) and log.count("restart") == 1, log
+for odd in ("raise", "yes", True):
+    assert run(lambda: End(odd), lost=True) == (None, ["invalid"]) and "restart" not in log, (odd, log)
+def late(c):
+    c.watch_end(End("ended"))
+for other in ("readiness", "stop"):
+    check(rehearse(steps(**{other: late, "agent": lambda c: (start(c, "agent").kill(), ok(c))[1]})), other, "step-failed",
+          "stopped" if other == "readiness" else "unproven")
+`);
+});
+
+test("a signal never waits for an end, and takes one that is already there", linux, () => {
+  python(String.raw`
+for answer, expected in ((None, "absent"), ("ended", "ended")):
+    asked, seen = [], []
+    class End:
+        def poll(self, seconds=0):
+            return None
+        def final(self, seconds=0):
+            asked.append(seconds)
+            return answer or "absent"
+    def stop(c):
+        seen.append(c.session_end())
+        return ok(c)
+    supervisor = m["_Supervisor"](steps(console=lambda c: (c.watch_end(End()), ok(c))[1], stop=stop), m["_DEADLINES"])
+    real = supervisor.lost_child
+    def signalled():
+        if supervisor.phase == "agent" and supervisor.context is None:
+            supervisor.pending = True
+        return real()
+    supervisor.lost_child = signalled
+    assert supervisor.run(1) is None
+    assert (asked, seen) == ([0], [expected]), (asked, seen)
+`);
+});

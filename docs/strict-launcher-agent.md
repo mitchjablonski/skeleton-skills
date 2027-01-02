@@ -68,9 +68,41 @@ with the manifest, taken from the stored copy. Any refusal, including the
 deadline, returns None and leaves what was written. Never reuse that stage.
 `WorkspaceStage.bind_capture` measures the bytes again for admission.
 
-Interruptions are held from the worker's start until it is reaped. The
-phase's remaining time bounds the wait. Like the capture store, this does
-not defend against another process of the same user racing on the paths.
+Interruptions are held from the worker's start until it is reaped: for the
+phase's remaining time, and up to 2 seconds more after a SIGKILL. A worker
+that outlasts even that is left behind, so a refused stage may still have a
+writer. Like the capture store, this does not defend against another process
+of the same user racing on the paths.
+
+### Capturing the stopped stage
+
+`lib/strict-launcher-final-capture.py` provides `make_final_capture(node)`,
+the host's part of `retain_capture` for a finalizing stop. No slot uses it.
+It runs only with the stop owner's literal True from `exited(namespace)`,
+and it gets the stage only as the directory descriptor pinned before the
+agent started. The fixed worker `lib/strict-launcher-final-capture.mjs`
+inherits that descriptor by number and never opens the stage's path.
+
+The manifest is the approved capture's own path and mode list, read from
+the store. An added, removed or renamed file, an excluded folder such as
+`.git`, a link, a special file, a hard link, a changed file mode or a file
+whose markers changed its kind refuses with a fixed `FINAL_...` code.
+Nothing the agent wrote is reported. The worker then stores the capture
+with the capture store's own `put` and reads it back.
+
+It writes a marker line just before the store write. A timeout, kill or
+odd reply after that marker is an unknown outcome, never a failure that
+says nothing was saved. Without the marker, nothing reached the store.
+A worker that hasn't ended 2 seconds after SIGKILL is unknown too, and so
+is one whose pipe something else still holds open 2 seconds after that.
+
+A kill during the store write can leave that version with two links. The
+store then refuses every read and write of it, so trying again fails the
+same way until an operator removes the leftover temporary file.
+The worker checks files, not folders: an empty folder that the agent added
+isn't noticed. Publishing must not assume that the folders were checked.
+Only a captured version may go back to `record_finalization`, which
+expects the digest. Anything else leaves that callback unacknowledged.
 
 ### Handing off to the agent
 
@@ -92,6 +124,7 @@ The following synchronous operations belong to the trusted host.
 | `current(context, generation)` | Return literal true only with current runtime, enrollment, window and listener evidence for this generation. Maintain writer exclusion and detect loss through spawn. |
 | `start(generation, workspace)` | Spawn a wrapper with the client blocked and immediately return `GatedNamespace(wrapper, gate)`. Keep all pins through exec. If spawn raises, the host must close the gate and account for any child it created. |
 | `verify(context, namespace)` | After wrapper registration, pin the waiting init in `namespace.init`. Identify the trusted waiting stub and require `namespace.pin_worker(pid, pidfd)` to return true. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
+| `stop_store(context)` | Return this launch's own `StopStore` from `lib/strict-launcher-stop-store.py`, opened with the host's pin of the enrolled stop store. |
 | `terminate(namespace)`, `exited(namespace)` | Force physical cleanup without cooperation and independently account for the wrapper and all descendants. An unknown outcome must never count as proven exit. |
 
 The launcher registers the wrapper before it waits for evidence. Until
@@ -99,29 +132,56 @@ the wrapper start tick and init are pinned, `wrapper_started` and `init`
 can be `None`. The stop owner must handle partial startup and must refuse
 to certify exit if it cannot account for the namespace.
 
-The host retains the worker pidfd through stop and closes it after exit
-accounting. The namespace borrows it and exposes the immutable `worker`
+The host keeps the worker pidfd open through stop, and its stop owner closes
+it after exit accounting. The namespace borrows it and exposes the immutable `worker`
 pin for the stop owner. An unsuccessful start can leave either pin absent.
 A restart uses a new namespace and must establish both pins again.
 
 The host receives the phase deadline through `context.remaining()`. After
 verification the adapter rechecks the lease, current window and runtime,
-workspace digest, wrapper and worker identities and peer liveness. It marks the outcome
-uncertain **before** the one permitted `gate.release()` call. Inside that
-boundary the namespace checks the worker against the same init once more.
-Even if this last check refuses, the launcher retains evidence. An interruption
+workspace digest, wrapper and worker identities and peer liveness. It then
+registers this launch's stop receipt generation, while the client is still
+gated, and makes every one of those checks again right before the release.
+From before the registration on, the outcome counts as uncertain. There is
+one permitted `gate.release()` call. Right before it, the namespace checks the
+worker against the same init once more. Even if this last check refuses, the
+launcher retains evidence. An interruption
 or any answer except literal true prevents restart and retains evidence.
 Only a proven stop can settle a possible release. The launcher calls
 `gate.close()` even after a failed check. Closing an unreleased gate must
 deny execution. Close must return literal true for cleanup to be proven.
+
+### Registering the receipt generation
+
+`register()` claims the generation after the stored highest one in a single
+step under the stop store's lock. If any generation is active it refuses and
+writes nothing, even if that is the number it would have used: only the launch
+that registered a generation may use it. `registerGeneration(n)` would accept
+such a record, so the launcher never calls it. A launch refused before
+registration leaves no gap. Each launch asks once and never repeats a lost reply.
+It waits for as long as the phase has left, and sends nothing if that is over.
+A helper that was killed but is not gone, for example in a disk sync, stays owned
+by the launcher. If teardown can't prove its exit, cleanup is `unproven` and
+nothing is released.
+
+From then on, anything but a release reports `store-outcome-unknown`, and the
+launcher stops the gated sandbox without releasing it. Generation n may then
+stay active, and every later launch refuses. So does an unproven stop, or one
+with missing evidence or a lost tombstone reply. An operator must first verify
+that everything stopped and reconcile the history and the stop store, as
+after any unknown outcome. Then the host may retire n as `recovery-retired` with
+`openStrictStopReceiptRetirement`, whose reader must itself prove the exit.
+No tool does this yet, and no part of the launcher does it alone.
+Nothing creates the stop store or its pin at enrollment yet either.
 
 ## Stop and restart
 
 1. The launcher closes local admission before any stop callback. Keep the
    live approval intact. Durable `endSession` would revoke it.
 2. `StopHandoff` calls `request_stop(namespace, started, deadline)` for a
-   graceful or forced stop. `prove(namespace, deadline)` must independently
-   prove member exits and an empty namespace. Only the registered
+   graceful or forced stop. `prove_finalization(namespace, deadline, proof,
+   member)` must independently prove member exits and an empty namespace, and
+   return the handoff's `FinalizationProof` naming the init and the client. Only the registered
    `exited(namespace)` owner may reap the wrapper. It must record group exit
    and cache the return code before the handoff waits on the same handle.
    False means it still runs. None means its end isn't settled, for example
@@ -141,9 +201,12 @@ deny execution. Close must return literal true for cleanup to be proven.
    reconstructed from the selection saved at admission. The original worker
    must also have exited with status zero. This live-only contract cannot
    confirm an ended session.
-4. Only then does the host's `retire(context, generation)` settle the
+4. Then the stop store records the generation's `checkpoint-restart`
+   tombstone, from the same proof. It is not a receipt, names no capture and
+   publishes nothing. Without it nothing can restart.
+   Only then does the host's `retire(context, generation)` settle the
    remaining writers. The history release closes the durable lease. Only literal true acknowledges
-   success. Both retirements share one mutation and one deadline. A killed
+   success. All three steps share one mutation and one deadline. A killed
    writer, failed close or lost answer leaves the outcome unknown and the
    evidence retained.
 5. A lost control peer ends the session even after a clean stop. The launcher
@@ -166,6 +229,10 @@ workspace)` before it returns the handle, with interruptions held. The init
 pin is `InitPin(pid, pidfd, started, pid_namespace, since)`, set by `verify`.
 `verify` must build it from `owner.InitPin`: each load of the file has its
 own class, and a pin of another class is refused. Codex may still change its shape.
+The client's pin is `namespace.worker`, with the fields `pid`, `pidfd`,
+`started` and `namespace_pid`. Only `namespace.pin_worker` sets it, before the
+client can do any work. Once pinned, both pidfds belong to the stop owner.
+Nobody else may close them. A pidfd that `pin_worker` refused stays the host's.
 
 - `exited` is the only reaper. It answers False while the wrapper runs. It
   answers None while the init's pidfd hasn't reported exit or the pid
@@ -177,16 +244,28 @@ own class, and a pin of another class is refused. Codex may still change its sha
   reached and the stop stays unproven. Once exit is latched it does nothing,
   because after `retire` the pidfd number may belong to something else. If
   the init signal fails, it still signals the wrapper, then reports the error.
-- `request_stop` sends SIGTERM through the init's pidfd. It answers
+- `request_stop` sends SIGTERM through the client's pidfd, or through the
+  init's without a client pin. It answers
   "graceful" only if exit is proven within the grace period, otherwise it
-  forces the stop and answers "forced". A PID 1 without a handler ignores
-  SIGTERM, so forced is the usual answer.
+  forces the stop through the init and answers "forced". A PID 1 without a
+  handler ignores SIGTERM, so without a client pin forced is the usual answer.
 - `prove` waits for the init's exit and an empty namespace by the deadline.
   It never reaps.
-- `retire(context, generation)` needs the latched exit. It closes the init's
-  pidfd and releases the stage pins, once. It does not close the lease: only
+- `prove_finalization(namespace, deadline, proof, member)` needs everything
+  `prove` needs, the client's pin and its own exit, and the wrapper's start
+  tick. It returns the handoff's `FinalizationProof` with the members `init`
+  and `worker`, or None. Without a client pin it is always None, so the stop
+  settles nothing. A client that ends on
+  SIGTERM with a nonzero status is a graceful stop that the receipt format
+  refuses, so that stop can't be finalized. A tombstone accepts it.
+- `retire(context, generation)` needs the latched exit. It closes the pinned
+  pidfds and releases the stage pins, once. It does not close the lease: only
   the history release does, after every exit is proven. After it,
   `request_stop` and `prove` refuse.
+- `discard(namespace)` closes the same pidfds for a launch that failed before
+  `retire`. `verify` must register it with `context.own_stream` before it pins,
+  so that the launcher calls it after every exit is proven. Whichever of the two
+  runs first closes them. The other closes nothing.
 - `current` is literal true only when each trusted observer (runtime, review
   window, listener) answers literal true.
 

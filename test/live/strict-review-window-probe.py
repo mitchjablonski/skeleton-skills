@@ -608,16 +608,17 @@ def _scenarios(node, chrome, base, disk, BP, B, display, out, checks, make_displ
 
         def agent(context):
             scope = context.published("browser").process.pid
-            # Asked again each time: helpers may still be starting.
-            look = lambda: review_window(inventory(server.x, server.resource), BP["family"](scope))[0] == "one"
-            found = _wait(look, 5)
-            family = BP["family"](scope)
-            windows = inventory(server.x, server.resource)
-            seen["windows"] = public(windows)
-            seen["rule"] = review_window(windows, family)[0]
-            seen["family"] = sorted(family)
+            last = {}
+
+            def look():  # Asked again each time: helpers may still be starting.
+                family, windows = BP["family"](scope), inventory(server.x, server.resource)
+                last.update(family=family, windows=windows)
+                last["rule"], last["window"] = review_window(windows, family)
+                return last["rule"] == "one"
+            found = _wait(look, 5)  # What is reported and used is the observation that answered.
+            seen.update(windows=public(last["windows"]), rule=last["rule"], family=sorted(last["family"]))
             if found:
-                seen.update(during(scope, family, review_window(windows, family)[1]) or {})
+                seen.update(during(scope, last["family"], last["window"]) or {})
             return {"phase": context.phase, "ok": False, "code": "prerequisite-unavailable"}
         seen["result"] = probe.run(adapter, agent)
         signals.check()  # The launcher may have handled a stop signal: end here, cleaned up.

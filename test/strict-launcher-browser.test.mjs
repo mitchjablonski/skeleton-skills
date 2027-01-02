@@ -221,13 +221,14 @@ const python = (given, code) => {
   assert.deepEqual([result.stdout, result.stderr], ["done\n", ""]);
 };
 
-test("the browser slot is empty and nothing else in the product names the adapter", () => {
+test("the browser slot is empty and only the unattached approval table names the adapter", () => {
   const read = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
   assert.match(read("lib/strict-launcher.py"), /"browser": None,/);
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
       const file = path.join(entry.parentPath ?? entry.path, entry.name);
-      if (entry.isFile() && entry.name !== "strict-launcher-browser.py") assert.ok(!fs.readFileSync(file, "utf8").includes("strict-launcher-browser"), file);
+      // The approval command's table builder asks for the window. Nothing calls it.
+      if (entry.isFile() && !["strict-launcher-browser.py", "strict-launcher-approval-table.py"].includes(entry.name)) assert.ok(!fs.readFileSync(file, "utf8").includes("strict-launcher-browser"), file);
     }
   }
   const source = read("lib/strict-launcher-browser.py");
@@ -1037,6 +1038,7 @@ while True:
             open(path, "w").close()
         except OSError:
             pass
+    time.sleep(0.001)  # Without it, on a busy disk, it now and then wins every round for 5 seconds.
 """
 writer = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-c", code, own], stdout=subprocess.PIPE)
 try:
@@ -1065,13 +1067,13 @@ m["rehearse_launcher"].__globals__["_DEADLINES"]["agent"] = 60
 launch(agent)`), { cwd: ROOT, env: {}, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
   const started = JSON.parse(String((await once(child.stdout, "data"))[0]));
-  const running = () => started.filter((pid) => { try { return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } });
+  const running = () => started.filter((pid) => { try { return !/\) [ZX] /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } });
   assert.equal(running().length, 3);
   child.kill("SIGKILL");
   await once(child, "exit");
   const deadline = performance.now() + 8000;
-  while (running().length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
-  const left = running();
+  let left;
+  while ((left = running()).length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
   for (const pid of left) process.kill(pid, "SIGKILL"); // started by this test
   assert.deepEqual(left, []);
   while (fs.readdirSync(path.join(given.base, "private")).length && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
