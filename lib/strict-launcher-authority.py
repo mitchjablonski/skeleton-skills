@@ -146,6 +146,16 @@ def _is_binding(value):
     return type(value) is dict and set(value) == _STATE_KEYS
 
 
+def _opened(binding, opens, selection):
+    """Exactly the state this selection opens. False equals 0 in Python, so the
+    two numbers need their own type checks."""
+    approved = (None, None) if opens == "skeleton" else (selection["reviewVersion"], selection["captureVersion"])
+    return (_is_binding(binding) and binding == {
+                **{name: selection[name] for name in _SELECTED}, "protocolVersion": 2,
+                "approvedVersion": approved[0], "approvedCaptureVersion": approved[1]}
+            and type(binding["protocolVersion"]) is int and type(binding["revision"]) is int)
+
+
 def _open_pipe():
     read_fd, write_fd = os.pipe()
     os.set_blocking(write_fd, False)  # A listener that stops reading must never block a commit.
@@ -161,7 +171,10 @@ def _close_both(files):
 def make_authority(opens="fill", *, worker=_WORKER):
     """`opens` is the only phase a selection may be in: "fill" for an ordinary launch,
     "skeleton" for the approval command. Each command's table fixes it, never an input.
-    Everything else comes from the earlier phases. `worker` is for tests."""
+    The approval command's authority also publishes `approvalPipe`: the read end of a
+    pipe on which the worker writes one opening for the listener, then closes its end.
+    This process never reads it. Everything else comes from the earlier phases.
+    `worker` is for tests. After Codex's rehearsal branch, codex/rehearse-75-combined."""
     def adapter(context):
         def refuse(code):
             return {"phase": "authority", "ok": False, "code": code}
@@ -197,6 +210,11 @@ def make_authority(opens="fill", *, worker=_WORKER):
             if not project.enrolled:
                 return refuse("evidence-invalid")
         inherited = () if project is None else (project.fd,)
+        opening = None
+        if project is not None:
+            # Made before the worker, so only it and the listener ever hold an end.
+            opening, sender = context.own_stream(_open_pipe, _close_both)
+            inherited += (sender.fileno(),)
 
         # Made first, so no commit can fall between the binding and the first update.
         updates, writer = context.own_stream(_open_pipe, _close_both)
@@ -233,17 +251,22 @@ def make_authority(opens="fill", *, worker=_WORKER):
         if project is not None:
             request["project"] = project.fd
             project.close()  # Only the worker's copy is left, under the same number.
+            request["opening"] = sender.fileno()
+            sender.close()  # Only the worker can write it now. The listener sees its close.
 
         try:
             # Opening takes the store's locks and syncs. Any other end leaves that unknown.
             with context.mutation():
                 binding = owned.open(request, context.remaining())
-                if not _is_binding(binding) or any(binding[name] != selection[name] for name in _SELECTED):
+                if not _opened(binding, opens, selection):
                     raise RuntimeError("the authority opened another state")
         except Exception:
             return refuse("store-outcome-unknown")
-        context.publish({"schema": SCHEMA, "process": owned.process, "stage": staged, "binding": binding,
-                         "updates": updates, "retire": owned.retire})
+        published = {"schema": SCHEMA, "process": owned.process, "stage": staged, "binding": binding,
+                     "updates": updates, "retire": owned.retire}
+        if opening is not None:
+            published["approvalPipe"] = opening
+        context.publish(published)
         return {"phase": "authority", "ok": True}
 
     return adapter
