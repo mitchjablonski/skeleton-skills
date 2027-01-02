@@ -135,8 +135,11 @@ for opens in ("fill", "skeleton"):
         case("no opening", lambda v: v["authority"].pop("approvalPipe"))
         case("opening is updates", lambda v: v["authority"].__setitem__("approvalPipe", v["authority"]["updates"]))
         case("opening number", lambda v: v["authority"].__setitem__("approvalPipe", 3))
+        case("no closeAt", lambda v: v["history"].pop("closeAt"))
+        case("closeAt not callable", lambda v: v["history"].__setitem__("closeAt", None))
     else:
         case("opening on a fill", lambda v: v["authority"].__setitem__("approvalPipe", reader()))
+        case("closeAt on a fill", lambda v: v["history"].__setitem__("closeAt", lambda final: None))
     case("console without authority", lambda v: v.pop("authority"), m["_console"](opens))
     case("console ignores preflight", lambda v: v.pop("preflight"), m["_console"](opens))
     case("readiness ignores preflight", lambda v: v.pop("preflight"), m["_readiness"](opens))
