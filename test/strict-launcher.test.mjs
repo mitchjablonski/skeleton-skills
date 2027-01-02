@@ -536,6 +536,122 @@ check(rehearse(steps(preflight=lambda c: start(c, "probe", lasting=False).kill()
 `);
 });
 
+test("the person's terminal is put back last, also after an unproven exit, and never changes the result", linux, () => {
+  python(String.raw`
+import termios, tty
+master, slave = os.openpty()
+cooked = termios.tcgetattr(slave)
+def borrowed(restore, *, proven=True):
+    """A raw terminal beside everything else that a launch can hold."""
+    def console(c):
+        if restore:
+            c.restores_terminal(restore)
+        tty.setraw(slave)
+        c.own_stream(lambda: "terminal", lambda _: log.append("close:terminal") or True)
+        start(c, "console", exited=None if proven else lambda child: None)
+        return ok(c)
+    return console
+def put_back():
+    log.append("restore")
+    termios.tcsetattr(slave, termios.TCSANOW, cooked)
+def run(restore, *, proven=True, **changes):
+    log.clear()
+    termios.tcsetattr(slave, termios.TCSANOW, cooked)
+    result = rehearse(steps(console=borrowed(restore, proven=proven), **{"readiness": fail, **changes}), exit_seconds=0.5)
+    for pid in pids:  # The launcher couldn't say that this one exited.
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+    return result, termios.tcgetattr(slave) == cooked
+unproven = refusal("readiness", "step-failed", "unproven")
+assert run(None, proven=False) == (unproven, False), "the control: without it the terminal stays raw"
+assert run(put_back, proven=False) == (unproven, True), log
+assert log[-1] == "restore" and log.count("restore") == 1 and {"stop:console", "stop:authority"} <= set(log), log
+assert not any(event.startswith(("close:terminal", "remove:")) for event in log), "nothing else is released"
+
+# After a proven exit too, behind every release. A kept scratch stays kept.
+assert run(put_back) == (refusal("readiness", "step-failed", "stopped"), True)
+assert log[-3:] == ["close:terminal", "remove:scratch", "restore"], log
+opened = lambda c: c.accept_input(lambda: True) and ok(c)
+assert run(put_back, readiness=opened, listener=fail) == (refusal("listener", "store-outcome-unknown", "retained"), True)
+assert log[-2:] == ["close:terminal", "restore"], log
+# Also when admission couldn't be closed, and when acquiring it failed halfway.
+assert run(put_back, readiness=lambda c: c.own_admission(lambda: False) or fail(c)) == (unproven, True) and log[-1] == "restore"
+def halfway(c):
+    c.restores_terminal(put_back)
+    def acquire():
+        tty.setraw(slave)
+        raise OSError
+    c.own_stream(acquire, print)
+log.clear()
+check(rehearse(steps(console=halfway)), "console", "step-failed", "unproven")
+assert termios.tcgetattr(slave) == cooked and log[-1] == "restore", log
+
+# Whatever it does, the report is the same. It has as long as any other release.
+def leave():
+    raise SystemExit(0)
+bad = {"raises": lambda: fail(None), "says no": lambda: False, "says yes": lambda: True, "leaves": leave,
+       "a signal": signal_self, "hangs": lambda: time.sleep(30)}
+for name, restore in bad.items():
+    began = time.monotonic()
+    assert run(restore, proven=False)[0] == unproven, name
+    assert run(restore)[0] == refusal("readiness", "step-failed", "stopped"), name
+    assert time.monotonic() - began < 15, name
+
+# Also from the background of the person's own terminal, where a plain change stops the process.
+def background(act):
+    """act() in a background process group of a session on this terminal: how it ended."""
+    leader = os.fork()
+    if leader == 0:
+        os.setsid()
+        os.close(os.open(os.ttyname(slave), os.O_RDWR))  # Its controlling terminal.
+        tty.setraw(slave)
+        worker = os.fork()
+        if worker == 0:
+            os.setpgid(0, 0)
+            try:
+                act()
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+        _, status = os.waitpid(worker, os.WUNTRACED)
+        if os.WIFSTOPPED(status):
+            os.kill(worker, signal.SIGKILL)
+            os.waitpid(worker, 0)
+            os._exit(7)
+        os._exit(os.WEXITSTATUS(status))
+    return os.WEXITSTATUS(os.waitpid(leader, 0)[1])
+def behind(c):
+    c.restores_terminal(put_back)
+    c.own_child(object, lambda _: None, lambda _: None)
+    return ok(c)
+def launch():
+    assert rehearse(steps(console=behind, readiness=fail), exit_seconds=0.3) == unproven
+    assert termios.tcgetattr(slave) == cooked
+    assert signal.SIGTTOU not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+assert background(put_back) == 7, "the control: it stops"
+assert background(launch) == 0
+
+# One per launch, from the console phase, as a function. Each refusal changes nothing else.
+for phase in ("directories", "history", "authority", "readiness", "browser", "stop"):
+    result = rehearse(steps(**{phase: lambda c: c.restores_terminal(put_back) or ok(c), "agent": lambda c: start(c, "agent").kill() or ok(c)}))
+    assert result["phase"] == phase and result["code"] == "step-failed", (phase, result)
+for wrong in (None, True, "restore"):
+    check(rehearse(steps(console=lambda c: c.restores_terminal(wrong) or ok(c))), "console", "step-failed", "stopped")
+log.clear()
+twice = lambda c: c.restores_terminal(put_back) or c.restores_terminal(print) or ok(c)
+check(rehearse(steps(console=twice)), "console", "step-failed", "stopped")
+assert log.count("restore") == 1, "the first one still counts"
+# A clean end and a restart: each launch puts back its own, once.
+log.clear()
+again = lambda c: c.restores_terminal(put_back) or ok(c)
+ends = lambda c: start(c, "agent").kill() or ok(c)
+assert rehearse(steps(console=again, agent=ends, restart=lambda c: c.publish("proof") or ok(c)), restarts=1) is None
+assert log.count("restore") == 2 and log[-1] == "restore", log
+`);
+});
+
 test("unacknowledged writes, human waits and stale contexts", linux, () => {
   python(String.raw`
 def write(c, inside):
@@ -614,4 +730,90 @@ sys.exit(m["_finish"](rehearse({**steps(), "authority": ok, "console": waiting},
   assert.deepEqual(await once(child, "close"), [1, null]);
   assert.ok(!fs.existsSync(`/proc/${pid}`));
   assert.match(stderr, /^Launcher status unavailable during console\./);
+});
+
+test("a confirmed end stops the session, is fixed before stop runs, and rules out a restart", linux, () => {
+  python(String.raw`
+class End:
+    """Answers None until after seconds have passed, then answer."""
+    def __init__(self, answer, after=0):
+        self.answer, self.at, self.waits = answer, time.monotonic() + after, []
+    def poll(self, seconds=0):
+        return self.answer if time.monotonic() >= self.at else None
+    def final(self, seconds=0):
+        assert admission == ["closed"], "still open while the end is awaited"
+        self.waits.append(seconds)
+        until = time.monotonic() + seconds
+        while self.poll() is None and time.monotonic() < until:
+            time.sleep(0.01)
+        if self.answer == "raise":
+            raise OSError("pipe")
+        return self.poll() or "absent"
+seen, ends, admission = [], [], []
+def run(end, *, lost=False):
+    log.clear(); seen.clear(); ends.clear()
+    def console(c):
+        ends.append(end() if not ends else End("absent"))
+        c.watch_end(ends[-1])
+        for misuse in (lambda: c.watch_end(ends[-1]), c.session_end):
+            try:
+                misuse()
+            except RuntimeError:
+                continue
+            raise AssertionError("accepted")
+        return ok(c)
+    def agent(c):
+        admission[:] = ["open"]
+        c.own_admission(lambda: admission.__setitem__(0, "closed") is None)
+        child = start(c, "agent")
+        if lost or len(ends) > 1:
+            child.kill()
+        return ok(c)
+    def stop(c):
+        seen.append(c.session_end())
+        return ok(c)
+    def restart(c):
+        c.publish("proof")
+        return ok(c)
+    return rehearse(steps(console=console, agent=agent, stop=stop, restart=restart), restarts=1), list(seen)
+# The frame alone ends the session: no child was lost and no signal came.
+assert run(lambda: End("ended")) == (None, ["ended"]) and "restart" not in log, log
+assert run(lambda: End("invalid")) == (None, ["invalid"]) and "restart" not in log, log
+# The listener can go first. The frame then still counts, if it comes soon.
+assert run(lambda: End("ended", 1), lost=True) == (None, ["ended"]) and "restart" not in log, log
+assert 1 < ends[0].waits[0] < m["_CALL_SECONDS"], ends[0].waits
+assert run(lambda: End("ended", 60), lost=True) == (None, ["absent", "absent"]) and log.count("restart") == 1, log
+for odd in ("raise", "yes", True):
+    assert run(lambda: End(odd), lost=True) == (None, ["invalid"]) and "restart" not in log, (odd, log)
+def late(c):
+    c.watch_end(End("ended"))
+for other in ("readiness", "stop"):
+    check(rehearse(steps(**{other: late, "agent": lambda c: (start(c, "agent").kill(), ok(c))[1]})), other, "step-failed",
+          "stopped" if other == "readiness" else "unproven")
+`);
+});
+
+test("a signal never waits for an end, and takes one that is already there", linux, () => {
+  python(String.raw`
+for answer, expected in ((None, "absent"), ("ended", "ended")):
+    asked, seen = [], []
+    class End:
+        def poll(self, seconds=0):
+            return None
+        def final(self, seconds=0):
+            asked.append(seconds)
+            return answer or "absent"
+    def stop(c):
+        seen.append(c.session_end())
+        return ok(c)
+    supervisor = m["_Supervisor"](steps(console=lambda c: (c.watch_end(End()), ok(c))[1], stop=stop), m["_DEADLINES"])
+    real = supervisor.lost_child
+    def signalled():
+        if supervisor.phase == "agent" and supervisor.context is None:
+            supervisor.pending = True
+        return real()
+    supervisor.lost_child = signalled
+    assert supervisor.run(1) is None
+    assert (asked, seen) == ([0], [expected]), (asked, seen)
+`);
 });

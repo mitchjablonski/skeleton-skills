@@ -221,13 +221,14 @@ const python = (given, code) => {
   assert.deepEqual([result.stdout, result.stderr], ["done\n", ""]);
 };
 
-test("the browser slot is empty and nothing else in the product names the adapter", () => {
+test("the browser slot is empty and only the unattached approval table names the adapter", () => {
   const read = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
   assert.match(read("lib/strict-launcher.py"), /"browser": None,/);
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
       const file = path.join(entry.parentPath ?? entry.path, entry.name);
-      if (entry.isFile() && entry.name !== "strict-launcher-browser.py") assert.ok(!fs.readFileSync(file, "utf8").includes("strict-launcher-browser"), file);
+      // The approval command's table builder asks for the window. Nothing calls it.
+      if (entry.isFile() && !["strict-launcher-browser.py", "strict-launcher-approval-table.py"].includes(entry.name)) assert.ok(!fs.readFileSync(file, "utf8").includes("strict-launcher-browser"), file);
     }
   }
   const source = read("lib/strict-launcher-browser.py");
@@ -373,7 +374,7 @@ make = b["make_window_adapter"]
 fake_seat = lambda *args, **how: seats.append((args, how)) or made_up
 b["_SEAT"]["Seat"] = fake_seat
 seats, made_up = [], type("MadeUp", (), {"check": lambda self: None})()  # The real one would look at this machine.
-assert str(inspect.signature(b["make_adapter"])) == "()" and str(inspect.signature(make)) == "(phrase)"
+assert str(inspect.signature(b["make_adapter"])) == "()" and str(inspect.signature(make)) == "(phrase, seat=None)" and str(inspect.signature(b["make_seat"])) == "()"
 check(launch(browser_phase=make(phrase)), "browser", "step-failed")
 assert asked == [":0"] and seats == [((), {})], "both are fixed: no caller names them"
 # Nor does the environment choose one, whether it is read on loading or later.

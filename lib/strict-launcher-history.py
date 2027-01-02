@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import runpy
 import signal
+import sys
 import time
 
 _LIB = Path(__file__).resolve().parent
@@ -43,6 +44,13 @@ _INSPECTED = {
     "other-selection": "evidence-invalid",
     "not-enrolled": "prerequisite-unavailable",
     "not-closed": "evidence-invalid",
+    "not-approved": "prerequisite-unavailable",
+    "already-approved": "prerequisite-unavailable",
+}
+# The refusal's code can't say which command to run, so this phase does.
+_ADVICE = {
+    "not-approved": b"This project's skeleton is not approved yet. Approve it with the approval-only command first.\n",
+    "already-approved": b"This project's skeleton is already approved. Start an ordinary launch.\n",
 }
 # Refusals by "open" that hold no lease and leave nothing in doubt.
 _NOT_TAKEN = {
@@ -148,12 +156,23 @@ class _OwnTime:
             return False
 
 
-def make_history(pins=None, *, helper=_HELPER):
+def _advise(text):
+    """One write with nothing buffered, so a closed terminal can't change the exit code."""
+    if sys.stderr is not None:  # Otherwise 2 may be another file.
+        try:
+            os.write(2, text)
+        except OSError:
+            pass
+
+
+def make_history(pins=None, *, opens="fill", helper=_HELPER):
     """pins(context) returns exactly `selection`, the eight fields reopenSelectedHistory
     takes; `projectIdentity`, the enrolled project directory's path, dev and ino; and
     `enrollmentIndex`, the host's one directory of project enrollment records. The lease is
     taken only if the project's record holds the same selection, identity and store.
-    `helper` is for tests."""
+    `opens` is the only phase a closed record may be in, fixed by each command's table.
+    The release closes the record at the selection it opened. With "skeleton", for the
+    approval command, the stop phase replaces that through closeAt(). `helper` is for tests."""
     def adapter(context):
         def refuse(code):
             return {"phase": "history", "ok": False, "code": code}
@@ -191,7 +210,7 @@ def make_history(pins=None, *, helper=_HELPER):
             returncode, stdout, _stderr = _run_pinned_helper(
                 context, node["path"], node["sha256"], [helper],
                 stdin_bytes=json.dumps({"step": step, "plan": plan, "selection": selection,
-                                        "projectIdentity": identity, "directory": index, **more}).encode("utf-8"),
+                                        "projectIdentity": identity, "directory": index, "opens": opens, **more}).encode("utf-8"),
                 excluded_roots=(*private, index), allow_self_owned=node.get("allowSelfOwned", False))
             reply = json.loads(stdout) if returncode == 0 else None
             if type(reply) not in (str, dict):
@@ -208,14 +227,24 @@ def make_history(pins=None, *, helper=_HELPER):
                     and _valid_stop(value["savedStop"], (*private, index)))
 
         doubted = []
+        # What the release closes at: the last one. The launcher runs no release after a refusal
+        # once input has opened, nor after a failed stop. So while only the first one is here,
+        # no command can have reached the authority, or stop gave no other state.
+        final = [selection]
+
+        def close_at(settled):
+            """The approval command's stop phase calls this once, with what the authority proved."""
+            if len(final) > 1 or not _valid_selection(settled):
+                raise RuntimeError("final selection refused")
+            final.append(dict(settled))
 
         helpers = []  # Every later helper of this launch, kept before it starts.
 
-        def ask_later(step, seconds, lease):
+        def ask_later(step, seconds, lease, **more):
             own_time = _OwnTime(seconds)
             helpers.append(own_time)
             try:
-                return ask(step, own_time, lease=lease)
+                return ask(step, own_time, lease=lease, **more)
             finally:
                 own_time.finish()
 
@@ -239,7 +268,7 @@ def make_history(pins=None, *, helper=_HELPER):
             closed = False
             if not doubted:
                 try:
-                    closed = ask_later("close", _RELEASE_SECONDS, lease) == "closed"
+                    closed = ask_later("close", _RELEASE_SECONDS, lease, final=final[-1]) == "closed"
                 except Exception:
                     pass
             # False tells the launcher that no helper of this launch is left. Any other answer
@@ -251,6 +280,8 @@ def make_history(pins=None, *, helper=_HELPER):
         except _PinnedExecError as error:
             return refuse(error.code)
         if type(found) is str and found in _INSPECTED:
+            if found in _ADVICE:
+                _advise(_ADVICE[found])
             return refuse(_INSPECTED[found])
         _UNSETTLED.add(root)
         if not _exact(found, ("earlier",)):
@@ -291,6 +322,7 @@ def make_history(pins=None, *, helper=_HELPER):
             "lease": json.loads(json.dumps(opened["lease"])),
             "enrollmentIndex": index,
             "holdsLease": holds_lease,
+            **({} if opens == "fill" else {"closeAt": close_at}),
         })
         return {"phase": "history", "ok": True}
 
@@ -299,3 +331,4 @@ def make_history(pins=None, *, helper=_HELPER):
 
 # Default slot: always refuses, because the host gives no pins.
 history = make_history()
+approval_history = make_history(opens="skeleton")

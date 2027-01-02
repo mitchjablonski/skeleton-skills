@@ -1,8 +1,7 @@
 """The agent host's stop owner for #75. Disabled: no launcher slot uses it.
 
-Supplies `current`, `terminate`, `exited`, `request_stop`, `prove` and
-`retire` for make_phases(host), and `prove_finalization` for a finalizing
-stop, which nothing calls yet. The host's `start` registers each
+Supplies `current`, `terminate`, `exited`, `request_stop`,
+`prove_finalization` and `retire` for make_phases(host). The host's `start` registers each
 GatedNamespace with `own` before it returns it. `exited` is the only reaper.
 Until `ns.init` holds an InitPin, no exit can be proven and the stop stays
 unproven. The lease is not ours: only the history release closes it.
