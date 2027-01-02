@@ -649,10 +649,20 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
             return namespace.wrapper.poll() is not None
         def request_stop(self, namespace, begun, deadline):
             return "graceful"
-        def final_capture(self, c, exit_proven, stage, captures, approved):
+        def final_capture(self, c, exit_proven, stage, captures, approved, *, helpers):
             times["captured"] = True
             assert exit_proven is True and namespace_gone(started)
-            return final(c, exit_proven, stage, captures, "0" * 64 if how.get("other_capture") else approved)
+            if how.get("slow_capture"):
+                # Its kill doesn't land in time, as in a disk sync. The launcher's own does.
+                worker = os.path.dirname(D["stops"]["worker"]) + "/slow-capture.mjs"
+                with open(worker, "w") as file:
+                    file.write("setTimeout(() => {}, 60000);")
+                slow = runpy.run_path("lib/strict-launcher-final-capture.py")["make_final_capture"](D["node"]["path"], worker=worker)
+                slow.__globals__["_end"] = lambda child: False
+                found = slow(types.SimpleNamespace(remaining=lambda: 0.5), exit_proven, stage, captures, approved, helpers=helpers)
+                assert found == {"outcome": "unknown"} and len(helpers) == 1 and helpers[0].poll() is None
+                return found
+            return final(c, exit_proven, stage, captures, "0" * 64 if how.get("other_capture") else approved, helpers=helpers)
         def prove_finalization(self, namespace, deadline, proof, member):
             times.setdefault("proof", deadline - time.monotonic())
             if how.get("no_client"):
@@ -748,7 +758,7 @@ result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}$
   };
   const done = run("both");
   // The lease stays open, so the launcher can't call this clean, though the receipt is there.
-  assert.deepEqual([done.found.slice(0, 2), done.started, done.lease], [["stop", "store-outcome-unknown"], 1, "open"]);
+  assert.deepEqual([done.found, done.started, done.lease], [["stop", "store-outcome-unknown", "retained"], 1, "open"]);
   assert.deepEqual([done.generations, done.requests], [[1, null, 1, 0], 1]);
   const [receipt] = done.receipts;
   assert.deepEqual([receipt.stopKind, receipt.generationSequence, receipt.members.map(m => m.role)],
@@ -761,8 +771,12 @@ result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}$
   assert.equal(checkProtectedStopReceipt(done.f.plan, instance, kept.subarray(65)), "history-checked");
 
   const nothing = [1, 1, 0, 0]; // Still active: an operator decides.
-  for (const [ending, how, generations = nothing, requests = 0] of [
-    ["frame", {}], ["revoked", {}], ["partial", {}], ["both", { no_client: true }], ["both", { other_capture: true }],
+  // Each cleanup says "unproven" exactly when the authority settled something other than what was asked.
+  for (const [ending, how, generations = nothing, requests = 0, cleanup = "retained"] of [
+    ["frame", {}, nothing, 0, "unproven"], ["revoked", {}, nothing, 0, "unproven"], ["partial", {}],
+    ["both", { no_client: true }], ["both", { other_capture: true }],
+    // The launcher owns the capture's worker too: none is left behind, and nothing is recorded.
+    ["both", { slow_capture: true }],
     // The slot is taken before the reply is lost. No writer starts.
     ["both", { fault: 'const write = fs.writeSync; mock.method(fs, "writeSync", (fd, text) => { if (fd === 1 && text.includes("retained")) process.exit(1); return write(fd, text); });' },
       nothing, 1],
@@ -770,7 +784,7 @@ result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}$
     ["both", { slow_writer: true }, nothing, 1],
   ]) {
     const name = `${ending} ${Object.keys(how)}`, got = run(ending, how);
-    assert.deepEqual([got.found.slice(0, 2), got.started, got.lease], [["stop", "store-outcome-unknown"], 1, "open"], name);
+    assert.deepEqual([got.found, got.started, got.lease], [["stop", "store-outcome-unknown", cleanup], 1, "open"], name);
     assert.deepEqual([got.generations, got.requests], [generations, requests], name);
   }
   // The control: nobody ended it, so it restarts.

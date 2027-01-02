@@ -260,7 +260,7 @@ def make_phases(host=None):
 
         def retain(namespace):
             found = host.final_capture(context, host.exited(namespace), run.workspace.descriptor(),
-                                       run.captures, run.selection["captureVersion"])
+                                       run.captures, run.selection["captureVersion"], helpers=run.stops.helpers)
             return found["captureVersion"] if found["outcome"] == "captured" else None
 
         def close(_):

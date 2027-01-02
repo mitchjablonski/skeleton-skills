@@ -95,6 +95,8 @@ odd reply after that marker is an unknown outcome, never a failure that
 says nothing was saved. Without the marker, nothing reached the store.
 A worker that hasn't ended 2 seconds after SIGKILL is unknown too, and so
 is one whose pipe something else still holds open 2 seconds after that.
+The first one stays in the caller's `helpers` list, which the launcher
+owns: if teardown can't prove its exit either, cleanup is `unproven`.
 
 A kill during the store write can leave that version with two links. The
 store then refuses every read and write of it, so trying again fails the
@@ -234,8 +236,9 @@ the exact frame refuses. Then, under one mutation and deadline:
 1. the authority's retirement proves the revocation and its own exit, for which it
    has at most a third of the time left in the phase (10 of the 30 seconds);
 2. the agent is stopped whatever the answer, within two thirds of what is left then, and the init, the client and the wrapper proven gone;
-3. `host.final_capture(context, exit_proven, stage_fd, captures, approved)`, from
-   `make_final_capture(node)`, stores the stopped stage;
+3. `host.final_capture(context, exit_proven, stage_fd, captures, approved, helpers=...)`,
+   from `make_final_capture(node)`, stores the stopped stage. The launcher owns its worker
+   until the exit is proven, as it does the stop store's helpers;
 4. the stop store keeps the exact receipt request, and the receipt is written for
    the generation registered before release.
 
