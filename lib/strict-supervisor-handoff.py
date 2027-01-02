@@ -530,8 +530,9 @@ def _spawn_kept(helpers, start):
     helper. It inherits the blocked signals, but is only ever stopped with SIGKILL."""
     if helpers is None:
         return start()
-    before = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, ())  # Read first: the real block below can raise a pending signal.
     try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
         helpers.append(start())
         return helpers[-1]
     finally:
