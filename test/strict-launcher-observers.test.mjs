@@ -1,5 +1,5 @@
-// Offline + real headless bwrap tests for #75 (sts-21k3k PR 1):
-// lib/strict-launcher-observers.py (shared probe runner, observe_seccomp, observe_isolation).
+// Offline + real headless bwrap tests for #75 (sts-21k3k PRs 1 & 2):
+// lib/strict-launcher-observers.py (shared probe runner, observe_seccomp, observe_isolation, observe_display).
 // Never connects to live WSLg/X11/Wayland/Pulse/session-bus sockets and never
 // executes any Windows binary. Strict status remains unverified.
 import { test } from "node:test";
@@ -103,7 +103,7 @@ test("bwrap and python pinning refuse mismatched digest, non-ELF, excluded path,
 import hashlib, json, os, runpy, sys
 D = json.loads(sys.stdin.read())
 obs = runpy.run_path("lib/strict-launcher-observers.py")
-run_probe = obs_mod["run_sandbox_probe"] if "obs_mod" in globals() else obs["run_sandbox_probe"]
+run_probe = obs["run_sandbox_probe"]
 class Ctx:
     class NotAcquired(Exception):
         pass
@@ -172,6 +172,8 @@ args = base_sandbox_args()
 observe_seccomp = obs_mod["make_seccomp_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
 observe_isolation = obs_mod["make_isolation_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
 
+observe_display = obs_mod["make_display_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
+
 s_obs = observe_seccomp(ProbeCtx(20.0))
 s_eval = seccomp_mod["evaluate_x13_preflight"](s_obs)
 assert s_eval == {"check": "x13-seccomp", "ok": True}, (s_obs, s_eval)
@@ -182,7 +184,13 @@ after_tmp = {n for n in os.listdir("/tmp") if n.startswith("skel-iso-")}
 assert after_tmp == before_tmp, after_tmp - before_tmp
 assert iso_obs == {k: {"ok": True} for k in preflight_mod["HOST_ISOLATION_CHECKS"]}, iso_obs
 
-# Wire both real observers into make_preflight + rehearse_launcher.
+before_disp = {n for n in os.listdir("/tmp") if n.startswith("skel-disp-")}
+disp_real = observe_display(ProbeCtx(20.0))
+after_disp = {n for n in os.listdir("/tmp") if n.startswith("skel-disp-")}
+assert after_disp == before_disp, after_disp - before_disp
+assert display_mod["evaluate_display_preflight"](disp_real) == {"check": "n4-display", "ok": True}, disp_real
+
+# Wire all three real observers into make_preflight + rehearse_launcher.
 desc = dict.fromkeys(runtime_mod["FIELDS"], "fixture")
 desc.update(
     platform="Linux", kernel_release=platform.release(), machine=platform.machine(),
@@ -193,13 +201,6 @@ desc.update(
     filesystem_source_sha256="3" * 64, mount_options_sha256="4" * 64,
 )
 receipt = runtime_mod["receipt_from_observations"](desc)
-disp_obs = {
-    "platform": "Linux",
-    "display_vars": {"sandbox": [], "control": {"injected": ["DISPLAY"], "observed": ["DISPLAY"]}},
-    "display_paths": {"checked": ["/tmp/.X11-unix", "/mnt/wslg"], "sandbox_errnos": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "control_present": True},
-    "abstract_probe": {"status": "ok", "sandbox_errno": 111, "control_result": "connected"},
-    "cleanup": "stopped",
-}
 published = {}
 def ok(c): return {"phase": c.phase, "ok": True}
 def dirs(c):
@@ -210,7 +211,7 @@ pf = preflight_mod["make_preflight"](
     observe_runtime=lambda _pins, _ctx: receipt,
     observe_seccomp=observe_seccomp,
     observe_isolation=observe_isolation,
-    observe_display=lambda _ctx: disp_obs,
+    observe_display=observe_display,
     node_path=D["nodeBin"],
     allow_self_owned_node=True,
     browser_path=bwrap_path,
@@ -526,5 +527,186 @@ assert all(v == {"ok": False, "code": "step-failed"} for v in r_rm.values()), r_
 
 print("OK")
 `, { stripBinds, forceNet: forceUnshareNet, forceClearenv });
+  assert.equal(out.trim(), "OK");
+});
+
+test("display observer refuses leaked display paths, env, net, broken controls, EACCES, and unproven cleanup", linux, (t) => {
+  const dir = fs.mkdtempSync(path.join(fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir(), "obs-disp-"));
+  fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const stripBinds = makeFakeBwrap(dir, "strip-disp-binds", String.raw`
+import os, sys
+argv = sys.argv[1:]
+clean = []
+i = 0
+while i < len(argv):
+    if argv[i] == "--ro-bind" and i + 2 < len(argv) and (
+        "skel-disp-" in argv[i + 1] or argv[i + 1] in ("/tmp/.X11-unix", "/mnt/wslg")
+    ):
+        i += 3
+        continue
+    clean.append(argv[i])
+    i += 1
+os.execv("/usr/bin/bwrap", ["/usr/bin/bwrap", *clean])
+`);
+  const forceNet = makeFakeBwrap(dir, "force-disp-net", String.raw`
+import os, sys
+argv = sys.argv[1:]
+sep = argv.index("--")
+left, right = argv[:sep], argv[sep:]
+if "--unshare-net" not in left:
+    left.append("--unshare-net")
+os.execv("/usr/bin/bwrap", ["/usr/bin/bwrap", *left, *right])
+`);
+  const forceClearenv = makeFakeBwrap(dir, "force-disp-clr", String.raw`
+import os, sys
+argv = sys.argv[1:]
+sep = argv.index("--")
+left, right = argv[:sep], argv[sep:]
+if "--clearenv" not in left:
+    left.append("--clearenv")
+os.execv("/usr/bin/bwrap", ["/usr/bin/bwrap", *left, *right])
+`);
+
+  const out = runPy(String.raw`
+import errno, hashlib, json, os, runpy, sys
+D = json.loads(sys.stdin.read())
+obs_mod = runpy.run_path("lib/strict-launcher-observers.py")
+disp_mod = runpy.run_path("lib/strict-desktop-display.py")
+${BASE_SANDBOX_ARGS}
+sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+bwrap_path = os.path.realpath("/usr/bin/bwrap")
+bwrap_sha = sha(bwrap_path)
+base = base_sandbox_args()
+mk = obs_mod["make_display_observer"]
+ev = disp_mod["evaluate_display_preflight"]
+
+# 0. Reject bad extra_display_paths.
+for bad in ("/tmp/x", ["relative"], ["/proc/self/status"]):
+    try:
+        mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base, extra_display_paths=bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad!r}")
+
+# 1. Leaked /tmp/.X11-unix -> step-failed.
+if os.path.isdir("/tmp/.X11-unix"):
+    o = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*base, "--ro-bind", "/tmp/.X11-unix", "/tmp/.X11-unix"))(ProbeCtx(20.0))
+    assert ev(o) == {"check": "n4-display", "ok": False, "code": "step-failed"}, (o, ev(o))
+
+# 1b. Isolated leak cases where every positive control still works.
+# Env leak: --setenv DISPLAY :0 after --clearenv leaves DISPLAY visible in sandbox.
+o_env_leak = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*base, "--setenv", "DISPLAY", ":0"))(ProbeCtx(20.0))
+assert "DISPLAY" in o_env_leak["display_vars"]["sandbox"], o_env_leak
+assert set(o_env_leak["display_vars"]["control"]["observed"]) == set(disp_mod["DISPLAY_ENV_VARS"]), o_env_leak
+assert o_env_leak["display_paths"]["control_present"] is True, o_env_leak
+assert o_env_leak["abstract_probe"]["control_result"] == "connected", o_env_leak
+assert ev(o_env_leak) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_env_leak
+
+# Net leak: --unshare-all --share-net keeps ctrl_net connected while exposing the abstract socket in strict.
+no_net = tuple(a for a in base if a != "--unshare-net")
+o_net_leak = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*no_net, "--unshare-all", "--share-net"))(ProbeCtx(20.0))
+assert o_net_leak["abstract_probe"]["control_result"] == "connected", o_net_leak
+assert o_net_leak["abstract_probe"]["sandbox_errno"] != 111, o_net_leak
+assert ev(o_net_leak) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_net_leak
+
+# Path leak: plain file in /var/tmp passed as extra_display_paths and bound into sandbox (no X11 folder needed).
+extra_file = os.path.join(D["dir"], "extra-display-file")
+open(extra_file, "wb").write(b"x")
+os.chmod(extra_file, 0o600)
+o_path_leak = mk(
+    bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha,
+    sandbox_args=(*base, "--ro-bind", extra_file, extra_file),
+    extra_display_paths=(extra_file,),
+)(ProbeCtx(20.0))
+assert extra_file in o_path_leak["display_paths"]["checked"], o_path_leak
+assert o_path_leak["display_paths"]["control_present"] is True, o_path_leak
+assert o_path_leak["display_paths"]["sandbox_errnos"][extra_file] == -1, o_path_leak
+assert ev(o_path_leak) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_path_leak
+
+# 2. Missing --clearenv -> step-failed.
+no_clr = tuple(a for a in base if a != "--clearenv")
+assert ev(mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=no_clr)(ProbeCtx(20.0))) == {"check": "n4-display", "ok": False, "code": "step-failed"}
+
+# 3. Missing --unshare-net -> step-failed.
+assert ev(mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=no_net)(ProbeCtx(20.0))) == {"check": "n4-display", "ok": False, "code": "step-failed"}
+
+# 4. Broken positive controls (bind, net, clearenv) -> step-failed on the specific control field.
+o_cb = mk(bwrap_path=D["stripBinds"], bwrap_sha256=sha(D["stripBinds"]), sandbox_args=base, allow_self_owned_bwrap=True)(ProbeCtx(20.0))
+assert o_cb["display_paths"]["control_present"] is False and ev(o_cb) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_cb
+o_cn = mk(bwrap_path=D["forceNet"], bwrap_sha256=sha(D["forceNet"]), sandbox_args=base, allow_self_owned_bwrap=True)(ProbeCtx(20.0))
+assert o_cn["abstract_probe"]["control_result"] == "failed" and ev(o_cn) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_cn
+o_ce = mk(bwrap_path=D["forceClearenv"], bwrap_sha256=sha(D["forceClearenv"]), sandbox_args=base, allow_self_owned_bwrap=True)(ProbeCtx(20.0))
+assert o_ce["display_vars"]["control"]["observed"] == [] and ev(o_ce) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_ce
+
+# 5. Host os.stat EACCES on /tmp/.X11-unix -> step-failed.
+orig_stat = mk.__globals__["os"].stat
+def eacces_x11(p, *a, **kw):
+    if p == "/tmp/.X11-unix":
+        raise PermissionError(errno.EACCES, "denied", p)
+    return orig_stat(p, *a, **kw)
+mk.__globals__["os"].stat = eacces_x11
+try:
+    o_ea = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base)(ProbeCtx(20.0))
+finally:
+    mk.__globals__["os"].stat = orig_stat
+assert o_ea["display_paths"]["control_present"] is False and ev(o_ea) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_ea
+
+# 6. Temp dir cleanup failure -> cleanup == "unproven" and step-failed.
+orig_rmtree = mk.__globals__["shutil"].rmtree
+def boom_rmtree(p):
+    orig_rmtree(p)
+    raise OSError(errno.EACCES, "simulated cleanup failure")
+mk.__globals__["shutil"].rmtree = boom_rmtree
+try:
+    o_rm = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base)(ProbeCtx(20.0))
+finally:
+    mk.__globals__["shutil"].rmtree = orig_rmtree
+assert o_rm["cleanup"] == "unproven" and ev(o_rm) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_rm
+
+# 7. Unproven probe cleanup on strict OR any of the three control probes -> cleanup == "unproven".
+orig_run = mk.__globals__["run_sandbox_probe"]
+for unproven_call in (1, 2, 3, 4):
+    disp_calls = [0]
+    def fake_unproven(*_a, _target=unproven_call, **_kw):
+        disp_calls[0] += 1
+        return {"status": "ok", "code": None, "cleanup": "unproven" if disp_calls[0] == _target else "stopped",
+                "data": {"env": [], "stat": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "connect": {"abs-sock": 111}}}
+    mk.__globals__["run_sandbox_probe"] = fake_unproven
+    try:
+        o_up = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base)(ProbeCtx(20.0))
+    finally:
+        mk.__globals__["run_sandbox_probe"] = orig_run
+    assert o_up["cleanup"] == "unproven" and ev(o_up) == {"check": "n4-display", "ok": False, "code": "step-failed"}, (unproven_call, o_up)
+
+# 8. If display-sentinel is visible in strict probe (with all controls passing), observation refuses step-failed.
+def fake_sentinel_present(*_a, plan=None, extra_bwrap_args=(), **_kw):
+    is_bind = bool(extra_bwrap_args)
+    if is_bind:
+        st = {p: "present" for p in plan.get("stat", [])}
+        for i in range(len(plan.get("stat", []))):
+            p = plan["stat"][i]
+            if not p.endswith("display-sentinel") and os.path.isdir(p):
+                st[p] = "present"
+            elif os.path.exists(p):
+                import stat as _st
+                st[p] = "socket" if _st.S_ISSOCK(os.stat(p).st_mode) else "present"
+    else:
+        st = {p: ("present" if p.endswith("display-sentinel") else 2) for p in plan.get("stat", [])}
+    return {"status": "ok", "code": None, "cleanup": "stopped",
+            "data": {"env": list(plan.get("envKeys", [])) if not _kw.get("sandbox_args") or "--clearenv" not in _kw["sandbox_args"] else [],
+                     "stat": st,
+                     "connect": {"abs-sock": "connected" if not _kw.get("sandbox_args") or "--unshare-net" not in _kw["sandbox_args"] else 111}}}
+mk.__globals__["run_sandbox_probe"] = fake_sentinel_present
+try:
+    o_sen = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base)(ProbeCtx(20.0))
+finally:
+    mk.__globals__["run_sandbox_probe"] = orig_run
+assert ev(o_sen) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_sen
+
+print("OK")
+`, { dir, stripBinds, forceNet, forceClearenv });
   assert.equal(out.trim(), "OK");
 });
