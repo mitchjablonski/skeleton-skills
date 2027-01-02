@@ -322,7 +322,10 @@ launcher closes admission and runs `stop`. It then proves every owned exit
 itself. Nothing restarts after a confirmed or unreadable end. A confirmed end also
 makes the listener exit, which the launcher may see first, so after a lost child it
 waits up to 1.5 seconds for the frame, with admission already closed. After a signal it takes only a frame that is
-already there. `restart` runs only after that proof, and is followed by a new startup
+already there. A signal during the wait doesn't shorten it. An end confirmed after the wait isn't seen, so
+it doesn't stop a restart in this loop. The history does: its admissions are no longer `live`, so
+the old generation's close fails, and a next generation would be refused at `history`. The shipped
+command uses `restarts=0`, so it never restarts. `restart` runs only after that proof, and is followed by a new startup
 trace from `preflight`. If `restart` publishes no proof, it refuses with
 `evidence-invalid` before that. The proof will be a fresh, single-use
 `StopHandoff` binding. This replaces the whole generation, unlike the older
@@ -365,6 +368,7 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **Startup:** the nine phase limits add up to 200 seconds.
 - **Human waits** are extra, at most 600 seconds each. Nothing limits how many a phase makes.
 - **The session** has no limit.
+- **The wait for a confirmed end:** at most 1.5 seconds before `stop`, after a lost child.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
   for each admission closed, each child forced to stop and each thing released. There

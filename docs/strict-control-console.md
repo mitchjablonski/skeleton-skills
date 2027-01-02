@@ -135,6 +135,11 @@ request.
   reply, `admissions-revoked`, closes decisions only: it doesn't stop the
   agent or prove any process exited. The launcher's own stop does that, and
   no console line says the session or its processes ended.
+  - **When the launcher stops the agent.** The launcher console passes `onEnd` to
+    `createControlSession`, which sets `stopsAgent` here. The session calls `onEnd` once, after
+    `admissions-revoked`, and the launcher then stops the agent. In this mode both `end`
+    questions say that the agent will be stopped. The answer says only that the launcher was
+    asked to. Without `onEnd`, the first question says that `end` doesn't stop the agent.
   - Once `end` is confirmed, the console refuses every command except `end`,
     `status` and `help` until `admissions-revoked` arrives. It stays that way
     while the outcome is unknown, and each further `end` resends the same

@@ -155,8 +155,9 @@ both in one call.
 
 1. `stage_authority(enrollment, launch_authority, *, reconcile_history)` requires settled
    history, creates the socket pair and starts the authority. It returns an `AuthorityStage`.
-2. `stage_console(stage, launch_console, *, refresh=False, launch_check=False)` creates the
-   report pipes, starts the console and returns the `Generation`.
+2. `stage_console(stage, launch_console, *, refresh=False, launch_check=False, end_report=False)`
+   creates the report pipes, starts the console and returns the `Generation`. `end_report` adds
+   the pipe on which the console reports a confirmed `end`.
 
 **Between the calls** the stage owns one descriptor, the console's end of the socket. The host
 has already closed the authority's end.
