@@ -924,13 +924,12 @@ test("runtime observer maps DigestCleanupFailed and unproven helper cleanup to c
   fs.writeFileSync(epPath, "export {};\n", { mode: 0o644 });
   const sleeperScript = path.join(dir, "sleeper.py");
   const sleeper = makeFakeBwrap(dir, "sleeper", String.raw`
-import os, time
-open(${JSON.stringify(path.join(dir, "sleeper.pid"))}, "w").write(str(os.getpid()))
+import time
 time.sleep(30)
 `);
 
   const out = runPy(String.raw`
-import errno, hashlib, json, os, runpy, sys
+import errno, hashlib, json, os, runpy, signal, subprocess, sys
 D = json.loads(sys.stdin.read())
 launcher = runpy.run_path("lib/strict-launcher.py")
 preflight_mod = runpy.run_path("lib/strict-launcher-preflight.py")
@@ -1040,7 +1039,16 @@ try:
 finally:
     g.pop("open", None)
 
-# 5. Timeout on sleeper client raises TimeoutError and kills/reaps sleeper PID.
+# 5. Timeout on sleeper client raises TimeoutError and kills/reaps the real host bwrap process.
+class RecordingCtx(ProbeCtx):
+    def __init__(self, rem=10.0):
+        super().__init__(rem)
+        self.procs = []
+    def own_child(self, start, _stop, _exited, lasting=False):
+        p = start()
+        self.procs.append(p)
+        return p
+
 obs_slp = mk(
     client_path=D["sleeper"], client_entrypoint=D["epPath"],
     node_path=D["nodeBin"], bwrap_path=bwrap_path,
@@ -1049,21 +1057,31 @@ obs_slp = mk(
     allow_self_owned_client=True, allow_self_owned_node=True, timeout_s=0.4,
 )
 slp_pins = {**pins, "client_sha256": sha(D["sleeper"])}
+rc = RecordingCtx(10.0)
 try:
-    obs_slp(slp_pins, ProbeCtx(10.0))
+    obs_slp(slp_pins, rc)
 except TimeoutError:
     pass
 else:
     raise AssertionError("expected TimeoutError on sleeper client")
-spid_file = os.path.join(D["dir"], "sleeper.pid")
-if os.path.exists(spid_file):
-    spid = int(open(spid_file).read())
+assert len(rc.procs) == 2, f"expected findmnt + sleeper bwrap, got {len(rc.procs)}"
+bwrap_proc = rc.procs[-1]
+try:
     try:
-        os.kill(spid, 0)
+        os.kill(bwrap_proc.pid, 0)
     except ProcessLookupError:
         pass
     else:
-        raise AssertionError(f"sleeper {spid} still alive after timeout")
+        raise AssertionError(f"timed-out bwrap {bwrap_proc.pid} still alive after timeout")
+finally:
+    try:
+        os.killpg(bwrap_proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        bwrap_proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 print("OK")
 `, { nodeBin: node.path, nodeSha: node.sha256, epPath, dir, sleeper, sleeperScript });
