@@ -22,7 +22,7 @@ own = load('history')['_OwnTime'](5)
 stage = os.open('/', os.O_RDONLY)
 out = {
     'copy': early(lambda: copy(context, '/captures', version, version, '/stage')),
-    'final': early(lambda: final(context, True, stage, '/captures', version)),
+    'final': early(lambda: final(context, True, stage, '/captures', version, helpers=[])),
     'own': early(lambda: own.own_child(lambda: started.append('helper'), None, None, lasting=False)),
     'finish': early(own.finish),
 }
