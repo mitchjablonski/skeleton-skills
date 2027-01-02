@@ -283,3 +283,216 @@ out['own'] = o.request_stop(ns, start, start + 5)
 `);
   assert.deepEqual(out, { same: true, foreign: 'refused', own: 'graceful' });
 });
+
+const FINAL = String.raw`
+h = runpy.run_path(sys.argv[1] + 'strict-supervisor-handoff.py')
+Proof, Member = h['FinalizationProof'], h['FinalizationMember']
+WorkerPin = runpy.run_path(sys.argv[1] + 'strict-launcher-agent.py')['WorkerPin']  # What pin_worker sets.
+def client(ns, **kw):
+    # A separate process of ours stands in for the client that startup will pin.
+    child = subprocess.Popen(['/bin/sleep', '60'], env={})
+    started_here.append(child)
+    members.append(child.pid)
+    ns.wrapper_started = m['_started'](ns.wrapper.pid)
+    fields = dict(pid=child.pid, pidfd=os.pidfd_open(child.pid), started=6, namespace_pid=2)
+    fields.update(kw)
+    ns.worker = WorkerPin(**fields)
+    return child
+def finished(o, ns, child):
+    child.kill()
+    child.wait()
+    o.terminate(ns)
+def prove(o, ns, seconds=5):
+    return o.prove_finalization(ns, time.monotonic() + seconds, Proof, Member)
+`;
+
+test('a finalization proof names the exact init, client and wrapper, and nothing is reaped', linux, () => {
+  const out = python(FINAL + String.raw`
+o, g, stage = owner(), object(), Stage()
+ns = launch('ignore')
+o.own(ns, g, stage)
+child = client(ns)
+out['alive'] = prove(o, ns, 0.1) is None
+finished(o, ns, child)
+p = prove(o, ns)
+out['type'] = type(p) is Proof and all(type(x) is Member for x in p.exited_members)
+out['facts'] = (p.namespace is ns and p.boot_id == open('/proc/sys/kernel/random/boot_id').read().strip()
+                and p[2:] == ('pid:[4026531836]', 1, ns.wrapper.pid, ns.wrapper_started,
+                              (('init', ns.init.pid, 5), ('worker', child.pid, 6))))
+until = time.monotonic() + 5
+while not unreaped(ns.wrapper) and time.monotonic() < until:
+    time.sleep(0.01)
+out['unreaped'] = unreaped(ns.wrapper)
+def request(kind, code):
+    seen = SimpleNamespace(wrapper_returncode=code, stop_kind='finalization-' + kind, proved_at_boot_ns=7)
+    return h['prepare_finalization_request'](dict(projectId='p', sessionId='s', reviewRoundId='r'), 1, seen, p,
+                                             lambda: SimpleNamespace(capture_version='a' * 64))[1]
+out['members'] = [x['role'] for x in json.loads(request('forced', -9))['receipt']['members']]
+try:
+    request('graceful', 143)
+    out['nonzero'] = 'accepted'
+except h['StopUnproven'] as error:
+    out['nonzero'] = str(error)
+out['exited'] = o.exited(ns)
+out['retire'] = o.retire(Ctx(), g)
+def is_closed(fd):
+    try:
+        return os.readlink('/proc/self/fd/%d' % fd) != 'anon_inode:[pidfd]'
+    except OSError:
+        return True
+out['closed'] = [is_closed(ns.init.pidfd), is_closed(ns.worker.pidfd)]
+out['after'] = prove(o, ns) is None
+`);
+  assert.deepEqual(out, { alive: true, type: true, facts: true, unreaped: true, members: ['init', 'worker'],
+    nonzero: 'finalization-wrapper-unavailable', exited: true, retire: true, closed: [true, true], after: true });
+});
+
+test('without an exact client pin the stop is proven but never finalized', linux, () => {
+  const out = python(FINAL + String.raw`
+o, g = owner(), object()
+ns = launch('ignore')
+o.own(ns, g, Stage())
+child = client(ns)
+good = ns.worker
+finished(o, ns, child)
+bad = dict(missing=None, plain=tuple(good), init_pid=good._replace(pid=ns.init.pid),
+           wrapper_pid=good._replace(pid=ns.wrapper.pid), init_fd=good._replace(pidfd=ns.init.pidfd),
+           older=good._replace(started=4), boolean=good._replace(started=True),
+           as_init=good._replace(namespace_pid=1))
+out['finalized'] = []
+for name, pin in bad.items():
+    ns.worker = pin
+    if prove(o, ns) is not None or o.prove(ns, time.monotonic() + 5) is not True:
+        out['finalized'].append(name)
+ns.worker = good
+for name, started in (('none', None), ('bool', True)):
+    before, ns.wrapper_started = ns.wrapper_started, started
+    if prove(o, ns) is not None:
+        out['finalized'].append(name)
+    ns.wrapper_started = before
+pinned, o._census = ns.init, lambda *_: []
+ns.init = pinned._replace(since=6)  # A cutoff after the init's own start.
+if prove(o, ns) is not None:
+    out['finalized'].append('since')
+ns.init = pinned
+out['good'] = prove(o, ns) is not None
+until = time.monotonic() + 5
+while o.exited(ns) is not True and time.monotonic() < until:
+    time.sleep(0.01)
+ns.worker = bad['plain']
+out['retire'] = o.retire(Ctx(), g)
+`);
+  assert.deepEqual(out, { finalized: [], good: true, retire: false });
+});
+
+test('a client still running, a changed pin or a late answer gives no proof', linux, () => {
+  const out = python(FINAL + String.raw`
+o = owner()
+ns = launch('ignore')
+o.own(ns, object(), Stage())
+child = client(ns)
+o._census = lambda *_: []  # Misses the client, whose own pidfd still says it runs.
+o.terminate(ns)
+out['running'] = [o.prove(ns, time.monotonic() + 5), prove(o, ns) is None]
+child.kill()
+child.wait()
+pin = ns.worker
+def swap(*_):
+    ns.worker = pin._replace(started=7)
+    return []
+o._census = swap
+out['changed'] = prove(o, ns) is None
+ns.worker, o._census = pin, lambda *_: []
+g = o.prove_finalization.__globals__
+boot = g['_boot_id']
+def slow():
+    time.sleep(0.3)
+    return boot()
+g['_boot_id'] = slow
+out['late'] = prove(o, ns, 0.2) is None
+g['_boot_id'] = lambda: 'not a boot id'
+out['boot'] = prove(o, ns) is None
+g['_boot_id'] = boot
+out['good'] = prove(o, ns) is not None
+`);
+  assert.deepEqual(out, { running: [true, true], changed: true, late: true, boot: true, good: true });
+});
+
+test('SIGTERM goes to the pinned client and SIGKILL to the init', linux, () => {
+  const out = python(FINAL + String.raw`
+o = owner(grace_seconds=0.3)
+ns = launch('term')  # This init would have ended on SIGTERM.
+o.own(ns, object(), Stage())
+child = client(ns)
+start = time.monotonic()
+out['path'] = o.request_stop(ns, start, start + 5)
+out['client'] = child.wait(5)
+out['proof'] = prove(o, ns) is not None
+`);
+  assert.deepEqual(out, { path: 'forced', client: -15, proof: true });
+});
+
+test('a start that fails in the real launcher closes each pin exactly once, and so does a full stop', linux, () => {
+  const out = python(FINAL + String.raw`
+launcher = runpy.run_path(sys.argv[1] + 'strict-launcher.py')
+closes, real = [], os.close
+def counting(fd):
+    closes.append(fd)
+    real(fd)
+def run(kind):
+    o, seen = owner(), {}
+    def agent(c):
+        ns = launch('ignore')
+        o.own(ns, seen, Stage())
+        c.own_child(lambda: ns, o.terminate, o.exited)
+        if kind == 'unpinned':
+            # Nothing under test can reach this init now, so the test ends it below.
+            seen['spare'], ns.init = ns.init.pidfd, None
+        c.own_stream(lambda: ns, o.discard)
+        if kind not in ('init only', 'unpinned'):
+            child = client(ns)
+            child.kill()
+            child.wait()
+        seen.update(ns=ns, fds=[pin.pidfd for pin in (ns.init, getattr(ns, 'worker', None)) if pin])
+        if kind == 'malformed':
+            ns.worker = ns.worker._replace(started=1)
+        closes.clear()  # Starting the children closed pipes whose numbers a pidfd may have taken.
+        return dict(phase=c.phase, ok=False, code='step-failed')
+    def steps(p):
+        return agent if p == 'agent' else lambda c: dict(phase=c.phase, ok=True)
+    os.close = counting
+    try:
+        found = launcher['rehearse_launcher']({p: steps(p) for p in launcher['PHASES']}, exit_seconds=3)
+    finally:
+        os.close = real
+        if 'spare' in seen:
+            signal.pidfd_send_signal(seen['spare'], signal.SIGKILL)
+            real(seen['spare'])
+    counts = [closes.count(fd) for fd in seen['fds']]
+    closes.clear()
+    again = o.discard(seen['ns'])
+    return [found['phase'], found['cleanup'], counts, again]
+out['both'], out['init only'] = run('both'), run('init only')
+out['malformed'], out['unpinned'] = run('malformed')[1:3], run('unpinned')[1:3]
+# discard first or retire first: one of them closes, once.
+for first in ('retire', 'discard'):
+    o, g = owner(), object()
+    ns = launch('ignore')
+    o.own(ns, g, Stage())
+    child = client(ns)
+    early = o.discard(ns)
+    finished(o, ns, child)
+    until = time.monotonic() + 5
+    while o.exited(ns) is not True and time.monotonic() < until:
+        time.sleep(0.01)
+    os.close = counting
+    answers = [o.retire(Ctx(), g), o.discard(ns)] if first == 'retire' else [o.discard(ns), o.retire(Ctx(), g)]
+    os.close = real
+    out[first] = [early, answers, [closes.count(pin.pidfd) for pin in (ns.init, ns.worker)]]
+    closes.clear()
+out['stranger'] = owner().discard(ns)
+`);
+  assert.deepEqual(out, { both: ['agent', 'stopped', [1, 1], true], 'init only': ['agent', 'stopped', [1], true],
+    malformed: ['retained', [1, 0]], unpinned: ['unproven', []],
+    retire: [false, [true, true], [1, 1]], discard: [false, [true, false], [1, 1]], stranger: false });
+});
