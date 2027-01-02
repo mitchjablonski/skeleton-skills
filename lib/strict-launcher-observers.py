@@ -1,4 +1,4 @@
-"""Production preflight observers for #75 (sts-21k3k PRs 1 & 2).
+"""Production preflight observers for #75 (sts-21k3k PRs 1–3).
 
 Stdlib-only module designed to run under ``/usr/bin/python3 -I -S``.
 Unattached: no launcher slots are modified. Strict status remains ``unverified``.
@@ -22,6 +22,13 @@ Provides:
   exact ``evaluate_display_preflight`` observations with fail-closed positive
   controls (``stat()`` only on real display paths; connects only to an
   observer-owned synthetic abstract socket).
+- ``make_runtime_observer(...)``: returns ``observe_runtime(pins, context)``
+  verifying all four executable digests against ``pins`` before running any
+  metadata or ``--version`` command, executing ``--version`` inside the
+  Bubblewrap sandbox from open pinned descriptors (no network, empty env,
+  fresh ``/home`` and ``/tmp``), collecting ``findmnt``/namespaces/userns
+  sysctls, and returning a canonical ``strict-runtime-receipt/v1`` or
+  ``{"kind": "cleanup-unproven"}`` without caching.
 
 SAFETY:
 - Never connects to any live WSLg, X11, Wayland, Pulse, or session-bus socket;
@@ -33,7 +40,9 @@ SAFETY:
 - Never catches ``BaseException``.
 """
 
+from contextlib import ExitStack
 import errno
+import hashlib
 import json
 import math
 import os
@@ -53,6 +62,8 @@ _SECCOMP = runpy.run_path(str(_LIB / "strict-desktop-seccomp.py"))
 _DISPLAY = runpy.run_path(str(_LIB / "strict-desktop-display.py"))
 _EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
 _PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))
+_RUNTIME = runpy.run_path(str(_LIB / "strict-runtime-policy.py"))
+_DIGESTS = runpy.run_path(str(_LIB / "strict-runtime-digests.py"))
 
 _DISPLAY_ENV_VARS = tuple(sorted(_DISPLAY["DISPLAY_ENV_VARS"]))
 _REQUIRED_DISPLAY_PATHS = tuple(_DISPLAY["REQUIRED_DISPLAY_PATHS"])
@@ -82,12 +93,32 @@ _is_digest = _EXEC["is_digest"]
 _PinnedExecError = _EXEC["PinnedExecError"]
 _make_group_controls = _EXEC["_make_group_controls"]
 _io_without_reap = _EXEC["_io_without_reap"]
+_safe_ancestors = _EXEC["safe_ancestors"]
+_overlaps = _EXEC["overlaps"]
+_stat_tuple = _EXEC["_stat_tuple"]
+
+_PIN_FIELDS = _RUNTIME["PIN_FIELDS"]
+_ReceiptUnavailable = _RUNTIME["ReceiptUnavailable"]
+_receipt_from_observations = _RUNTIME["receipt_from_observations"]
+_runtime_digests = _DIGESTS["runtime_digests"]
+_DigestUnavailable = _DIGESTS["DigestUnavailable"]
+_DigestCleanupFailed = _DIGESTS["DigestCleanupFailed"]
+_MAX_DIGEST_BYTES = _DIGESTS["MAX_BYTES"]
 
 HOST_ISOLATION_CHECKS = _PREFLIGHT["HOST_ISOLATION_CHECKS"]
 MAX_PROBE_BYTES = 65536
 MAX_BINFMT_BYTES = 4096
+MAX_VERSION_BYTES = 65536
+MAX_SYSCTL_BYTES = 4096
 ABSENT_ERRNOS = frozenset((errno.ENOENT, errno.ENOTDIR))
 _ECONNREFUSED = errno.ECONNREFUSED
+_RUNTIME_CLEANUP_UNPROVEN = {"kind": "cleanup-unproven"}
+_CLONE_POLICY_PATH = "/proc/sys/kernel/unprivileged_userns_clone"
+_USERNS_MAX_PATH = "/proc/sys/user/max_user_namespaces"
+
+
+class _RuntimeCleanupUnproven(Exception):
+    pass
 
 _INTEROP_ENV = ("WSL_INTEROP", "WSLENV")
 _BUS_ENV = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
@@ -1107,3 +1138,384 @@ def make_display_observer(
         return result
 
     return observe_display
+
+
+def _verify_pinned_entrypoint(ep_path, expected_sha256, *, excluded_roots, allow_self_owned):
+    """Verify a non-executable or script entrypoint file without executing it."""
+    if not _is_canonical_abs(ep_path) or not _is_digest(expected_sha256):
+        raise _ReceiptUnavailable("invalid entrypoint path or digest")
+    if ep_path == "/mnt" or ep_path.startswith("/mnt/"):
+        raise _ReceiptUnavailable("entrypoint under /mnt refused")
+    for root in excluded_roots:
+        if _overlaps(ep_path, root):
+            raise _ReceiptUnavailable("entrypoint overlaps excluded tree")
+    allow_self = allow_self_owned is True
+    if not _safe_ancestors(os.path.dirname(ep_path), require_root=not allow_self):
+        raise _ReceiptUnavailable("unsafe entrypoint ancestor")
+    if _writable_parent(ep_path, allow_self):
+        raise _ReceiptUnavailable("writable entrypoint parent")
+    allowed_uids = (0, os.geteuid()) if allow_self else (0,)
+    fd = None
+    try:
+        fd = os.open(ep_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid not in allowed_uids
+            or (before.st_mode & 0o022) != 0
+            or before.st_size <= 0
+            or before.st_size > _MAX_DIGEST_BYTES
+        ):
+            raise _ReceiptUnavailable("unsafe entrypoint metadata")
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        if digest.hexdigest() != expected_sha256:
+            raise _ReceiptUnavailable("entrypoint digest mismatch")
+        after = os.fstat(fd)
+        if _stat_tuple(after) != _stat_tuple(before):
+            raise _ReceiptUnavailable("entrypoint changed during verification")
+    except _ReceiptUnavailable:
+        raise
+    except OSError as exc:
+        raise _ReceiptUnavailable("entrypoint unreadable") from exc
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_bounded_ascii(path):
+    try:
+        with open(path, "rb") as source:
+            raw = source.read(MAX_SYSCTL_BYTES + 1)
+    except OSError as exc:
+        raise _ReceiptUnavailable("prerequisite metadata unavailable") from exc
+    if len(raw) > MAX_SYSCTL_BYTES:
+        raise _ReceiptUnavailable("metadata exceeds bound")
+    try:
+        val = raw.decode("ascii").strip()
+    except UnicodeError as exc:
+        raise _ReceiptUnavailable("prerequisite metadata invalid") from exc
+    if not val:
+        raise _ReceiptUnavailable("prerequisite metadata empty")
+    return val
+
+
+def _read_clone_policy(path=_CLONE_POLICY_PATH):
+    """Absence of this kernel-specific knob is an observation, never a pass."""
+    try:
+        with open(path, "rb") as source:
+            raw = source.read(MAX_SYSCTL_BYTES + 1)
+    except FileNotFoundError:
+        return "not-exposed"
+    except OSError as exc:
+        raise _ReceiptUnavailable("clone policy metadata unreadable") from exc
+    if len(raw) > MAX_SYSCTL_BYTES:
+        raise _ReceiptUnavailable("metadata exceeds bound")
+    try:
+        val = raw.decode("ascii").strip()
+    except UnicodeError as exc:
+        raise _ReceiptUnavailable("clone policy metadata invalid") from exc
+    if not val:
+        raise _ReceiptUnavailable("clone policy metadata empty")
+    return val
+
+
+def _run_owned_capture(context, exe_fd, argv_rest, *, pass_fds=(), env=None, timeout_s=10.0, label="helper"):
+    budget = min(timeout_s, context.remaining())
+    if not _positive_finite(budget):
+        raise TimeoutError("deadline-exceeded")
+    stop, exited = _make_group_controls()
+    not_acquired = context.NotAcquired
+
+    def start():
+        try:
+            return _spawn_open_pinned(
+                exe_fd,
+                argv_rest,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=pass_fds,
+                cwd="/",
+                start_new_session=True,
+                preexec_fn=None,
+                cloexec_exe=True,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise not_acquired("spawn-failed") from exc
+
+    try:
+        proc = context.own_child(start, stop, exited, lasting=False)
+    except not_acquired as exc:
+        raise _ReceiptUnavailable(f"{label} failed to start") from exc
+    except Exception as exc:
+        raise _RuntimeCleanupUnproven(f"{label} ownership unproven") from exc
+
+    try:
+        stdout, _stderr = _io_without_reap(proc, b"", max(0.05, min(budget, context.remaining())))
+    except subprocess.TimeoutExpired as exc:
+        stop(proc)
+        if not _prove_stopped(proc, stop, exited):
+            raise _RuntimeCleanupUnproven(f"{label} cleanup unproven") from exc
+        raise TimeoutError("deadline-exceeded") from exc
+
+    if not _prove_stopped(proc, stop, exited):
+        raise _RuntimeCleanupUnproven(f"{label} cleanup unproven")
+    if proc.returncode != 0 or not stdout or len(stdout) > MAX_VERSION_BYTES:
+        raise _ReceiptUnavailable(f"{label} failed or exceeded bound")
+    try:
+        text = stdout.decode("utf-8", errors="strict").strip()
+    except UnicodeError as exc:
+        raise _ReceiptUnavailable(f"{label} produced invalid UTF-8") from exc
+    if not text:
+        raise _ReceiptUnavailable(f"{label} produced empty output")
+    return text
+
+
+def _run_sandboxed_version(context, pinned_bwrap, target_fd, validated_args, timeout_s):
+    """Run ``<target> --version`` inside the Bubblewrap sandbox from an open verified fd."""
+    exec_fd = os.dup(target_fd) if target_fd == pinned_bwrap.fd else target_fd
+    try:
+        argv_rest = (
+            *validated_args,
+            "--clearenv",
+            "--tmpfs",
+            "/home",
+            "--tmpfs",
+            "/tmp",
+            "--chdir",
+            "/",
+            "--",
+            f"/proc/self/fd/{exec_fd}",
+            "--version",
+        )
+        return _run_owned_capture(
+            context,
+            pinned_bwrap.fd,
+            argv_rest,
+            pass_fds=(exec_fd,),
+            env={},
+            timeout_s=timeout_s,
+            label="sandboxed version",
+        )
+    finally:
+        if exec_fd != target_fd:
+            try:
+                os.close(exec_fd)
+            except OSError:
+                pass
+
+
+def _run_pinned_findmnt(context, pinned_findmnt, store_parent, timeout_s):
+    raw = _run_owned_capture(
+        context,
+        pinned_findmnt.fd,
+        ("--json", "--target", store_parent, "--output", "FSTYPE,SOURCE,OPTIONS"),
+        env={"LC_ALL": "C"},
+        timeout_s=timeout_s,
+        label="findmnt",
+    )
+    mount = json.loads(raw)["filesystems"]
+    if type(mount) is not list or len(mount) != 1:
+        raise _ReceiptUnavailable("ambiguous filesystem")
+    fs = mount[0]
+    if (
+        type(fs) is not dict
+        or any(
+            type(fs.get(k)) is not str or not fs[k] or len(fs[k].encode("utf-8")) > 4096
+            for k in ("fstype", "source", "options")
+        )
+    ):
+        raise _ReceiptUnavailable("incomplete filesystem metadata")
+    return fs
+
+
+def make_runtime_observer(
+    *,
+    client_path,
+    client_entrypoint=None,
+    node_path,
+    bwrap_path,
+    store_parent,
+    sandbox_args,
+    client_role="pinned-cli",
+    findmnt_path=None,
+    findmnt_sha256=None,
+    excluded_roots=(),
+    allow_self_owned_client=False,
+    allow_self_owned_node=False,
+    allow_self_owned_bwrap=False,
+    allow_self_owned_findmnt=False,
+    timeout_s=10.0,
+):
+    """Build ``observe_runtime(pins, context)`` returning ``strict-runtime-receipt/v1``.
+
+    Verifies all four executable digests match ``pins`` before running any
+    ``findmnt`` or ``--version`` command. Executes all ``--version`` commands
+    inside the Bubblewrap sandbox from verified open descriptors (empty env,
+    no network, fresh ``/home`` and ``/tmp``). Never caches across invocations.
+    Returns ``{"kind": "cleanup-unproven"}`` when digest or helper teardown
+    cannot be proven; raises ``ReceiptUnavailable`` on pin mismatch or bad
+    metadata, and ``TimeoutError`` on deadline expiration.
+    """
+    validated_args = validate_sandbox_args(sandbox_args)
+    if "--clearenv" not in validated_args:
+        raise ValueError("sandbox_args must include --clearenv")
+    if ("--unshare-net" not in validated_args and "--unshare-all" not in validated_args) or "--share-net" in validated_args:
+        raise ValueError("sandbox_args must unshare network without --share-net")
+    if client_role not in ("pinned-cli", "node-channel-control"):
+        raise ValueError(f"invalid client_role: {client_role!r}")
+    for label, p in (
+        ("client_path", client_path),
+        ("node_path", node_path),
+        ("bwrap_path", bwrap_path),
+        ("store_parent", store_parent),
+    ):
+        if not _is_canonical_abs(p):
+            raise ValueError(f"{label} must be a canonical absolute path")
+    if client_entrypoint is not None and not _is_canonical_abs(client_entrypoint):
+        raise ValueError("client_entrypoint must be a canonical absolute path")
+    if findmnt_path is not None and not _is_canonical_abs(findmnt_path):
+        raise ValueError("findmnt_path must be a canonical absolute path")
+    if findmnt_sha256 is not None and not _is_digest(findmnt_sha256):
+        raise ValueError("findmnt_sha256 must be a 64-hex digest")
+    if type(excluded_roots) not in (tuple, list) or any(not _is_canonical_abs(r) for r in excluded_roots):
+        raise ValueError("excluded_roots must be canonical absolute paths")
+    for flag in (allow_self_owned_client, allow_self_owned_node, allow_self_owned_bwrap, allow_self_owned_findmnt):
+        if type(flag) is not bool:
+            raise ValueError("allow_self_owned flags must be bool")
+    if not _positive_finite(timeout_s):
+        raise ValueError("timeout_s must be positive and finite")
+
+    def observe_runtime(pins, context):
+        if platform.system() != "Linux":
+            raise _ReceiptUnavailable("Linux required")
+        if type(pins) is not dict or set(pins) != set(_PIN_FIELDS) or not all(_is_digest(v) for v in pins.values()):
+            raise _ReceiptUnavailable("invalid selected executable pins")
+        if not callable(getattr(context, "remaining", None)):
+            raise _ReceiptUnavailable("invalid context")
+        not_acquired = getattr(context, "NotAcquired", None)
+        if (
+            not callable(getattr(context, "own_child", None))
+            or not isinstance(not_acquired, type)
+            or not issubclass(not_acquired, Exception)
+        ):
+            raise _ReceiptUnavailable("invalid context")
+        if not _positive_finite(context.remaining()):
+            raise TimeoutError("deadline-exceeded")
+
+        ep_path = client_path if client_entrypoint is None else client_entrypoint
+        fm_path = os.path.realpath("/usr/bin/findmnt") if findmnt_path is None else findmnt_path
+
+        try:
+            # 1a. Complete all four digest checks before running any command.
+            try:
+                raw_digests = _runtime_digests((client_path, ep_path, node_path, bwrap_path))
+            except _DigestCleanupFailed:
+                return dict(_RUNTIME_CLEANUP_UNPROVEN)
+            except _DigestUnavailable as exc:
+                raise _ReceiptUnavailable("runtime digest unavailable") from exc
+            hashes = dict(zip(_PIN_FIELDS, raw_digests, strict=True))
+            if hashes != pins:
+                raise _ReceiptUnavailable("selected executable pin mismatch")
+
+            # 1b. Open and verify pinned descriptors (no TOCTOU between digest and exec).
+            with ExitStack() as stack:
+                pinned_bwrap, err = _verify_pinned(
+                    bwrap_path, pins["bwrap_sha256"],
+                    excluded_roots=excluded_roots, allow_self_owned=allow_self_owned_bwrap,
+                )
+                if err is not None:
+                    raise _ReceiptUnavailable("bwrap verification failed")
+                stack.callback(pinned_bwrap.close)
+
+                pinned_client, err = _verify_pinned(
+                    client_path, pins["client_sha256"],
+                    excluded_roots=excluded_roots, allow_self_owned=allow_self_owned_client,
+                )
+                if err is not None:
+                    raise _ReceiptUnavailable("client verification failed")
+                stack.callback(pinned_client.close)
+
+                pinned_node, err = _verify_pinned(
+                    node_path, pins["node_sha256"],
+                    excluded_roots=excluded_roots, allow_self_owned=allow_self_owned_node,
+                )
+                if err is not None:
+                    raise _ReceiptUnavailable("node verification failed")
+                stack.callback(pinned_node.close)
+
+                if ep_path == client_path:
+                    if pins["client_entrypoint_sha256"] != pins["client_sha256"]:
+                        raise _ReceiptUnavailable("client entrypoint pin mismatch")
+                else:
+                    _verify_pinned_entrypoint(
+                        ep_path, pins["client_entrypoint_sha256"],
+                        excluded_roots=excluded_roots, allow_self_owned=allow_self_owned_client,
+                    )
+
+                if not os.path.isdir(store_parent):
+                    raise _ReceiptUnavailable("store_parent unavailable")
+
+                fm_sha = (
+                    findmnt_sha256
+                    if findmnt_sha256 is not None
+                    else (_digest_now(fm_path) if _is_canonical_abs(fm_path) else "")
+                )
+                pinned_findmnt, err = _verify_pinned(
+                    fm_path, fm_sha,
+                    excluded_roots=excluded_roots, allow_self_owned=allow_self_owned_findmnt,
+                )
+                if err is not None:
+                    raise _ReceiptUnavailable("findmnt verification failed")
+                stack.callback(pinned_findmnt.close)
+
+                # 2. Collect mount metadata and sandboxed --version outputs fresh on every call.
+                fs = _run_pinned_findmnt(context, pinned_findmnt, store_parent, timeout_s)
+                client_version = _run_sandboxed_version(context, pinned_bwrap, pinned_client.fd, validated_args, timeout_s)
+                node_version = _run_sandboxed_version(context, pinned_bwrap, pinned_node.fd, validated_args, timeout_s)
+                bwrap_version = _run_sandboxed_version(context, pinned_bwrap, pinned_bwrap.fd, validated_args, timeout_s)
+
+            # 3. Collect namespace and userns sysctl observations.
+            namespaces = ",".join(sorted(p.name for p in Path("/proc/self/ns").iterdir()))
+            userns_max = _read_bounded_ascii(_USERNS_MAX_PATH)
+            clone_policy = _read_clone_policy()
+
+            # 4. Build canonical strict-runtime-receipt/v1.
+            return _receipt_from_observations({
+                "platform": "Linux",
+                "kernel_release": platform.release(),
+                "machine": platform.machine(),
+                "uid": str(os.getuid()),
+                "gid": str(os.getgid()),
+                "client_role": client_role,
+                "client_entrypoint_sha256": hashes["client_entrypoint_sha256"],
+                "client_sha256": hashes["client_sha256"],
+                "client_version": client_version,
+                "node_sha256": hashes["node_sha256"],
+                "node_version": node_version,
+                "bwrap_sha256": hashes["bwrap_sha256"],
+                "bwrap_version": bwrap_version,
+                "filesystem_type": fs["fstype"],
+                "filesystem_source_sha256": hashlib.sha256(fs["source"].encode("utf-8")).hexdigest(),
+                "mount_options_sha256": hashlib.sha256(fs["options"].encode("utf-8")).hexdigest(),
+                "namespace_types": namespaces,
+                "userns_max": userns_max,
+                "unprivileged_userns_clone": clone_policy,
+            })
+        except _RuntimeCleanupUnproven:
+            return dict(_RUNTIME_CLEANUP_UNPROVEN)
+        except (TimeoutError, _ReceiptUnavailable):
+            raise
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise _ReceiptUnavailable("runtime metadata unavailable") from exc
+
+    return observe_runtime
