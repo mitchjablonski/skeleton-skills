@@ -264,11 +264,12 @@ both inputs are complete. **Nothing calls it**, and the command's own table stay
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
 - The approval command has its own preflight, `lib/strict-launcher-approval-preflight.py` (not attached). It publishes exactly `{"schema": "strict-launcher-approval-preflight/v1", "node": {"path", "sha256", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}}` after the full preflight's own Node and browser checks. It runs no X13, isolation or display check and takes no receipt, because no agent runs in that command: those checks ask whether the agent's sandbox can reach something. The selectors take this record only for the approval command and the full one only for a fill, so the lighter check never stands before an agent. The directories phase takes one schema too, `preflight_schema`, the full one unless the approval host names its own, so a fill refuses this record at the second phase, before anything is created.
-- **Preflight observers (`sts-21k3k` PRs 1 & 2, unattached).** `lib/strict-launcher-observers.py` provides the shared headless Bubblewrap probe runner (`run_sandbox_probe`), `make_seccomp_observer`, `make_isolation_observer`, and `make_display_observer` (no launcher slots attached; `strictState` stays `unverified`).
+- **Preflight observers (`sts-21k3k` PRs 1–3, unattached).** `lib/strict-launcher-observers.py` provides the shared headless Bubblewrap probe runner (`run_sandbox_probe`), `make_seccomp_observer`, `make_isolation_observer`, `make_display_observer`, and `make_runtime_observer` (no launcher slots attached; `strictState` stays `unverified`).
   - **Shared probe runner:** Callers pass the sandbox's own `sandbox_args` via `validate_sandbox_args` (which rejects `--`, `--seccomp`, `--args`, `--add-seccomp-fd`, and their `=` forms) rather than keeping a second copy. Both `bwrap` and the inner Python binary are verified via `strict-pinned-exec.py` before execution. `run_sandbox_probe` requires `context.own_child` / `context.NotAcquired`, bounds waits by `context.remaining()`, and treats non-`NotAcquired` start failures and unproven process-group teardown as `cleanup: "unproven"` rather than masking them.
   - **Seccomp:** On hosts without `AF_VSOCK`/`io_uring`, `filtered_filters > control_filters` distinguishes filter attachment while the filtered probe's errnos confirm refusal under that filter.
   - **Isolation:** Interop checks inspect both `WSLInterop` and `WSLInterop-late` without executing any Windows binary (not even as a positive control): unreadable or malformed handlers refuse fail-closed, and when flag `F` (fix-binary) is set the kernel holds an open handle from registration time so interpreter path absence inside the sandbox is **not** counted as evidence (isolation rests on `/run/WSL` and env absence plus X13 vsock refusal). Real desktop/session-bus sockets are checked with `stat()` only (connect probes target observer-owned synthetic sockets only); non-`ENOENT`/`ENOTDIR` host `stat()` errors, failed temp-dir cleanup, and failed positive controls refuse fail-closed (`step-failed`).
   - **Display:** `make_display_observer` reuses `run_sandbox_probe`, checks `REQUIRED_DISPLAY_PATHS` (plus any canonical `extra_display_paths`) with `stat()` only, connects only to an observer-owned synthetic abstract socket, and verifies all eight `DISPLAY_ENV_VARS` via the `--clearenv` control. With no display path present on the host, the bind positive control rests on the synthetic `display-sentinel`. Failed temp-dir cleanup or unproven probe cleanup surfaces as `cleanup: "unproven"` so `make_preflight` poisons teardown.
+  - **Runtime:** `make_runtime_observer` verifies all four executable digests against `pins` via `strict-runtime-digests.py` and opens pinned descriptors via `strict-pinned-exec.py` before running any `findmnt` or `--version` command. `findmnt` runs **outside** the sandbox from its pinned open descriptor; every `--version` command runs inside the Bubblewrap sandbox from `/proc/self/fd/<fd>` (empty env, no network, fresh `/home` and `/tmp`, duplicating `bwrap`'s fd when measuring `bwrap --version`), without the seccomp filter so "no network" does not cover `AF_VSOCK`. It requires `--die-with-parent` and `--unshare-pid`/`--unshare-all` so a hung client cannot outlive `bwrap`, never caches across calls, and maps `DigestCleanupFailed` or unproven helper teardown to `{"kind": "cleanup-unproven"}` so `make_preflight` poisons teardown.
 - **Display isolation (`#231` slice 4).** `lib/strict-desktop-display.py` provides two stdlib-only checks:
   - `evaluate_display_preflight(observation)` (wired into `preflight` via `observe_display`, required before publishing `strict-launcher-preflight/v1`) requires Linux, proven `cleanup == "stopped"` (`"unproven"` poisons launcher teardown to `"unproven"`), zero leaked display/desktop environment variables with a matching positive control, `ENOENT`/`ENOTDIR` on `/tmp/.X11-unix` and `/mnt/wslg` with `control_present == True`, and `ECONNREFUSED` on a synthetic abstract listener with `control_result == "connected"`.
   - `check_agent_display_isolation(pid, *, allowed_socket_inodes=())` and `check_agent_sandbox_display(pids, *, allowed_socket_inodes=())` inspect `/proc/<pid>` read-only (`readlink`, `lstat`, `dir_fd` + `O_NOFOLLOW` path walks, `environ`, `fdinfo`, `mountinfo`, and `net/*` tables — **never** connecting to any live WSLg, X11, Wayland, Pulse, or session-bus socket) to confirm separate `net` and `mnt` namespaces, absent display/desktop env vars, absent `/tmp/.X11-unix`, `/mnt/wslg`, `/run/WSL`, and `/proc/sys/fs/binfmt_misc/WSLInterop` paths in `/proc/<pid>/root` without following intermediate symlinks (any symlink along those paths refuses), no open descriptors on those paths (including ` (deleted)` suffixes) or their ancestor directories (`/`, `/tmp`, `/mnt`, `/run`, `/proc`, `/proc/sys`, `/proc/sys/fs`, `/proc/sys/fs/binfmt_misc`), no foreign-mount directory descriptors (checking `fdinfo/<n>` `mnt_id` against `/proc/<pid>/mountinfo`), and no socket descriptors absent from the agent's own `/proc/<pid>/net/*` tables unless explicitly allowlisted by inode in `allowed_socket_inodes`.
@@ -473,6 +474,16 @@ enrolls, and it starts nothing that outlives it.
 The wrong command is found by **Inspect**, so it leaves the record `closed`. The refusal is
 `prerequisite-unavailable`, and one fixed line on standard error says which command to run.
 
+**Used-up approval codes** are found by **Inspect** too, in `approval_history` only. A session allows
+a fixed number of wrong codes, commands and journal entries. At any of these limits the authority
+gives no more codes, and only a new session can be approved. So this phase refuses with
+`prerequisite-unavailable` and says so in one fixed line, the same for every limit.
+- **The record is never opened,** and no authority starts.
+- **Any doubt that Inspect can see comes first.** A leftover lock, a failed read, another selection
+  or an `open` record refuses with its own code.
+- **It is checked once, before the lease.** If another run used up the codes between this check and
+  the lease, the authority refuses with `store-outcome-unknown` and the record stays `open`.
+
 **The approval's final selection** reaches the release through `closeAt(selection)`, which only
 `approval_history` publishes. `stop` calls it once, after the authority has proved its final
 state.
@@ -557,7 +568,7 @@ short by them, so a very slow disk can take longer. The phase's own limit still 
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, the wrong command for its phase, or a busy record. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
+| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, the wrong command for its phase, used-up approval codes, or a busy record. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
 | `evidence-invalid` | An enrollment record that isn't `closed`, can't be read or holds other pins. Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
 | `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
 
@@ -887,6 +898,10 @@ it's the same however the session ended, Ctrl-C included:
 | 2 | Wrong usage. Nothing was started |
 | 3 | Stopped cleanly, but not approved |
 | Any other | Unknown, for example after a signal killed the command. Never assume an approval |
+
+**If the codes were used up during this run, the line for exit code 3 still says to run the command
+again.** The launcher can't know better: the authority's final state holds no counts. The console
+has already refused further codes, and the next run says that only a new session can be approved.
 
 If the line can't be printed, as with a full disk or a closed pipe, the exit code stays the
 same. Ctrl-C is ignored once the run has ended.

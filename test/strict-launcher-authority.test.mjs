@@ -1241,6 +1241,51 @@ assert found == COMMITTED and started == [1], found
 result = None`);
 });
 
+test("once the codes are used up no authority starts, and one that finds them so is still unknown", t => {
+  const f = approval(t), steps = path.join(f.places.tools, "steps");
+  f.shim(`fs.appendFileSync(${JSON.stringify(steps)}, step + " ");`);
+  f.approval(String.raw`
+def wrong(c, made, console):
+    for left in (1, 0):
+        answer = console.call("verifyAndCommit", action="approve", requestId="miss-%d" % left, code="00000000")
+        assert (answer["kind"], answer["attemptsLeft"]) == ("mismatch", left), answer
+    answer = approve(console)
+    assert (answer["kind"], answer["unlock"]) == ("locked", "new-session"), answer
+found = approval(wrong)
+assert found == [None, FIRST, "closed", None] and record()["selection"] == FIRST, found
+result = None`);
+  const before = fs.readFileSync(f.record);
+  fs.rmSync(steps);
+  const [found, said, started, selection] = f.approval(String.raw`
+started = []
+a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: started.append(1)
+def scratch(c):  # Owned here, as the real phase does, so a refusal by history has something to clean up.
+    c.own(lambda: "scratch", lambda _: True)
+    return directories(c)
+told, theirs = os.pipe()
+kept = os.dup(2)
+os.dup2(theirs, 2)
+found = approval(directories=scratch)
+os.dup2(kept, 2); os.close(theirs)
+result = [found, os.read(told, 4096).decode(), started, record()["selection"]]`);
+  assert.deepEqual([found, started, selection], [[["history", "prerequisite-unavailable", "stopped"], null, "closed", null], [], f.pin]);
+  assert.equal(said, "The approval codes for this session are used up. Only a new session can be approved.\n");
+  assert.equal(fs.readFileSync(steps, "utf8"), "inspect ", "refused before it takes the lease");
+  assert.deepEqual(fs.readFileSync(f.record), before);
+  // Used up after the check: the authority can't say why it gave no opening, so this stays unknown.
+  const late = approval(t);
+  late.worker(`const { openHumanAuthorityStore } = await import(${url("lib/strict-human-authority-store.mjs")});
+const { openCaptureStore } = await import(${url("lib/strict-capture-store.mjs")});
+const used = openHumanAuthorityStore(${JSON.stringify(path.dirname(late.record))}, { projectId: "project", sessionId: "session" },
+  { captureStore: openCaptureStore(${JSON.stringify(path.join(late.root, "captures-v1"))}), observeUnderLock() { throw Error("not asked"); } });
+for (const requestId of ["one", "two"]) if (used.verifyAndCommit({ action: "approve", requestId, code: "00000000" }).kind !== "mismatch") process.exit(9);`);
+  late.approval(String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1:3] == [None, "open"], found
+result = None`);
+  assert.equal(JSON.parse(fs.readFileSync(late.record)).current.roundMismatchCount, 2, "the cause");
+});
+
 test("the approval phase opens skeletons only, and only while the lease is held", t => {
   const started = String.raw`
 started = []

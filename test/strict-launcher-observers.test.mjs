@@ -1,5 +1,5 @@
-// Offline + real headless bwrap tests for #75 (sts-21k3k PRs 1 & 2):
-// lib/strict-launcher-observers.py (shared probe runner, observe_seccomp, observe_isolation, observe_display).
+// Offline + real headless bwrap tests for #75 (sts-21k3k PRs 1–3):
+// lib/strict-launcher-observers.py (shared probe runner, observe_seccomp, observe_isolation, observe_display, observe_runtime).
 // Never connects to live WSLg/X11/Wayland/Pulse/session-bus sockets and never
 // executes any Windows binary. Strict status remains unverified.
 import { test } from "node:test";
@@ -153,26 +153,42 @@ print("OK")
   assert.equal(out.trim(), "OK");
 });
 
-test("real bwrap seccomp and isolation observers pass and publish strict-launcher-preflight/v1", linux, () => {
+test("real bwrap seccomp, isolation, display, and runtime observers pass and publish strict-launcher-preflight/v1", linux, (t) => {
   const node = pinnedNode();
+  const dir = fs.mkdtempSync(path.join(fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir(), "obs-rt-e2e-"));
+  fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const epPath = path.join(dir, "entrypoint.mjs");
+  fs.writeFileSync(epPath, "export {};\n", { mode: 0o644 });
+
   const out = runPy(String.raw`
-import hashlib, json, os, platform, runpy, subprocess, sys
+import hashlib, json, os, runpy, subprocess, sys
 D = json.loads(sys.stdin.read())
 launcher = runpy.run_path("lib/strict-launcher.py")
 preflight_mod = runpy.run_path("lib/strict-launcher-preflight.py")
 seccomp_mod = runpy.run_path("lib/strict-desktop-seccomp.py")
 display_mod = runpy.run_path("lib/strict-desktop-display.py")
-runtime_mod = runpy.run_path("lib/strict-runtime-policy.py")
 obs_mod = runpy.run_path("lib/strict-launcher-observers.py")
 ${BASE_SANDBOX_ARGS}
 
+sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 bwrap_path = os.path.realpath("/usr/bin/bwrap")
-bwrap_sha = hashlib.sha256(open(bwrap_path, "rb").read()).hexdigest()
+bwrap_sha = sha(bwrap_path)
+ep_sha = sha(D["epPath"])
 args = base_sandbox_args()
 observe_seccomp = obs_mod["make_seccomp_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
 observe_isolation = obs_mod["make_isolation_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
-
 observe_display = obs_mod["make_display_observer"](bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=args)
+observe_runtime = obs_mod["make_runtime_observer"](
+    client_path=D["nodeBin"],
+    client_entrypoint=D["epPath"],
+    node_path=D["nodeBin"],
+    bwrap_path=bwrap_path,
+    store_parent=D["storeParent"],
+    sandbox_args=args,
+    allow_self_owned_client=True,
+    allow_self_owned_node=True,
+)
 
 s_obs = observe_seccomp(ProbeCtx(20.0))
 s_eval = seccomp_mod["evaluate_x13_preflight"](s_obs)
@@ -190,17 +206,18 @@ after_disp = {n for n in os.listdir("/tmp") if n.startswith("skel-disp-")}
 assert after_disp == before_disp, after_disp - before_disp
 assert display_mod["evaluate_display_preflight"](disp_real) == {"check": "n4-display", "ok": True}, disp_real
 
-# Wire all three real observers into make_preflight + rehearse_launcher.
-desc = dict.fromkeys(runtime_mod["FIELDS"], "fixture")
-desc.update(
-    platform="Linux", kernel_release=platform.release(), machine=platform.machine(),
-    uid=str(os.getuid()), gid=str(os.getgid()), client_role="pinned-cli",
-    namespace_types="ipc,mnt,net,pid,user,uts", userns_max="100", unprivileged_userns_clone="1",
-    client_sha256="1" * 64, client_entrypoint_sha256="2" * 64,
-    node_sha256=D["nodeSha"], bwrap_sha256=bwrap_sha,
-    filesystem_source_sha256="3" * 64, mount_options_sha256="4" * 64,
-)
-receipt = runtime_mod["receipt_from_observations"](desc)
+# Wire all four real production observers into make_preflight + rehearse_launcher.
+pins = {
+    "client_sha256": D["nodeSha"],
+    "client_entrypoint_sha256": ep_sha,
+    "node_sha256": D["nodeSha"],
+    "bwrap_sha256": bwrap_sha,
+}
+receipt = observe_runtime(pins, ProbeCtx(20.0))
+assert receipt["schema"] == "strict-runtime-receipt/v1", receipt
+assert receipt["descriptor"]["client_version"].startswith("v"), receipt
+assert receipt["descriptor"]["node_version"] == receipt["descriptor"]["client_version"], receipt
+assert "bubblewrap" in receipt["descriptor"]["bwrap_version"], receipt
 published = {}
 def ok(c): return {"phase": c.phase, "ok": True}
 def dirs(c):
@@ -208,7 +225,7 @@ def dirs(c):
     return ok(c)
 pf = preflight_mod["make_preflight"](
     expected_receipt=receipt,
-    observe_runtime=lambda _pins, _ctx: receipt,
+    observe_runtime=observe_runtime,
     observe_seccomp=observe_seccomp,
     observe_isolation=observe_isolation,
     observe_display=observe_display,
@@ -229,9 +246,11 @@ assert res is None, res
 rec = published["preflight"]
 assert rec["schema"] == "strict-launcher-preflight/v1", rec
 assert rec["seccomp"]["check"] == "x13-seccomp", rec
-assert all(rec["isolation"][k] is True for k in preflight_mod["HOST_ISOLATION_CHECKS"]), rec
+assert rec["display"]["check"] == "n4-display", rec
+assert rec["runtimeFingerprintSha256"] == receipt["fingerprint_sha256"], rec
+assert all(rec["isolation"][k] is True for k in preflight_mod["DESKTOP_ISOLATION_CHECKS"]), rec
 print("OK")
-`, { nodeBin: node.path, nodeSha: node.sha256 });
+`, { nodeBin: node.path, nodeSha: node.sha256, epPath, storeParent: dir });
   assert.equal(out.trim(), "OK");
 });
 
@@ -708,5 +727,449 @@ assert ev(o_sen) == {"check": "n4-display", "ok": False, "code": "step-failed"},
 
 print("OK")
 `, { dir, stripBinds, forceNet, forceClearenv });
+  assert.equal(out.trim(), "OK");
+});
+
+test("runtime observer validates factory config, rejects mismatched pins before exec, and runs --version inside sandbox", linux, (t) => {
+  const node = pinnedNode();
+  const dir = fs.mkdtempSync(path.join(fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir(), "obs-rt-pin-"));
+  fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const markerPath = path.join(dir, "ran.marker");
+  const epGood = path.join(dir, "ep-good.mjs");
+  fs.writeFileSync(epGood, "export const v = 1;\n", { mode: 0o644 });
+  const epWritable = path.join(dir, "ep-writable.mjs");
+  fs.writeFileSync(epWritable, "export const v = 2;\n");
+  fs.chmodSync(epWritable, 0o664);
+
+  const dirtyHome = path.join(dir, "dirty-home");
+  fs.mkdirSync(dirtyHome, { mode: 0o700 });
+  fs.writeFileSync(path.join(dirtyHome, "host-secret"), "nope", { mode: 0o600 });
+
+  const clientScriptPath = path.join(dir, "fake-client.py");
+  const fakeClient = makeFakeBwrap(dir, "fake-client", String.raw`
+import errno, json, os, socket, sys
+assert sys.argv[1:] == ["--version"], sys.argv
+# --chdir / sets PWD and Python 3 PEP 538 may inject LC_CTYPE=C.UTF-8; no caller/leaked vars may survive.
+assert "LEAKED_VAR" not in os.environ and set(os.environ) <= {"PWD", "LC_CTYPE"}, os.environ
+assert os.listdir("/home") == [], os.listdir("/home")
+assert os.listdir("/tmp") == [], os.listdir("/tmp")
+sock_name = os.path.basename(${JSON.stringify(path.join(dir, "sock-placeholder"))})
+addr_file = ${JSON.stringify(path.join(dir, "abs.addr"))}
+if os.path.exists(addr_file):
+    addr = open(addr_file, "r", encoding="ascii").read().strip()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect("\0" + addr[1:])
+    except OSError as exc:
+        assert exc.errno == errno.ECONNREFUSED, exc
+    else:
+        raise AssertionError("abstract socket reachable from sandboxed --version")
+    finally:
+        s.close()
+print("fake-client 1.2.3")
+`);
+  const markedClientScript = path.join(dir, "marked-client.py");
+  const markedClient = makeFakeBwrap(dir, "marked-client", String.raw`
+import os
+p = ${JSON.stringify(markerPath)}
+if os.path.isdir(os.path.dirname(p)):
+    open(p, "a").write("client\n")
+print("marked-client 0.0.1")
+`);
+  const markedFindmnt = makeFakeBwrap(dir, "marked-findmnt", String.raw`
+open(${JSON.stringify(markerPath)}, "a").write("findmnt\n")
+print('{"filesystems":[{"fstype":"ext4","source":"dev","options":"rw"}]}')
+`);
+  const fmOne = makeFakeBwrap(dir, "fm-one", String.raw`
+print('{"filesystems":[{"fstype":"ext4","source":"/dev/fake0","options":"rw,relatime"}]}')
+`);
+  const fmTwo = makeFakeBwrap(dir, "fm-two", String.raw`
+print('{"filesystems":[{"fstype":"ext4","source":"/dev/a","options":"rw"},{"fstype":"ext4","source":"/dev/b","options":"ro"}]}')
+`);
+  const fmNull = makeFakeBwrap(dir, "fm-null", String.raw`
+print('{"filesystems":[{"fstype":"ext4","source":null,"options":"rw"}]}')
+`);
+
+  const out = runPy(String.raw`
+import hashlib, json, os, runpy, secrets, socket, sys
+D = json.loads(sys.stdin.read())
+obs_mod = runpy.run_path("lib/strict-launcher-observers.py")
+rt_mod = runpy.run_path("lib/strict-runtime-policy.py")
+${BASE_SANDBOX_ARGS}
+sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+bwrap_path = os.path.realpath("/usr/bin/bwrap")
+bwrap_sha = sha(bwrap_path)
+base = base_sandbox_args()
+mk = obs_mod["make_runtime_observer"]
+ReceiptUnavailable = obs_mod["_ReceiptUnavailable"]
+PIN_FIELDS = obs_mod["_PIN_FIELDS"]
+
+# 1. Factory config validation.
+no_clr = tuple(a for a in base if a != "--clearenv")
+no_net = tuple(a for a in base if a != "--unshare-net")
+no_dwp = tuple(a for a in base if a != "--die-with-parent")
+no_pid = tuple(a for a in base if a != "--unshare-pid")
+shared_net = (*base, "--share-net")
+for bad_kw in (
+    {"sandbox_args": no_clr},
+    {"sandbox_args": no_net},
+    {"sandbox_args": no_dwp},
+    {"sandbox_args": no_pid},
+    {"sandbox_args": shared_net},
+    {"client_role": "bad-role"},
+    {"client_path": "relative/client"},
+    {"node_path": "relative/node"},
+    {"bwrap_path": "relative/bwrap"},
+    {"store_parent": "relative/store"},
+    {"client_entrypoint": "relative/ep"},
+    {"findmnt_path": "relative/findmnt"},
+    {"findmnt_sha256": "not-a-digest"},
+    {"timeout_s": 0},
+    {"allow_self_owned_client": "yes"},
+):
+    kw = dict(
+        client_path=D["nodeBin"], node_path=D["nodeBin"], bwrap_path=bwrap_path,
+        store_parent=D["dir"], sandbox_args=base,
+    )
+    kw.update(bad_kw)
+    try:
+        mk(**kw)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad_kw!r}")
+
+# 2. Mismatched or invalid pins refuse BEFORE executing any command.
+marked_pins = {
+    "client_sha256": sha(D["markedClient"]),
+    "client_entrypoint_sha256": sha(D["epGood"]),
+    "node_sha256": D["nodeSha"],
+    "bwrap_sha256": bwrap_sha,
+}
+obs_marked = mk(
+    client_path=D["markedClient"], client_entrypoint=D["epGood"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["markedFindmnt"], findmnt_sha256=sha(D["markedFindmnt"]),
+    store_parent=D["dir"], sandbox_args=base,
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)
+for bad_pins in (None, {}, *({**marked_pins, k: "0" * 64} for k in PIN_FIELDS)):
+    try:
+        obs_marked(bad_pins, ProbeCtx(10.0))
+    except ReceiptUnavailable:
+        pass
+    else:
+        raise AssertionError(f"accepted bad pins {bad_pins!r}")
+assert not os.path.exists(D["marker"]), "command ran before pins matched"
+
+# 2b. Wrong findmnt_sha256 with good pins refuses BEFORE running findmnt.
+obs_bad_fm = mk(
+    client_path=D["markedClient"], client_entrypoint=D["epGood"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["markedFindmnt"], findmnt_sha256="0" * 64,
+    store_parent=D["dir"], sandbox_args=(*base, "--ro-bind", D["markedClientScript"], D["markedClientScript"]),
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)
+try:
+    obs_bad_fm(marked_pins, ProbeCtx(10.0))
+except ReceiptUnavailable:
+    pass
+else:
+    raise AssertionError("wrong findmnt_sha256 accepted")
+assert not os.path.exists(D["marker"]), "findmnt ran despite mismatched findmnt_sha256"
+
+# 2c. Positive control: matching pins + findmnt_sha256 lets marked findmnt write its marker.
+obs_marked_ok = mk(
+    client_path=D["markedClient"], client_entrypoint=D["epGood"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["markedFindmnt"], findmnt_sha256=sha(D["markedFindmnt"]),
+    store_parent=D["dir"], sandbox_args=(*base, "--ro-bind", D["markedClientScript"], D["markedClientScript"]),
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)
+rec_ok = obs_marked_ok(marked_pins, ProbeCtx(10.0))
+assert rec_ok["descriptor"]["client_version"] == "marked-client 0.0.1", rec_ok
+assert os.path.exists(D["marker"]), "positive control: marked findmnt did not write marker"
+os.unlink(D["marker"])
+
+# 3. Group-writable entrypoint refuses before exec.
+writable_pins = {**marked_pins, "client_entrypoint_sha256": sha(D["epWritable"])}
+obs_writable = mk(
+    client_path=D["markedClient"], client_entrypoint=D["epWritable"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["markedFindmnt"], findmnt_sha256=sha(D["markedFindmnt"]),
+    store_parent=D["dir"], sandbox_args=base,
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)
+try:
+    obs_writable(writable_pins, ProbeCtx(10.0))
+except ReceiptUnavailable:
+    pass
+else:
+    raise AssertionError("group-writable entrypoint accepted")
+assert not os.path.exists(D["marker"]), "command ran with group-writable entrypoint"
+
+# 4. Sandboxed --version sees empty env, fresh /home, and ECONNREFUSED on host abstract socket.
+abs_addr = f"@skel-rt-{secrets.token_hex(8)}"
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind("\0" + abs_addr[1:])
+listener.listen(4)
+addr_file = os.path.join(D["dir"], "abs.addr")
+open(addr_file, "w", encoding="ascii").write(abs_addr)
+try:
+    hostile_args = (
+        *base,
+        "--setenv", "LEAKED_VAR", "sentinel",
+        "--ro-bind", D["dirtyHome"], "/home",
+        "--ro-bind", D["clientScript"], D["clientScript"],
+        "--ro-bind", addr_file, addr_file,
+    )
+    obs_sbx = mk(
+        client_path=D["fakeClient"], client_entrypoint=D["epGood"],
+        node_path=D["nodeBin"], bwrap_path=bwrap_path,
+        store_parent=D["dir"], sandbox_args=hostile_args,
+        allow_self_owned_client=True, allow_self_owned_node=True,
+    )
+    sbx_pins = {
+        "client_sha256": sha(D["fakeClient"]),
+        "client_entrypoint_sha256": sha(D["epGood"]),
+        "node_sha256": D["nodeSha"],
+        "bwrap_sha256": bwrap_sha,
+    }
+    rec1 = obs_sbx(sbx_pins, ProbeCtx(20.0))
+    assert rec1["descriptor"]["client_version"] == "fake-client 1.2.3", rec1
+    assert rec1["descriptor"]["node_version"].startswith("v"), rec1
+    assert "bubblewrap" in rec1["descriptor"]["bwrap_version"], rec1
+    # Verify distinct fresh invocation produces matching canonical receipt (no stale cache).
+    rec2 = obs_sbx(sbx_pins, ProbeCtx(20.0))
+    assert rec2 == rec1, (rec1, rec2)
+finally:
+    listener.close()
+
+# 5. Controlled fake findmnt JSON checks exact field hashes and refuses two mounts or null source.
+node_pins = {
+    "client_sha256": D["nodeSha"],
+    "client_entrypoint_sha256": sha(D["epGood"]),
+    "node_sha256": D["nodeSha"],
+    "bwrap_sha256": bwrap_sha,
+}
+rec_fm = mk(
+    client_path=D["nodeBin"], client_entrypoint=D["epGood"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    findmnt_path=D["fmOne"], findmnt_sha256=sha(D["fmOne"]),
+    store_parent=D["dir"], sandbox_args=base,
+    allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+)(node_pins, ProbeCtx(20.0))
+assert rec_fm["descriptor"]["filesystem_type"] == "ext4", rec_fm
+assert rec_fm["descriptor"]["filesystem_source_sha256"] == hashlib.sha256(b"/dev/fake0").hexdigest(), rec_fm
+assert rec_fm["descriptor"]["mount_options_sha256"] == hashlib.sha256(b"rw,relatime").hexdigest(), rec_fm
+
+for bad_fm_key in ("fmTwo", "fmNull"):
+    obs_fm_bad = mk(
+        client_path=D["nodeBin"], client_entrypoint=D["epGood"],
+        node_path=D["nodeBin"], bwrap_path=bwrap_path,
+        findmnt_path=D[bad_fm_key], findmnt_sha256=sha(D[bad_fm_key]),
+        store_parent=D["dir"], sandbox_args=base,
+        allow_self_owned_client=True, allow_self_owned_node=True, allow_self_owned_findmnt=True,
+    )
+    try:
+        obs_fm_bad(node_pins, ProbeCtx(20.0))
+    except ReceiptUnavailable:
+        pass
+    else:
+        raise AssertionError(f"bad findmnt accepted: {bad_fm_key}")
+
+print("OK")
+`, {
+    nodeBin: node.path,
+    nodeSha: node.sha256,
+    dir,
+    marker: markerPath,
+    epGood,
+    epWritable,
+    dirtyHome,
+    clientScript: clientScriptPath,
+    fakeClient,
+    markedClient,
+    markedClientScript,
+    markedFindmnt,
+    fmOne,
+    fmTwo,
+    fmNull,
+  });
+  assert.equal(out.trim(), "OK");
+});
+
+test("runtime observer maps DigestCleanupFailed and unproven helper cleanup to cleanup-unproven and poisons preflight teardown", linux, (t) => {
+  const node = pinnedNode();
+  const dir = fs.mkdtempSync(path.join(fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir(), "obs-rt-cln-"));
+  fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const epPath = path.join(dir, "ep.mjs");
+  fs.writeFileSync(epPath, "export {};\n", { mode: 0o644 });
+  const sleeperScript = path.join(dir, "sleeper.py");
+  const sleeper = makeFakeBwrap(dir, "sleeper", String.raw`
+import time
+time.sleep(30)
+`);
+
+  const out = runPy(String.raw`
+import errno, hashlib, json, os, runpy, signal, subprocess, sys
+D = json.loads(sys.stdin.read())
+launcher = runpy.run_path("lib/strict-launcher.py")
+preflight_mod = runpy.run_path("lib/strict-launcher-preflight.py")
+obs_mod = runpy.run_path("lib/strict-launcher-observers.py")
+rt_mod = runpy.run_path("lib/strict-runtime-policy.py")
+${BASE_SANDBOX_ARGS}
+sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+bwrap_path = os.path.realpath("/usr/bin/bwrap")
+bwrap_sha = sha(bwrap_path)
+base = base_sandbox_args()
+mk = obs_mod["make_runtime_observer"]
+ReceiptUnavailable = obs_mod["_ReceiptUnavailable"]
+DigestCleanupFailed = obs_mod["_DigestCleanupFailed"]
+
+pins = {
+    "client_sha256": D["nodeSha"],
+    "client_entrypoint_sha256": sha(D["epPath"]),
+    "node_sha256": D["nodeSha"],
+    "bwrap_sha256": bwrap_sha,
+}
+obs = mk(
+    client_path=D["nodeBin"], client_entrypoint=D["epPath"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    store_parent=D["dir"], sandbox_args=base,
+    allow_self_owned_client=True, allow_self_owned_node=True,
+)
+real_receipt = obs(pins, ProbeCtx(20.0))
+
+# 1. DigestCleanupFailed -> {"kind": "cleanup-unproven"} AND poisons make_preflight teardown.
+g = mk.__globals__
+orig_digests = g["_runtime_digests"]
+def fail_digest(_paths):
+    raise DigestCleanupFailed("stuck digest worker")
+g["_runtime_digests"] = fail_digest
+try:
+    assert obs(pins, ProbeCtx(10.0)) == {"kind": "cleanup-unproven"}
+    pf = preflight_mod["make_preflight"](
+        expected_receipt=real_receipt,
+        observe_runtime=obs,
+        observe_seccomp=lambda _c: {
+            "platform": "Linux", "arch": "x86_64",
+            "filter_bytes": runpy.run_path("lib/strict-desktop-seccomp.py")["seccomp_program_for_arch"]("x86_64"),
+            "seccomp_supported": True,
+            "probe": {"status": "ok", "seccomp_mode": 2, "parent_filters": 0, "probe_filters": 1,
+                      "vsock_errno": errno.EAFNOSUPPORT, "io_uring_errno": errno.ENOSYS, "cleanup": "stopped"},
+        },
+        observe_isolation=lambda _c: {k: {"ok": True} for k in preflight_mod["HOST_ISOLATION_CHECKS"]},
+        observe_display=lambda _c: {
+            "platform": "Linux",
+            "display_vars": {"sandbox": [], "control": {"injected": list(runpy.run_path("lib/strict-desktop-display.py")["DISPLAY_ENV_VARS"]),
+                                                        "observed": list(runpy.run_path("lib/strict-desktop-display.py")["DISPLAY_ENV_VARS"])}},
+            "display_paths": {"checked": list(runpy.run_path("lib/strict-desktop-display.py")["REQUIRED_DISPLAY_PATHS"]),
+                              "sandbox_errnos": {p: errno.ENOENT for p in runpy.run_path("lib/strict-desktop-display.py")["REQUIRED_DISPLAY_PATHS"]},
+                              "control_present": True},
+            "abstract_probe": {"status": "ok", "sandbox_errno": errno.ECONNREFUSED, "control_result": "connected"},
+            "cleanup": "stopped",
+        },
+        node_path=D["nodeBin"],
+        allow_self_owned_node=True,
+        browser_path=bwrap_path,
+        allow_self_owned_browser=False,
+    )
+    ad = {p: (lambda c: {"phase": c.phase, "ok": True}) for p in launcher["PHASES"]}
+    ad["preflight"] = pf
+    rep = launcher["rehearse_launcher"](ad)
+    assert rep is not None and rep["code"] == "step-failed" and rep["cleanup"] == "unproven", rep
+finally:
+    g["_runtime_digests"] = orig_digests
+
+# 2. Unproven cleanup in findmnt child (call 1) -> {"kind": "cleanup-unproven"}.
+orig_controls = g["_make_group_controls"]
+def unproven_ctrl():
+    return (lambda p: None, lambda p: False)
+g["_make_group_controls"] = unproven_ctrl
+try:
+    assert obs(pins, ProbeCtx(10.0)) == {"kind": "cleanup-unproven"}
+finally:
+    g["_make_group_controls"] = orig_controls
+
+# 3. Unproven cleanup in sandboxed --version child (call 2) -> {"kind": "cleanup-unproven"}.
+ctrl_calls = [0]
+def unproven_on_version():
+    ctrl_calls[0] += 1
+    if ctrl_calls[0] == 2:
+        return (lambda p: None, lambda p: False)
+    return orig_controls()
+g["_make_group_controls"] = unproven_on_version
+try:
+    assert obs(pins, ProbeCtx(10.0)) == {"kind": "cleanup-unproven"}
+finally:
+    g["_make_group_controls"] = orig_controls
+
+# 4. EACCES on /proc/sys/kernel/unprivileged_userns_clone raises ReceiptUnavailable (never "not-exposed").
+orig_open = open
+def eacces_clone(p, *a, **kw):
+    if p == "/proc/sys/kernel/unprivileged_userns_clone":
+        raise PermissionError(errno.EACCES, "denied", p)
+    return orig_open(p, *a, **kw)
+g["open"] = eacces_clone
+try:
+    try:
+        obs(pins, ProbeCtx(20.0))
+    except ReceiptUnavailable:
+        pass
+    else:
+        raise AssertionError("EACCES clone policy accepted")
+finally:
+    g.pop("open", None)
+
+# 5. Timeout on sleeper client raises TimeoutError and kills/reaps the real host bwrap process.
+class RecordingCtx(ProbeCtx):
+    def __init__(self, rem=10.0):
+        super().__init__(rem)
+        self.procs = []
+    def own_child(self, start, _stop, _exited, lasting=False):
+        p = start()
+        self.procs.append(p)
+        return p
+
+obs_slp = mk(
+    client_path=D["sleeper"], client_entrypoint=D["epPath"],
+    node_path=D["nodeBin"], bwrap_path=bwrap_path,
+    store_parent=D["dir"],
+    sandbox_args=(*base, "--ro-bind", D["sleeperScript"], D["sleeperScript"]),
+    allow_self_owned_client=True, allow_self_owned_node=True, timeout_s=1.0,
+)
+slp_pins = {**pins, "client_sha256": sha(D["sleeper"])}
+rc = RecordingCtx(10.0)
+try:
+    obs_slp(slp_pins, rc)
+except TimeoutError:
+    pass
+else:
+    raise AssertionError("expected TimeoutError on sleeper client")
+assert len(rc.procs) == 2, f"expected findmnt + sleeper bwrap, got {len(rc.procs)}"
+bwrap_proc = rc.procs[-1]
+try:
+    try:
+        os.kill(bwrap_proc.pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"timed-out bwrap {bwrap_proc.pid} still alive after timeout")
+finally:
+    try:
+        os.killpg(bwrap_proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        bwrap_proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+print("OK")
+`, { nodeBin: node.path, nodeSha: node.sha256, epPath, dir, sleeper, sleeperScript });
   assert.equal(out.trim(), "OK");
 });
