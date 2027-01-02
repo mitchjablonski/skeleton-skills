@@ -55,7 +55,8 @@ def world(opens):
     return {"preflight": copy.deepcopy(PREFLIGHT[opens]),
             "history": {"schema": "strict-launcher-history/v1", "enrollment": enrollment, "selection": selection,
                         "projectIdentity": {"path": "/p", "dev": 1, "ino": 2}, "captures": "/h/history-v1/captures-v1",
-                        "lease": {}, "enrollmentIndex": "/index", "holdsLease": lambda: True},
+                        "lease": {}, "enrollmentIndex": "/index", "holdsLease": lambda: True,
+                        **({"closeAt": lambda final: None} if opens == "skeleton" else {})},
             "authority": authority, "console": generation}
 def code(choose, published):
     try:
