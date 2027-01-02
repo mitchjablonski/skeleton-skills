@@ -461,15 +461,16 @@ class _Supervisor:
         finally:
             restore, self.restore_terminal = self.restore_terminal, None
             if restore is not None:
-                self.attempt(self.in_background, restore)
+                self.in_background(restore)
 
     def in_background(self, restore):
         """Changing the mode of a terminal from the background stops the process, and no
-        timer ends that. With SIGTTOU blocked the kernel allows the change."""
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())  # Read first: a timeout can raise right after the real block.
+        timer ends that. With SIGTTOU blocked the kernel allows the change. Only restore() is
+        timed: with no timer armed, nothing raises while the mask changes."""
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
-            restore()
+            self.attempt(restore)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)
 

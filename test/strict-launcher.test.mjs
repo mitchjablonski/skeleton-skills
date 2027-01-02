@@ -599,6 +599,36 @@ for name, restore in bad.items():
     assert run(restore)[0] == refusal("readiness", "step-failed", "stopped"), name
     assert time.monotonic() - began < 15, name
 
+# A last alarm just before the signal mask changes, on either side of restore(): it still runs, once,
+# and SIGTTOU doesn't stay blocked. Nothing else in these launches changes the mask.
+change = signal.pthread_sigmask
+for side in (signal.SIG_BLOCK, signal.SIG_SETMASK):
+    def alarmed(how, numbers):
+        if how == side:
+            signal.raise_signal(signal.SIGALRM)
+        return change(how, numbers)
+    signal.pthread_sigmask = alarmed
+    try:
+        found = run(put_back)
+    finally:
+        signal.pthread_sigmask = change
+    assert found == (refusal("readiness", "step-failed", "stopped"), True) and log.count("restore") == 1, (side, found, log)
+    assert signal.SIGTTOU not in change(signal.SIG_BLOCK, ()), side
+
+# A teardown that fails itself restores too. After a normal stop the launcher then tears down again,
+# without a second restore.
+supervisor = rehearse.__globals__["_Supervisor"]
+release = supervisor.stop_and_release
+def breaks(self, keep):
+    supervisor.stop_and_release = release
+    release(self, keep)
+    log.append("breaks")
+    raise RuntimeError
+for changes, expected in (({}, unproven), ({"readiness": ok, "agent": lambda c: start(c, "agent").kill() or ok(c)}, refusal("stop", "step-failed", "unproven"))):
+    supervisor.stop_and_release = breaks
+    assert run(put_back, **changes) == (expected, True), log
+    assert log[log.index("breaks") + 1] == "restore" and log.count("restore") == 1, log
+
 # Also from the background of the person's own terminal, where a plain change stops the process.
 def background(act):
     """act() in a background process group of a session on this terminal: how it ended."""

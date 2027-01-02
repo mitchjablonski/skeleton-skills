@@ -54,7 +54,7 @@ class StopStore:
         """True once the store holds the restart tombstone for this generation."""
         if self.sequence is None or observed["generationSequence"] != self.sequence:
             return False
-        reply = self._ask("retire", seconds, observed=observed)
+        reply = self._ask("retire", seconds, instanceId=self._instance, observed=observed)
         return (type(reply) is dict and set(reply) == {"retiredGeneration"}
                 and type(reply["retiredGeneration"]) is int and reply["retiredGeneration"] == self.sequence)
 

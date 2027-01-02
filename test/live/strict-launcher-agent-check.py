@@ -86,6 +86,12 @@ def digest(root):
         os.close(fd)
 
 
+def straggler(ends):
+    """A helper killed at its time limit, but not gone: at first, or ever."""
+    until = time.monotonic() + (0.3 if ends else 60)
+    return SimpleNamespace(kill=lambda: None, poll=lambda: -9 if time.monotonic() >= until else None)
+
+
 def ok(c):
     return {'phase': c.phase, 'ok': True}
 
@@ -133,7 +139,7 @@ def exercise(case, root):
             enrollment = runs[0].enrollment
         project = '2' if case == 'changed-project' and runs else '1'
         c.publish(dict(selection=selected, enrollment=enrollment, captures='store', projectIdentity={'ino': project}))
-        if case in stragglers:
+        if case in (*stragglers, *copies):
             c.own(lambda: 'lease', lambda _: released.append('lease') is None)
             c.own_stream(lambda: 'pipes', lambda _: released.append(kept[0].poll()) is None)
         return ok(c)
@@ -208,10 +214,14 @@ def exercise(case, root):
         return ok(c)
 
     class Host:
-        def materialize(self, c, store, review, capture, path):
+        def materialize(self, c, store, review, capture, path, *, helpers):
             assert (store, review, capture) == ('store', selection['reviewVersion'], selection['captureVersion'])
             events.append('copy')
             source(path)
+            if case in copies:
+                helpers.append(straggler(case == 'copy-ends'))
+                kept.extend(helpers)
+                return None
             if case == 'wrong-copy':
                 (path / 'source').write_bytes(b'other')
             if case == 'peer-loss':
@@ -330,9 +340,7 @@ def exercise(case, root):
                     if case == 'claim-raises':
                         raise OSError('reply lost')
                     if case in stragglers:
-                        # Killed at its time limit, but not gone: at first, or ever.
-                        until = time.monotonic() + (0.3 if case == 'straggler-ends' else 60)
-                        kept.append(SimpleNamespace(kill=lambda: None, poll=lambda: -9 if time.monotonic() >= until else None))
+                        kept.append(straggler(case == 'straggler-ends'))
                         raise OSError('helper still there')
                     if case == 'claim-late':
                         os.kill(os.getpid(), signal.SIGALRM)
@@ -396,7 +404,8 @@ def exercise(case, root):
             answer = self.prove(ns, deadline)
             if answer is not True or case == 'no-client-proof':
                 return None if answer is True else answer
-            return proof(object() if case == 'foreign-proof' else ns, 'boot', 'pid:[1]', 1, ns.wrapper.pid, 2,
+            return proof(object() if case == 'foreign-proof' else ns, 'boot', 'pid:[1]', 1,
+                         ns.wrapper.pid + (case == 'foreign-wrapper'), 2,
                          (member('init', 3, 4), member('worker', 5, 6)))
 
         def prove(self, ns, deadline):
@@ -482,7 +491,7 @@ def exercise(case, root):
     steps['restart'] = check_restart
     late = case in ('outside-reap', 'none-until-late')  # These use up the stop budget, so make it small.
     result = launcher['rehearse_launcher'](steps, {'stop': 3} if late else {}, restarts=1,
-                                          exit_seconds=0.25 if case == 'outside-reap' else 2 if case == 'straggler-stays' else 10)
+                                          exit_seconds=0.25 if case == 'outside-reap' else 2 if case in ('straggler-stays', 'copy-stays') else 10)
     assert all(p.returncode is not None for p in children), case
     assert all(ns.gate.closed for ns in handles), case
     for child in children:
@@ -507,6 +516,12 @@ def exercise(case, root):
         assert events == cycle[:4] and claims == [1] and not retired, (case, events)
         assert len(handles) == 1 and not releases and not handles[0].release_attempted, case
         assert not (root / 'ran-0').exists()
+        workspaces[0].close()
+    elif case in copies:
+        assert (result['phase'], result['code'], result['cleanup']) == (
+            'agent', 'evidence-invalid', 'stopped' if case == 'copy-ends' else 'unproven'), (case, result)
+        assert released == ([-9, 'lease'] if case == 'copy-ends' else []), (case, released)
+        assert events == cycle[:3] and not handles and not claims, (case, events)
         workspaces[0].close()
     elif case == 'worker-lost-at-release':
         assert result['phase'] == 'agent' and result['code'] == 'store-outcome-unknown', result
@@ -572,10 +587,11 @@ bad_close = ('failed-close', 'truthy-close')
 uncertain_release = ('truthy-release', 'lost-release', 'interrupt-before-send', 'interrupt-after-send')
 ready = ['lease', 'current']
 stragglers = ('straggler-ends', 'straggler-stays')
+copies = ('copy-ends', 'copy-stays')  # The same for the worker that copies the capture.
 # The generation is registered, or may be, and the client never ran.
 claimed = ('claim-unknown', 'claim-raises', 'claim-late', 'claim-interrupted', 'claim-peer-loss', 'claim-swaps-pin',
            'late-lease', 'late-window', 'late-pin', *stragglers)
-bad_exits = ('unproven', 'truthy-prove', 'truthy-exit', 'no-returncode', 'no-client-proof', 'foreign-proof')
+bad_exits = ('unproven', 'truthy-prove', 'truthy-exit', 'no-returncode', 'no-client-proof', 'foreign-proof', 'foreign-wrapper')
 bad_tombstones = ('tombstone-raises', 'tombstone-truthy', 'tombstone-refused')
 bad_proofs = ('still-running', 'abnormal-exit', 'lost-proof', 'late-proof', 'changed-binding', 'boolean-revision',
               'unsettled-worker', 'unclean-close', 'not-true', 'extra-field')
@@ -588,7 +604,7 @@ if __name__ == '__main__':
                      'changed-pin', 'changed-project', 'reused-enrollment', 'no-retire', 'truthy-current',
                      'truthy-lease', 'wrong-token', 'skeleton', 'wrong-origin', 'wrong-sequence', 'outside-reap',
                      'none-then-true', 'none-until-late', 'group-ending',
-                     *bad_proofs, *bad_tombstones, *blocked, *claimed, *uncertain_release, *bad_close):
+                     *bad_proofs, *bad_tombstones, *blocked, *copies, *claimed, *uncertain_release, *bad_close):
         with tempfile.TemporaryDirectory() as tmp:
             exercise(scenario, Path(tmp))
     print('launcher agent checks passed')

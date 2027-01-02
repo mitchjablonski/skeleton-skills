@@ -83,7 +83,7 @@ for name, spec in json.loads(cases).items():
     stage = admission['WorkspaceStage'](Path(scratch), Path(scratch) / name)
     try:
         assert stage.prepare()
-        manifest = copy(Ctx(), captures, review, approved, stage.path)
+        manifest = copy(Ctx(), captures, review, approved, stage.path, helpers=[])
         assert stage.materialized() and stage.bind_capture(manifest, approved)
         fd = os.open(stage.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:

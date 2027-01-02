@@ -302,8 +302,8 @@ class AgentStopOwner:
 
     def retire(self, context, generation):
         """Settle what this owner holds for the generation after its exit is
-        proven: close the pinned pidfds and release the stage pins. The copy
-        worker is reaped before materialize returns, so no writer of ours is
+        proven: close the pinned pidfds and release the stage pins. No agent
+        starts unless the copy worker was reaped, so no writer of ours is
         left. Literal true only if every step succeeded, once."""
         remaining = context.remaining()
         entries = [entry for entry in self._owned if entry[1] is generation]

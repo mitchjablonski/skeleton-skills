@@ -253,8 +253,9 @@ both inputs are complete. **Nothing calls it**, and the command's own table stay
 - **The display and the private folder are checked early,** before the record is opened. The
   seat check runs first in `preflight`, and `directories` must leave a private folder on tmpfs.
   A missing display or a folder on disk then refuses there, and the record isn't touched. The
-  browser phase checks both again, against the same first look at the display. So WSLg must not
-  restart in between.
+  browser phase checks both again, against the same first look at the display. In between, the
+  terminal may wait for the person, up to 10 minutes each time it asks. If WSLg restarts meanwhile,
+  or anything in its X11 folder changes, the browser phase refuses and the record stays `open`.
 - **A failure after input opens leaves the record `open`.** The listener and the browser start
   after that point. So a window closed before the page loads, or a display that changed since
   `preflight`, needs an operator, though nothing was decided. This has to change before a person
@@ -478,8 +479,8 @@ a fixed number of wrong codes, commands and journal entries. At any of these lim
 gives no more codes, and only a new session can be approved. So this phase refuses with
 `prerequisite-unavailable` and says so in one fixed line, the same for every limit.
 - **The record is never opened,** and no authority starts.
-- **Any doubt that Inspect can see comes first.** A leftover lock, a failed read, another selection
-  or an `open` record refuses with its own code.
+- **Any doubt that Inspect can see comes first.** A leftover authority lock, a failed read, another
+  selection or an `open` record refuses with its own code.
 - **It is checked once, before the lease.** If another run used up the codes between this check and
   the lease, the authority refuses with `store-outcome-unknown` and the record stays `open`.
 
@@ -509,8 +510,8 @@ is proven would let another launcher in too early.
 - **An approval run that failed after input opened,** or whose `stop` proved nothing, even if
   nobody approved.
 - **A close that fails** or takes more than 8.5 seconds. It is never retried. After a failed
-  startup the launcher reports `retained`. After a normal stop, input had opened, so it reports
-  `store-outcome-unknown` with `unproven` cleanup.
+  startup the launcher reports `retained`. After a normal stop it reports `unproven` cleanup,
+  with `step-failed` only if input never opened and `store-outcome-unknown` once it has.
 - **A close or lease check whose helper isn't proven gone.** Each helper is registered with interrupts
   blocked, so no signal can come between its start and its owner. After the close it is stopped
   and its exit checked, also with interrupts blocked. Without that proof, or if anything
@@ -1146,7 +1147,7 @@ other browser or profile to fall back to, and the URL is never printed.
   numeric address.
 - **Closing the browser ends the session,** as for any lasting child.
 
-**Window mode** (#231). Headless is the default. `make_window_adapter(phrase)` shows the
+**Window mode** (#231). Headless is the default. `make_window_adapter(phrase, seat=None)` shows the
 page in a window instead, so a person can read it. Only the unattached approval table asks
 for it, and it has only been run with a stand-in browser that never opens a display.
 - **What differs:** `--ozone-platform=x11` replaces `--headless=new`, and Chrome also gets
@@ -1156,7 +1157,9 @@ for it, and it has only been run with a stand-in browser that never opens a disp
 - **The phrase** goes to the listener, which shows it to the URL's tab only. It isn't in
   any command line or environment. The caller makes it, prints it in the person's terminal
   first, and it stays the same after a restart. A malformed one is a `ValueError`.
-- **The display** is checked first, see "Seat check" below.
+- **The display** is checked first, see "Seat check" below. `seat` is a `make_seat()` whose first
+  look was made earlier, as the approval table does in `preflight`. Without one, this phase
+  makes the first look.
 - **tmpfs only:** a window leaves more copies of the page on disk, so the new profile
   must be on tmpfs. Otherwise the phase refuses before it mints a URL. Memory
   can still be swapped to disk.

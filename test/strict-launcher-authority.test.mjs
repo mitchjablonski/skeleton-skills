@@ -8,7 +8,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { canonicalAnchorJson } from "../lib/strict-anchor-head.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
-import { checkProtectedStopReceipt } from "../lib/strict-protected-history.mjs";
+import { checkEndedHistory, checkProtectedStopReceipt, reopenSelectedHistory } from "../lib/strict-protected-history.mjs";
 import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
 import { ROOT, fixture, key, sha256, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
@@ -617,7 +617,7 @@ def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
         c.publish(types.SimpleNamespace(process=child(c, ["/bin/sleep", "60"]), generation=c.published("console")))
         return ok(c)
     class Host:
-        def materialize(self, c, store, review, capture, path):
+        def materialize(self, c, store, review, capture, path, *, helpers):
             shutil.copytree(D["plan"]["project"], path)
             os.chmod(path, 0o700)
             return (("plan.js", "fenced"),)
@@ -816,6 +816,15 @@ result = None`);
   python(String.raw`found = made["retire"](10, ended=True)
     assert (found["settled"], found["binding"], found["code"]) == (False, None, "history-unsettled"), found`);
   python(end);
+  // The two checks never share an answer, so neither can pass for the other.
+  const f = authority(t), both = () => [reopenSelectedHistory(f.plan, f.pin).status, checkEndedHistory(f.plan, f.pin)];
+  assert.deepEqual(both(), ["history-checked", "history-reconciliation-required"]);
+  f.launch(String.raw`
+def use(c, made, console):
+    ${end}
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+  assert.deepEqual(both(), ["history-reconciliation-required", "history-ended"]);
 });
 
 test("a launch claims the next receipt generation once, and never one that is already active", t => {
@@ -854,6 +863,12 @@ result = [store.register(20), refused(store.register, 20), refused(store.retire,
   // registerGeneration(1) would accept this stale record as its own. A fresh launch must not.
   assert.deepEqual(stops.handle.registerGeneration(1), { generationSequence: 1, active: true });
   assert.equal(python("result = refused(opened().register, 20)"), "StopUnproven");
+  assert.deepEqual(stops.read(), stale);
+  // Nor can a launch with another store's pin retire it.
+  assert.equal(python(String.raw`
+store = opened(instance="0" * 64)
+store.sequence = 1
+result = refused(store.retire, observed(store), 20)`), "StopUnproven");
   assert.deepEqual(stops.read(), stale);
   // Once it is settled, the next number follows the stored highest one.
   assert.deepEqual(python(String.raw`
@@ -1504,6 +1519,28 @@ found = approval(lambda c, made, console: None)
 assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found
 result = None`);
   assert.deepEqual(fs.readFileSync(f.record), before);
+});
+
+test("the approval authority needs both the opening and the project, or neither", t => {
+  const f = approval(t), before = fs.readFileSync(f.record);
+  for (const missing of ["opening", "project"]) {
+    f.approval(String.raw`
+Worker = a["_Worker"]
+real = Worker.open
+Worker.open = lambda self, request, seconds: real(self, {name: request[name] for name in request if name != "${missing}"}, seconds)
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found
+result = None`);
+    assert.deepEqual(fs.readFileSync(f.record), before, missing);
+  }
+});
+
+test("the approval authority opens nothing if its two looks at the history differ", t => {
+  // -0 is another value to the worker's own comparison, but the same JSON, so nothing else refuses it.
+  approval(t, String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found`, `const freeze = Object.freeze;
+Object.freeze = value => freeze(value?.uncertain && value.binding ? { ...value, binding: { ...value.binding, revision: -0 } } : value);`);
 });
 
 test("an opened skeleton must say revision 0, not false", t => {
