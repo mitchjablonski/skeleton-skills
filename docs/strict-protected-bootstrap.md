@@ -469,6 +469,16 @@ enrolls, and it starts nothing that outlives it.
 The wrong command is found by **Inspect**, so it leaves the record `closed`. The refusal is
 `prerequisite-unavailable`, and one fixed line on standard error says which command to run.
 
+**Used-up approval codes** are found by **Inspect** too, in `approval_history` only. A session allows
+a fixed number of wrong codes, commands and journal entries. At any of these limits the authority
+gives no more codes, and only a new session can be approved. So this phase refuses with
+`prerequisite-unavailable` and says so in one fixed line, the same for every limit.
+- **The record is never opened,** and no authority starts.
+- **Any doubt that Inspect can see comes first.** A leftover lock, a failed read, another selection
+  or an `open` record refuses with its own code.
+- **It is checked once, before the lease.** If another run used up the codes between this check and
+  the lease, the authority refuses with `store-outcome-unknown` and the record stays `open`.
+
 **The approval's final selection** reaches the release through `closeAt(selection)`, which only
 `approval_history` publishes. `stop` calls it once, after the authority has proved its final
 state.
@@ -552,7 +562,7 @@ short by them, so a very slow disk can take longer. The phase's own limit still 
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, the wrong command for its phase, or a busy record. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
+| `prerequisite-unavailable` | No pins, no usable operator mount policy, a first enrollment, no enrollment record, the wrong command for its phase, used-up approval codes, or a busy record. Busy can be another launcher or a lock left by a crash. This phase can't tell, and doesn't try again |
 | `evidence-invalid` | An enrollment record that isn't `closed`, can't be read or holds other pins. Another pin, selection, project or mount; a missing or corrupt record; permissions that stop it being read; an ended session; a first enrollment after a restart |
 | `store-outcome-unknown` | A leftover lock, any saved stop request beside this history, an unconfirmed earlier stop, a storage error, or any failed, late or malformed "open" |
 
@@ -882,6 +892,10 @@ it's the same however the session ended, Ctrl-C included:
 | 2 | Wrong usage. Nothing was started |
 | 3 | Stopped cleanly, but not approved |
 | Any other | Unknown, for example after a signal killed the command. Never assume an approval |
+
+**If the codes were used up during this run, the line for exit code 3 still says to run the command
+again.** The launcher can't know better: the authority's final state holds no counts. The console
+has already refused further codes, and the next run says that only a new session can be approved.
 
 If the line can't be printed, as with a full disk or a closed pipe, the exit code stays the
 same. Ctrl-C is ignored once the run has ended.
