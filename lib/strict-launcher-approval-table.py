@@ -18,7 +18,7 @@ _make_window_adapter, _make_seat, _in_memory = (_BROWSER[name] for name in ("mak
 _stop = _load("strict-launcher-approval-stop.py")["stop"]
 
 _OPENS = "skeleton"
-# Easy to tell apart at a glance. Four different ones give about 23 bits: enough to notice
+# Easy to tell apart at a glance. Four different ones give about 24 bits: enough to notice
 # another window, and no secret that protects anything.
 _WORDS = ("acorn amber anchor apple arrow bamboo basket beacon birch bottle bridge butter candle canyon carpet castle "
           "cedar cherry clover cobalt copper coral cotton desert dragon eagle ember falcon feather forest garden ginger "

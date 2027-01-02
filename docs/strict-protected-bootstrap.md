@@ -1330,6 +1330,8 @@ environment or a project.
 
 - `make_selected(opens, terminal)` can also take the person's own terminal, see "Filling the
   approval table". Without one the console gets a private terminal that nobody can see.
+- The console's select also checks that preflight published this command's own record. A host
+  made for the other command is therefore refused before any input opens, and the record closes.
 - Readiness is always interactive. A generation without `accept_input` is refused.
 - Only the approval command passes the listener an opening. It needs the
   authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
@@ -1353,7 +1355,9 @@ refuses without the injected phases.
 
 `test/strict-launcher-approval-rehearsal.test.mjs` runs the approval command as its own process,
 with every phase, worker and store real. Only the display and browser, the person's terminal,
-the host's configuration and the operator's mount policy are replaced. It covers an approval, a
+the host's configuration and the operator's mount policy are replaced. Two time limits are longer
+for slow test machines: 8 seconds for a launcher call and 6 for the authority's stop, not 2 and
+1.5. So it doesn't show that the real limits are long enough. It covers an approval, a
 person who declines, a window closed early, a wrong phrase or code, stop signals around the
 commit, and a commit that nobody confirmed.
 
