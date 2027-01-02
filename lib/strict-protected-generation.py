@@ -14,6 +14,9 @@ from typing import BinaryIO, Callable
 
 MAX_REPORT = 512
 TIMEOUT = 6
+# What the console sends once the person's confirmed end was answered with
+# admissions-revoked. The console worker holds the same bytes.
+END_FRAME = b'end-confirmed\n'
 
 
 class ReportTimeout(RuntimeError):
@@ -85,6 +88,38 @@ class _Challenge:
         self.reader.close()
 
 
+class _EndReport:
+    """This generation's own pipe for one fixed frame. The console is the only
+    writer. Only the whole frame, through end of file, says the person ended it."""
+
+    def __init__(self, reader):
+        self.reader, self._data, self._answer = reader, b'', None
+
+    def poll(self, seconds=0):
+        """'ended', 'absent' (closed without a byte) or 'invalid', each final. None
+        while the console could still send the rest. Never waits past `seconds`."""
+        until = time.monotonic() + seconds
+        while self._answer is None:
+            if not select.select([self.reader], [], [], max(0, until - time.monotonic()))[0]:
+                return None
+            chunk = os.read(self.reader.fileno(), len(END_FRAME) + 1 - len(self._data))
+            self._data += chunk
+            if not chunk:
+                self._answer = {b'': 'absent', END_FRAME: 'ended'}.get(self._data, 'invalid')
+            elif not END_FRAME.startswith(self._data):
+                self._answer = 'invalid'
+        return self._answer
+
+    def final(self, seconds=0):
+        """The answer to stop with. Half a frame is never an absent one."""
+        if self.poll(seconds) is None:
+            self._answer = 'invalid' if self._data else 'absent'
+        return self._answer
+
+    def close(self):
+        self.reader.close()
+
+
 @dataclass(eq=False)
 class Generation:
     enrollment: object
@@ -96,6 +131,7 @@ class Generation:
     consumed: bool = False
     launch: _Challenge | None = None
     restart: _Challenge | None = None
+    end: _EndReport | None = None
 
     def report(self):
         with self.reader:
@@ -112,7 +148,7 @@ class Generation:
         return self.restart.observe(self, 1)
 
     def close_reports(self):
-        for pipe in (self.reader, self.launch, self.restart):
+        for pipe in (self.reader, self.launch, self.restart, self.end):
             if pipe is not None:
                 pipe.close()
 
@@ -194,7 +230,7 @@ def stage_authority(enrollment, launch_authority, *, reconcile_history):
         return stage
 
 
-def stage_console(stage, launch_console, *, refresh=False, launch_check=False):
+def stage_console(stage, launch_console, *, refresh=False, launch_check=False, end_report=False):
     """Start the console on the stage's end of the socket and build the Generation.
 
     Uses the stage up even on failure: a second console must never join an
@@ -219,11 +255,16 @@ def stage_console(stage, launch_console, *, refresh=False, launch_check=False):
 
         restart = challenge() if refresh else None
         launch = challenge() if launch_check else None
+        end = None
+        if end_report:
+            end_reader, end_write = _pipe(peers, reports, parent_reads=True)
+            console_fds += (end_write,)
+            end = _EndReport(end_reader)
 
         descriptors.update(os.readlink(f'/proc/self/fd/{fd}') for fd in console_fds)
         console = launch_console(console_fds)
         generation = Generation(enrollment, authority, console, reader, frozenset(descriptors),
-                                reconcile_history=reconcile_history, launch=launch, restart=restart)
+                                reconcile_history=reconcile_history, launch=launch, restart=restart, end=end)
         peers.close()
         reports.pop_all()  # Generation owns the readiness pipes after setup succeeds.
         return generation

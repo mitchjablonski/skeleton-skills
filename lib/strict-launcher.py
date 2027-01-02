@@ -66,6 +66,7 @@ _URL_REMAINS = ("The browser's files could not all be removed. They may still ho
 _CALL_SECONDS = 2  # Each admission, stop, proof or ordinary release call.
 _HISTORY_RELEASE_SECONDS = 10  # Opt-in for the locked, synced history helper only.
 _EXIT_SECONDS = 10  # One teardown, from its first exit proof to its last.
+_END_SECONDS = 1.5  # After a lost child only: a confirmed end also ends the listener, perhaps first.
 _POLL_SECONDS = 0.05
 # Not PATH: that could run a program from the workspace with the launcher's rights.
 _NODES = ("/usr/bin/node", "/usr/local/bin/node")
@@ -187,6 +188,22 @@ class _Context:
         return supervisor.acquire(acquire, lambda value: supervisor.held.append(
             (value, release, on_retain, retain, release_options)))
 
+    def watch_end(self, report):
+        """The console's pipe for the person's confirmed end, once per launch.
+        poll(seconds) and final(seconds) as in strict-protected-generation.py."""
+        supervisor = self._live()
+        if self.phase != "console" or supervisor.end_report is not None:
+            raise RuntimeError("end report unavailable")
+        supervisor.end_report = report
+
+    def session_end(self):
+        """For `stop` only, fixed before it ran: "ended", "absent" or "invalid".
+        "ended" is the person's choice, not proof that the authority revoked."""
+        supervisor = self._live()
+        if self.phase != "stop":
+            raise RuntimeError("session end unavailable")
+        return supervisor.session_end
+
     def holds_review_url(self, forget):
         """Call this before the URL reaches any file. After teardown, forget() has one more
         go at removing it, and returns exactly True if no file can hold it. After any
@@ -236,6 +253,7 @@ class _Supervisor:
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
         self.unproven = self.input_exposed = self.agent_attempted = False
+        self.end_report, self.session_end = None, "absent"
 
     # --- Deadlines and signals ---
 
@@ -298,6 +316,16 @@ class _Supervisor:
                 return True
         return False
 
+    def end_seen(self):
+        """Whether the session is over because of what the console sent."""
+        return self.end_report is not None and self.attempt(self.end_report.poll) in ("ended", "invalid")
+
+    def settle_end(self):
+        """Read the end once, before `stop` runs. A signal never waits for it."""
+        if self.end_report is not None:
+            answer = self.attempt(self.end_report.final, 0 if self.pending else _END_SECONDS)
+            self.session_end = answer if answer in ("ended", "absent") else "invalid"
+
     def step(self, phase):
         """One phase: None when it completed, else a refusal code."""
         self.phase, self.writing = phase, False
@@ -348,11 +376,12 @@ class _Supervisor:
             code = self.step(phase)
             if code is not None:
                 return self.refuse(code)
-        while not self.pending and self.attempt(self.lost_child) is False:
+        while not self.pending and self.attempt(self.lost_child) is False and not self.end_seen():
             time.sleep(_POLL_SECONDS)
         self.phase = "stop"
         if not self.close_admissions():
             return self.refuse("step-failed")  # No stop writes while work may still be admitted.
+        self.settle_end()  # It may wait, so admission is closed by now.
         code = self.step("stop")
         if code is not None:
             return self.refuse(code)
@@ -371,8 +400,8 @@ class _Supervisor:
         try:
             while True:
                 refusal = self.generation()
-                if refusal is not None or restarts == 0 or self.pending:
-                    return refusal
+                if refusal is not None or restarts == 0 or self.pending or self.session_end != "absent":
+                    return refusal  # Nothing restarts after the person ended the session.
                 restarts -= 1
                 code = self.step("restart")
                 # A restart is a reopen: only what `restart` published carries over.
