@@ -615,16 +615,19 @@ for side in (signal.SIG_BLOCK, signal.SIG_SETMASK):
     assert found == (refusal("readiness", "step-failed", "stopped"), True) and log.count("restore") == 1, (side, found, log)
     assert signal.SIGTTOU not in change(signal.SIG_BLOCK, ()), side
 
-# A teardown that fails itself restores too. The launcher then tears down again, without a second restore.
+# A teardown that fails itself restores too. After a normal stop the launcher then tears down again,
+# without a second restore.
 supervisor = rehearse.__globals__["_Supervisor"]
 release = supervisor.stop_and_release
 def breaks(self, keep):
     supervisor.stop_and_release = release
+    release(self, keep)
     log.append("breaks")
     raise RuntimeError
-supervisor.stop_and_release = breaks
-assert run(put_back) == (refusal("readiness", "step-failed", "stopped"), True)
-assert log[log.index("breaks") + 1] == "restore" and log.count("restore") == 1, log
+for changes, expected in (({}, unproven), ({"readiness": ok, "agent": lambda c: start(c, "agent").kill() or ok(c)}, refusal("stop", "step-failed", "unproven"))):
+    supervisor.stop_and_release = breaks
+    assert run(put_back, **changes) == (expected, True), log
+    assert log[log.index("breaks") + 1] == "restore" and log.count("restore") == 1, log
 
 # Also from the background of the person's own terminal, where a plain change stops the process.
 def background(act):

@@ -818,13 +818,13 @@ result = None`);
   python(end);
   // The two checks never share an answer, so neither can pass for the other.
   const f = authority(t), both = () => [reopenSelectedHistory(f.plan, f.pin).status, checkEndedHistory(f.plan, f.pin)];
-  assert.deepEqual(both(), ["history-checked", "history-refused"]);
+  assert.deepEqual(both(), ["history-checked", "history-reconciliation-required"]);
   f.launch(String.raw`
 def use(c, made, console):
     ${end}
 assert launch(use, cleanup="unproven") == "opened"
 result = None`);
-  assert.deepEqual(both(), ["history-refused", "history-ended"]);
+  assert.deepEqual(both(), ["history-reconciliation-required", "history-ended"]);
 });
 
 test("a launch claims the next receipt generation once, and never one that is already active", t => {
