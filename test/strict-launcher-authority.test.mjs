@@ -1088,15 +1088,17 @@ result = None`);
   const [found, said, started, selection] = f.approval(String.raw`
 started = []
 a["_EXEC"]["spawn_pinned_executable"] = lambda *_, **__: started.append(1)
+def scratch(c):  # Owned here, as the real phase does, so a refusal by history has something to clean up.
+    c.own(lambda: "scratch", lambda _: True)
+    return directories(c)
 told, theirs = os.pipe()
 kept = os.dup(2)
 os.dup2(theirs, 2)
-found = approval(whole=True)
+found = approval(directories=scratch)
 os.dup2(kept, 2); os.close(theirs)
 result = [found, os.read(told, 4096).decode(), started, record()["selection"]]`);
-  assert.deepEqual([found, started, selection], [[[1, ""], null, "closed"], [], f.pin]);
-  assert.ok(said.startsWith("The approval codes for this session are used up. Only a new session can be approved.\n"), said);
-  assert.ok(!said.includes(f.extra.code) && !/again/.test(said), said);
+  assert.deepEqual([found, started, selection], [[["history", "prerequisite-unavailable", "stopped"], null, "closed", null], [], f.pin]);
+  assert.equal(said, "The approval codes for this session are used up. Only a new session can be approved.\n");
   assert.equal(fs.readFileSync(steps, "utf8"), "inspect ", "refused before it takes the lease");
   assert.deepEqual(fs.readFileSync(f.record), before);
   // Used up after the check: the authority can't say why it gave no opening, so this stays unknown.
