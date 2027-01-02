@@ -13,11 +13,12 @@ _load = lambda name: runpy.run_path(str(_LIB / name))
 _make_history = _load("strict-launcher-history.py")["make_history"]
 _make_authority = _load("strict-launcher-authority.py")["make_authority"]
 _make_selected = _load("strict-launcher-selectors.py")["make_selected"]
-_make_window_adapter = _load("strict-launcher-browser.py")["make_window_adapter"]
+_BROWSER = _load("strict-launcher-browser.py")
+_make_window_adapter, _make_seat, _in_memory = (_BROWSER[name] for name in ("make_window_adapter", "make_seat", "in_memory"))
 _stop = _load("strict-launcher-approval-stop.py")["stop"]
 
 _OPENS = "skeleton"
-# Easy to tell apart at a glance. Four different ones give about 23 bits: enough to notice
+# Easy to tell apart at a glance. Four different ones give about 24 bits: enough to notice
 # another window, and no secret that protects anything.
 _WORDS = ("acorn amber anchor apple arrow bamboo basket beacon birch bottle bridge butter candle canyon carpet castle "
           "cedar cherry clover cobalt copper coral cotton desert dragon eagle ember falcon feather forest garden ginger "
@@ -27,6 +28,25 @@ _WORDS = ("acorn amber anchor apple arrow bamboo basket beacon birch bottle brid
 
 def _make_phrase():
     return " ".join(secrets.SystemRandom().sample(_WORDS, 4))
+
+
+# The window's two conditions, checked before the history phase opens the record. The browser
+# phase checks both again, but by then input is open, so a refusal leaves the record open.
+
+def _seat_first(preflight, seat):
+    def adapter(context):
+        code = seat.check()  # It only looks, as preflight must.
+        return {"phase": context.phase, "ok": False, "code": code} if code else preflight(context)
+    return adapter
+
+
+def _then_in_memory(directories):
+    def adapter(context):
+        reply = directories(context)
+        if reply == {"phase": context.phase, "ok": True} and not _in_memory(context.published(context.phase)["privatePath"]):
+            return {"phase": context.phase, "ok": False, "code": "evidence-invalid"}
+        return reply
+    return adapter
 
 
 def make_approval_table(*, host=None, terminal=None):
@@ -47,16 +67,16 @@ def make_approval_table(*, host=None, terminal=None):
     preflight, directories, pins = (getattr(host, name, None) for name in ("preflight", "directories", "pins"))
     if not all(map(callable, (preflight, directories, pins, terminal))):
         return None
-    phrase = _make_phrase()
+    phrase, seat = _make_phrase(), _make_seat()
     selected = _make_selected(_OPENS, lambda context, capture: terminal(context, phrase, capture))
     return {
-        "preflight": preflight,
-        "directories": directories,
+        "preflight": _seat_first(preflight, seat),
+        "directories": _then_in_memory(directories),
         "history": _make_history(pins, opens=_OPENS),
         "authority": _make_authority(_OPENS),
         "console": selected.console,
         "readiness": selected.readiness,
         "listener": selected.listener,
-        "browser": _make_window_adapter(phrase),
+        "browser": _make_window_adapter(phrase, seat),
         "stop": _stop,
     }

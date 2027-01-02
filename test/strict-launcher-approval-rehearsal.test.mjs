@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { isWindowPhrase } from "../lib/strict-capture-view-dom.mjs";
 import { CAPTURE_PREFIX_LENGTH } from "../lib/strict-decision-codes.mjs";
 import { elfFor, elfSkip } from "./fixtures/elf-exec.mjs";
+import { storeRoot } from "./ext4-store-root.mjs";
 import { ROOT, fixture, test as storeTest } from "./fixtures/strict-launcher-history.mjs";
 
 const test = (name, fn) => elfSkip ? plain(name, { skip: elfSkip }, () => {}) : storeTest(name, fn);
@@ -56,7 +57,14 @@ names["_make_history"].__kwdefaults__["helper"] = D["helper"]
 names["_make_authority"].__kwdefaults__["worker"] = D["worker"]
 window = names["_make_window_adapter"].__globals__
 window["_WINDOW_DISPLAY"] = ":test-only"  # No X client could parse it.
-window["_SEAT"]["Seat"] = type("MadeUp", (), {"check": lambda self: None})
+class MadeUp:
+    """One seat's answers in turn, then None. Another seat would start again."""
+    def __init__(self):
+        self.answers = list(D["seat"])
+    def check(self):
+        notes["seat"].append(len(notes["seat"]))
+        return self.answers.pop(0) if self.answers else None
+window["_SEAT"]["Seat"] = MadeUp
 launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
 names["_make_authority"].__globals__["_STOP_SECONDS"] = 6
 launcher["_DEADLINES"].update(D["deadlines"])
@@ -68,7 +76,7 @@ Host = namedtuple("Host", "preflight directories pins")
 host = Host(preflight["make_approval_preflight"](node_path=D["node"]["path"], node_sha256=D["node"]["sha256"],
                 browser_path=D["tools"] + "/browser", allow_self_owned_node=True, allow_self_owned_browser=True),
             directories(store_parent=D["plan"]["storeParent"], project=D["plan"]["project"], scratch_parent=D["scratch"],
-                        private_parent=D["memory"], preflight_schema=preflight["SCHEMA"]), enrolled)
+                        private_parent=D["privateParent"], preflight_schema=preflight["SCHEMA"]), enrolled)
 
 def own_terminal():
     """A borrowed terminal: raw while the console has it, and put back from a private copy."""
@@ -99,7 +107,7 @@ def terminal(context, phrase, capture):
     finally:
         os.close(fd)
 
-notes = {"refusal": None, "published": None}
+notes = {"refusal": None, "published": None, "seat": []}
 def texts(value, seen):
     """Every string that can be reached from a published value."""
     if id(value) in seen or isinstance(value, type) or type(value).__name__ in ("function", "module"):
@@ -180,13 +188,15 @@ def touch(name):
         pass
 
 class Session:
-    def __init__(self, *, hold=False, deadlines={}, strict_restore=False):
+    def __init__(self, *, hold=False, deadlines={}, strict_restore=False, seat=(), private=None):
+        self.phrase = None
         for name in ("window", "view", "shown", "stopping", "notes"):  # An earlier session's.
             if os.path.exists(tools + "/" + name):
                 os.unlink(tools + "/" + name)
         self.master, self.slave = os.openpty()
         self.cooked, self.text = termios.tcgetattr(self.slave), ""
-        given = {**D, "tty": os.ttyname(self.slave), "hold": hold, "deadlines": deadlines, "strictRestore": strict_restore}
+        given = {**D, "tty": os.ttyname(self.slave), "hold": hold, "deadlines": deadlines, "strictRestore": strict_restore,
+                 "seat": seat, "privateParent": private or D["memory"]}
         self.process = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", D["command"]], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={}, start_new_session=True,
             preexec_fn=lambda: fcntl.ioctl(self.slave, termios.TIOCSCTTY, 0))  # So closing it reaches the command.
@@ -231,7 +241,7 @@ class Session:
     def close_terminal(self):
         os.close(self.master)
         self.master = None
-    def end(self, *, released=True):
+    def end(self, *, released=True, unused_profile=False):
         out, err = self.process.communicate(timeout=50)
         left = descendants()
         for pid in left:
@@ -241,10 +251,10 @@ class Session:
         assert notes is not None, err.decode()
         if released:
             for file in notes["descriptors"]:  # The browser phase keeps its profile open until the command exits.
-                assert re.fullmatch(re.escape(D["memory"]) + r"/p-[0-9a-f]{8}/b-\w+ \(deleted\)", file), notes["descriptors"]
+                assert re.fullmatch(re.escape(D["memory"]) + r"/p-[0-9a-f]{8}/b-\w+" + ("" if unused_profile else r" \(deleted\)"), file), notes["descriptors"]
             assert len(notes["descriptors"]) <= 1, notes["descriptors"]
         said = out.decode() + err.decode()
-        assert self.phrase not in said and self.phrase not in json.dumps(notes), "the phrase is for the person only"
+        assert self.phrase is None or self.phrase not in said and self.phrase not in json.dumps(notes), "the phrase is for the person only"
         if self.master is not None:
             assert (termios.tcgetattr(self.slave) == self.cooked) is released, "the terminal is as it was"
             os.close(self.master)
@@ -261,8 +271,8 @@ def stopped(session, expected, selection):
     assert found == expected, (found, session.notes, session.text)
     assert session.kept == [] and session.notes["refusal"] is None, (session.kept, session.notes["refusal"])
     assert (record()["status"], record()["selection"]) == ("closed", selection), record()
-def refused(session, phase, code, cleanup, *, status, kept, released=True):
-    exit_code, out, err = session.end(released=released)
+def refused(session, phase, code, cleanup, *, status, kept, **how):
+    exit_code, out, err = session.end(**how)
     assert (exit_code, out) == (1, "") and "Strict status remains unverified" in err, (exit_code, out, err)
     assert session.notes["refusal"] == {"version": 1, "strictState": "unverified", "phase": phase, "code": code, "cleanup": cleanup}, session.notes["refusal"]
     assert session.kept == kept and (record()["status"], record()["selection"]) == (status, FIRST), (session.kept, record())
@@ -344,6 +354,40 @@ s.type("yes\n")
 s.close_window()
 # Input is open before the window is, so the launcher can't call this one settled.
 refused(s, "browser", "store-outcome-unknown", "retained", status="open", kept=["p-", "s-"])
+`);
+});
+
+test("no display, or a private folder on disk, refuses before the record is opened", t => {
+  const disk = fs.mkdtempSync(path.join(storeRoot(), "sad-"));
+  t.after(() => fs.rmSync(disk, { recursive: true, force: true }));
+  rehearse(t, String.raw`
+def mark():
+    info = os.stat(D["record"])
+    return info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+before = mark()
+for code in ("prerequisite-unavailable", "evidence-invalid"):
+    s = Session(seat=[code])
+    refused(s, "preflight", code, "not-started", status="closed", kept=[])
+    assert s.text == "" and mark() == before and saved("window") is None, (s.text, mark(), before)
+s = Session(private=${JSON.stringify(disk)})
+refused(s, "directories", "evidence-invalid", "stopped", status="closed", kept=[])
+assert os.listdir(${JSON.stringify(disk)}) == [] and mark() == before and len(s.notes["seat"]) == 1
+# The control: the same launch with both in order. The seat was looked at three times.
+s = Session().start().ready()
+s.close_window()
+stopped(s, NOT_APPROVED, FIRST)
+assert mark() != before and len(s.notes["seat"]) == 3
+`);
+});
+
+test("a display that changed after preflight still refuses in the browser phase, and leaves the record open", t => {
+  rehearse(t, String.raw`
+s = Session(seat=[None, "evidence-invalid"])
+s.begin()
+s.type("yes\n")
+# No scope ran to remove its profile, so the empty one is kept with the rest.
+refused(s, "browser", "store-outcome-unknown", "retained", status="open", kept=["p-", "s-"], unused_profile=True)
+assert saved("window") is None, "nothing was started on it"
 `);
 });
 

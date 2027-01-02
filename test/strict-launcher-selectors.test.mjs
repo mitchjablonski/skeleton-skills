@@ -138,7 +138,9 @@ for opens in ("fill", "skeleton"):
     else:
         case("opening on a fill", lambda v: v["authority"].__setitem__("approvalPipe", reader()))
     case("console without authority", lambda v: v.pop("authority"), m["_console"](opens))
-    case("console ignores preflight", lambda v: v.pop("preflight"), m["_console"](opens))
+    # The console is the first to take the record, before any input is open.
+    case("missing preflight for the console", lambda v: v.pop("preflight"), m["_console"](opens))
+    case("other preflight for the console", lambda v: v.__setitem__("preflight", copy.deepcopy(PREFLIGHT[other])), m["_console"](opens))
     case("readiness ignores preflight", lambda v: v.pop("preflight"), m["_readiness"](opens))
     out[opens + " refusals"] = refusals
 def inner(select):

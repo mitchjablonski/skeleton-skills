@@ -137,6 +137,7 @@ def _generation(context, history, authority):
 
 def _console(opens, terminal=None):
     def choose(context):
+        _preflight(context, opens)  # A host made for the other command must refuse before input opens.
         selection = _history(context, opens)["selection"]
         authority = _authority(context, opens, selection)
         factory = _CONSOLE["PrivateTerminal"].open if terminal is None else terminal(

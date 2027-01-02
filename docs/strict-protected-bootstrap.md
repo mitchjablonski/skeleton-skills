@@ -250,10 +250,15 @@ both inputs are complete. **Nothing calls it**, and the command's own table stay
 - **If an exit can't be proven, the terminal stays raw.** The launcher then releases nothing, so
   `release` is never called, and the person has to type `reset`. This is the case after a commit
   that nobody confirmed. It also has to change first.
+- **The display and the private folder are checked early,** before the record is opened. The
+  seat check runs first in `preflight`, and `directories` must leave a private folder on tmpfs.
+  A missing display or a folder on disk then refuses there, and the record isn't touched. The
+  browser phase checks both again, against the same first look at the display. So WSLg must not
+  restart in between.
 - **A failure after input opens leaves the record `open`.** The listener and the browser start
-  after that point. So a missing display, a private parent that isn't on tmpfs, or a window
-  closed before the page loads all need an operator, though nothing was decided. This has to
-  change before a person uses it: nothing settles such a record today.
+  after that point. So a window closed before the page loads, or a display that changed since
+  `preflight`, needs an operator, though nothing was decided. This has to change before a person
+  uses it: nothing settles such a record today.
 
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
@@ -1342,6 +1347,8 @@ environment or a project.
 
 - `make_selected(opens, terminal)` can also take the person's own terminal, see "Filling the
   approval table". Without one the console gets a private terminal that nobody can see.
+- The console's select also checks that preflight published this command's own record. A host
+  made for the other command is therefore refused before any input opens, and the record closes.
 - Readiness is always interactive. A generation without `accept_input` is refused.
 - Only the approval command passes the listener an opening. It needs the
   authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
@@ -1365,7 +1372,9 @@ refuses without the injected phases.
 
 `test/strict-launcher-approval-rehearsal.test.mjs` runs the approval command as its own process,
 with every phase, worker and store real. Only the display and browser, the person's terminal,
-the host's configuration and the operator's mount policy are replaced. It covers an approval, a
+the host's configuration and the operator's mount policy are replaced. Two time limits are longer
+for slow test machines: 8 seconds for a launcher call and 6 for the authority's stop, not 2 and
+1.5. So it doesn't show that the real limits are long enough. It covers an approval, a
 person who declines, a window closed early, a wrong phrase or code, stop signals around the
 commit, and a commit that nobody confirmed.
 
