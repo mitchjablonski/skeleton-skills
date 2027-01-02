@@ -1,7 +1,8 @@
 """The agent host's stop owner for #75. Disabled: no launcher slot uses it.
 
 Supplies `current`, `terminate`, `exited`, `request_stop`, `prove` and
-`retire` for make_phases(host). The host's `start` registers each
+`retire` for make_phases(host), and `prove_finalization` for a finalizing
+stop, which nothing calls yet. The host's `start` registers each
 GatedNamespace with `own` before it returns it. `exited` is the only reaper.
 Until `ns.init` holds an InitPin, no exit can be proven and the stop stays
 unproven. The lease is not ours: only the history release closes it.
@@ -19,6 +20,7 @@ import time
 InitPin = namedtuple("InitPin", "pid pidfd started pid_namespace since")
 _INTERRUPTS = (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # What the launcher handles.
 _NAMESPACE = re.compile(r"pid:\[[0-9]{1,20}\]")
+_BOOT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 GRACE_SECONDS = 2.0
 
 
@@ -38,6 +40,22 @@ def _pin(namespace):
             or type(pin.pid_namespace) is not str or not _NAMESPACE.fullmatch(pin.pid_namespace)):
         return None
     return pin
+
+
+def _worker(namespace):
+    """The pinned client, or None. `pin_worker` set it, and proved that it shares
+    the init's namespace. Its class is the adapter's, so only its fields count:
+    another process than the init and the wrapper, and no older than the init."""
+    init, pin = _pin(namespace), getattr(namespace, "worker", None)
+    pid, pidfd, started, inner = (getattr(pin, name, None) for name in ("pid", "pidfd", "started", "namespace_pid"))
+    if (init is None or not _int(pid, 2) or not _int(pidfd, 0) or not _int(started, init.started)
+            or not _int(inner, 2) or pid in (init.pid, namespace.wrapper.pid) or pidfd == init.pidfd):
+        return None
+    return pin
+
+
+def _boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
 
 
 def _clock(value):
@@ -103,8 +121,9 @@ def scan(pid_namespace, since):
 class AgentStopOwner:
     """One per launcher run. `observers` are the host's trusted checks, each
     called as observer(context, generation) and counted only if literally true:
-    the runtime, the review window and the listener. `verify` must build its
-    pin from `owner.InitPin`: each runpy load of this file has its own class."""
+    the runtime, the review window and the listener. `namespace.init` must be
+    built from `owner.InitPin`: each runpy load of this file has its own class.
+    Once pinned, both pidfds are this owner's to close, and nobody else's."""
 
     InitPin = InitPin
 
@@ -190,15 +209,16 @@ class AgentStopOwner:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
     def request_stop(self, namespace, started, deadline):
-        """SIGTERM to the init, then SIGKILL after the grace period. A PID 1
-        without a handler ignores SIGTERM, so "forced" is the usual answer."""
+        """SIGTERM to the pinned client, or to the init without one, then SIGKILL
+        to the init after the grace period. A PID 1 without a handler ignores
+        SIGTERM, so without a client pin "forced" is the usual answer."""
         pin, now, entry = _pin(namespace), time.monotonic(), self._entry(namespace)
         if (pin is None or entry is None or entry[4] or not _clock(started) or not _clock(deadline)
                 or not started <= now < deadline):
             raise RuntimeError("stop unavailable")
         grace = min(started + self._grace, deadline)
         try:
-            signal.pidfd_send_signal(pin.pidfd, signal.SIGTERM)
+            signal.pidfd_send_signal((_worker(namespace) or pin).pidfd, signal.SIGTERM)
         except ProcessLookupError:
             pass
         while time.monotonic() < grace:
@@ -227,9 +247,57 @@ class AgentStopOwner:
             return False
         return time.monotonic() <= deadline
 
+    def prove_finalization(self, namespace, deadline, proof, member):
+        """The same evidence as `prove`, plus the client's own exit, as the
+        caller's FinalizationProof and FinalizationMember (each load of the
+        handoff has its own classes). None if anything is missing: without the
+        client's pin a stop can be proven, but never finalized. Never reaps."""
+        init, worker = _pin(namespace), _worker(namespace)
+        outer, started = namespace.wrapper.pid, namespace.wrapper_started
+        if (init is None or worker is None or not _int(started, 0) or init.since > init.started
+                or self.prove(namespace, deadline) is not True):
+            return None
+        try:
+            boot = _boot_id()
+            if (not _gone(worker.pidfd) or not _BOOT_ID.fullmatch(boot)
+                    or (_pin(namespace), _worker(namespace), namespace.wrapper_started) != (init, worker, started)
+                    or time.monotonic() > deadline):
+                return None
+        except (OSError, ValueError):
+            return None
+        return proof(namespace, boot, init.pid_namespace, init.since, outer, started,
+                     (member("init", init.pid, init.started), member("worker", worker.pid, worker.started)))
+
+    @staticmethod
+    def _close_pins(entry):
+        namespace, entry[4] = entry[0], True  # Before the close, so a descriptor is never closed twice.
+        worker = _worker(namespace)
+        # A malformed pin's descriptor can't be told apart from another one.
+        settled = worker is not None or getattr(namespace, "worker", None) is None
+        for pinned in (_pin(namespace), worker):
+            try:
+                if pinned is not None:
+                    os.close(pinned.pidfd)
+            except OSError:
+                settled = False
+        return settled
+
+    def discard(self, namespace):
+        """Close the pins of a launch that never reached `retire`. The host's `verify`
+        registers it with context.own_stream before it pins, so that the launcher
+        calls it once every exit is proven. After `retire` it only answers True."""
+        entry = self._entry(namespace)
+        if entry is None or not entry[3]:
+            return False
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        try:
+            return entry[4] or self._close_pins(entry)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
     def retire(self, context, generation):
         """Settle what this owner holds for the generation after its exit is
-        proven: close the init pidfd and release the stage pins. The copy
+        proven: close the pinned pidfds and release the stage pins. The copy
         worker is reaped before materialize returns, so no writer of ours is
         left. Literal true only if every step succeeded, once."""
         remaining = context.remaining()
@@ -245,11 +313,7 @@ class AgentStopOwner:
                 if retired or not proven or pin is None or namespace.wrapper.returncode is None:
                     settled = False
                     continue
-                entry[4] = True  # Before the close, so a descriptor is never closed twice.
-                try:
-                    os.close(pin.pidfd)
-                except OSError:
-                    settled = False
+                settled = self._close_pins(entry) and settled
                 try:
                     if workspace.close() is not None:
                         settled = False

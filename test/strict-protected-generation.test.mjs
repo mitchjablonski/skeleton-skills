@@ -72,6 +72,47 @@ for options, extra in (({}, 0), ({"refresh": True}, 1), ({"launch_check": True},
 `);
 });
 
+test("only the whole end frame through end of file says the session was ended", linux, () => {
+  python(String.raw`
+frame = g["END_FRAME"]
+def report(*writes, close=True):
+    made = two(end_report=True)
+    assert given["console"] == ["socket both", "pipe write", "pipe write"], given
+    assert made.descriptors == given["links"] and os.readlink("/proc/self/fd/%d" % made.end.reader.fileno()) == given["order"][2]
+    made.close_reports()
+    assert held() == before
+    read_fd, write_fd = os.pipe()
+    end = type(made.end)(os.fdopen(read_fd, "rb", buffering=0))
+    for data in writes:
+        os.write(write_fd, data)
+        end.poll()
+    if close:
+        os.close(write_fd)
+        write_fd = None
+    answer = end.poll(), end.final(), end.poll()
+    if write_fd is not None:
+        os.close(write_fd)
+    end.close()
+    return answer
+plain = two()
+assert plain.end is None
+plain.close_reports()
+assert report(frame) == ("ended",) * 3
+assert report(frame[:3], frame[3:]) == ("ended",) * 3
+assert report() == ("absent",) * 3
+for bad in (frame[:-1], b"x", frame + b"x", frame * 2, b"E" + frame[1:]):
+    assert report(bad) == ("invalid",) * 3, bad
+# Still open: nothing is settled until the launcher has to stop, and that answer stays.
+assert report(close=False) == (None, "absent", "absent")
+assert report(frame, close=False) == (None, "invalid", "invalid")
+assert report(frame[:4], close=False) == (None, "invalid", "invalid")
+# Wrong bytes can never become the frame, so the launcher hears at once, not only at end of file.
+for bad in (b"x", b"E" + frame[1:], frame[:4] + b"x"):
+    assert report(bad, close=False) == ("invalid",) * 3, bad
+assert held() == before
+`);
+});
+
 test("a failure at any step closes everything this host opened", linux, () => {
   python(String.raw`
 class Stop(BaseException):

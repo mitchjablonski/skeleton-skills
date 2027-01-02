@@ -258,6 +258,7 @@ both inputs are complete. **Nothing calls it**, and the command's own table stay
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
 - The approval command has its own preflight, `lib/strict-launcher-approval-preflight.py` (not attached). It publishes exactly `{"schema": "strict-launcher-approval-preflight/v1", "node": {"path", "sha256", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}}` after the full preflight's own Node and browser checks. It runs no X13, isolation or display check and takes no receipt, because no agent runs in that command: those checks ask whether the agent's sandbox can reach something. The selectors take this record only for the approval command and the full one only for a fill, so the lighter check never stands before an agent. The directories phase takes one schema too, `preflight_schema`, the full one unless the approval host names its own, so a fill refuses this record at the second phase, before anything is created.
+- **Preflight observers (`sts-21k3k` PR 1, unattached).** `lib/strict-launcher-observers.py` provides the shared headless Bubblewrap probe runner (`run_sandbox_probe`), `make_seccomp_observer`, and `make_isolation_observer` (no launcher slots attached; `strictState` stays `unverified`). Callers pass the sandbox's own `sandbox_args` via `validate_sandbox_args` (which rejects `--`, `--seccomp`, `--args`, `--add-seccomp-fd`, and their `=` forms) rather than keeping a second copy. Both `bwrap` and the inner Python binary are verified via `strict-pinned-exec.py` before execution; `run_sandbox_probe` requires `context.own_child` / `context.NotAcquired`, bounds waits by `context.remaining()`, treats non-`NotAcquired` start failures and unproven process-group teardown as `cleanup: "unproven"` rather than masking them. Interop checks inspect both `WSLInterop` and `WSLInterop-late` without executing any Windows binary (not even as a positive control): unreadable or malformed handlers refuse fail-closed, and when flag `F` (fix-binary) is set the kernel holds an open handle from registration time so interpreter path absence inside the sandbox is **not** counted as evidence (isolation rests on `/run/WSL` and env absence plus X13 vsock refusal). Real desktop/session-bus sockets are checked with `stat()` only (connect probes target observer-owned synthetic sockets only); non-`ENOENT`/`ENOTDIR` host `stat()` errors, failed temp-dir cleanup, and failed positive controls refuse fail-closed (`step-failed`). For seccomp, on hosts without `AF_VSOCK`/`io_uring`, `filtered_filters > control_filters` distinguishes filter attachment while the filtered probe's errnos confirm refusal under that filter.
 - **Display isolation (`#231` slice 4).** `lib/strict-desktop-display.py` provides two stdlib-only checks:
   - `evaluate_display_preflight(observation)` (wired into `preflight` via `observe_display`, required before publishing `strict-launcher-preflight/v1`) requires Linux, proven `cleanup == "stopped"` (`"unproven"` poisons launcher teardown to `"unproven"`), zero leaked display/desktop environment variables with a matching positive control, `ENOENT`/`ENOTDIR` on `/tmp/.X11-unix` and `/mnt/wslg` with `control_present == True`, and `ECONNREFUSED` on a synthetic abstract listener with `control_result == "connected"`.
   - `check_agent_display_isolation(pid, *, allowed_socket_inodes=())` and `check_agent_sandbox_display(pids, *, allowed_socket_inodes=())` inspect `/proc/<pid>` read-only (`readlink`, `lstat`, `dir_fd` + `O_NOFOLLOW` path walks, `environ`, `fdinfo`, `mountinfo`, and `net/*` tables — **never** connecting to any live WSLg, X11, Wayland, Pulse, or session-bus socket) to confirm separate `net` and `mnt` namespaces, absent display/desktop env vars, absent `/tmp/.X11-unix`, `/mnt/wslg`, `/run/WSL`, and `/proc/sys/fs/binfmt_misc/WSLInterop` paths in `/proc/<pid>/root` without following intermediate symlinks (any symlink along those paths refuses), no open descriptors on those paths (including ` (deleted)` suffixes) or their ancestor directories (`/`, `/tmp`, `/mnt`, `/run`, `/proc`, `/proc/sys`, `/proc/sys/fs`, `/proc/sys/fs/binfmt_misc`), no foreign-mount directory descriptors (checking `fdinfo/<n>` `mnt_id` against `/proc/<pid>/mountinfo`), and no socket descriptors absent from the agent's own `/proc/<pid>/net/*` tables unless explicitly allowlisted by inode in `allowed_socket_inodes`.
@@ -341,9 +342,12 @@ Two limits on that proof:
   name it.
 
 **Lifecycle.** The first nine phases of `PHASES` are the startup trace. When an
-owned lasting child exits, or a signal arrives once the session is running, the
+owned lasting child exits, the person's confirmed end arrives, or a signal arrives once the session is running, the
 launcher closes admission and runs `stop`. It then proves every owned exit
-itself. `restart` runs only after that proof, and is followed by a new startup
+itself. Nothing restarts after a confirmed or unreadable end. A confirmed end also
+makes the listener exit, which the launcher may see first, so after a lost child it
+waits up to 1.5 seconds for the frame, with admission already closed. After a signal it takes only a frame that is
+already there. `restart` runs only after that proof, and is followed by a new startup
 trace from `preflight`. If `restart` publishes no proof, it refuses with
 `evidence-invalid` before that. The proof will be a fresh, single-use
 `StopHandoff` binding. This replaces the whole generation, unlike the older
@@ -368,6 +372,7 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
 | Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
+| The person's end | The `console` phase calls `context.watch_end(report)` once. In `stop`, `context.session_end()` is `ended` only for the exact frame through end of file, `absent` for none, and `invalid` for anything else. It is fixed before `stop` runs. `ended` is the person's choice and not proof that the authority revoked: `stop` must check that separately. No slot uses it yet. |
 | Agent execution | `context.release_agent(send)` permits one separate attempt in the agent phase after the [waiting namespace checks](strict-launcher-agent.md). Both calls mark the outcome uncertain before sending. Only a proven stop settles it. A fresh generation gets new gates. |
 | Deadline | `context.remaining()` gives the seconds left. Cap every nested wait with it: the existing report reader defaults to 6 seconds, longer than the 5-second `readiness` phase. The provisional limits are in `_DEADLINES`. |
 | Human answers | `context.wait_for_human(poll)` has its own limit, stops if a lasting child exits, and is refused during a write. `poll` must not block. Recheck state afterwards. |
@@ -888,11 +893,11 @@ release — never falling through on a missing callback). It also
 allocates and owns a dedicated gate pipe plus a duplicate of the PTY slave
 descriptor for the readiness-side input admission signal (`#75` comment
 `7878656616`). It then calls `stage_console(stage, launch_console, refresh=True,
-launch_check=True)` and starts `strict-launcher-console-worker.mjs` through
+launch_check=True, end_report=True)` and starts `strict-launcher-console-worker.mjs` through
 `own_pinned_child(..., lasting=True)` with `make_pdeathsig_preexec()`
 (`PR_SET_PDEATHSIG` = `SIGKILL`), empty environment, `cwd="/"`, and only the
-six staging descriptors, the terminal descriptor, and the gate pipe read end
-inherited (8 descriptors total).
+seven staging descriptors, the terminal descriptor, and the gate pipe read end
+inherited (9 descriptors total).
 - **Published value:** the `Generation` returned by `stage_console`, with its
   initial report unread, both `restart` (readiness) and `launch` (agent
   admission) challenge pipes open, and a single-use zero-argument
@@ -922,6 +927,12 @@ inherited (8 descriptors total).
   (not a blocking `fs.createReadStream` threadpool read), so an idle console
   exits promptly when the authority dies or `finish()` runs, without requiring
   a keystroke. The `launch` challenge remains unused for `#604`.
+- **The confirmed end (`sts-rvsyl`):** the seventh staging descriptor is this
+  generation's own one-way pipe, which only the console can write. Once the
+  person confirmed `end` and the authority answered `admissions-revoked`, the
+  worker writes the fixed frame `end-confirmed` and a line feed, and closes the
+  pipe. Nothing else sends it, and no frame is sent after an unknown answer. The
+  adapter hands the reader to `context.watch_end`.
 
 **Terminal boundary checks.** The adapter requires an open, unbuffered
 `io.FileIO` wrapping a character device under `/dev/pts/<N>` (fd `> 2`,
