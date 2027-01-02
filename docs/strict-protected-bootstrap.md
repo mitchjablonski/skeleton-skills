@@ -369,6 +369,7 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Stop | The `stop` adapter starts the physical stop itself, and never waits for revocation to do it. |
 | Scratch, mounts, descriptors | `context.own(acquire, release)`. `release` returns exactly `True` once the resource is gone; anything else is `retained`. |
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
+| The person's terminal | `context.restores_terminal(restore)`, once, in the console phase, before its mode is changed. See "Teardown" below. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
 | Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
@@ -392,7 +393,8 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **The session** has no limit.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
-  for each admission closed, each child forced to stop and each thing released. There
+  for each admission closed, each child forced to stop, each thing released and the
+  terminal. There
   is no overall limit, because nothing limits how many of those there are.
 
 These aren't hard limits. The launcher stops a call by raising in it, which can't
@@ -406,6 +408,17 @@ newest first. All exit proofs share one deadline. Every unproven child still get
 its own forced stop, even if that deadline has passed. If any exit, admission or acquire is unproven, nothing is released
 and the report says `unproven`. A SIGKILL of the launcher runs none of this, so
 each child still needs its own parent-death handling.
+
+**The person's terminal is the one exception.** At the very end of every teardown, also an
+`unproven` one, the launcher calls the registered `restore` once, for at most 2 seconds.
+Otherwise a raw terminal would be left in the worst case, with a message that is hard to read.
+- `restore` only puts the terminal's mode back, and must be harmless if that was already done.
+  It must not close, remove or stop anything else.
+- The launcher ignores its answer, error or timeout, so the report stays the same. A failed
+  restore isn't reported.
+- It also works from a background process group: the launcher blocks `SIGTTOU` meanwhile, which
+  would otherwise stop it before it could report.
+- A process that survived may still read the terminal or change its mode again.
 
 **Refusal text.** Node renders it, from `/usr/bin/node` or `/usr/local/bin/node`
 only. `PATH` could name a program from the workspace, which would run with the
