@@ -465,8 +465,9 @@ class _Supervisor:
     def in_background(self, restore):
         """Changing the mode of a terminal from the background stops the process, and no
         timer ends that. With SIGTTOU blocked the kernel allows the change."""
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())  # Read first: a timeout can raise right after the real block.
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
             restore()
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)
