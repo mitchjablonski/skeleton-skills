@@ -456,8 +456,8 @@ a fixed number of wrong codes, commands and journal entries. At any of these lim
 gives no more codes, and only a new session can be approved. So this phase refuses with
 `prerequisite-unavailable` and says so in one fixed line, the same for every limit.
 - **The record is never opened,** and no authority starts.
-- **Any doubt comes first.** A leftover lock, a failed read, another selection or an `open` record
-  refuses with its own code.
+- **Any doubt that Inspect can see comes first.** A leftover lock, a failed read, another selection
+  or an `open` record refuses with its own code.
 - **It is checked once, before the lease.** If another run used up the codes between this check and
   the lease, the authority refuses with `store-outcome-unknown` and the record stays `open`.
 
@@ -873,9 +873,9 @@ it's the same however the session ended, Ctrl-C included:
 | 3 | Stopped cleanly, but not approved |
 | Any other | Unknown, for example after a signal killed the command. Never assume an approval |
 
-**After the last wrong code, exit code 3 still says to run the command again.** The launcher can't
-know better: the authority's final state holds no counts. The console has already said that
-the session accepts no more codes, and the next run says it again and refuses.
+**If the codes were used up during this run, the line for exit code 3 still says to run the command
+again.** The launcher can't know better: the authority's final state holds no counts. The console
+has already refused further codes, and the next run says that only a new session can be approved.
 
 If the line can't be printed, as with a full disk or a closed pipe, the exit code stays the
 same. Ctrl-C is ignored once the run has ended.
