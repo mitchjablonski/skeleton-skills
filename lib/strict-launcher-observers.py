@@ -1,4 +1,4 @@
-"""Production preflight observers for #75 (sts-21k3k PR 1).
+"""Production preflight observers for #75 (sts-21k3k PRs 1 & 2).
 
 Stdlib-only module designed to run under ``/usr/bin/python3 -I -S``.
 Unattached: no launcher slots are modified. Strict status remains ``unverified``.
@@ -18,6 +18,10 @@ Provides:
 - ``make_isolation_observer(...)``: returns ``observe_isolation(context)`` for
   the four ``HOST_ISOLATION_CHECKS`` keys (``interop``, ``mnt``,
   ``session_bus``, ``browser_opener``) with fail-closed positive controls.
+- ``make_display_observer(...)``: returns ``observe_display(context)`` producing
+  exact ``evaluate_display_preflight`` observations with fail-closed positive
+  controls (``stat()`` only on real display paths; connects only to an
+  observer-owned synthetic abstract socket).
 
 SAFETY:
 - Never connects to any live WSLg, X11, Wayland, Pulse, or session-bus socket;
@@ -46,8 +50,22 @@ import time
 
 _LIB = Path(__file__).resolve().parent
 _SECCOMP = runpy.run_path(str(_LIB / "strict-desktop-seccomp.py"))
+_DISPLAY = runpy.run_path(str(_LIB / "strict-desktop-display.py"))
 _EXEC = runpy.run_path(str(_LIB / "strict-pinned-exec.py"))
 _PREFLIGHT = runpy.run_path(str(_LIB / "strict-launcher-preflight.py"))
+
+_DISPLAY_ENV_VARS = tuple(sorted(_DISPLAY["DISPLAY_ENV_VARS"]))
+_REQUIRED_DISPLAY_PATHS = tuple(_DISPLAY["REQUIRED_DISPLAY_PATHS"])
+_DISPLAY_ENV_SENTINELS = {
+    "DISPLAY": ":99",
+    "WAYLAND_DISPLAY": "wayland-99",
+    "XAUTHORITY": "/nonexistent/Xauthority",
+    "XDG_RUNTIME_DIR": "/nonexistent/xdg",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/bus",
+    "PULSE_SERVER": "unix:/nonexistent/pulse",
+    "WSL_INTEROP": "/run/WSL/1_interop",
+    "WSLENV": "SENTINEL",
+}
 
 _seccomp_program_for_arch = _SECCOMP["seccomp_program_for_arch"]
 _AF_VSOCK = _SECCOMP["AF_VSOCK"]
@@ -844,3 +862,248 @@ def make_isolation_observer(
         return result
 
     return observe_isolation
+
+
+def _display_obs(
+    plat,
+    *,
+    sandbox_vars=(),
+    injected=_DISPLAY_ENV_VARS,
+    observed=(),
+    checked=_REQUIRED_DISPLAY_PATHS,
+    sandbox_errnos=None,
+    control_present=False,
+    abstract_status="failed",
+    sandbox_errno=-1,
+    control_result="failed",
+    cleanup="stopped",
+):
+    errnos = sandbox_errnos if sandbox_errnos is not None else {p: -1 for p in checked}
+    return {
+        "platform": plat,
+        "display_vars": {
+            "sandbox": list(sandbox_vars),
+            "control": {"injected": list(injected), "observed": list(observed)},
+        },
+        "display_paths": {
+            "checked": list(checked),
+            "sandbox_errnos": dict(errnos),
+            "control_present": control_present,
+        },
+        "abstract_probe": {
+            "status": abstract_status,
+            "sandbox_errno": sandbox_errno,
+            "control_result": control_result,
+        },
+        "cleanup": cleanup,
+    }
+
+
+def _validate_extra_display_paths(extra_display_paths):
+    if type(extra_display_paths) not in (tuple, list):
+        raise ValueError("extra_display_paths must be a tuple or list")
+    out = []
+    for p in extra_display_paths:
+        if not _is_canonical_abs(p) or p.startswith("/proc/"):
+            raise ValueError(f"invalid extra_display_paths entry: {p!r}")
+        out.append(p)
+    return tuple(out)
+
+
+def make_display_observer(
+    *,
+    bwrap_path,
+    bwrap_sha256,
+    sandbox_args,
+    python_path=None,
+    python_sha256=None,
+    excluded_roots=(),
+    allow_self_owned_bwrap=False,
+    allow_self_owned_python=False,
+    extra_display_paths=(),
+    timeout_s=10.0,
+):
+    """Build ``observe_display(context)`` matching ``evaluate_display_preflight``.
+
+    Reuses ``run_sandbox_probe``. Real display paths are checked with ``stat()``
+    only (never connecting to live WSLg, X11, Wayland, Pulse, or session-bus
+    sockets). Connect probes target only an observer-owned synthetic abstract
+    socket. Any failed positive control or temp-dir cleanup error fails closed.
+    """
+    validated_args = validate_sandbox_args(sandbox_args)
+    checked = tuple(dict.fromkeys([*_REQUIRED_DISPLAY_PATHS, *_validate_extra_display_paths(extra_display_paths)]))
+
+    def observe_display(context):
+        plat = platform.system()
+        if plat != "Linux":
+            return _display_obs(plat, checked=checked, abstract_status="unavailable")
+
+        no_clearenv_args = _derive_no_clearenv(validated_args)
+        shared_net_args = _derive_shared_net(validated_args)
+        tmp = None
+        tmp_removed = True
+        abs_listener = None
+        cleanup = "stopped"
+        try:
+            tmp = tempfile.mkdtemp(prefix="skel-disp-", dir="/tmp")
+            os.chmod(tmp, 0o700)
+            sentinel = os.path.join(tmp, "display-sentinel")
+            with open(sentinel, "wb") as fh:
+                fh.write(b"1")
+            os.chmod(sentinel, 0o600)
+
+            abs_addr = f"@skel-disp-{secrets.token_hex(8)}"
+            abs_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            abs_listener.bind("\0" + abs_addr[1:])
+            abs_listener.listen(8)
+
+            bind_targets = {}
+            stat_error = False
+            for p in (*checked, sentinel):
+                kind, err = _host_stat_kind(p)
+                if err is not None:
+                    stat_error = True
+                elif kind != "absent":
+                    bind_targets[p] = kind
+
+            bind_args = []
+            for p in bind_targets:
+                bind_args.extend(("--ro-bind", p, p))
+
+            strict = run_sandbox_probe(
+                context,
+                bwrap_path=bwrap_path,
+                bwrap_sha256=bwrap_sha256,
+                sandbox_args=validated_args,
+                worker_code=_ISOLATION_WORKER,
+                plan={
+                    "envKeys": list(_DISPLAY_ENV_VARS),
+                    "stat": list((*checked, sentinel)),
+                    "connect": [["abs-sock", "abstract", abs_addr]],
+                },
+                python_path=python_path,
+                python_sha256=python_sha256,
+                env=dict(_DISPLAY_ENV_SENTINELS),
+                excluded_roots=excluded_roots,
+                allow_self_owned_bwrap=allow_self_owned_bwrap,
+                allow_self_owned_python=allow_self_owned_python,
+                timeout_s=timeout_s,
+            )
+            if strict["cleanup"] != "stopped":
+                cleanup = "unproven"
+            if strict["status"] != "ok" or cleanup != "stopped":
+                return _display_obs(plat, checked=checked, abstract_status=strict["status"], cleanup=cleanup)
+
+            if no_clearenv_args is not None:
+                ctrl_env = run_sandbox_probe(
+                    context,
+                    bwrap_path=bwrap_path,
+                    bwrap_sha256=bwrap_sha256,
+                    sandbox_args=no_clearenv_args,
+                    worker_code=_ISOLATION_WORKER,
+                    plan={"envKeys": list(_DISPLAY_ENV_VARS), "stat": [], "connect": []},
+                    python_path=python_path,
+                    python_sha256=python_sha256,
+                    env=dict(_DISPLAY_ENV_SENTINELS),
+                    excluded_roots=excluded_roots,
+                    allow_self_owned_bwrap=allow_self_owned_bwrap,
+                    allow_self_owned_python=allow_self_owned_python,
+                    timeout_s=timeout_s,
+                )
+                if ctrl_env["cleanup"] != "stopped":
+                    cleanup = "unproven"
+            else:
+                ctrl_env = _probe_result("failed", "step-failed", None, "stopped")
+
+            ctrl_bind = run_sandbox_probe(
+                context,
+                bwrap_path=bwrap_path,
+                bwrap_sha256=bwrap_sha256,
+                sandbox_args=validated_args,
+                extra_bwrap_args=bind_args,
+                worker_code=_ISOLATION_WORKER,
+                plan={"envKeys": [], "stat": list(bind_targets), "connect": []},
+                python_path=python_path,
+                python_sha256=python_sha256,
+                excluded_roots=excluded_roots,
+                allow_self_owned_bwrap=allow_self_owned_bwrap,
+                allow_self_owned_python=allow_self_owned_python,
+                timeout_s=timeout_s,
+            )
+            if ctrl_bind["cleanup"] != "stopped":
+                cleanup = "unproven"
+
+            if shared_net_args is not None:
+                ctrl_net = run_sandbox_probe(
+                    context,
+                    bwrap_path=bwrap_path,
+                    bwrap_sha256=bwrap_sha256,
+                    sandbox_args=shared_net_args,
+                    worker_code=_ISOLATION_WORKER,
+                    plan={"envKeys": [], "stat": [], "connect": [["abs-sock", "abstract", abs_addr]]},
+                    python_path=python_path,
+                    python_sha256=python_sha256,
+                    excluded_roots=excluded_roots,
+                    allow_self_owned_bwrap=allow_self_owned_bwrap,
+                    allow_self_owned_python=allow_self_owned_python,
+                    timeout_s=timeout_s,
+                )
+                if ctrl_net["cleanup"] != "stopped":
+                    cleanup = "unproven"
+            else:
+                ctrl_net = _probe_result("failed", "step-failed", None, "stopped")
+
+            sd = strict["data"]
+            s_stat = sd.get("stat", {})
+            sandbox_errnos = {
+                p: s_stat[p] if type(s_stat.get(p)) is int else -1
+                for p in checked
+            }
+            if s_stat.get(sentinel) not in ABSENT_ERRNOS:
+                sandbox_errnos[checked[0]] = -1
+            observed_env = (
+                ctrl_env["data"].get("env", ())
+                if ctrl_env["status"] == "ok" and ctrl_env["cleanup"] == "stopped"
+                else ()
+            )
+            cb_ok = (
+                not stat_error
+                and ctrl_bind["status"] == "ok"
+                and ctrl_bind["cleanup"] == "stopped"
+                and _all_present(ctrl_bind["data"].get("stat", {}), bind_targets, bind_targets)
+            )
+            raw_cn = (
+                ctrl_net["data"].get("connect", {}).get("abs-sock")
+                if ctrl_net["status"] == "ok" and ctrl_net["cleanup"] == "stopped"
+                else None
+            )
+            cn_result = raw_cn if type(raw_cn) is str else "failed"
+            s_errno = sd.get("connect", {}).get("abs-sock")
+            if type(s_errno) is not int:
+                s_errno = -1
+            result = _display_obs(
+                plat,
+                sandbox_vars=sd.get("env", ()),
+                injected=_DISPLAY_ENV_VARS,
+                observed=observed_env,
+                checked=checked,
+                sandbox_errnos=sandbox_errnos,
+                control_present=cb_ok,
+                abstract_status="ok" if cleanup == "stopped" else "failed",
+                sandbox_errno=s_errno,
+                control_result=cn_result,
+                cleanup=cleanup,
+            )
+        finally:
+            if abs_listener is not None:
+                abs_listener.close()
+            if tmp is not None:
+                try:
+                    shutil.rmtree(tmp)
+                except OSError:
+                    tmp_removed = False
+        if not tmp_removed:
+            return _display_obs(plat, checked=checked, abstract_status="failed", cleanup="unproven")
+        return result
+
+    return observe_display
