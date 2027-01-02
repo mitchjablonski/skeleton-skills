@@ -245,11 +245,17 @@ both inputs are complete. **Nothing calls it**, and the command's own table stay
   puts it back. The factory can't ask anything: signals wait while it runs, and the phase's
   clock runs.
 - **A terminal that is gone counts as released.** Closing it is how a person leaves without
-  approving, and restoring it then fails with `EIO`. If `release` answers `False` for that, the
-  command reports an unknown outcome although the record was closed.
-- **If an exit can't be proven, the terminal stays raw.** The launcher then releases nothing, so
-  `release` is never called, and the person has to type `reset`. This is the case after a commit
-  that nobody confirmed. It also has to change first.
+  approving, and restoring it then fails with `EIO` or shows `POLLHUP`. `BorrowedTerminal.release()`
+  now treats both as released (`True`), and blocks `SIGTTOU` so a background process group does
+  not stop there before protected teardown.
+- **Unproven exit still restores the terminal.** `BorrowedTerminal.open(..., context=context)`
+  registers `context.restores_terminal(restore)` before calling `tty.setraw`. The callback only
+  restores mode (never closes) and becomes a no-op as soon as `release()` or an open rollback
+  clears the restore descriptor slot before closing it, so it can never act on a closed or reused
+  FD.
+- **Approval-table wrapper:** `make_borrowed_terminal(...)` and the default `terminal(context,
+  phrase, capture)` in `lib/strict-borrowed-terminal.py` match `make_approval_table(host=...,
+  terminal=...)`, returning `None` cleanly on refusal or invalid inputs without leaving any FD open.
 - **The display and the private folder are checked early,** before the record is opened. The
   seat check runs first in `preflight`, and `directories` must leave a private folder on tmpfs.
   A missing display or a folder on disk then refuses there, and the record isn't touched. The
@@ -918,6 +924,49 @@ lease's, see "What settling an open record takes" under "History phase".
 are provisional adapters (**`sts-r6in`**). **`lib/strict-launcher.py` still
 has `None` in its `console` slot**, nothing in `skel` imports them, and
 strict status remains `unverified`.
+
+- **Borrowed terminal (`#231` slice 3).** `lib/strict-borrowed-terminal.py`
+  implements Candidate A (borrowing the human's dedicated `/dev/pts/<N>` tab)
+  without attaching any slot:
+  - `check_clean_terminal_session(tty_fd)` scans `/proc` read-only (`stat` with
+    `errors="replace"`), defaults to `require_foreground=True` (along with
+    `prepare_borrowed_terminal` and `BorrowedTerminal.open`), requires our own
+    `tty_nr` to match `tty_fd`, allows
+    only our own process and our direct parent when that parent is the session
+    leader (the normal case when started from an interactive shell tab), and
+    refuses any other live process sharing the session or controlling TTY or
+    any unreadable same-UID metadata.
+  - `run_preconsole_prompts(tty_fd, ..., context=...)` flushes type-ahead
+    (`TCIFLUSH`) before each question, runs the 7 cooked-mode operator
+    attestations (`yes\n` / `yes\r\n` only, matching
+    `docs/strict-real-desktop-launcher.md` section 4), and prints the window
+    title, capture prefix, and CSPRNG discriminating phrase (3 to 5
+    space-separated words matching `strict-launcher-browser.py`'s `_PHRASE`
+    and `isWindowPhrase()`). `prepare_borrowed_terminal(..., context=context)`
+    runs these checks and prompts from `select(context)` through
+    `context.wait_for_human(poll)` (never inside `open()`), so they stay off
+    the console phase deadline and remain interruptible, and discards unread
+    input (`TCIFLUSH`) in an inner `try/finally` around `run_preconsole_prompts`
+    only — after terminal validation and the clean-session check succeed — so
+    refusal, timeout, and interruption flush our terminal without masking the
+    original exception and without touching queued input on a refused terminal.
+  - `BorrowedTerminal.open()` keeps a private `O_CLOEXEC` duplicate FD solely
+    to flush unread raw-mode input (`TCIFLUSH` + `TCSAFLUSH`) and restore and
+    verify all original `termios` attributes (`restored == original`) in
+    `release()` — even after `closeAfterSpawn` closes the child-facing stream —
+    and returns the exact descriptor dict `make_console()` expects
+    (`acquireCtty: False`, `closeAfterSpawn: True`, idempotent `release`). It
+    registers `context.restores_terminal(restore)` **before** calling
+    `tty.setraw` (clearing the shared restore-FD slot before closing on both
+    `release()` and open rollback so `restore()` can never act on a closed or
+    reused FD), blocks `SIGTTOU` around mode changes, treats closed tabs
+    (`EIO`/`POLLHUP`) as released (`True`), sets `entered_raw = True` before
+    `tty.setraw`, converts `termios.error` to `BorrowedTerminalError` (an
+    `OSError` subclass), and flushes/restores on every setup error before
+    re-raising. `make_borrowed_terminal(...)` and the default
+    `terminal(context, phrase, capture)` match `make_approval_table`.
+  - Operator attestations are the operator's word, not independent proof.
+    Strict status remains `unverified`.
 
 **What it does.** It validates the published `preflight` Node pin, `directories`
 excluded roots, the staged `AuthorityStage` (merged `stage_authority` /
