@@ -22,15 +22,15 @@ def settled(**changes):
     return {"schema": "strict-launcher-authority-retirement/v1", "settled": True, "binding": binding(**changes), "code": None}
 class Process:
     returncode = 0
-seen, removed = [], []
+seen, removed, closes = [], [], []
 def run(authority, *, history=FIRST, input=True, seconds=30):
     """What the launcher reports, and what stop published. An authority that is a dict stands in."""
-    seen.clear(); removed.clear()
+    seen.clear(); removed.clear(); closes.clear()
     over = []
     def opened(c):
         c.own(lambda: "scratch", lambda value: removed.append(value) or True)
         if history is not None:
-            c.publish({"selection": history})
+            c.publish({"selection": history, "closeAt": closes.append})
         return ok(c)
     def made(c):
         if callable(authority):
@@ -53,6 +53,7 @@ def run(authority, *, history=FIRST, input=True, seconds=30):
             seen.append(c._supervisor.published.get("stop"))
     result = m["rehearse_launcher"]({**{p: ok for p in m["PHASES"]}, "history": opened, "authority": made,
         "readiness": readiness, "agent": last, "stop": stop}, {"stop": seconds})
+    assert closes == ([seen[0]["selection"]] if seen[0] else []), "the lease may close at what was published, and nothing else"
     return (result and [result[k] for k in ("phase", "code", "cleanup")]), seen[0]
 def fake(proof, *, opened=None, returncode=0):
     process = Process()
@@ -76,7 +77,7 @@ test("the approval stop is unattached and nothing else in the product names it",
 });
 
 test("it publishes the final state after an approval, a recapture or nothing", t => {
-  fixture(t).python(String.raw`${PRELUDE}
+  fixture(t, { approved: false }).python(String.raw`${PRELUDE}
 accepted(settled())
 accepted(settled(revision=1, captureVersion="b" * 64))
 accepted(settled(revision=1, phase="fill"))
@@ -85,7 +86,7 @@ result = None`);
 });
 
 test("the authority gets only the time that this phase has left", t => {
-  fixture(t).python(String.raw`${PRELUDE}
+  fixture(t, { approved: false }).python(String.raw`${PRELUDE}
 given = []
 for seconds in (7, 20):
     assert run({**fake(None), "retire": lambda left: given.append(left) or settled()}, seconds=seconds)[0] is None
@@ -94,7 +95,7 @@ result = None`);
 });
 
 test("it refuses a run that didn't open this skeleton, before it retires anything", t => {
-  fixture(t).python(String.raw`${PRELUDE}
+  fixture(t, { approved: false }).python(String.raw`${PRELUDE}
 asked = []
 def given(**options):
     return {**fake(settled(), **options), "retire": lambda seconds: asked.append(seconds)}
@@ -113,7 +114,7 @@ result = None`);
 });
 
 test("anything short of a settled, later state of the same session is unknown and keeps the files", t => {
-  fixture(t).python(String.raw`${PRELUDE}
+  fixture(t, { approved: false }).python(String.raw`${PRELUDE}
 good = settled(revision=1, phase="fill")
 assert run(fake(good))[0] is None, "the control"
 for changes in ({"settled": False}, {"settled": 1}, {"code": "late"}, {"schema": "other"}, {"extra": 1}, {"binding": None}):
@@ -137,7 +138,7 @@ result = None`);
 
 // The real worker opens a skeleton directly: the ordinary authority phase is for fills only.
 function real(t, python) {
-  const f = fixture(t), worker = path.join(f.places.tools, "worker.mjs");
+  const f = fixture(t, { approved: false }), worker = path.join(f.places.tools, "worker.mjs");
   fs.writeFileSync(worker, `import { mock } from "node:test";
 import { mockOperatorMetadata } from ${url("test/fixtures/strict-operator-metadata.mjs")};
 mockOperatorMetadata(mock, ${JSON.stringify(f.places.store)});
