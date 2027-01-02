@@ -95,6 +95,8 @@ odd reply after that marker is an unknown outcome, never a failure that
 says nothing was saved. Without the marker, nothing reached the store.
 A worker that hasn't ended 2 seconds after SIGKILL is unknown too, and so
 is one whose pipe something else still holds open 2 seconds after that.
+The first one stays in the caller's `helpers` list, which the launcher
+owns: if teardown can't prove its exit either, cleanup is `unproven`.
 
 A kill during the store write can leave that version with two links. The
 store then refuses every read and write of it, so trying again fails the
@@ -200,7 +202,7 @@ Nothing creates the stop store or its pin at enrollment yet either.
    `settled` is true, `code` is null, and `binding` matches the ten fields
    reconstructed from the selection saved at admission. The original worker
    must also have exited with status zero. This live-only contract cannot
-   confirm an ended session.
+   confirm an ended session. The finalizing stop below has its own.
 4. Then the stop store records the generation's `checkpoint-restart`
    tombstone, from the same proof. It is not a receipt, names no capture and
    publishes nothing. Without it nothing can restart.
@@ -220,6 +222,40 @@ The launcher caller sets the restart count. Each transition needs its own proof.
 This path does not use a finalization receipt or call `StopHandoff.reopen`,
 which would stop and stage peers a second time. An in-memory token cannot
 authorize recovery after host death.
+
+### The finalizing stop
+
+`stop` finalizes only when both are true: the console reported the person's
+confirmed `end` on this generation's own pipe, and the original authority, while
+retiring, finds the same selection revoked under its locks. The launcher calls
+`retire(seconds, ended=True)` for that. Its reply has the schema
+`strict-launcher-ended-authority/v1`, and neither kind of retirement settles the
+other's case. Nothing that only one side says is enough, and a report that isn't
+the exact frame refuses. Then, under one mutation and deadline:
+
+1. the authority's retirement proves the revocation and its own exit, for which it
+   has at most a third of the time left in the phase (10 of the 30 seconds);
+2. the agent is stopped whatever the answer, within two thirds of what is left then, and the init, the client and the wrapper proven gone;
+3. `host.final_capture(context, exit_proven, stage_fd, captures, approved, helpers=...)`,
+   from `make_final_capture(node)`, stores the stopped stage. The launcher owns its worker
+   until the exit is proven, as it does the stop store's helpers;
+4. the stop store keeps the exact receipt request, and the receipt is written for
+   the generation registered before release.
+
+The agent keeps running during step 1. Without a confirmed revocation in that time
+it is killed at once and steps 3 and 4 don't run.
+
+Nothing is retried. Any failure or missing client proof still forces the stop,
+records nothing more and reports `store-outcome-unknown`. The generation then
+stays active, or has a request with no confirmed receipt, until an operator
+reconciles it. A client that ends on SIGTERM with a nonzero status is one such case.
+
+Nothing restarts afterwards. The history release can close the lease only for a
+live session, so for now it stays open after a finalizing stop, and the launcher
+reports `store-outcome-unknown` even though the receipt is recorded. Publishing from
+the receipt is a separate step that doesn't exist here. If it uses intermediate
+captures computed from the approved and final ones, those are a derivation in a
+fixed order, never a history anyone observed.
 
 ### The stop owner
 

@@ -242,6 +242,12 @@ class WorkspaceStage:
         except (OSError, ValueError, RuntimeError):
             return False
 
+    def descriptor(self):
+        """The stage as pinned before the agent ran. Borrowed: close() closes it."""
+        if not self.ready():
+            raise ValueError("stage unavailable")
+        return self._identities[self.path]
+
     def close(self):
         self._capture = None
         self._identities.clear()

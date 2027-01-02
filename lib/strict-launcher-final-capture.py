@@ -1,7 +1,8 @@
 """The agent host's `retain_capture` for #75. Disabled: no launcher slot uses it.
 
 `make_final_capture(node)` returns `capture(context, exit_proven, stage_fd,
-captures, approved)`. `exit_proven` must be the stop owner's literal True from
+captures, approved, helpers=...)`. `helpers` is the list the launcher already owns: it
+holds the worker from its start until its exit is proven. `exit_proven` must be the stop owner's literal True from
 `exited(namespace)`: without it nothing runs. The stage is passed only as the
 directory descriptor pinned before the agent started.
 
@@ -10,7 +11,7 @@ The result is one of:
 - {"outcome": "refused", "code": FINAL_...}: the worker refused before the store.
 - {"outcome": "failed"}: the worker ended before the store write began.
 - {"outcome": "unknown"}: the store write may have begun, or the worker outlasted its kill
-  and may still be running. Never says nothing was saved.
+  and may still be running. It then stays in `helpers`. Never says nothing was saved.
 - {"outcome": "captured", "captureVersion": V}: stored and read back.
 For record_finalization, pass on only a captured version; anything else
 leaves its retain-capture callback unacknowledged. A signal that arrives meanwhile
@@ -68,7 +69,7 @@ def make_final_capture(node, *, worker=_WORKER):
     if not _canonical(node) or not _canonical(worker):
         return None
 
-    def capture(context, exit_proven, stage_fd, captures, approved):
+    def capture(context, exit_proven, stage_fd, captures, approved, *, helpers):
         if exit_proven is not True:
             return {"outcome": "not-started", "code": "stop-unproven"}
         seconds = context.remaining()
@@ -90,6 +91,7 @@ def make_final_capture(node, *, worker=_WORKER):
                                          stderr=subprocess.DEVNULL, env={}, cwd="/", pass_fds=(stage_fd,))
             except OSError:
                 return {"outcome": "not-started", "code": "step-failed"}
+            helpers.append(child)
             data, outlasted = None, False  # Without data the outcome is unknown.
             try:
                 data, _ = child.communicate(timeout=seconds)
@@ -104,6 +106,8 @@ def make_final_capture(node, *, worker=_WORKER):
                 if child.returncode is None and not outlasted:
                     _end(child)
                 child.stdout.close()
+                if child.returncode is not None:
+                    helpers.remove(child)
             return _outcome(data, child.returncode)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.

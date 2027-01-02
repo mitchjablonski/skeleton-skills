@@ -375,7 +375,7 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Earlier results | `context.publish(value)` once; later phases read `context.published(phase)`. After a restart only `context.reopen_proof()` remains. |
 | Children | `context.own_child(start, stop, exited, lasting=True)`. `stop` must force the exit. `exited` returns exactly `True` only for a proven exit, descendants included, and `False` while running. Use `lasting=False` for a helper that should finish. |
 | Admission | `context.own_admission(close)`, registered before it opens. `close` invalidates local admission synchronously and returns exactly `True`. It must not wait on a durable `endSession`. After any other answer, error or timeout the launcher skips `stop` and `restart`, forces teardown and keeps scratch as `unproven`. |
-| Stop | The `stop` adapter starts the physical stop itself, and never waits for revocation to do it. |
+| Stop | The `stop` adapter starts the physical stop itself. An ordinary stop never waits for the authority first. A [finalizing stop](strict-launcher-agent.md#the-finalizing-stop) first confirms the revocation, for at most a third of the time left, and then stops the agent whatever the answer. |
 | Scratch, mounts, descriptors | `context.own(acquire, release)`. `release` returns exactly `True` once the resource is gone; anything else is `retained`. |
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
 | The person's terminal | `context.restores_terminal(restore)`, once, in the console phase, before its mode is changed. See "Teardown" below. |
@@ -821,18 +821,20 @@ worker. It returns exactly:
 | `exit-failed` | The worker exited with another status, or was killed |
 
 - **The first answer is final.** A later call returns it again, including `late`.
-- **It ends the console's channel,** so call it only once the agent's exit is proven.
+- **It ends the console's channel,** so call it only once the agent's exit is proven. Only a finalizing
+  stop calls it first: the session is already revoked, and nothing is decided on that channel any more.
 - **One owner decides that the worker is gone.** `retire` and teardown use the same exit
   check and the same final answer. `retire` returns `settled` only once the exit status, 0, is
   cached in `process.returncode`.
-- **An ended session is never settled.** A failed reopen can't tell it from a failed read.
+- **An ended session settles only when asked for.** `retire(seconds, ended=True)`, for a
+  finalizing stop, settles only a revoked session with the same pins, checked under the same
+  locks, and answers with the schema `strict-launcher-ended-authority/v1`. Teardown then expects
+  that too. Plain `retire(seconds)` never settles one.
 - **Nothing settles after the store answered a command `unavailable`.** Its write may have
   failed halfway, and the binding needn't show it: a counted wrong code doesn't change it. No
   later success clears this. A refused reshape counts too, though it wrote nothing. A command
   refused because the updates were already closed never reached the store, so it doesn't count.
-- **Future work:** one "changed or ended state" contract for both. An ended outcome needs the
-  matching terminal record read under the lock, its sync, the worker's exit and no pending
-  writes, and must itself refuse a restart.
+- **Future work:** a contract for a session that changed in another way, such as a reshape.
 
 **When the worker ends otherwise:**
 - **Teardown** retires it the same way, with 1.5 seconds, and kills it after that. If the
