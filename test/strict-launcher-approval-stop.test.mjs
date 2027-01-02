@@ -70,9 +70,9 @@ def unknown(authority, label):
     assert found == (["stop", "store-outcome-unknown", "retained"], None) and not removed, (label, found)
 `;
 
-test("the approval stop is unattached and nothing else in the product names it", () => {
+test("the approval stop is unattached and only the unattached approval table names it", () => {
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
-    if (entry.isFile() && entry.name !== "strict-launcher-approval-stop.py") assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").includes("strict-launcher-approval-stop"), entry.name);
+    if (entry.isFile() && !["strict-launcher-approval-stop.py", "strict-launcher-approval-table.py"].includes(entry.name)) assert.ok(!fs.readFileSync(path.join(entry.parentPath ?? entry.path, entry.name), "utf8").includes("strict-launcher-approval-stop"), entry.name);
   }
 });
 

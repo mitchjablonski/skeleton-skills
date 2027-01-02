@@ -230,6 +230,31 @@ is empty, so it stops at `preflight`.
 - **No switch between the two.** Neither command takes an argument or reads the
   environment, so the file that is run decides.
 
+**Filling the approval table.** `make_approval_table(host=..., terminal=...)` in
+`lib/strict-launcher-approval-table.py` returns every phase of that command, or `None` unless
+both inputs are complete. **Nothing calls it**, and the command's own table stays empty.
+
+| Input | What it is |
+| --- | --- |
+| `host` | `preflight`, `directories` and `pins`, as `make_host` returns them, but made for this command: the approval preflight, `preflight_schema` set to its record, and the selection from the enrollment record. The private parent must be on tmpfs |
+| `terminal(context, phrase, capture)` | The person's own terminal. The console phase calls it once, before it owns anything. It shows the phrase and the capture's first 12 digits, asks its questions through `context.wait_for_human()`, and returns the factory for `make_console()`, or `None` to refuse |
+
+- **The phrase** is four random words, made when the table is built, so build it once per
+  launch. Only the terminal and the window adapter get it. It is never published.
+- **The terminal leaves nothing open itself.** The factory opens it again, and its `release`
+  puts it back. The factory can't ask anything: signals wait while it runs, and the phase's
+  clock runs.
+- **A terminal that is gone counts as released.** Closing it is how a person leaves without
+  approving, and restoring it then fails with `EIO`. If `release` answers `False` for that, the
+  command reports an unknown outcome although the record was closed.
+- **If an exit can't be proven, the terminal stays raw.** The launcher then releases nothing, so
+  `release` is never called, and the person has to type `reset`. This is the case after a commit
+  that nobody confirmed. It also has to change first.
+- **A failure after input opens leaves the record `open`.** The listener and the browser start
+  after that point. So a missing display, a private parent that isn't on tmpfs, or a window
+  closed before the page loads all need an operator, though nothing was decided. This has to
+  change before a person uses it: nothing settles such a record today.
+
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
 - The approval command has its own preflight, `lib/strict-launcher-approval-preflight.py` (not attached). It publishes exactly `{"schema": "strict-launcher-approval-preflight/v1", "node": {"path", "sha256", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}}` after the full preflight's own Node and browser checks. It runs no X13, isolation or display check and takes no receipt, because no agent runs in that command: those checks ask whether the agent's sandbox can reach something. The selectors take this record only for the approval command and the full one only for a fill, so the lighter check never stands before an agent. The directories phase takes one schema too, `preflight_schema`, the full one unless the approval host names its own, so a fill refuses this record at the second phase, before anything is created.
@@ -1078,8 +1103,8 @@ other browser or profile to fall back to, and the URL is never printed.
 - **Closing the browser ends the session,** as for any lasting child.
 
 **Window mode** (#231). Headless is the default. `make_window_adapter(phrase)` shows the
-page in a window instead, so a person can read it. Nothing calls it yet, and it has only
-been run with a stand-in browser that never opens a display.
+page in a window instead, so a person can read it. Only the unattached approval table asks
+for it, and it has only been run with a stand-in browser that never opens a display.
 - **What differs:** `--ozone-platform=x11` replaces `--headless=new`, and Chrome also gets
   `DISPLAY=:0` and `XAUTHORITY=/dev/null`. That is WSLg's X display, and it's fixed in the
   code. No argument, environment variable or published value chooses the mode or the
@@ -1298,6 +1323,8 @@ for the launcher, `skeleton` for the approval command. Each select reads only wh
 preflight, history, authority and console published. Nothing comes from argv, the
 environment or a project.
 
+- `make_selected(opens, terminal)` can also take the person's own terminal, see "Filling the
+  approval table". Without one the console gets a private terminal that nobody can see.
 - Readiness is always interactive. A generation without `accept_input` is refused.
 - Only the approval command passes the listener an opening. It needs the
   authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
@@ -1319,7 +1346,13 @@ run out of time, and teardown in reverse order. After every launch it looks in `
 for any process left behind. The launcher's own slots are unchanged, and it still
 refuses without the injected phases.
 
-**It doesn't prove** that a launch works, and strict stays `unverified`:
+`test/strict-launcher-approval-rehearsal.test.mjs` runs the approval command as its own process,
+with every phase, worker and store real. Only the display and browser, the person's terminal,
+the host's configuration and the operator's mount policy are replaced. It covers an approval, a
+person who declines, a window closed early, a wrong phrase or code, stop signals around the
+commit, and a commit that nobody confirmed.
+
+**The first one doesn't prove** that a launch works, and strict stays `unverified`:
 - The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
   sandbox starts, no real authority opens the store, and no stop is saved.
 - The authority and console stand-ins go through the real `stage_authority` and
