@@ -332,7 +332,8 @@ class _Supervisor:
         return self.end_report is not None and self.attempt(self.end_report.poll) in ("ended", "invalid")
 
     def settle_end(self):
-        """Read the end once, before `stop` runs. A signal never waits for it."""
+        """Read the end once, before `stop` runs. After a signal it doesn't wait. A signal
+        during the wait doesn't shorten it."""
         if self.end_report is not None:
             answer = self.attempt(self.end_report.final, 0 if self.pending else _END_SECONDS)
             self.session_end = answer if answer in ("ended", "absent") else "invalid"

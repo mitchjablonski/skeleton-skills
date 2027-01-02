@@ -291,9 +291,11 @@ Nobody else may close them. A pidfd that `pin_worker` refused stays the host's.
   `prove` needs, the client's pin and its own exit, and the wrapper's start
   tick. It returns the handoff's `FinalizationProof` with the members `init`
   and `worker`, or None. Without a client pin it is always None, so the stop
-  settles nothing. A client that ends on
-  SIGTERM with a nonzero status is a graceful stop that the receipt format
-  refuses, so that stop can't be finalized. A tombstone accepts it.
+  settles nothing. Like `prove`, it never reaps, so after it too the host must
+  see `exited` return True before anything waits on the wrapper: any other
+  reaper leaves `exited` at None for good. A client that ends on SIGTERM with a
+  nonzero status is a graceful stop that the receipt format refuses, so that
+  stop can't be finalized. A tombstone accepts it.
 - `retire(context, generation)` needs the latched exit. It closes the pinned
   pidfds and releases the stage pins, once. It does not close the lease: only
   the history release does, after every exit is proven. After it,
@@ -301,7 +303,8 @@ Nobody else may close them. A pidfd that `pin_worker` refused stays the host's.
 - `discard(namespace)` closes the same pidfds for a launch that failed before
   `retire`. `verify` must register it with `context.own_stream` before it pins,
   so that the launcher calls it after every exit is proven. Whichever of the two
-  runs first closes them. The other closes nothing.
+  runs first closes them. The other closes nothing. If a close failed, every
+  later `discard` answers False.
 - `current` is literal true only when each trusted observer (runtime, review
   window, listener) answers literal true.
 

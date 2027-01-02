@@ -139,8 +139,12 @@ class _Project:
 
     def __init__(self, identity):
         self.fd = os.open(identity["path"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        found = os.fstat(self.fd)
-        self.enrolled = (found.st_dev, found.st_ino) == (identity["dev"], identity["ino"])
+        try:
+            found = os.fstat(self.fd)
+            self.enrolled = (found.st_dev, found.st_ino) == (identity["dev"], identity["ino"])
+        except BaseException:
+            self.close()  # Nobody else knows this descriptor yet.
+            raise
 
     def close(self):
         fd, self.fd = self.fd, None
@@ -182,6 +186,9 @@ def make_authority(opens="fill", *, worker=_WORKER):
     pipe on which the worker writes one opening for the listener, then closes its end.
     This process never reads it. Everything else comes from the earlier phases.
     `worker` is for tests. After Codex's rehearsal branch, codex/rehearse-75-combined."""
+    if opens not in ("fill", "skeleton"):
+        raise ValueError("invalid authority phase")
+
     def adapter(context):
         def refuse(code):
             return {"phase": "authority", "ok": False, "code": code}

@@ -1127,6 +1127,23 @@ def bad_stage_swap(stage, launch_console, *, refresh=False, launch_check=False, 
 r = rehearse(make_adapters(base, stage_fn=bad_stage_swap))
 assert (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), r
 
+# Only the seventh descriptor, the end report, has the wrong type or direction
+for wrong in ("type", "direction"):
+    base, sp, pj, sc, pr = make_dirs()
+    pipe_r, pipe_w = os.pipe()
+    null = os.open(os.devnull, os.O_WRONLY)
+    swapped = []
+    def bad_stage_end(stage, launch_console, *, refresh=False, launch_check=False, end_report=False):
+        def launch(fds):
+            assert len(fds) == 7, fds
+            swapped.append(wrong)
+            return launch_console((*fds[:6], null if wrong == "type" else pipe_r))
+        return stage_console(stage, launch, refresh=True, launch_check=True, end_report=True)
+    r = rehearse(make_adapters(base, stage_fn=bad_stage_end))
+    for fd in (pipe_r, pipe_w, null):
+        os.close(fd)
+    assert swapped == [wrong] and (r["phase"], r["code"], r["cleanup"]) == ("console", "evidence-invalid", "stopped"), (wrong, r)
+
 # stage_console raising after spawn still stops console cleanly and leaks zero fds
 base, sp, pj, sc, pr = make_dirs()
 spawned_pids = []

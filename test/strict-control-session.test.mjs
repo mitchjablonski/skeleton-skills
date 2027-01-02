@@ -85,6 +85,9 @@ test("the end is reported once, before its text, and only after the authority co
   assert.match(log[log.indexOf("END") + 1], /^New decisions are now closed for this session, and the launcher has been asked/);
   assert.ok(log.indexOf("END") > log.lastIndexOf(C.endUnknown));
   assert.match(log[0], /^Close new decisions for this strict session and have the launcher stop the agent\?/);
+  const again = log.filter(line => line.startsWith("Try again to close new decisions"));
+  assert.equal(again.length, 3);
+  for (const line of again) assert.match(line, /^Try again to close new decisions for this strict session and have the launcher stop the agent\? You can't undo this\./);
   await assert.rejects(run([revoked], ["end", "yes"], { fail: true }), /pipe closed/);
   assert.deepEqual((await run([revoked], ["end", "yes"], { hangup: true })).log.filter(line => line === "END"), []);
   assert.throws(() => createControlSession({ write() {}, authority: {}, onEnd: true }), TypeError);

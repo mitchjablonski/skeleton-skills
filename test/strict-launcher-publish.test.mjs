@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { strictPublishRequestId } from "../lib/strict-publish-request.mjs";
+import { EARLY } from "./fixtures/early-signal.mjs";
 import { pinnedNode } from "./fixtures/pinned-node.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -217,6 +218,14 @@ result, _ = run('process.kill(process.ppid, "SIGTERM"); await new Promise(done =
 events.append(["returned", result["outcome"]])
 print(json.dumps(events))`);
   assert.deepEqual(out, [["signal", false], ["returned", "published"]]);
+});
+
+test("a signal just before the block starts no helper and leaves no signal blocked", linux, () => {
+  const out = python(String.raw`${EARLY}
+context = Context()
+print(json.dumps([early(lambda: run(reply(done()), context=context)), context.starts, context.writing]))`);
+  // The write never ended, so the launcher calls it unknown.
+  assert.deepEqual(out, [[true, true], [], true]);
 });
 
 test("only the publish adapter names its helper", () => {

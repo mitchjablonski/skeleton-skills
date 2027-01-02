@@ -357,7 +357,10 @@ launcher closes admission and runs `stop`. It then proves every owned exit
 itself. Nothing restarts after a confirmed or unreadable end. A confirmed end also
 makes the listener exit, which the launcher may see first, so after a lost child it
 waits up to 1.5 seconds for the frame, with admission already closed. After a signal it takes only a frame that is
-already there. `restart` runs only after that proof, and is followed by a new startup
+already there. A signal during the wait doesn't shorten it. An end confirmed after the wait isn't seen, so
+it doesn't stop a restart in this loop. The history does: its admissions are no longer `live`, so
+the old generation's close fails, and a next generation would be refused at `history`. The shipped
+command uses `restarts=0`, so it never restarts. `restart` runs only after that proof, and is followed by a new startup
 trace from `preflight`. If `restart` publishes no proof, it refuses with
 `evidence-invalid` before that. The proof will be a fresh, single-use
 `StopHandoff` binding. This replaces the whole generation, unlike the older
@@ -401,6 +404,7 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **Startup:** the nine phase limits add up to 200 seconds.
 - **Human waits** are extra, at most 600 seconds each. Nothing limits how many a phase makes.
 - **The session** has no limit.
+- **The wait for a confirmed end:** at most 1.5 seconds before `stop`, after a lost child.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
   for each admission closed, each child forced to stop, each thing released and the
@@ -505,8 +509,8 @@ is proven would let another launcher in too early.
 - **An approval run that failed after input opened,** or whose `stop` proved nothing, even if
   nobody approved.
 - **A close that fails** or takes more than 8.5 seconds. It is never retried. After a failed
-  startup the launcher reports `retained`. After a normal stop it reports `step-failed` with
-  `unproven` cleanup.
+  startup the launcher reports `retained`. After a normal stop, input had opened, so it reports
+  `store-outcome-unknown` with `unproven` cleanup.
 - **A close or lease check whose helper isn't proven gone.** Each helper is registered with interrupts
   blocked, so no signal can come between its start and its owner. After the close it is stopped
   and its exit checked, also with interrupts blocked. Without that proof, or if anything
@@ -531,8 +535,9 @@ folders:
 an index that does.
 
 **After a failed close whose helper is proven gone, the scratch and private folders are gone.**
-The launcher goes on releasing them. Its report can still say `retained`, or that it kept its temporary files: that then means
-only that the record is `open`.
+The launcher goes on releasing them. Its report can still say `retained`, or that it kept its temporary files: that then
+means that the record is `open`, or that the helper was killed after it closed the record but
+before it answered. In that case the record is `closed`, perhaps with a leftover lock.
 
 **Host inputs.** `pins(context)` returns exactly these. Without it the phase refuses.
 
@@ -902,14 +907,14 @@ same. Ctrl-C is ignored once the run has ended.
 
 | Refusal | Cause |
 | --- | --- |
-| `prerequisite-unavailable` | No `history` or `authority` record |
+| `prerequisite-unavailable` | No `history` or `authority` record, or a `history` record without `closeAt` |
 | `evidence-invalid` | The run didn't open a skeleton, or the authority opened another state |
 | `store-outcome-unknown` | The authority didn't settle, or its final state isn't an accepted one |
 
 Once terminal input has opened, the launcher reports every refusal as `store-outcome-unknown`.
 After a refusal from this phase the files are kept, and an operator has to look at the
 history. The launcher can also refuse after this phase succeeded, if an exit isn't proven or
-a release fails. In the second case the scratch directory is gone. If the failed release was the
+a release fails. In the second case the scratch directory may be gone. If the failed release was the
 lease's, see "What settling an open record takes" under "History phase".
 
 ## Console phase

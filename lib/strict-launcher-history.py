@@ -122,9 +122,10 @@ class _OwnTime:
     def own_child(self, start, stop, exited, *, lasting):
         # Nothing may interrupt this between the fork and the assignment, or nobody would own
         # the helper. It inherits the blocked signals, but is only ever stopped with SIGKILL.
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
-        self._lost = True  # Until we can name it. Any other error may have left one running.
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+            self._lost = True  # Until we can name it. Any other error may have left one running.
             self._child = (start(), stop, exited)
             self._lost = False
         except self.NotAcquired:
@@ -137,8 +138,9 @@ class _OwnTime:
     def finish(self):
         """True only if no helper started or its exit is proven. The answer is also kept in
         `gone` before the mask is restored: a signal that waited may raise as it is."""
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
             self.gone = self._proven()
             self._child = None  # The launch keeps this record to the end, but not the helper's pipes.
             return self.gone

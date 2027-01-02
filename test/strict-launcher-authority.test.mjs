@@ -1282,6 +1282,30 @@ result = [approval(), started]`), [[["authority", "evidence-invalid", "stopped"]
 result = [approval(between=lambda c: settle()), started]`), [[["authority", "store-outcome-unknown", "retained"], null, "closed", null], []]);
 });
 
+test("only the two known phases make an authority, and a failed look at the project closes it", t => {
+  authority(t).launch(String.raw`
+for opens in ("publish", "Fill", "", None, True, ["fill"]):
+    try:
+        a["make_authority"](opens)
+        raise AssertionError(opens)
+    except ValueError:
+        pass
+before, look = held(), os.fstat
+def fails(fd):
+    raise OSError("no look")
+for fstat, identity, error in ((fails, {"path": "/", "dev": 0, "ino": 0}, OSError), (look, {"path": "/"}, KeyError)):
+    os.fstat = fstat
+    try:
+        a["_Project"](identity)
+        raise AssertionError("made")
+    except error:
+        pass
+    finally:
+        os.fstat = look
+    assert held() == before, error
+result = None`);
+});
+
 test("the approval command closes the record at what was proven, and the next ordinary launch opens it", t => {
   const f = approval(t), steps = path.join(f.places.tools, "steps");
   f.shim(`fs.appendFileSync(${JSON.stringify(steps)}, step + " ");`);

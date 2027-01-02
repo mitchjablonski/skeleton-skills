@@ -14,6 +14,7 @@ const lib = fileURLToPath(new URL('../lib/', import.meta.url));
 const test = (name, fn) => storeTest(name, { skip: process.platform !== 'linux' }, fn);
 const PLAN = "// outside\n// SKEL[1] first\nthrow Error('SKEL_TODO');\n// /SKEL[1]\n";
 const SECRET = 'agent-secret-7f3a';
+const SIGNALS = ['SIGALRM', 'SIGINT', 'SIGTERM', 'SIGHUP'];  // What the launcher handles.
 
 function fixture(t) {
   const base = fs.mkdtempSync(path.join(storeRoot(), 'skel-final-capture-'));
@@ -40,10 +41,16 @@ function fixture(t) {
 const stall = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
 process.exitCode = runFinalCapture(process.argv.slice(2), { ${{ before: 'beforePut', marker: 'afterMarker', after: 'afterPut' }[where]}: stall });\n`);
   }
-  // Signals the launcher just before the store write, then goes on.
-  stalls.ring = path.join(base, 'ring.mjs');
-  fs.writeFileSync(stalls.ring, `import { runFinalCapture } from ${JSON.stringify(pathToFileURL(lib + 'strict-launcher-final-capture.mjs').href)};
-process.exitCode = runFinalCapture(process.argv.slice(2), { beforePut: () => process.kill(process.ppid, 'SIGALRM') });\n`);
+  // Signals the launcher just before the store write, then goes on. The pause gives a signal that
+  // wasn't held the time to stop the worker first, also on a slow machine.
+  for (const name of SIGNALS) {
+    stalls[name] = path.join(base, `ring-${name}.mjs`);
+    fs.writeFileSync(stalls[name], `import { runFinalCapture } from ${JSON.stringify(pathToFileURL(lib + 'strict-launcher-final-capture.mjs').href)};
+process.exitCode = runFinalCapture(process.argv.slice(2), { beforePut: () => {
+  process.kill(process.ppid, '${name}');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+} });\n`);
+  }
   // Leaves its pipe open in another process, as the real worker never does.
   stalls.pipe = path.join(base, 'pipe.mjs');
   fs.writeFileSync(stalls.pipe, `import { spawn } from 'node:child_process';
@@ -155,22 +162,23 @@ test('a kill before the store write is a failure, after it an unknown outcome', 
   assert.equal(fs.readdirSync(f.captures).length, 2);
 });
 
-test('a signal waits until the worker has ended and its capture is stored', t => {
+test('each signal waits until the worker has ended and its capture is stored', t => {
   const f = fixture(t);
-  const out = run(f, { held: { edit: fill, worker: f.stalls.ring, before: String.raw`
+  // Each fills the fence differently, so each stores a capture of its own.
+  const out = run(f, Object.fromEntries(SIGNALS.map((name, i) => [name, { edit: fill.replace('return 1;', `return ${i};`), worker: f.stalls[name], before: String.raw`
 import signal
 def ring(number, frame):
     raise Alarm()
-signal.signal(signal.SIGALRM, ring)  # The worker sends it.
+signal.signal(getattr(signal, name), ring)  # The worker sends it.
 `, then: String.raw`
 try:
     os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG)
     raise AssertionError('a worker is left')
 except ChildProcessError:
     pass
-` } });
-  assert.deepEqual(out.held, { outcome: 'interrupted' });
-  assert.equal(fs.readdirSync(f.captures).length, 2, 'the worker finished first');
+out[name]['stored'] = len(os.listdir(captures))  # The approved one, and one for each signal so far.
+` }])));
+  assert.deepEqual(out, Object.fromEntries(SIGNALS.map((name, i) => [name, { outcome: 'interrupted', stored: i + 2 }])));
 });
 
 test('a worker that outlasts its kill is unknown, and is not waited for without limit', t => {

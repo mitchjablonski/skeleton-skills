@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { EARLY } from './fixtures/early-signal.mjs';
 
 const lib = fileURLToPath(new URL('../lib/', import.meta.url));
 const linux = { skip: process.platform !== 'linux' };
@@ -495,4 +496,49 @@ out['stranger'] = owner().discard(ns)
   assert.deepEqual(out, { both: ['agent', 'stopped', [1, 1], true], 'init only': ['agent', 'stopped', [1], true],
     malformed: ['retained', [1, 0]], unpinned: ['unproven', []],
     retire: [false, [true, true], [1, 1]], discard: [false, [true, false], [1, 1]], stranger: false });
+});
+
+test('a signal just before the block leaves no signal blocked, and the call can be made again', linux, () => {
+  const out = python(FINAL + EARLY + String.raw`
+for name in ('retire', 'discard'):
+    o, g = owner(), object()
+    ns = launch('ignore')
+    o.own(ns, g, Stage())
+    child = client(ns)
+    finished(o, ns, child)
+    until = time.monotonic() + 5
+    while not unreaped(ns.wrapper) and time.monotonic() < until:
+        time.sleep(0.01)
+    call = (lambda: o.retire(Ctx(), g)) if name == 'retire' else (lambda: o.discard(ns))
+    out[name] = [early(lambda: o.exited(ns)), o.exited(ns), early(call), call()]
+`);
+  const again = [[true, true], true, [true, true], true];
+  assert.deepEqual(out, { retire: again, discard: again });
+});
+
+test('a failed close is never hidden by a later discard, and nothing is closed twice', linux, () => {
+  const out = python(FINAL + String.raw`
+real = os.close
+for first in ('discard', 'retire'):
+    o, g, closes = owner(), object(), []
+    ns = launch('ignore')
+    o.own(ns, g, Stage())
+    child = client(ns)
+    finished(o, ns, child)
+    until = time.monotonic() + 5
+    while o.exited(ns) is not True and time.monotonic() < until:
+        time.sleep(0.01)
+    def failing(fd):
+        closes.append(fd)
+        real(fd)
+        if fd == ns.init.pidfd:
+            raise OSError(5, 'close failed')
+    os.close = failing
+    try:
+        answer = o.discard(ns) if first == 'discard' else o.retire(Ctx(), g)
+        out[first] = [answer, o.discard(ns), o.discard(ns), closes == [ns.init.pidfd, ns.worker.pidfd]]
+    finally:
+        os.close = real
+`);
+  assert.deepEqual(out, { discard: [false, false, false, true], retire: [false, false, false, true] });
 });
