@@ -759,7 +759,8 @@ result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}$
   };
   const done = run("both");
   // The lease stays open, so the launcher can't call this clean, though the receipt is there.
-  assert.deepEqual([done.found, done.started, done.lease], [["stop", "store-outcome-unknown", "retained"], 1, "open"]);
+  // After a stop that succeeded, it calls any release that failed "unproven".
+  assert.deepEqual([done.found, done.started, done.lease], [["stop", "store-outcome-unknown", "unproven"], 1, "open"]);
   assert.deepEqual([done.generations, done.requests], [[1, null, 1, 0], 1]);
   const [receipt] = done.receipts;
   assert.deepEqual([receipt.stopKind, receipt.generationSequence, receipt.members.map(m => m.role)],
@@ -772,7 +773,8 @@ result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}$
   assert.equal(checkProtectedStopReceipt(done.f.plan, instance, kept.subarray(65)), "history-checked");
 
   const nothing = [1, 1, 0, 0]; // Still active: an operator decides.
-  // Each cleanup says "unproven" exactly when the authority settled something other than what was asked.
+  // These stops fail, so teardown decides: "retained" once every exit is proven. The authority's isn't
+  // if it settled something other than what was asked.
   for (const [ending, how, generations = nothing, requests = 0, cleanup = "retained"] of [
     ["frame", {}, nothing, 0, "unproven"], ["revoked", {}, nothing, 0, "unproven"], ["partial", {}],
     ["both", { no_client: true }], ["both", { other_capture: true }],
