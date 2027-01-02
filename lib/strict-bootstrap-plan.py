@@ -9,7 +9,7 @@ PHASES = ("preflight", "directories", "history", "authority", "console", "readin
           "listener", "browser", "agent", "stop", "restart")
 _CODES = ("prerequisite-unavailable", "evidence-invalid", "step-failed", "deadline-exceeded")
 _STORE_OUTCOME_PHASES = ("history", "authority", "readiness", "listener", "browser", "agent", "stop", "restart")
-_STORE_PHASES = ("history", "authority", "stop", "restart")
+_STORE_PHASES = ("history", "authority", "agent", "stop", "restart")
 
 
 def render_host_fallback(phase):

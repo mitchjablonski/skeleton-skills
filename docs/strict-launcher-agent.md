@@ -124,6 +124,7 @@ The following synchronous operations belong to the trusted host.
 | `current(context, generation)` | Return literal true only with current runtime, enrollment, window and listener evidence for this generation. Maintain writer exclusion and detect loss through spawn. |
 | `start(generation, workspace)` | Spawn a wrapper with the client blocked and immediately return `GatedNamespace(wrapper, gate)`. Keep all pins through exec. If spawn raises, the host must close the gate and account for any child it created. |
 | `verify(context, namespace)` | After wrapper registration, pin the waiting init in `namespace.init`. Identify the trusted waiting stub and require `namespace.pin_worker(pid, pidfd)` to return true. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
+| `stop_store(context)` | Return this launch's own `StopStore` from `lib/strict-launcher-stop-store.py`, opened with the host's pin of the enrolled stop store. |
 | `terminate(namespace)`, `exited(namespace)` | Force physical cleanup without cooperation and independently account for the wrapper and all descendants. An unknown outcome must never count as proven exit. |
 
 The launcher registers the wrapper before it waits for evidence. Until
@@ -138,22 +139,49 @@ A restart uses a new namespace and must establish both pins again.
 
 The host receives the phase deadline through `context.remaining()`. After
 verification the adapter rechecks the lease, current window and runtime,
-workspace digest, wrapper and worker identities and peer liveness. It marks the outcome
-uncertain **before** the one permitted `gate.release()` call. Inside that
-boundary the namespace checks the worker against the same init once more.
-Even if this last check refuses, the launcher retains evidence. An interruption
+workspace digest, wrapper and worker identities and peer liveness. It then
+registers this launch's stop receipt generation, while the client is still
+gated, and makes every one of those checks again right before the release.
+From before the registration on, the outcome counts as uncertain. There is
+one permitted `gate.release()` call. Right before it, the namespace checks the
+worker against the same init once more. Even if this last check refuses, the
+launcher retains evidence. An interruption
 or any answer except literal true prevents restart and retains evidence.
 Only a proven stop can settle a possible release. The launcher calls
 `gate.close()` even after a failed check. Closing an unreleased gate must
 deny execution. Close must return literal true for cleanup to be proven.
+
+### Registering the receipt generation
+
+`register()` claims the generation after the stored highest one in a single
+step under the stop store's lock. If any generation is active it refuses and
+writes nothing, even if that is the number it would have used: only the launch
+that registered a generation may use it. `registerGeneration(n)` would accept
+such a record, so the launcher never calls it. A launch refused before
+registration leaves no gap. Each launch asks once and never repeats a lost reply.
+It waits for as long as the phase has left, and sends nothing if that is over.
+A helper that was killed but is not gone, for example in a disk sync, stays owned
+by the launcher. If teardown can't prove its exit, cleanup is `unproven` and
+nothing is released.
+
+From then on, anything but a release reports `store-outcome-unknown`, and the
+launcher stops the gated sandbox without releasing it. Generation n may then
+stay active, and every later launch refuses. So does an unproven stop, or one
+with missing evidence or a lost tombstone reply. An operator must first verify
+that everything stopped and reconcile the history and the stop store, as
+after any unknown outcome. Then the host may retire n as `recovery-retired` with
+`openStrictStopReceiptRetirement`, whose reader must itself prove the exit.
+No tool does this yet, and no part of the launcher does it alone.
+Nothing creates the stop store or its pin at enrollment yet either.
 
 ## Stop and restart
 
 1. The launcher closes local admission before any stop callback. Keep the
    live approval intact. Durable `endSession` would revoke it.
 2. `StopHandoff` calls `request_stop(namespace, started, deadline)` for a
-   graceful or forced stop. `prove(namespace, deadline)` must independently
-   prove member exits and an empty namespace. Only the registered
+   graceful or forced stop. `prove_finalization(namespace, deadline, proof,
+   member)` must independently prove member exits and an empty namespace, and
+   return the handoff's `FinalizationProof` naming the init and the client. Only the registered
    `exited(namespace)` owner may reap the wrapper. It must record group exit
    and cache the return code before the handoff waits on the same handle.
    False means it still runs. None means its end isn't settled, for example
@@ -173,9 +201,12 @@ deny execution. Close must return literal true for cleanup to be proven.
    reconstructed from the selection saved at admission. The original worker
    must also have exited with status zero. This live-only contract cannot
    confirm an ended session.
-4. Only then does the host's `retire(context, generation)` settle the
+4. Then the stop store records the generation's `checkpoint-restart`
+   tombstone, from the same proof. It is not a receipt, names no capture and
+   publishes nothing. Without it nothing can restart.
+   Only then does the host's `retire(context, generation)` settle the
    remaining writers. The history release closes the durable lease. Only literal true acknowledges
-   success. Both retirements share one mutation and one deadline. A killed
+   success. All three steps share one mutation and one deadline. A killed
    writer, failed close or lost answer leaves the outcome unknown and the
    evidence retained.
 5. A lost control peer ends the session even after a clean stop. The launcher
@@ -224,9 +255,9 @@ Nobody else may close them. A pidfd that `pin_worker` refused stays the host's.
   `prove` needs, the client's pin and its own exit, and the wrapper's start
   tick. It returns the handoff's `FinalizationProof` with the members `init`
   and `worker`, or None. Without a client pin it is always None, so the stop
-  can be proven but not finalized. Nothing calls it yet. A client that ends on
+  settles nothing. A client that ends on
   SIGTERM with a nonzero status is a graceful stop that the receipt format
-  refuses, so that stop can't be finalized either.
+  refuses, so that stop can't be finalized. A tombstone accepts it.
 - `retire(context, generation)` needs the latched exit. It closes the pinned
   pidfds and releases the stage pins, once. It does not close the lease: only
   the history release does, after every exit is proven. After it,

@@ -562,7 +562,7 @@ print(json.dumps(rows))
     assert.equal(result.status, 0, result.stderr);
     const rows = JSON.parse(result.stdout);
     assert.equal(rows.length, 385);
-    const storePhases = ['history', 'authority', 'stop', 'restart'];
+    const storePhases = ['history', 'authority', 'agent', 'stop', 'restart'];
     const emittedTuples = new Set();
     for (const [reqPhase, reqCode, probeState, report] of rows) {
       const parsed = parseBootstrapRefusal(report);
@@ -577,6 +577,8 @@ print(json.dumps(rows))
       } else if (reqPhase === 'stop') {
         expectedCleanup = expectedCode === 'store-outcome-unknown' && probeState === 'retained'
           ? 'retained' : 'unproven';
+      } else if (reqPhase === 'agent' && expectedCode === 'store-outcome-unknown' && probeState === 'stopped') {
+        expectedCleanup = 'unproven'; // It can write, and by then the console may have too.
       } else if (reqPhase !== 'preflight' && (probeState === 'stopped' || probeState === 'retained')) {
         expectedCleanup = probeState;
       }
