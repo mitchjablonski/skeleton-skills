@@ -1,4 +1,5 @@
-"""Disabled #75 adapters for one supervised fill and a same-selection restart.
+"""Disabled #75 adapters for one supervised fill, and a same-selection restart
+or, once the person ended the session, a finalizing stop.
 
 Use one make_phases() result per launcher run. The trusted host supplies the
 stored-capture copier, last runtime/window check, namespace owner and durable
@@ -14,6 +15,7 @@ _LIB = Path(__file__).resolve().parent
 _ADMISSION = runpy.run_path(str(_LIB / "strict-launch-admission.py"))
 _HANDOFF = runpy.run_path(str(_LIB / "strict-supervisor-handoff.py"))
 _selection_ok = runpy.run_path(str(_LIB / "strict-launcher-history.py"))["_valid_selection"]
+_ENDED = "strict-launcher-ended-authority/v1"
 _worker_identity = runpy.run_path(str(_LIB / "strict-launcher-init.py"))["worker_identity"]
 WorkerPin = namedtuple("WorkerPin", "pid pidfd started namespace_pid")
 _STATE = ("phase", "revision", "reviewVersion", "captureVersion")
@@ -38,6 +40,15 @@ def _started(pid):
     # Field 22. comm may contain spaces, newlines and parentheses.
     fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
     return int(fields[19])
+
+
+def _kill_all(helpers):
+    for process in helpers:
+        process.kill()  # Does nothing to one that was already reaped.
+
+
+def _all_gone(helpers):
+    return all(process.poll() is not None for process in helpers)
 
 
 class GatedNamespace:
@@ -111,11 +122,13 @@ def _selected(history, authority, generation, listener, readiness):
 
 def make_phases(host=None):
     """host.start returns a GatedNamespace immediately after spawn. host.verify
-    must pin its init and waiting worker and verify isolation under the phase deadline. host.exited
+    must pin its init and waiting worker and verify isolation under the phase deadline.
+    host.stop_store gives this launch's StopStore (strict-launcher-stop-store.py). host.exited
     must account for descendants independently, even on a failed start.
     host.retire settles the remaining writers after authority exit.
     Only history release closes the lease once every exit is proven.
-    This is an ordinary stop, never a finalization or an endSession.
+    A stop finalizes only if the console reported the person's confirmed end AND the
+    retiring authority finds the session revoked. Any other stop publishes nothing.
     """
     pending = None
 
@@ -149,7 +162,7 @@ def make_phases(host=None):
                     and listener.generation is owner and all(_alive(p) for p in peers))
 
         gate = _ADMISSION["LaunchAdmission"](generation, expected, live)
-        run = _Fill(generation, selection, history, peers, gate, authority["retire"])
+        run = _Fill(generation, selection, history, peers, gate, authority["retire"], workspace)
         context.own_admission(run.close)
 
         def materialize(review, capture):
@@ -185,17 +198,28 @@ def make_phases(host=None):
                 or not _alive(wrapper) or not live(generation)):
             return _result(context, "step-failed")
         ns.wrapper_started = _started(wrapper.pid)
+
+        def unready():
+            return (ns.init is None or ns.worker is None
+                    or ns.release_attempted is not False
+                    or generation.reconcile_history(history["enrollment"]) is not True
+                    or host.current(context, generation) is not True
+                    or workspace.capture_ready() is not True or not gate.bound_to(generation)
+                    or ns.wrapper is not wrapper or ns.wrapper_started != _started(wrapper.pid)
+                    or not _alive(wrapper) or not live(generation) or not ns.worker_current())
+
         # No wait, inspection or release until the launcher owns the child.
-        if (host.verify(context, ns) is not True or ns.init is None or ns.worker is None
-                or ns.release_attempted is not False
-                or generation.reconcile_history(history["enrollment"]) is not True
-                or host.current(context, generation) is not True
-                or workspace.capture_ready() is not True or not gate.bound_to(generation)
-                or ns.wrapper is not wrapper or ns.wrapper_started != _started(wrapper.pid)
-                or not _alive(wrapper) or not live(generation) or not ns.worker_current()):
+        if host.verify(context, ns) is not True or unready():
             return _result(context, "evidence-invalid")
-        if context.release_agent(ns.release) is not True or not live(generation):
-            return _result(context, "step-failed")
+        run.stops = host.stop_store(context)
+        # Owned before the first call. Until every helper is gone, teardown releases nothing.
+        context.own_child(lambda: run.stops.helpers, _kill_all, _all_gone, lasting=False)
+        # Every stop needs a registered generation. From the first byte sent until the
+        # client is released, any other end may leave one active, for an operator to settle.
+        with context.mutation():
+            if (type(run.stops.register(context.remaining())) is not int or unready()
+                    or context.release_agent(ns.release) is not True or not live(generation)):
+                raise RuntimeError("registered without a release")
         context.publish(run)
         return _result(context)
 
@@ -203,18 +227,25 @@ def make_phases(host=None):
         if host is None:
             return _result(context, "prerequisite-unavailable")
         run = context.published("agent")
-        if not run.closed or run.handoff is not None:
+        ending = context.session_end()
+        if not run.closed or run.handoff is not None or ending not in ("absent", "ended"):
             return _result(context, "evidence-invalid")
 
+        path = proof = None
+
         def request(namespace, started, deadline):
+            nonlocal path
             path = host.request_stop(namespace, started, deadline)
             if path not in ("graceful", "forced"):
                 raise RuntimeError("unproven stop disposition")
             return path
 
-        def prove(namespace, deadline):
-            if host.prove(namespace, deadline) is not True:
-                return False
+        def evidence(namespace, deadline):
+            nonlocal proof
+            proof = host.prove_finalization(namespace, deadline, _HANDOFF["FinalizationProof"],
+                                            _HANDOFF["FinalizationMember"])
+            if type(proof) is not _HANDOFF["FinalizationProof"] or proof.namespace is not namespace:
+                return None
             # The registered owner must reap and latch group exit first.
             # StopHandoff.wait() can then only read the cached return code.
             # None isn't an answer yet: the wrapper may be dead while the rest
@@ -223,21 +254,50 @@ def make_phases(host=None):
             while time.monotonic() < deadline:
                 exited = host.exited(namespace)
                 if exited is not False and exited is not None:
-                    return exited is True and type(namespace.wrapper.returncode) is int
+                    return proof if exited is True and type(namespace.wrapper.returncode) is int else None
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
-            return False
+            return None
+
+        def retain(namespace):
+            found = host.final_capture(context, host.exited(namespace), run.workspace.descriptor(),
+                                       run.captures, run.selection["captureVersion"], helpers=run.stops.helpers)
+            return found["captureVersion"] if found["outcome"] == "captured" else None
+
+        def close(_):
+            # The agent still runs here, so drain() caps this wait. Any answer
+            # but True is a fault stop at once. Either stop gets its share of
+            # what is left now.
+            try:
+                return run.drain(context, ended=True)
+            finally:
+                handoff.limit_stop(context.remaining() * 2 / 3)
 
         # The writers may still be committing. If physical stop fails, forced
         # teardown cannot tell us what landed. Reserve a third of the budget
         # for retirement without extending the launcher's absolute deadline.
         with context.mutation():
             handoff = run.handoff = _HANDOFF["StopHandoff"](
-                host.terminate, prove, context.remaining() * 2 / 3)
-            handoff.own(run.namespace, run.namespace.wrapper)
-            receipt = handoff.stop_planned(run.namespace, request)
-            # Check before intentional retirement. Peer loss forbids restart.
-            run.can_restart = all(_alive(peer) for peer in run.peers)
-            if (not run.drain(context) or host.retire(context, run.generation) is not True
+                host.terminate, lambda ns, deadline: evidence(ns, deadline) is not None, context.remaining() * 2 / 3,
+                helpers=run.stops.helpers)
+            if ending == "ended":
+                handoff.own(run.namespace, run.namespace.wrapper,
+                            finalization=_HANDOFF["FinalizationEnrollment"](*run.stops.enrollment()))
+                receipt = handoff.record_finalization(
+                    run.namespace, close_admissions=close, request_stop=request,
+                    prove_stopped=evidence, retain_capture=retain,
+                    retain_request=lambda _, sent: run.stops.retain(sent, context.remaining()))
+            else:
+                handoff.own(run.namespace, run.namespace.wrapper)
+                receipt = handoff.stop_planned(run.namespace, request)
+                # Check before intentional retirement. Peer loss forbids restart.
+                run.can_restart = all(_alive(peer) for peer in run.peers)
+                observed = _HANDOFF["generation_retirement"](
+                    run.stops.context, run.stops.sequence, path, proof, run.namespace.wrapper.returncode,
+                    time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+                # The tombstone follows the worker's settled history: it lets the next launch register.
+                if not run.drain(context) or run.stops.retire(observed, context.remaining()) is not True:
+                    raise RuntimeError("unsettled history")
+            if (host.retire(context, run.generation) is not True
                     or context.remaining() <= 0):
                 raise RuntimeError("unsettled history")
         context.publish(receipt)
@@ -261,27 +321,29 @@ def make_phases(host=None):
 
 
 class _Fill:
-    def __init__(self, generation, selection, history, peers, gate, retire):
+    def __init__(self, generation, selection, history, peers, gate, retire, workspace):
         self.generation, self.selection, self.peers, self.gate = generation, selection, peers, gate
-        self.retire = retire
+        self.retire, self.workspace = retire, workspace
         self.project = dict(history["projectIdentity"])
         self.captures = history["captures"]
         self.closed, self.can_restart = False, False
-        self.handoff, self.namespace = None, None
+        self.handoff, self.namespace, self.stops = None, None, None
 
-    def drain(self, context):
+    def drain(self, context, *, ended=False):
         # A cached acknowledgement belongs to this worker only. Compare to
         # the selection copied at admission, never to the worker's live dict.
         given = context.published("authority")
         worker = self.peers[0]
-        seconds = context.remaining()
+        # An ended session's agent is still running: a stuck authority may hold its stop only this long.
+        seconds = context.remaining() / 3 if ended else context.remaining()
         if (worker is not self.generation.authority or worker is not given["process"]
                 or given["retire"] is not self.retire or seconds <= 0):
             return False
-        proof = self.retire(seconds)
+        # A live proof never settles an ended session, nor the other way round.
+        proof = self.retire(seconds, ended=True) if ended else self.retire(seconds)
         return (context.remaining() > 0 and type(proof) is dict
                 and set(proof) == {"schema", "settled", "binding", "code"}
-                and proof["schema"] == "strict-launcher-authority-retirement/v1"
+                and proof["schema"] == (_ENDED if ended else "strict-launcher-authority-retirement/v1")
                 and proof["settled"] is True and proof["code"] is None
                 and _matches(proof["binding"], self.selection)
                 and type(worker.returncode) is int and worker.returncode == 0)

@@ -49,7 +49,7 @@ test("C8 checkpoint mode delegates copy, preserves NO_CLAIM, and stays strictly 
 });
 
 test("C8 bootstrap refusal mode covers closed enums, #517 invariants, and cleanup boundary doubt", () => {
-  const EXPECTED_STORE_MUTATION_PHASES = ["history", "authority", "stop", "restart"];
+  const EXPECTED_STORE_MUTATION_PHASES = ["history", "authority", "agent", "stop", "restart"];
   assert.deepEqual([...STORE_MUTATION_PHASES], EXPECTED_STORE_MUTATION_PHASES);
   assert.deepEqual([...STORE_OUTCOME_PHASES], ["history", "authority", "readiness", "listener", "browser", "agent", "stop", "restart"]);
   for (const phase of BOOTSTRAP_PHASES) {

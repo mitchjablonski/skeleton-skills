@@ -6,8 +6,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { canonicalAnchorJson } from "../lib/strict-anchor-head.mjs";
 import { deriveHumanCode } from "../lib/strict-human-command.mjs";
-import { ROOT, fixture, key, temporary, test } from "./fixtures/strict-launcher-history.mjs";
+import { checkProtectedStopReceipt } from "../lib/strict-protected-history.mjs";
+import { createStrictStopReceiptStore } from "../lib/strict-stop-receipt-store.mjs";
+import { ROOT, fixture, key, sha256, temporary, test } from "./fixtures/strict-launcher-history.mjs";
 
 const url = name => JSON.stringify(pathToFileURL(path.join(ROOT, name)).href);
 const PRELUDE = String.raw`
@@ -134,14 +137,27 @@ await import(${url("lib/strict-launcher-authority-worker.mjs")});
     assert.ok(shim.includes(url(name)));
     fs.writeFileSync(extra.worker, shim.replace(url(name), JSON.stringify(pathToFileURL(copy).href)));
   };
+  // This round's enrolled stop store, and the real one-shot helper that writes it.
+  f.stops = () => {
+    const context = { projectId: state.projectId, sessionId: state.sessionId, reviewRoundId: state.reviewRoundId };
+    const parent = path.join(store, "stop-v1"), dir = path.join(parent, sha256(canonicalAnchorJson(context)));
+    const requests = path.join(store, "stop-requests-v1");
+    for (const dir of [parent, requests]) fs.mkdirSync(dir, { mode: 0o700 });
+    const handle = createStrictStopReceiptStore(dir, context), worker = path.join(tools, "stops.mjs");
+    fs.writeFileSync(worker, fs.readFileSync(extra.worker, "utf8").replace(url("lib/strict-launcher-authority-worker.mjs"),
+      url("lib/strict-launcher-stop-store.mjs")));
+    Object.assign(extra, { stops: { worker, instance: handle.readInstanceIdentity().instanceId } });
+    return { handle, dir, context, requests, read: () => JSON.parse(fs.readFileSync(path.join(dir, "stop-evidence.json"), "utf8")) };
+  };
   f.launch = (python, changes = {}) => f.python(`${PRELUDE}\n${python}`, { ...extra, ...changes });
   return Object.assign(f, { extra });
 }
 
-test("the authority slot is empty, and nothing else in the product names the adapter or its worker", () => {
+test("the authority slot is empty, and only the unattached approval table names the adapter", () => {
   const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
   for (const file of ["lib/strict-launcher.py", "lib/strict-launcher-approve.py"]) assert.match(read(file), /"authority": None,/, file);
-  const own = ["lib/strict-launcher-authority.py", "lib/strict-launcher-authority-worker.mjs"];
+  const own = ["lib/strict-launcher-authority.py", "lib/strict-launcher-authority-worker.mjs",
+    "lib/strict-launcher-approval-table.py"]; // It builds the approval command's table. Nothing calls it.
   for (const dir of ["bin", "lib", "hooks", "skills", "agents", ".claude-plugin"]) {
     for (const entry of fs.readdirSync(path.join(ROOT, dir), { recursive: true, withFileTypes: true })) {
       const file = path.relative(ROOT, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join("/");
@@ -151,6 +167,25 @@ test("the authority slot is empty, and nothing else in the product names the ada
       assert.doesNotMatch(source, /strict-launcher-authority(?!-retirement\/v1)/, file);
     }
   }
+});
+
+test("the phase takes only exactly the state its selection opens, with typed numbers", () => {
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", String.raw`
+import json, runpy
+opened = runpy.run_path("lib/strict-launcher-authority.py")["_opened"]
+pick = {"projectId": "p", "sessionId": "s", "reviewRoundId": "r", "phase": "skeleton", "reviewVersion": "a" * 64,
+        "captureVersion": "b" * 64, "revision": 0}
+skeleton = {**pick, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None}
+fill = {**skeleton, "phase": "fill", "approvedVersion": "a" * 64, "approvedCaptureVersion": "b" * 64}
+cases = [opened(skeleton, "skeleton", pick), opened(fill, "fill", {**pick, "phase": "fill"}),
+         opened({**skeleton, "revision": False}, "skeleton", pick), opened({**skeleton, "protocolVersion": 2.0}, "skeleton", pick),
+         opened({**skeleton, "protocolVersion": True}, "skeleton", {**pick, "revision": True}),
+         opened({**skeleton, "approvedVersion": "a" * 64}, "skeleton", pick), opened(skeleton, "fill", pick),
+         opened({**fill, "approvedCaptureVersion": None}, "fill", {**pick, "phase": "fill"}),
+         opened({**skeleton, "extra": 1}, "skeleton", pick), opened({**skeleton, "revision": 1}, "skeleton", pick)]
+print(json.dumps(cases))`], { cwd: ROOT, encoding: "utf8", env: {} });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), [true, true, false, false, false, false, false, false, false, false]);
 });
 
 test("the authority holds only its channel, its launcher's link and the updates", t => {
@@ -532,20 +567,25 @@ result += [launch(use, cleanup="retained"), record()["status"], seen]`),
   ["opened", "closed", "opened", "open", [true, true, false, "open", true, true, false, "open", false, false]]);
 });
 
-test("the real agent phase starts nothing unless the lease is still held, also after a restart", t => {
-  const f = authority(t);
-  assert.deepEqual(f.launch(String.raw`
+// The real agent, stop and restart phases over the real authority and stores. The sandbox,
+// its proof, the console and the browser are stand-ins.
+const FILL = String.raw`
 import shutil, types
+final = runpy.run_path("lib/strict-launcher-final-capture.py")["make_final_capture"](D["node"]["path"])
+def namespace_gone(started):
+    return started[-1].returncode == 0
+open_stops = runpy.run_path("lib/strict-launcher-stop-store.py")["open_stop_store"]
 check = runpy.run_path("test/live/strict-launcher-agent-check.py")
 launcher = m["rehearse_launcher"].__globals__
 launcher["_CALL_SECONDS"] = launcher["_Supervisor"].attempt.__kwdefaults__["seconds"] = 8
 phase.__globals__["_STOP_SECONDS"] = 6
+times = {}
 def child(c, args, fds=()):
     return c.own_child(lambda: subprocess.Popen(args, env={}, pass_fds=fds, stdin=subprocess.DEVNULL), subprocess.Popen.kill, lambda p: p.poll() is not None)
-def attempt(restarts=0, change_in=None):
+def attempt(restarts=0, change_in=None, refuse_in=None, ending=None, **how):
     """What the launcher reports, how many agents started, the record's status, and if it was left as changed."""
     settle()
-    launches, started, changed = [], [], []
+    launches, started, changed, ends = [], [], [], []
     def directories(c):
         launches.append(1)
         plan, project = {**D["plan"], "writableBinds": tuple(D["plan"]["writableBinds"])}, D["identity"]
@@ -559,8 +599,13 @@ def attempt(restarts=0, change_in=None):
     def console(c):
         selected = c.published("history")["selection"]
         shown = {**{name: selected[name] for name in ("phase", "revision", "reviewVersion", "captureVersion")}, "admissions": "live"}
-        spawn = lambda fds: child(c, [sys.executable, "-I", "-S", "-c", check["console"], *map(str, fds[1:]), json.dumps(shown), "good"], tuple(fds))
-        c.publish(c.own_stream(lambda: stage_console(c.published("authority")["stage"], spawn, refresh=True, launch_check=True), lambda g: g.close_reports() is None))
+        def spawn(fds):
+            # This test is the console that commands the authority and reports the end.
+            ends[:] = [Console(fds[0]), os.dup(fds[6])]
+            return child(c, [sys.executable, "-I", "-S", "-c", check["console"], *map(str, fds[1:6]), json.dumps(shown), "good"], tuple(fds[:6]))
+        made = c.own_stream(lambda: stage_console(c.published("authority")["stage"], spawn, refresh=True, launch_check=True, end_report=True), lambda g: g.close_reports() is None)
+        c.watch_end(made.end)
+        c.publish(made)
         return ok(c)
     def peer(c):
         if c.phase == "browser" and len(launches) == change_in:
@@ -579,10 +624,12 @@ def attempt(restarts=0, change_in=None):
         def current(self, c, generation):
             return True
         def start(self, generation, workspace):
-            started.append(1)
             # The client "runs" once the gate opens: the wrapper reads its end of the pipe and exits.
-            wrapper = subprocess.Popen(["/bin/head", "-c1"], env={}, stdin=subprocess.PIPE,
+            # One that "stays" runs until it is killed.
+            args = ["/bin/sh", "-c", "read x; exec /bin/sleep 120"] if how.get("stays") else ["/bin/head", "-c1"]
+            wrapper = subprocess.Popen(args, env={}, stdin=subprocess.PIPE,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            started.append(wrapper)
             class Gate:
                 def release(self):
                     wrapper.stdin.close()
@@ -592,31 +639,233 @@ def attempt(restarts=0, change_in=None):
                     return True
             return check["adapter"]["GatedNamespace"](wrapper, Gate())
         def verify(self, c, namespace):
-            return check["pin_fixture"](namespace)
+            return check["pin_fixture"](namespace) and len(launches) != refuse_in
+        def stop_store(self, c):
+            return open_stops(c.published("preflight")["node"]["path"], c.published("directories")["storePlan"],
+                              c.published("history")["selection"], D["stops"]["instance"], worker=D["stops"]["worker"])
         def terminate(self, namespace):
+            times.setdefault("killed", (time.monotonic(), namespace.wrapper.poll()))
             namespace.wrapper.kill()
         def exited(self, namespace):
             return namespace.wrapper.poll() is not None
         def request_stop(self, namespace, begun, deadline):
             return "graceful"
-        def prove(self, namespace, deadline):
-            return True
+        def final_capture(self, c, exit_proven, stage, captures, approved, *, helpers):
+            times["captured"] = True
+            assert exit_proven is True and namespace_gone(started)
+            if how.get("slow_capture"):
+                # Its kill doesn't land in time, as in a disk sync. The launcher's own does.
+                worker = os.path.dirname(D["stops"]["worker"]) + "/slow-capture.mjs"
+                with open(worker, "w") as file:
+                    file.write("setTimeout(() => {}, 60000);")
+                slow = runpy.run_path("lib/strict-launcher-final-capture.py")["make_final_capture"](D["node"]["path"], worker=worker)
+                slow.__globals__["_end"] = lambda child: False
+                found = slow(types.SimpleNamespace(remaining=lambda: 0.5), exit_proven, stage, captures, approved, helpers=helpers)
+                assert found == {"outcome": "unknown"} and len(helpers) == 1 and helpers[0].poll() is None
+                return found
+            return final(c, exit_proven, stage, captures, "0" * 64 if how.get("other_capture") else approved, helpers=helpers)
+        def prove_finalization(self, namespace, deadline, proof, member):
+            times.setdefault("proof", deadline - time.monotonic())
+            if how.get("no_client"):
+                return None
+            return proof(namespace, "12345678-1234-4234-8234-123456789abc", "pid:[123]", 1, namespace.wrapper.pid,
+                         namespace.wrapper_started, (member("init", 11, 2), member("worker", 12, 3)))
         def retire(self, c, generation):
             return True
     def select(c):
         history, authority = c.published("history"), c.published("authority")
         return {"selection": history["selection"], "enrollment": history["enrollment"], "authority": authority["process"],
                 "state": authority["binding"], "generation": c.published("console")}
+    phases = check["make_phases"](Host())
+    if how.get("slow_writer"):
+        # Killed at its limit, but not gone within the second it gets, as in a disk sync.
+        class Slow(subprocess.Popen):
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("writer", timeout)
+        writer = phases["stop"].__globals__["_HANDOFF"]["_host_reply"].__globals__
+        writer.update(_WRITER_SECONDS=0.01, subprocess=type("Patched", (), {**vars(subprocess), "Popen": Slow}))
+    def agent(c):
+        """The client works, then the person ends the session in the ways "ending" names."""
+        answer = phases["agent"](c)
+        if answer["ok"]:
+            if ending:
+                with open(c.published("directories")["stagePath"] + "/plan.js", "w") as file:
+                    file.write("// SKEL[1] body\ncompleted\n// /SKEL[1]\n")
+            if ending in ("both", "revoked"):
+                assert ends[0].call("endSession", requestId="end")["kind"] == "admissions-revoked"
+            if ending in ("both", "frame", "partial"):
+                os.write(ends[1], b"end-confirmed\n"[:4 if ending == "partial" else None])
+            os.close(ends[1])
+            ends[0].socket.close()
+        elif ends:
+            os.close(ends[1])
+            ends[0].socket.close()
+        return answer
+    def stop(c):
+        times["stop"] = (time.monotonic(), c.remaining())
+        return phases["stop"](c)
     steps = {"preflight": preflight, "directories": directories, "history": adapter, "authority": phase, "console": console,
-             "readiness": check["readiness"](select, noninteractive=True), "listener": peer, "browser": peer, **check["make_phases"](Host())}
+             "readiness": check["readiness"](select, noninteractive=True), "listener": peer, "browser": peer, **phases, "agent": agent, "stop": stop}
     result = m["rehearse_launcher"](steps, restarts=restarts)
-    assert children() == [], children()
+    assert children() == [], (result, [(pid, open("/proc/%s/stat" % pid).read().split(") ")[-1][0], open("/proc/%s/cmdline" % pid).read()) for pid in children()])
     with open(D["record"]) as file:
         same = file.read() == changed[0] if changed else None
     return [result and [result[name] for name in ("phase", "code", "cleanup")], len(started), record()["status"], same]
-result = [attempt(), attempt(restarts=1), attempt(change_in=1), attempt(restarts=1, change_in=2)]`),
-  [[null, 1, "closed", null], [null, 2, "closed", null],
+`;
+
+test("the real agent phase starts nothing unless the lease is still held, also after a restart", t => {
+  const f = authority(t), stops = f.stops();
+  assert.deepEqual(f.launch(String.raw`${FILL}
+result = [attempt(refuse_in=1), attempt(), attempt(restarts=1), attempt(change_in=1), attempt(restarts=1, change_in=2)]`),
+  [[["agent", "evidence-invalid", "stopped"], 1, "closed", null], [null, 1, "closed", null], [null, 2, "closed", null],
     [["agent", "evidence-invalid", "retained"], 0, "open", true], [["agent", "evidence-invalid", "retained"], 1, "open", true]]);
+  // The launches refused before registration left no gap, and every stopped one its tombstone.
+  const { highestGeneration, activeGeneration, retiredGenerations, receipts } = stops.read();
+  assert.deepEqual([highestGeneration, activeGeneration, receipts], [4, null, []]);
+  assert.deepEqual(retiredGenerations.map(r => [r.generationSequence, r.retirementKind, r.quiescenceKind, r.wrapperExit.code]),
+    [1, 2, 3, 4].map(n => [n, "checkpoint-restart", "non-finalizing-graceful", 0]));
+});
+
+test("an authority that never answers holds a finalizing stop for a third of its time at most", t => {
+  const f = authority(t), stops = f.stops();
+  // It revokes, then hangs instead of saying what it settled.
+  f.worker(`const write = fs.writeSync; mock.method(fs, "writeSync", (fd, text) => {
+    if (fd === 0 && text.includes('"history":')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    return write(fd, text); });`);
+  const [[found, started, lease], times] = f.launch(String.raw`${FILL}
+result = [attempt(restarts=1, ending="both", stays=True), times]`);
+  // The authority had to be killed, so its exit proves nothing about what it left.
+  assert.deepEqual([found, started, lease], [["stop", "store-outcome-unknown", "unproven"], 1, "open"]);
+  const [[begun, left], [killed, exit]] = [times.stop, times.killed], waited = killed - begun;
+  assert.equal(exit, null); // The agent was running until then.
+  assert.ok(waited > left / 3 - 1 && waited < left / 2, `waited ${waited} of ${left}`);
+  // The stop's share is two thirds of what was left, not of the whole phase.
+  assert.ok(times.proof > 0 && times.proof <= (left - waited) * 2 / 3 + 0.1, `${times.proof} after ${waited} of ${left}`);
+  const { highestGeneration, activeGeneration, receipts, retiredGenerations } = stops.read();
+  assert.deepEqual([highestGeneration, activeGeneration, receipts, retiredGenerations], [1, 1, [], []]);
+  assert.deepEqual([fs.readdirSync(stops.requests), times.captured], [[], undefined]);
+});
+
+test("a stop finalizes only for a confirmed end and a revoked authority together, and only once", t => {
+  const run = (ending, { fault = "", ...how } = {}) => {
+    const f = authority(t), stops = f.stops();
+    if (fault) fs.writeFileSync(f.extra.stops.worker, fs.readFileSync(f.extra.stops.worker, "utf8").replace("await import", `${fault}\nawait import`));
+    const args = Object.entries(how).map(([name, value]) => `, ${name}=${value ? "True" : "False"}`).join("");
+    const [found, started, lease] = f.launch(String.raw`${FILL}
+result = attempt(restarts=1, ending=${ending ? JSON.stringify(ending) : "None"}${args})`);
+    const { highestGeneration, activeGeneration, receipts, retiredGenerations } = stops.read();
+    return { f, stops, found, started, lease, receipts, requests: fs.readdirSync(stops.requests).length,
+      generations: [highestGeneration, activeGeneration, receipts.length, retiredGenerations.length] };
+  };
+  const done = run("both");
+  // The lease stays open, so the launcher can't call this clean, though the receipt is there.
+  // After a stop that succeeded, it calls any release that failed "unproven".
+  assert.deepEqual([done.found, done.started, done.lease], [["stop", "store-outcome-unknown", "unproven"], 1, "open"]);
+  assert.deepEqual([done.generations, done.requests], [[1, null, 1, 0], 1]);
+  const [receipt] = done.receipts;
+  assert.deepEqual([receipt.stopKind, receipt.generationSequence, receipt.members.map(m => m.role)],
+    ["finalization-graceful", 1, ["init", "worker"]]);
+  assert.notEqual(receipt.finalCaptureVersion, done.f.pin.captureVersion);
+  assert.match(JSON.stringify(done.f.captures.get(receipt.finalCaptureVersion)), /completed/);
+  const kept = fs.readFileSync(path.join(done.stops.requests, fs.readdirSync(done.stops.requests)[0]));
+  const { instance } = done.f.extra.stops;
+  assert.equal(kept.subarray(0, 65).toString(), instance + "\n");
+  assert.equal(checkProtectedStopReceipt(done.f.plan, instance, kept.subarray(65)), "history-checked");
+
+  const nothing = [1, 1, 0, 0]; // Still active: an operator decides.
+  // These stops fail, so teardown decides: "retained" once every exit is proven. The authority's isn't
+  // if it settled something other than what was asked.
+  for (const [ending, how, generations = nothing, requests = 0, cleanup = "retained"] of [
+    ["frame", {}, nothing, 0, "unproven"], ["revoked", {}, nothing, 0, "unproven"], ["partial", {}],
+    ["both", { no_client: true }], ["both", { other_capture: true }],
+    // The launcher owns the capture's worker too: none is left behind, and nothing is recorded.
+    ["both", { slow_capture: true }],
+    // The slot is taken before the reply is lost. No writer starts.
+    ["both", { fault: 'const write = fs.writeSync; mock.method(fs, "writeSync", (fd, text) => { if (fd === 1 && text.includes("retained")) process.exit(1); return write(fd, text); });' },
+      nothing, 1],
+    // The launcher owns that writer, so none is left behind when it returns.
+    ["both", { slow_writer: true }, nothing, 1],
+  ]) {
+    const name = `${ending} ${Object.keys(how)}`, got = run(ending, how);
+    assert.deepEqual([got.found, got.started, got.lease], [["stop", "store-outcome-unknown", cleanup], 1, "open"], name);
+    assert.deepEqual([got.generations, got.requests], [generations, requests], name);
+  }
+  // The control: nobody ended it, so it restarts.
+  const plain = run(null);
+  assert.deepEqual([plain.found, plain.started, plain.lease, plain.generations, plain.requests], [null, 2, "closed", [2, null, 0, 2], 0]);
+});
+
+test("an ended session retires only when asked for as ended, and a live one never does", t => {
+  const python = use => authority(t).launch(String.raw`
+def use(c, made, console):
+    ${use}
+assert launch(use, cleanup="unproven") == "opened"
+result = None`);
+  const end = 'assert console.call("endSession", requestId="end")["kind"] == "admissions-revoked"';
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    ${end}
+    found = made["retire"](10, ended=True)
+    assert found == {"schema": "strict-launcher-ended-authority/v1", "settled": True, "binding": D["binding"], "code": None}, found
+    assert made["process"].returncode == 0
+    plain = made["retire"](10)
+    assert (plain["settled"], plain["binding"], plain["schema"]) == (False, None, "strict-launcher-authority-retirement/v1"), plain
+# "unproven" would mean that teardown did not take the ended answer. Only the lease is left.
+assert launch(use, cleanup="retained") == "opened" and record()["status"] == "open", record()
+result = None`);
+  python(String.raw`found = made["retire"](10, ended=True)
+    assert (found["settled"], found["binding"], found["code"]) == (False, None, "history-unsettled"), found`);
+  python(end);
+});
+
+test("a launch claims the next receipt generation once, and never one that is already active", t => {
+  const f = authority(t), stops = f.stops();
+  const python = body => f.launch(String.raw`
+open_stops = runpy.run_path("lib/strict-launcher-stop-store.py")["open_stop_store"]
+retirement = runpy.run_path("lib/strict-supervisor-handoff.py")
+def opened(**changes):
+    return open_stops(D["node"]["path"], D["plan"], {**D["binding"], **changes.pop("selection", {})},
+                      changes.pop("instance", D["stops"]["instance"]), worker=D["stops"]["worker"])
+def refused(call, *args):
+    try:
+        return call(*args)
+    except Exception as error:
+        return type(error).__name__
+def observed(store, **changes):
+    member = retirement["FinalizationMember"]
+    proof = retirement["FinalizationProof"](None, "12345678-1234-4234-8234-123456789abc", "pid:[123]", 1, 40, 2,
+                                            (member("init", 41, 3), member("worker", 42, 4)))
+    return {**retirement["generation_retirement"](store.context, store.sequence or 1, "graceful", proof, 143, 5), **changes}
+${body}`);
+  const before = stops.read();
+  // Not the pinned store, another round, or nothing registered: nothing is written.
+  assert.deepEqual(python(String.raw`
+result = [refused(opened(instance="0" * 64).register, 20), refused(opened(selection={"reviewRoundId": "other"}).register, 20),
+          refused(lambda: (lambda s: s.retire(observed(s), 20))(opened())), refused(opened().register, 0), refused(opened().register, -1)]`),
+  ["StopUnproven", "StopUnproven", false, "RuntimeError", "RuntimeError"]);
+  assert.deepEqual(stops.read(), before);
+  // One claim per launch, and only its own generation can be retired.
+  assert.deepEqual(python(String.raw`
+store = opened()
+result = [store.register(20), refused(store.register, 20), refused(store.retire, observed(store, generationSequence=2), 20)]`),
+  [1, "RuntimeError", false]);
+  const stale = stops.read();
+  assert.equal(stale.activeGeneration, 1);
+  // registerGeneration(1) would accept this stale record as its own. A fresh launch must not.
+  assert.deepEqual(stops.handle.registerGeneration(1), { generationSequence: 1, active: true });
+  assert.equal(python("result = refused(opened().register, 20)"), "StopUnproven");
+  assert.deepEqual(stops.read(), stale);
+  // Once it is settled, the next number follows the stored highest one.
+  assert.deepEqual(python(String.raw`
+store = opened()
+store.sequence = 1
+done = store.retire(observed(store), 20)
+after = opened()
+result = [done, after.register(20), refused(after.retire, observed(after, members=[]), 20)]`),
+  [true, 2, "StopUnproven"]);
+  const last = stops.read();
+  assert.deepEqual([last.highestGeneration, last.activeGeneration, last.retiredGenerations.length], [2, 2, 1]);
+  assert.equal(last.retiredGenerations[0].wrapperExit.code, 143);
 });
 
 test("a deadline stops the phase with everything proven gone, and a dead authority never gets a console", t => {
@@ -693,6 +942,78 @@ result = None`;
   }
 });
 
+test("the stop store waits for the phase's time, and a late reply is unknown and never asked for again", t => {
+  // The claim is written at once. Only its reply takes 3 s, far longer than the patched fixed limit.
+  const claim = call => {
+    const f = authority(t), stops = f.stops(), { worker } = f.extra.stops;
+    fs.writeFileSync(worker, fs.readFileSync(worker, "utf8").replace("await import", `const write = fs.writeSync;
+mock.method(fs, "writeSync", (fd, text) => { if (fd === 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000); return write(fd, text); });
+await import`));
+    const result = f.launch(String.raw`
+opened = runpy.run_path("lib/strict-launcher-stop-store.py")["open_stop_store"]
+reply = opened.__globals__["_host_reply"]
+fixed, reply.__globals__["_WRITER_SECONDS"] = reply.__globals__["_WRITER_SECONDS"], 1
+store = opened(D["node"]["path"], D["plan"], D["binding"], D["stops"]["instance"], worker=D["stops"]["worker"])
+def ask(call, *args):
+    try:
+        return call(*args)
+    except Exception as error:
+        return type(error).__name__
+def unlimited():
+    return reply(D["node"]["path"], store._worker, [], json.dumps({"operation": "claim", "plan": D["plan"],
+                 "context": store.context, "instanceId": D["stops"]["instance"]}).encode())
+def double(**methods):
+    """A helper process with other methods, in this copy of the handoff only."""
+    Double = type("Double", (subprocess.Popen,), methods)
+    reply.__globals__["subprocess"] = type("Patched", (), {**vars(subprocess), "Popen": Double})
+def left():
+    """What the launcher still has to account for. Its own methods end it."""
+    (process,) = store.helpers
+    running = subprocess.Popen.poll(process) is None
+    process.kill()
+    return [running, subprocess.Popen.wait(process, 30)]
+def stuck():
+    """Killed, but not gone within the second it gets, as in a disk sync."""
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired("helper", timeout)
+    double(wait=wait)
+    try:
+        store.register(1)
+    except Exception as error:
+        return [str(error), left()[1]]
+def interrupted():
+    """A signal right after the fork, before anyone has the handle."""
+    class Deadline(BaseException):
+        pass
+    def expire(*_):
+        raise Deadline
+    def begin(self, *args, **options):
+        subprocess.Popen.__init__(self, *args, **options)
+        os.kill(os.getpid(), signal.SIGALRM)
+    previous = signal.signal(signal.SIGALRM, expire)
+    double(__init__=begin)
+    try:
+        store.register(40)
+    except Deadline:
+        return left()
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+result = [fixed, ${call}, len(store.helpers)]`);
+    return [result, stops.read().activeGeneration];
+  };
+  assert.deepEqual(claim("ask(store.register, 40), ask(store.register, 40)"), [[5, 1, "RuntimeError", 0], 1]);
+  assert.deepEqual(claim("ask(store.register, 1), ask(store.register, 40)")[0], [5, "StopUnproven", "RuntimeError", 0]);
+  // Until its exit is proven, the launcher still has the helper to account for.
+  assert.deepEqual(claim("stuck()")[0], [5, ["stop-writer-cleanup-unproven", -9], 1]);
+  assert.deepEqual(claim("interrupted()")[0], [5, [true, -9], 1]);
+  // Called without a limit, as the receipt writer does, it keeps the fixed one.
+  assert.deepEqual(claim("ask(unlimited)")[0], [5, "StopUnproven", 0]);
+  const callers = fs.readdirSync(path.join(ROOT, "lib")).filter(name => name.endsWith(".py") &&
+    fs.readFileSync(path.join(ROOT, "lib", name), "utf8").includes("_host_reply(") );
+  assert.deepEqual(callers, ["strict-launcher-stop-store.py", "strict-supervisor-handoff.py"]);
+  assert.equal(fs.readFileSync(path.join(ROOT, "lib/strict-supervisor-handoff.py"), "utf8").split("seconds=").length, 2);
+});
+
 // The approval command's own phases, with the real history, authority and stop. The commands
 // are sent from the browser phase, once the launcher has opened input.
 const APPROVAL = String.raw`
@@ -718,8 +1039,10 @@ def approval(use=None, between=None, phase=approving, stop=stop, whole=False, di
             between(c)
         return phase(c)
     def console(c):
-        c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
+        generation = c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
                                            refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+        generation.accept_input = lambda: True  # As the real console attaches its gate.
+        c.publish(generation)
         return ok(c)
     def readiness(c):
         c.accept_input(lambda: True)
@@ -1086,6 +1409,78 @@ assert [opens(h["history"]), opens(h["approval_history"])] == ["fill", "skeleton
 result = [approval(phase=a["approval_authority"])[0][:2], started]`), [refused, []], "a fill");
   assert.deepEqual(approval(t).approval(`${shipped}
 result = [approval(phase=a["authority"])[0][:2], started]`), [refused, []], "a skeleton");
+});
+
+test("the approval authority writes one opening for the listener, closes it, and the selectors take it", t => {
+  approval(t, String.raw`
+import fcntl
+selectors = runpy.run_path("lib/strict-launcher-selectors.py")
+listener = runpy.run_path("lib/strict-launcher-listener.py")
+records = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")
+class View:
+    """The real published values. Only preflight's is made here, by the approval command's own
+    adapter: this harness's stands in."""
+    phase = "listener"
+    def __init__(self, c):
+        self.c = c
+    def published(self, phase):
+        if phase != "preflight":
+            return self.c.published(phase)
+        return records["approval_published"](self.c.published("preflight")["node"])
+def use(c, made, console):
+    pipe = made["approvalPipe"]
+    mine = os.readlink("/proc/self/fd/%d" % pipe.fileno())
+    assert mine.startswith("pipe:[") and mine not in inside(made["process"].pid).values(), "the worker closed its end"
+    assert mine != os.readlink("/proc/self/fd/%d" % made["updates"].fileno())
+    view = View(c)
+    assert selectors["_console"]("skeleton")(view)["stage"] is made["stage"]
+    ready = selectors["_readiness"]("skeleton")(view)
+    assert ready["state"] is made["binding"] and ready["authority"] is made["process"]
+    chosen = selectors["_listener"]("skeleton")(view)
+    assert chosen["approval"]["pipe"] is pipe and chosen["approval"]["pendingNotes"] is False
+    assert listener["_opening"](chosen["approval"], chosen["state"], chosen["updates"]), "the listener would take it"
+    frame = pipe.read(65536)
+    assert pipe.read(1) == b"" and frame.endswith(b"\n") and frame.count(b"\n") == 1, frame
+    sent = json.loads(frame)
+    assert set(sent) == {"schema", "binding", "code"} and sent["binding"] == D["binding"] and sent["code"] == D["code"], (sent, D["code"])
+    assert D["code"] not in json.dumps(made["binding"]) and D["code"] not in json.dumps(made["retire"].__self__.__dict__, default=str)
+    assert console.call("state")["phase"] == "skeleton"
+found = approval(use)
+assert found == [None, FIRST, "closed", None], found
+fill = a["make_authority"](worker=D["worker"])
+assert fill.__code__ is approving.__code__, "one adapter for both commands"`);
+  // A withheld opening ends the worker before any command, and nothing is published.
+  // Only the opening's write comes up short, as a full or broken pipe would.
+  const f = approval(t, null, `const write = fs.writeSync;
+mock.method(fs, "writeSync", (fd, data, ...args) => String(data).includes("strict-approval-offer") ? 0 : write(fd, data, ...args));`);
+  const before = fs.readFileSync(f.record);
+  f.approval(String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found
+result = None`);
+  assert.deepEqual(fs.readFileSync(f.record), before);
+});
+
+test("an opened skeleton must say revision 0, not false", t => {
+  // Equal in Python, so only the phase's type check can refuse it.
+  approval(t, String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found`, `const stringify = JSON.stringify;
+let first = true;
+JSON.stringify = (value, ...args) => {
+  const text = stringify(value, ...args);
+  if (!first || !value || Object.keys(value).join() !== "binding") return text;
+  first = false;
+  return text.replace('"revision":0', '"revision":false');
+};`);
+});
+
+test("an ordinary authority publishes no opening and holds no pipe for one", t => {
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    assert "approvalPipe" not in made and made["binding"] == D["binding"]
+assert launch(use) == "opened"
+result = None`);
 });
 
 // A failed capture writes nothing and says so, and this command can't end a session.

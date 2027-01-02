@@ -230,10 +230,44 @@ is empty, so it stops at `preflight`.
 - **No switch between the two.** Neither command takes an argument or reads the
   environment, so the file that is run decides.
 
+**Filling the approval table.** `make_approval_table(host=..., terminal=...)` in
+`lib/strict-launcher-approval-table.py` returns every phase of that command, or `None` unless
+both inputs are complete. **Nothing calls it**, and the command's own table stays empty.
+
+| Input | What it is |
+| --- | --- |
+| `host` | `preflight`, `directories` and `pins`, as `make_host` returns them, but made for this command: the approval preflight, `preflight_schema` set to its record, and the selection from the enrollment record. The private parent must be on tmpfs |
+| `terminal(context, phrase, capture)` | The person's own terminal. The console phase calls it once, before it owns anything. It shows the phrase and the capture's first 12 digits, asks its questions through `context.wait_for_human()`, and returns the factory for `make_console()`, or `None` to refuse |
+
+- **The phrase** is four random words, made when the table is built, so build it once per
+  launch. Only the terminal and the window adapter get it. It is never published.
+- **The terminal leaves nothing open itself.** The factory opens it again, and its `release`
+  puts it back. The factory can't ask anything: signals wait while it runs, and the phase's
+  clock runs.
+- **A terminal that is gone counts as released.** Closing it is how a person leaves without
+  approving, and restoring it then fails with `EIO`. If `release` answers `False` for that, the
+  command reports an unknown outcome although the record was closed.
+- **If an exit can't be proven, the terminal stays raw.** The launcher then releases nothing, so
+  `release` is never called, and the person has to type `reset`. This is the case after a commit
+  that nobody confirmed. It also has to change first.
+- **The display and the private folder are checked early,** before the record is opened. The
+  seat check runs first in `preflight`, and `directories` must leave a private folder on tmpfs.
+  A missing display or a folder on disk then refuses there, and the record isn't touched. The
+  browser phase checks both again, against the same first look at the display. So WSLg must not
+  restart in between.
+- **A failure after input opens leaves the record `open`.** The listener and the browser start
+  after that point. So a window closed before the page loads, or a display that changed since
+  `preflight`, needs an operator, though nothing was decided. This has to change before a person
+  uses it: nothing settles such a record today.
+
 **Published phase records (`sts-eezz`).**
 - `preflight` publishes `{"schema": "strict-launcher-preflight/v1", "runtimeFingerprintSha256": ..., "runtimeReceipt": ..., "node": {"path", "sha256", "version", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}, "pins": {"clientSha256", "clientEntrypointSha256", "nodeSha256", "bwrapSha256"}, "seccomp": {"check": "x13-seccomp", "arch", "programSha256"}, "display": {"check": "n4-display"}, "isolation": {"interop": True, "mnt": True, "session_bus": True, "browser_opener": True, "display": True}}`.
 - The approval command has its own preflight, `lib/strict-launcher-approval-preflight.py` (not attached). It publishes exactly `{"schema": "strict-launcher-approval-preflight/v1", "node": {"path", "sha256", "allowSelfOwned"}, "browser": {"path", "sha256", "allowSelfOwned"}}` after the full preflight's own Node and browser checks. It runs no X13, isolation or display check and takes no receipt, because no agent runs in that command: those checks ask whether the agent's sandbox can reach something. The selectors take this record only for the approval command and the full one only for a fill, so the lighter check never stands before an agent. The directories phase takes one schema too, `preflight_schema`, the full one unless the approval host names its own, so a fill refuses this record at the second phase, before anything is created.
-- **Preflight observers (`sts-21k3k` PR 1, unattached).** `lib/strict-launcher-observers.py` provides the shared headless Bubblewrap probe runner (`run_sandbox_probe`), `make_seccomp_observer`, and `make_isolation_observer` (no launcher slots attached; `strictState` stays `unverified`). Callers pass the sandbox's own `sandbox_args` via `validate_sandbox_args` (which rejects `--`, `--seccomp`, `--args`, `--add-seccomp-fd`, and their `=` forms) rather than keeping a second copy. Both `bwrap` and the inner Python binary are verified via `strict-pinned-exec.py` before execution; `run_sandbox_probe` requires `context.own_child` / `context.NotAcquired`, bounds waits by `context.remaining()`, treats non-`NotAcquired` start failures and unproven process-group teardown as `cleanup: "unproven"` rather than masking them. Interop checks inspect both `WSLInterop` and `WSLInterop-late` without executing any Windows binary (not even as a positive control): unreadable or malformed handlers refuse fail-closed, and when flag `F` (fix-binary) is set the kernel holds an open handle from registration time so interpreter path absence inside the sandbox is **not** counted as evidence (isolation rests on `/run/WSL` and env absence plus X13 vsock refusal). Real desktop/session-bus sockets are checked with `stat()` only (connect probes target observer-owned synthetic sockets only); non-`ENOENT`/`ENOTDIR` host `stat()` errors, failed temp-dir cleanup, and failed positive controls refuse fail-closed (`step-failed`). For seccomp, on hosts without `AF_VSOCK`/`io_uring`, `filtered_filters > control_filters` distinguishes filter attachment while the filtered probe's errnos confirm refusal under that filter.
+- **Preflight observers (`sts-21k3k` PRs 1 & 2, unattached).** `lib/strict-launcher-observers.py` provides the shared headless Bubblewrap probe runner (`run_sandbox_probe`), `make_seccomp_observer`, `make_isolation_observer`, and `make_display_observer` (no launcher slots attached; `strictState` stays `unverified`).
+  - **Shared probe runner:** Callers pass the sandbox's own `sandbox_args` via `validate_sandbox_args` (which rejects `--`, `--seccomp`, `--args`, `--add-seccomp-fd`, and their `=` forms) rather than keeping a second copy. Both `bwrap` and the inner Python binary are verified via `strict-pinned-exec.py` before execution. `run_sandbox_probe` requires `context.own_child` / `context.NotAcquired`, bounds waits by `context.remaining()`, and treats non-`NotAcquired` start failures and unproven process-group teardown as `cleanup: "unproven"` rather than masking them.
+  - **Seccomp:** On hosts without `AF_VSOCK`/`io_uring`, `filtered_filters > control_filters` distinguishes filter attachment while the filtered probe's errnos confirm refusal under that filter.
+  - **Isolation:** Interop checks inspect both `WSLInterop` and `WSLInterop-late` without executing any Windows binary (not even as a positive control): unreadable or malformed handlers refuse fail-closed, and when flag `F` (fix-binary) is set the kernel holds an open handle from registration time so interpreter path absence inside the sandbox is **not** counted as evidence (isolation rests on `/run/WSL` and env absence plus X13 vsock refusal). Real desktop/session-bus sockets are checked with `stat()` only (connect probes target observer-owned synthetic sockets only); non-`ENOENT`/`ENOTDIR` host `stat()` errors, failed temp-dir cleanup, and failed positive controls refuse fail-closed (`step-failed`).
+  - **Display:** `make_display_observer` reuses `run_sandbox_probe`, checks `REQUIRED_DISPLAY_PATHS` (plus any canonical `extra_display_paths`) with `stat()` only, connects only to an observer-owned synthetic abstract socket, and verifies all eight `DISPLAY_ENV_VARS` via the `--clearenv` control. With no display path present on the host, the bind positive control rests on the synthetic `display-sentinel`. Failed temp-dir cleanup or unproven probe cleanup surfaces as `cleanup: "unproven"` so `make_preflight` poisons teardown.
 - **Display isolation (`#231` slice 4).** `lib/strict-desktop-display.py` provides two stdlib-only checks:
   - `evaluate_display_preflight(observation)` (wired into `preflight` via `observe_display`, required before publishing `strict-launcher-preflight/v1`) requires Linux, proven `cleanup == "stopped"` (`"unproven"` poisons launcher teardown to `"unproven"`), zero leaked display/desktop environment variables with a matching positive control, `ENOENT`/`ENOTDIR` on `/tmp/.X11-unix` and `/mnt/wslg` with `control_present == True`, and `ECONNREFUSED` on a synthetic abstract listener with `control_result == "connected"`.
   - `check_agent_display_isolation(pid, *, allowed_socket_inodes=())` and `check_agent_sandbox_display(pids, *, allowed_socket_inodes=())` inspect `/proc/<pid>` read-only (`readlink`, `lstat`, `dir_fd` + `O_NOFOLLOW` path walks, `environ`, `fdinfo`, `mountinfo`, and `net/*` tables — **never** connecting to any live WSLg, X11, Wayland, Pulse, or session-bus socket) to confirm separate `net` and `mnt` namespaces, absent display/desktop env vars, absent `/tmp/.X11-unix`, `/mnt/wslg`, `/run/WSL`, and `/proc/sys/fs/binfmt_misc/WSLInterop` paths in `/proc/<pid>/root` without following intermediate symlinks (any symlink along those paths refuses), no open descriptors on those paths (including ` (deleted)` suffixes) or their ancestor directories (`/`, `/tmp`, `/mnt`, `/run`, `/proc`, `/proc/sys`, `/proc/sys/fs`, `/proc/sys/fs/binfmt_misc`), no foreign-mount directory descriptors (checking `fdinfo/<n>` `mnt_id` against `/proc/<pid>/mountinfo`), and no socket descriptors absent from the agent's own `/proc/<pid>/net/*` tables unless explicitly allowlisted by inode in `allowed_socket_inodes`.
@@ -344,9 +378,10 @@ only source of adapters. Update the test that expects every slot to be empty.
 | Earlier results | `context.publish(value)` once; later phases read `context.published(phase)`. After a restart only `context.reopen_proof()` remains. |
 | Children | `context.own_child(start, stop, exited, lasting=True)`. `stop` must force the exit. `exited` returns exactly `True` only for a proven exit, descendants included, and `False` while running. Use `lasting=False` for a helper that should finish. |
 | Admission | `context.own_admission(close)`, registered before it opens. `close` invalidates local admission synchronously and returns exactly `True`. It must not wait on a durable `endSession`. After any other answer, error or timeout the launcher skips `stop` and `restart`, forces teardown and keeps scratch as `unproven`. |
-| Stop | The `stop` adapter starts the physical stop itself, and never waits for revocation to do it. |
+| Stop | The `stop` adapter starts the physical stop itself. An ordinary stop never waits for the authority first. A [finalizing stop](strict-launcher-agent.md#the-finalizing-stop) first confirms the revocation, for at most a third of the time left, and then stops the agent whatever the answer. |
 | Scratch, mounts, descriptors | `context.own(acquire, release)`. `release` returns exactly `True` once the resource is gone; anything else is `retained`. |
 | Files with the review URL | `context.holds_review_url(forget)`, before the URL is written. After a refusal's teardown, `forget` tries again to remove it and returns exactly `True` if no file can hold it. After any other answer the operator is told that it may remain. |
+| The person's terminal | `context.restores_terminal(restore)`, once, in the console phase, before its mode is changed. See "Teardown" below. |
 | Failed acquire | Raise `context.NotAcquired` only if nothing was created. Any other error makes cleanup `unproven`. |
 | Durable writes | `with context.mutation():` until acknowledged, in store phases only. Leaving it any other way gives `store-outcome-unknown` and keeps scratch. |
 | Terminal input | `context.accept_input(send)` permits one attempt during readiness. An interrupted send may already have allowed input. |
@@ -371,7 +406,8 @@ code that doesn't return. Those refuse once they finish, so keep them short.
 - **The wait for a confirmed end:** at most 1.5 seconds before `stop`, after a lost child.
 - **Stop and restart:** 30 and 15 seconds, the same kind of phase limit.
 - **Teardown:** 10 seconds for all exit proofs together. Added to that, at most 2 seconds
-  for each admission closed, each child forced to stop and each thing released. There
+  for each admission closed, each child forced to stop, each thing released and the
+  terminal. There
   is no overall limit, because nothing limits how many of those there are.
 
 These aren't hard limits. The launcher stops a call by raising in it, which can't
@@ -385,6 +421,17 @@ newest first. All exit proofs share one deadline. Every unproven child still get
 its own forced stop, even if that deadline has passed. If any exit, admission or acquire is unproven, nothing is released
 and the report says `unproven`. A SIGKILL of the launcher runs none of this, so
 each child still needs its own parent-death handling.
+
+**The person's terminal is the one exception.** At the very end of every teardown, also an
+`unproven` one, the launcher calls the registered `restore` once, for at most 2 seconds.
+Otherwise a raw terminal would be left in the worst case, with a message that is hard to read.
+- `restore` only puts the terminal's mode back, and must be harmless if that was already done.
+  It must not close, remove or stop anything else.
+- The launcher ignores its answer, error or timeout, so the report stays the same. A failed
+  restore isn't reported.
+- It also works from a background process group: the launcher blocks `SIGTTOU` meanwhile, which
+  would otherwise stop it before it could report.
+- A process that survived may still read the terminal or change its mode again.
 
 **Refusal text.** Node renders it, from `/usr/bin/node` or `/usr/local/bin/node`
 only. `PATH` could name a program from the workspace, which would run with the
@@ -779,18 +826,20 @@ worker. It returns exactly:
 | `exit-failed` | The worker exited with another status, or was killed |
 
 - **The first answer is final.** A later call returns it again, including `late`.
-- **It ends the console's channel,** so call it only once the agent's exit is proven.
+- **It ends the console's channel,** so call it only once the agent's exit is proven. Only a finalizing
+  stop calls it first: the session is already revoked, and nothing is decided on that channel any more.
 - **One owner decides that the worker is gone.** `retire` and teardown use the same exit
   check and the same final answer. `retire` returns `settled` only once the exit status, 0, is
   cached in `process.returncode`.
-- **An ended session is never settled.** A failed reopen can't tell it from a failed read.
+- **An ended session settles only when asked for.** `retire(seconds, ended=True)`, for a
+  finalizing stop, settles only a revoked session with the same pins, checked under the same
+  locks, and answers with the schema `strict-launcher-ended-authority/v1`. Teardown then expects
+  that too. Plain `retire(seconds)` never settles one.
 - **Nothing settles after the store answered a command `unavailable`.** Its write may have
   failed halfway, and the binding needn't show it: a counted wrong code doesn't change it. No
   later success clears this. A refused reshape counts too, though it wrote nothing. A command
   refused because the updates were already closed never reached the store, so it doesn't count.
-- **Future work:** one "changed or ended state" contract for both. An ended outcome needs the
-  matching terminal record read under the lock, its sync, the worker's exit and no pending
-  writes, and must itself refuse a restart.
+- **Future work:** a contract for a session that changed in another way, such as a reshape.
 
 **When the worker ends otherwise:**
 - **Teardown** retires it the same way, with 1.5 seconds, and kills it after that. If the
@@ -1012,8 +1061,19 @@ offers no code. A host can additionally supply `approval` with these fields.
 
 Only the authenticated view can carry the code. The state response remains
 binding-only. The page still asks the human about unsent notes before displaying
-the code. This local choice never clears a host hold. No production selector
-supplies an opening yet.
+the code. This local choice never clears a host hold.
+
+In the approval command, the authority phase makes this pipe before it starts
+the worker and publishes its read end as `approvalPipe`; an ordinary launch
+makes none. The worker reopens the selected history, then writes the pinned
+approval once, only if the history is checked, the served binding equals the
+enrollment's and `uncertain()` is false. It closes its end whatever happened,
+before it reads any command. A withheld or short write ends the worker, so the
+authority phase refuses with `store-outcome-unknown` and publishes nothing. The
+launcher never reads the pipe. The phase then requires exactly the opened state:
+the selection's fields on protocol 2, approved versions null, and integer
+`protocolVersion` and `revision`. The listener selector below passes it on;
+the selectors aren't attached yet.
 
 **Updates.** The listener reads a one-way pipe, and the authority side has to
 write it. The unattached adapter in "Authority phase" follows these rules:
@@ -1072,8 +1132,8 @@ other browser or profile to fall back to, and the URL is never printed.
 - **Closing the browser ends the session,** as for any lasting child.
 
 **Window mode** (#231). Headless is the default. `make_window_adapter(phrase)` shows the
-page in a window instead, so a person can read it. Nothing calls it yet, and it has only
-been run with a stand-in browser that never opens a display.
+page in a window instead, so a person can read it. Only the unattached approval table asks
+for it, and it has only been run with a stand-in browser that never opens a display.
 - **What differs:** `--ozone-platform=x11` replaces `--headless=new`, and Chrome also gets
   `DISPLAY=:0` and `XAUTHORITY=/dev/null`. That is WSLg's X display, and it's fixed in the
   code. No argument, environment variable or published value chooses the mode or the
@@ -1292,6 +1352,10 @@ for the launcher, `skeleton` for the approval command. Each select reads only wh
 preflight, history, authority and console published. Nothing comes from argv, the
 environment or a project.
 
+- `make_selected(opens, terminal)` can also take the person's own terminal, see "Filling the
+  approval table". Without one the console gets a private terminal that nobody can see.
+- The console's select also checks that preflight published this command's own record. A host
+  made for the other command is therefore refused before any input opens, and the record closes.
 - Readiness is always interactive. A generation without `accept_input` is refused.
 - Only the approval command passes the listener an opening. It needs the
   authority's `approvalPipe` and declares `pendingNotes: false`, because no agent
@@ -1313,7 +1377,15 @@ run out of time, and teardown in reverse order. After every launch it looks in `
 for any process left behind. The launcher's own slots are unchanged, and it still
 refuses without the injected phases.
 
-**It doesn't prove** that a launch works, and strict stays `unverified`:
+`test/strict-launcher-approval-rehearsal.test.mjs` runs the approval command as its own process,
+with every phase, worker and store real. Only the display and browser, the person's terminal,
+the host's configuration and the operator's mount policy are replaced. Two time limits are longer
+for slow test machines: 8 seconds for a launcher call and 6 for the authority's stop, not 2 and
+1.5. So it doesn't show that the real limits are long enough. It covers an approval, a
+person who declines, a window closed early, a wrong phrase or code, stop signals around the
+commit, and a commit that nobody confirmed.
+
+**The first one doesn't prove** that a launch works, and strict stays `unverified`:
 - The authority, console, agent, `stop` and `restart` are stand-ins. No agent or
   sandbox starts, no real authority opens the store, and no stop is saved.
 - The authority and console stand-ins go through the real `stage_authority` and

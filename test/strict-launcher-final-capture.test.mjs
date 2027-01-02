@@ -90,13 +90,14 @@ for name, spec in json.loads(cases).items():
             exec(spec['edit'], {'stage': stage.path, 'os': os})
             exec(spec.get('before', ''), globals())
             worker = spec.get('worker')
-            capture = final(node, worker=worker) if worker else final(node)
+            capture, helpers = final(node, worker=worker) if worker else final(node), []
             proven = spec.get('proven', True)
             try:
-                out[name] = capture(Ctx(spec.get('seconds', 20.0)), proven, fd, captures, approved)
+                out[name] = capture(Ctx(spec.get('seconds', 20.0)), proven, fd, captures, approved, helpers=helpers)
             except Alarm:
                 out[name] = {'outcome': 'interrupted'}
             exec(spec.get('then', ''), globals())
+            assert helpers == [], 'only a worker that may still run stays owned'
         finally:
             os.close(fd)
     finally:
@@ -191,8 +192,8 @@ began = time.monotonic()
 `, then: String.raw`
 took = time.monotonic() - began
 subprocess.Popen.kill = real
-alive = stuck[0].poll() is None
-real(stuck[0]); stuck[0].wait()
+alive = stuck[0].poll() is None and helpers == stuck  # The launcher can still stop it.
+real(stuck[0]); stuck[0].wait(); helpers.clear()
 assert alive and len(stuck) == 1 and took < 15, (alive, len(stuck), took)
 ` } });
   assert.deepEqual(out.stuck, { outcome: 'unknown' });

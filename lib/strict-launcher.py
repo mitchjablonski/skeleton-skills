@@ -210,6 +210,16 @@ class _Context:
         other answer, the operator is told that it may remain."""
         self._live().url_holders.append(forget)
 
+    def restores_terminal(self, restore):
+        """For the person's own terminal only, from the console phase, once. Call this
+        before changing its mode. restore() puts the mode back and does nothing else. It
+        runs once, at the very end of any teardown, even if a process may still run. Its
+        answer is ignored, so it can't change the result."""
+        supervisor = self._live()
+        if self.phase != "console" or supervisor.restore_terminal is not None or not callable(restore):
+            raise RuntimeError("terminal restoration unavailable")
+        supervisor.restore_terminal = restore
+
     @contextmanager
     def mutation(self):
         """Wrap a durable write up to its acknowledgement. Leaving any other way
@@ -253,6 +263,7 @@ class _Supervisor:
     def reset(self):
         self.published, self.admissions, self.children, self.held, self.url_holders = {}, [], [], [], []
         self.unproven = self.input_exposed = self.agent_attempted = False
+        self.restore_terminal = None
         self.end_report, self.session_end = None, "absent"
 
     # --- Deadlines and signals ---
@@ -445,6 +456,24 @@ class _Supervisor:
         return child.proven
 
     def teardown(self, keep):
+        try:
+            return self.stop_and_release(keep)
+        finally:
+            restore, self.restore_terminal = self.restore_terminal, None
+            if restore is not None:
+                self.attempt(self.in_background, restore)
+
+    def in_background(self, restore):
+        """Changing the mode of a terminal from the background stops the process, and no
+        timer ends that. With SIGTTOU blocked the kernel allows the change."""
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, ())  # Read first: a timeout can raise right after the real block.
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+            restore()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+    def stop_and_release(self, keep):
         self.close_admissions()
         until = _now() + self.exit_seconds
         running = [child for child in reversed(self.children) if not self.prove(child, until)]

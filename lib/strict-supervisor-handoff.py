@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -126,15 +127,21 @@ class StopHandoff:
     a failed proof belongs to the supervisor and cannot mint a restart receipt.
     """
 
-    def __init__(self, terminate, prove, stop_seconds):
+    def __init__(self, terminate, prove, stop_seconds, *, helpers=None):
         if type(stop_seconds) not in (int, float) or not math.isfinite(stop_seconds) or stop_seconds <= 0:
             raise StopUnproven('stop-bound-invalid')
         self._terminate = terminate
         self._prove = prove
         self._stop_seconds = stop_seconds
+        self._helpers = helpers  # For the receipt writer, as in _host_reply.
         self._owned = {}
         self._unacknowledged_receipts = set()
         self._unacknowledged_callbacks = set()
+
+    def limit_stop(self, seconds):
+        """Shorten the stop's time once earlier work has used some of it. Never lengthens it.
+        With nothing left a fault stop still signals first, then stays unproven."""
+        self._stop_seconds = max(0, min(self._stop_seconds, seconds))
 
     def own(self, namespace, wrapper, *, finalization=None):
         if id(namespace) in self._owned or any(entry.wrapper is wrapper for entry in self._owned.values()):
@@ -441,7 +448,7 @@ class StopHandoff:
         key = id(namespace)
         reply = _write_finalization_receipt(
             enrollment, capture_version, request,
-            before_send=lambda: self._unacknowledged_receipts.add(key))
+            before_send=lambda: self._unacknowledged_receipts.add(key), helpers=self._helpers)
         self._unacknowledged_receipts.remove(key)
         self._unacknowledged_callbacks.remove(custody)
         return reply
@@ -462,6 +469,29 @@ class StopHandoff:
         return not self.stop_outcome_unknown()
 
 
+def _exit_facts(proof, status, boot_ns):
+    members = [dict(role=member.role, pid=member.pid, startTime=str(member.start_ticks))
+               for member in proof.exited_members]
+    init = next((dict(pid=member['pid'], startTime=member['startTime']) for member in members
+                 if member['role'] == 'init'), None)
+    if init is None or not any(member['role'] == 'worker' for member in members):
+        raise StopUnproven('namespace-proof-missing')
+    return dict(bootId=proof.boot_id, pidNs=proof.pid_namespace, sinceTicks=proof.since_ticks,
+                outer=dict(pid=proof.outer_pid, startTime=str(proof.outer_start_ticks)), init=init, members=members,
+                wrapperExit=dict(reaped=True, code=status if status >= 0 else None, signal=-status if status < 0 else None),
+                provedMembersExited=[member['role'] for member in members], namespaceScanEmpty=True,
+                provedAtBootNs=boot_ns if boot_ns <= _MAX_SAFE_INTEGER else str(boot_ns))
+
+
+def generation_retirement(context, generation_sequence, path, proof, status, boot_ns):
+    """The tombstone for a generation that stopped without finalizing. It names no
+    capture, so unlike a receipt it takes any exit status after a graceful stop."""
+    if path not in ('graceful', 'forced') or type(status) is not int or not -64 <= status <= 255:
+        raise StopUnproven('stop-disposition-unproven')
+    return dict(format=1, **context, generationSequence=generation_sequence, **_exit_facts(proof, status, boot_ns),
+                retirementKind='checkpoint-restart', quiescenceKind='non-finalizing-' + path)
+
+
 def prepare_finalization_request(context, generation_sequence, observation, proof, bind_capture):
     """Encode the host's verified facts after binding the stopped capture."""
     status = observation.wrapper_returncode
@@ -470,19 +500,10 @@ def prepare_finalization_request(context, generation_sequence, observation, proo
     boot_ns = observation.proved_at_boot_ns
     if boot_ns > _MAX_BOOT_NS:
         raise StopUnproven('stop-boot-time-unavailable')
-    members = [dict(role=member.role, pid=member.pid, startTime=str(member.start_ticks))
-               for member in proof.exited_members]
-    init = next((dict(pid=member['pid'], startTime=member['startTime']) for member in members
-                 if member['role'] == 'init'), None)
-    if init is None or not any(member['role'] == 'worker' for member in members):
-        raise StopUnproven('namespace-proof-missing')
+    facts = _exit_facts(proof, status, boot_ns)
     capture_version = bind_capture().capture_version
     receipt = dict(format=1, **context, generationSequence=generation_sequence, finalCaptureVersion=capture_version,
-                   bootId=proof.boot_id, pidNs=proof.pid_namespace, sinceTicks=proof.since_ticks,
-                   outer=dict(pid=proof.outer_pid, startTime=str(proof.outer_start_ticks)), init=init, members=members,
-                   wrapperExit=dict(reaped=True, code=status if status >= 0 else None, signal=-status if status < 0 else None),
-                   provedMembersExited=[member['role'] for member in members], namespaceScanEmpty=True,
-                   provedAtBootNs=boot_ns if boot_ns <= _MAX_SAFE_INTEGER else str(boot_ns), stopKind=observation.stop_kind)
+                   **facts, stopKind=observation.stop_kind)
     request = _compact(dict(format=1, operation='recordStopReceipt', receipt=receipt)).encode('ascii')
     if len(request) > _MAX_REQUEST:
         raise StopUnproven('stop-writer-unavailable')
@@ -500,19 +521,35 @@ def _remaining(deadline):
     return seconds
 
 
-def _writer_reply(enrollment, binding, request, *, before_send=None):
-    return _host_reply(enrollment.node_path, _WRITER, [_compact(binding)], request, before_send)
+def _writer_reply(enrollment, binding, request, *, before_send=None, helpers=None):
+    return _host_reply(enrollment.node_path, _WRITER, [_compact(binding)], request, before_send, helpers=helpers)
 
 
-def _host_reply(node, worker, args, request, before_send=None):
+def _spawn_kept(helpers, start):
+    """Nothing interrupts this between the fork and the append, or nobody would own the
+    helper. It inherits the blocked signals, but is only ever stopped with SIGKILL."""
+    if helpers is None:
+        return start()
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, ())  # Read first: the real block below can raise a pending signal.
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+        helpers.append(start())
+        return helpers[-1]
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A waiting signal arrives now.
+
+
+def _host_reply(node, worker, args, request, before_send=None, *, seconds=None, helpers=None):
+    """`helpers` is the caller's list, if any. It holds the process from its start until its
+    exit is proven: a killed one can outlive this call, for example in a disk sync."""
     process = None
-    deadline = time.monotonic() + _WRITER_SECONDS
+    deadline = time.monotonic() + (_WRITER_SECONDS if seconds is None else seconds)
     try:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         with parent, child:
-            process = subprocess.Popen([node, str(worker), *args],
-                                       stdin=child, stdout=child, stderr=subprocess.DEVNULL,
-                                       cwd=worker.parent, env={}, close_fds=True)
+            process = _spawn_kept(helpers, lambda: subprocess.Popen(
+                [node, str(worker), *args], stdin=child, stdout=child, stderr=subprocess.DEVNULL,
+                cwd=worker.parent, env={}, close_fds=True))
             child.close()
             parent.settimeout(_remaining(deadline))
             if before_send is not None:
@@ -542,6 +579,8 @@ def _host_reply(node, worker, args, request, before_send=None):
                 process.wait(timeout=1)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise StopUnproven('stop-writer-cleanup-unproven') from exc
+        if process is not None and helpers is not None:
+            helpers.remove(process)
 
 
 @dataclass(frozen=True, eq=False)
@@ -612,10 +651,11 @@ def bind_stop_reconciliation(enrollment, plan, lost, current, *, node_path):
     return reconcile_history
 
 
-def _write_finalization_receipt(enrollment, capture_version, request, *, before_send=None):
+def _write_finalization_receipt(enrollment, capture_version, request, *, before_send=None, helpers=None):
     binding = dict(stopEvidenceDirectory=enrollment.stop_directory, expectedContext=enrollment.context(),
                    expectedGenerationSequence=enrollment.generation_sequence, expectedFinalCaptureVersion=capture_version)
-    wire = _writer_reply(enrollment, binding, request, before_send=before_send)
+    kept = {} if helpers is None else {'helpers': helpers}
+    wire = _writer_reply(enrollment, binding, request, before_send=before_send, **kept)
     try:
         reply = json.loads(wire)
         if (type(reply) is dict and set(reply) == {'kind', 'generationSequence', 'finalCaptureVersion', 'stopEvidenceVersion'}
