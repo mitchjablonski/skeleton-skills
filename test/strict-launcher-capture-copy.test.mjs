@@ -138,6 +138,7 @@ function python(f, body, ...args) {
 import json, os, runpy, signal, sys, time
 lib, node, captures, stage, review, capture = sys.argv[1:7]
 make = runpy.run_path(lib + 'strict-launcher-capture-copy.py')['make_materialize']
+helpers = []  # What the launcher would still own.
 class Context:
     def __init__(self, seconds):
         self.seconds = seconds
@@ -153,21 +154,22 @@ test('the host wrapper runs the fixed worker and returns tuples, or None', t => 
   const f = fixture(t);
   const out = python(f, String.raw`
 m = make(node)
-first = m(Context(10.0), captures, review, capture, stage)
-again = m(Context(10.0), captures, review, capture, stage)
+first = m(Context(10.0), captures, review, capture, stage, helpers=helpers)
+again = m(Context(10.0), captures, review, capture, stage, helpers=helpers)
 refusals = [make('relative/node'), make(True),
-  m(Context(True), captures, review, capture, stage + 'b'),
-  m(Context(float('nan')), captures, review, capture, stage + 'c'),
-  m(Context(0), captures, review, capture, stage + 'd'),
-  m(Context(10.0), captures, review.upper(), capture, stage + 'e'),
-  m(Context(10.0), captures, review, capture, stage + '/../f'),
-  m(Context(10.0), captures, review, capture, stage + '\n')]
+  m(Context(True), captures, review, capture, stage + 'b', helpers=helpers),
+  m(Context(float('nan')), captures, review, capture, stage + 'c', helpers=helpers),
+  m(Context(0), captures, review, capture, stage + 'd', helpers=helpers),
+  m(Context(10.0), captures, review.upper(), capture, stage + 'e', helpers=helpers),
+  m(Context(10.0), captures, review, capture, stage + '/../f', helpers=helpers),
+  m(Context(10.0), captures, review, capture, stage + '\n', helpers=helpers)]
 print(json.dumps({'first': [list(e) for e in first], 'tuple': type(first) is tuple and all(type(e) is tuple for e in first),
-                  'again': again, 'refusals': refusals}))
+                  'again': again, 'refusals': refusals, 'owned': len(helpers)}))
 `);
   assert.deepEqual(out.first, [['context.txt', 'whole'], ['src/deep/notes.txt', 'whole'], ['src/plan.js', 'fenced']]);
   assert.equal(out.tuple, true);
   assert.equal(out.again, null);
+  assert.equal(out.owned, 0);
   assert.deepEqual(out.refusals, [null, null, null, null, null, null, null, null]);
   for (const suffix of ['b', 'c', 'd', 'e']) assert.throws(() => fs.lstatSync(f.stage + suffix), { code: 'ENOENT' });
 });
@@ -185,7 +187,7 @@ signal.signal(signal.SIGALRM, handler)
 m = make(node)
 signal.setitimer(signal.ITIMER_REAL, 0.02)  # Fires while the worker starts.
 try:
-    result = m(Context(30.0), captures, review, capture, stage)
+    result = m(Context(30.0), captures, review, capture, stage, helpers=helpers)
     raised = False
 except Stop:
     raised = True
@@ -196,9 +198,9 @@ def reaped():
         return True  # No child of ours is left, running or unreaped.
     return False
 signal.setitimer(signal.ITIMER_REAL, 0)
-timed = m(Context(0.001), captures, review, capture, stage + 't')
+timed = m(Context(0.001), captures, review, capture, stage + 't', helpers=helpers)
 print(json.dumps({'raised': raised, 'seen': seen, 'staged': sorted(os.listdir(stage)),
-                  'reaped': reaped(), 'timed': timed}))
+                  'reaped': reaped(), 'timed': timed, 'owned': len(helpers)}))
 `);
   // The alarm arrived during the copy, was held, and raised only after the reap.
   assert.equal(out.raised, true);
@@ -206,6 +208,7 @@ print(json.dumps({'raised': raised, 'seen': seen, 'staged': sorted(os.listdir(st
   assert.deepEqual(out.staged, ['context.txt', 'src']);
   assert.equal(out.reaped, true);
   assert.equal(out.timed, null);
+  assert.equal(out.owned, 0);
 });
 
 test('a copy worker that outlasts its kill refuses, and is not waited for without limit', t => {
@@ -220,9 +223,9 @@ with open(stall, 'w') as file:
     file.write('setTimeout(() => {}, 60000);')
 m.__globals__['_WORKER'] = stall
 began = time.monotonic()
-result = m(Context(1.0), captures, review, capture, stage)
+result = m(Context(1.0), captures, review, capture, stage, helpers=helpers)
 took = time.monotonic() - began
-alive = stuck[0].poll() is None
+alive = stuck[0].poll() is None and helpers == stuck  # The launcher can still stop it.
 real(stuck[0]); stuck[0].wait()
 print(json.dumps({'result': result, 'alive': alive, 'quick': took < 15}))
 `);
@@ -238,7 +241,7 @@ def admitted(stage_path, change):
     stage = admission['WorkspaceStage'](Path(stage_path).parent, Path(stage_path))
     try:
         steps = [stage.prepare()]
-        manifest = make(node)(Context(10.0), captures, review, capture, stage.path)
+        manifest = make(node)(Context(10.0), captures, review, capture, stage.path, helpers=helpers)
         steps += [type(manifest) is tuple, stage.materialized(), stage.bind_capture(manifest, capture)]
         if change:
             target = Path(stage_path) / 'src' / 'plan.js'

@@ -164,9 +164,11 @@ def make_phases(host=None):
         gate = _ADMISSION["LaunchAdmission"](generation, expected, live)
         run = _Fill(generation, selection, history, peers, gate, authority["retire"], workspace)
         context.own_admission(run.close)
+        copiers = []  # Owned before the copy: one that outlasts its kill may still write to the stage.
+        context.own_child(lambda: copiers, _kill_all, _all_gone, lasting=False)
 
         def materialize(review, capture):
-            manifest = host.materialize(context, history["captures"], review, capture, workspace.path)
+            manifest = host.materialize(context, history["captures"], review, capture, workspace.path, helpers=copiers)
             return workspace.materialized() and workspace.bind_capture(manifest, capture)
 
         def start(owner):
@@ -244,7 +246,8 @@ def make_phases(host=None):
             nonlocal proof
             proof = host.prove_finalization(namespace, deadline, _HANDOFF["FinalizationProof"],
                                             _HANDOFF["FinalizationMember"])
-            if type(proof) is not _HANDOFF["FinalizationProof"] or proof.namespace is not namespace:
+            if (type(proof) is not _HANDOFF["FinalizationProof"] or proof.namespace is not namespace
+                    or proof.outer_pid != namespace.wrapper.pid):
                 return None
             # The registered owner must reap and latch group exit first.
             # StopHandoff.wait() can then only read the cached return code.

@@ -74,14 +74,15 @@ def _end(child):
 
 
 def make_materialize(node):
-    """Return materialize(context, captures, review, capture, path), or None for an
-    invalid node path. The result is the manifest, or None on any refusal. A
-    refused stage keeps whatever was written. Never reuse it.
+    """Return materialize(context, captures, review, capture, path, helpers=...), or None
+    for an invalid node path. The result is the manifest, or None on any refusal. A
+    refused stage keeps whatever was written. Never reuse it. `helpers` is the list the
+    launcher already owns: it holds the worker from its start until its exit is proven.
     """
     if not _canonical(node):
         return None
 
-    def materialize(context, captures, review, capture, path):
+    def materialize(context, captures, review, capture, path, *, helpers):
         stage = str(path) if type(path) is PosixPath else path
         seconds = context.remaining()
         if (not _canonical(captures) or not _canonical(stage) or not _version(review) or not _version(capture)
@@ -89,7 +90,8 @@ def make_materialize(node):
             return None
         # The worker is owned from fork to reap. Interruptions wait until then: for the
         # start, the phase's remaining time and _REAP_SECONDS. A worker that outlasts a
-        # SIGKILL may still write to the stage, so the answer is the same refusal.
+        # SIGKILL may still write to the stage, so the answer is the same refusal, and it
+        # stays in `helpers`.
         before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
             signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
@@ -100,6 +102,7 @@ def make_materialize(node):
                     env={}, cwd="/", close_fds=True)
             except OSError:
                 return None
+            helpers.append(child)
             try:
                 data, _ = child.communicate(timeout=seconds)
             except subprocess.TimeoutExpired:
@@ -109,6 +112,8 @@ def make_materialize(node):
                     _end(child)
                 if child.stdout is not None:
                     child.stdout.close()
+                if child.returncode is not None:
+                    helpers.remove(child)
             if type(child.returncode) is not int or child.returncode != 0:
                 return None
             return _manifest(data)

@@ -70,9 +70,11 @@ deadline, returns None and leaves what was written. Never reuse that stage.
 
 Interruptions are held from the worker's start until it is reaped: for the
 phase's remaining time, and up to 2 seconds more after a SIGKILL. A worker
-that outlasts even that is left behind, so a refused stage may still have a
-writer. Like the capture store, this does not defend against another process
-of the same user racing on the paths.
+that outlasts even that stays in the `helpers` list, which the agent phase owns
+before the copy. So a refused stage may still have a writer, and if teardown can't
+prove its exit either, cleanup is `unproven` and nothing is released. Like the
+capture store, this does not defend against another process of the same user
+racing on the paths.
 
 ### Capturing the stopped stage
 
@@ -122,7 +124,7 @@ The following synchronous operations belong to the trusted host.
 
 | Operation | Required behavior |
 | --- | --- |
-| `materialize(context, captures, review, capture, path)` | Copy the validated stored pair into a fresh private stage and return the immutable manifest as tuples of path and mode. Never read bytes from the working project. |
+| `materialize(context, captures, review, capture, path, helpers=...)` | Copy the validated stored pair into a fresh private stage and return the immutable manifest as tuples of path and mode. Never read bytes from the working project. Keep any worker in `helpers` from its start until its exit is proven. |
 | `current(context, generation)` | Return literal true only with current runtime, enrollment, window and listener evidence for this generation. Maintain writer exclusion and detect loss through spawn. |
 | `start(generation, workspace)` | Spawn a wrapper with the client blocked and immediately return `GatedNamespace(wrapper, gate)`. Keep all pins through exec. If spawn raises, the host must close the gate and account for any child it created. |
 | `verify(context, namespace)` | After wrapper registration, pin the waiting init in `namespace.init`. Identify the trusted waiting stub and require `namespace.pin_worker(pid, pidfd)` to return true. Verify ancestry, isolation, filters, mounts and descriptors under the phase deadline. Return literal true only with all checks intact. |
@@ -204,8 +206,8 @@ Nothing creates the stop store or its pin at enrollment yet either.
    must also have exited with status zero. This live-only contract cannot
    confirm an ended session. The finalizing stop below has its own.
 4. Then the stop store records the generation's `checkpoint-restart`
-   tombstone, from the same proof. It is not a receipt, names no capture and
-   publishes nothing. Without it nothing can restart.
+   tombstone, from the same proof and only in the pinned store. It is not a receipt,
+   names no capture and publishes nothing. Without it nothing can restart.
    Only then does the host's `retire(context, generation)` settle the
    remaining writers. The history release closes the durable lease. Only literal true acknowledges
    success. All three steps share one mutation and one deadline. A killed
