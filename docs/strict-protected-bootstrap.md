@@ -1009,8 +1009,19 @@ offers no code. A host can additionally supply `approval` with these fields.
 
 Only the authenticated view can carry the code. The state response remains
 binding-only. The page still asks the human about unsent notes before displaying
-the code. This local choice never clears a host hold. No production selector
-supplies an opening yet.
+the code. This local choice never clears a host hold.
+
+In the approval command, the authority phase makes this pipe before it starts
+the worker and publishes its read end as `approvalPipe`; an ordinary launch
+makes none. The worker reopens the selected history, then writes the pinned
+approval once, only if the history is checked, the served binding equals the
+enrollment's and `uncertain()` is false. It closes its end whatever happened,
+before it reads any command. A withheld or short write ends the worker, so the
+authority phase refuses with `store-outcome-unknown` and publishes nothing. The
+launcher never reads the pipe. The phase then requires exactly the opened state:
+the selection's fields on protocol 2, approved versions null, and integer
+`protocolVersion` and `revision`. The listener selector below passes it on;
+the selectors aren't attached yet.
 
 **Updates.** The listener reads a one-way pipe, and the authority side has to
 write it. The unattached adapter in "Authority phase" follows these rules:

@@ -168,6 +168,25 @@ test("the authority slot is empty, and nothing else in the product names the ada
   }
 });
 
+test("the phase takes only exactly the state its selection opens, with typed numbers", () => {
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", String.raw`
+import json, runpy
+opened = runpy.run_path("lib/strict-launcher-authority.py")["_opened"]
+pick = {"projectId": "p", "sessionId": "s", "reviewRoundId": "r", "phase": "skeleton", "reviewVersion": "a" * 64,
+        "captureVersion": "b" * 64, "revision": 0}
+skeleton = {**pick, "protocolVersion": 2, "approvedVersion": None, "approvedCaptureVersion": None}
+fill = {**skeleton, "phase": "fill", "approvedVersion": "a" * 64, "approvedCaptureVersion": "b" * 64}
+cases = [opened(skeleton, "skeleton", pick), opened(fill, "fill", {**pick, "phase": "fill"}),
+         opened({**skeleton, "revision": False}, "skeleton", pick), opened({**skeleton, "protocolVersion": 2.0}, "skeleton", pick),
+         opened({**skeleton, "protocolVersion": True}, "skeleton", {**pick, "revision": True}),
+         opened({**skeleton, "approvedVersion": "a" * 64}, "skeleton", pick), opened(skeleton, "fill", pick),
+         opened({**fill, "approvedCaptureVersion": None}, "fill", {**pick, "phase": "fill"}),
+         opened({**skeleton, "extra": 1}, "skeleton", pick), opened({**skeleton, "revision": 1}, "skeleton", pick)]
+print(json.dumps(cases))`], { cwd: ROOT, encoding: "utf8", env: {} });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), [true, true, false, false, false, false, false, false, false, false]);
+});
+
 test("the authority holds only its channel, its launcher's link and the updates", t => {
   const f = authority(t);
   const found = f.launch(String.raw`
@@ -1003,8 +1022,10 @@ def approval(use=None, between=None, phase=approving, stop=stop, whole=False, di
             between(c)
         return phase(c)
     def console(c):
-        c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
+        generation = c.own_stream(lambda: stage_console(c.published("authority")["stage"], lambda fds: consoles.append(Console(fds[0])),
                                            refresh=True, launch_check=True), lambda g: g.close_reports() is None)
+        generation.accept_input = lambda: True  # As the real console attaches its gate.
+        c.publish(generation)
         return ok(c)
     def readiness(c):
         c.accept_input(lambda: True)
@@ -1347,6 +1368,78 @@ assert [opens(h["history"]), opens(h["approval_history"])] == ["fill", "skeleton
 result = [approval(phase=a["approval_authority"])[0][:2], started]`), [refused, []], "a fill");
   assert.deepEqual(approval(t).approval(`${shipped}
 result = [approval(phase=a["authority"])[0][:2], started]`), [refused, []], "a skeleton");
+});
+
+test("the approval authority writes one opening for the listener, closes it, and the selectors take it", t => {
+  approval(t, String.raw`
+import fcntl
+selectors = runpy.run_path("lib/strict-launcher-selectors.py")
+listener = runpy.run_path("lib/strict-launcher-listener.py")
+records = runpy.run_path("test/fixtures/strict-launcher-preflight-record.py")
+class View:
+    """The real published values. Only preflight's is made here, by the approval command's own
+    adapter: this harness's stands in."""
+    phase = "listener"
+    def __init__(self, c):
+        self.c = c
+    def published(self, phase):
+        if phase != "preflight":
+            return self.c.published(phase)
+        return records["approval_published"](self.c.published("preflight")["node"])
+def use(c, made, console):
+    pipe = made["approvalPipe"]
+    mine = os.readlink("/proc/self/fd/%d" % pipe.fileno())
+    assert mine.startswith("pipe:[") and mine not in inside(made["process"].pid).values(), "the worker closed its end"
+    assert mine != os.readlink("/proc/self/fd/%d" % made["updates"].fileno())
+    view = View(c)
+    assert selectors["_console"]("skeleton")(view)["stage"] is made["stage"]
+    ready = selectors["_readiness"]("skeleton")(view)
+    assert ready["state"] is made["binding"] and ready["authority"] is made["process"]
+    chosen = selectors["_listener"]("skeleton")(view)
+    assert chosen["approval"]["pipe"] is pipe and chosen["approval"]["pendingNotes"] is False
+    assert listener["_opening"](chosen["approval"], chosen["state"], chosen["updates"]), "the listener would take it"
+    frame = pipe.read(65536)
+    assert pipe.read(1) == b"" and frame.endswith(b"\n") and frame.count(b"\n") == 1, frame
+    sent = json.loads(frame)
+    assert set(sent) == {"schema", "binding", "code"} and sent["binding"] == D["binding"] and sent["code"] == D["code"], (sent, D["code"])
+    assert D["code"] not in json.dumps(made["binding"]) and D["code"] not in json.dumps(made["retire"].__self__.__dict__, default=str)
+    assert console.call("state")["phase"] == "skeleton"
+found = approval(use)
+assert found == [None, FIRST, "closed", None], found
+fill = a["make_authority"](worker=D["worker"])
+assert fill.__code__ is approving.__code__, "one adapter for both commands"`);
+  // A withheld opening ends the worker before any command, and nothing is published.
+  // Only the opening's write comes up short, as a full or broken pipe would.
+  const f = approval(t, null, `const write = fs.writeSync;
+mock.method(fs, "writeSync", (fd, data, ...args) => String(data).includes("strict-approval-offer") ? 0 : write(fd, data, ...args));`);
+  const before = fs.readFileSync(f.record);
+  f.approval(String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found
+result = None`);
+  assert.deepEqual(fs.readFileSync(f.record), before);
+});
+
+test("an opened skeleton must say revision 0, not false", t => {
+  // Equal in Python, so only the phase's type check can refuse it.
+  approval(t, String.raw`
+found = approval(lambda c, made, console: None)
+assert found[0][:2] == ["authority", "store-outcome-unknown"] and found[1] is None, found`, `const stringify = JSON.stringify;
+let first = true;
+JSON.stringify = (value, ...args) => {
+  const text = stringify(value, ...args);
+  if (!first || !value || Object.keys(value).join() !== "binding") return text;
+  first = false;
+  return text.replace('"revision":0', '"revision":false');
+};`);
+});
+
+test("an ordinary authority publishes no opening and holds no pipe for one", t => {
+  authority(t).launch(String.raw`
+def use(c, made, console):
+    assert "approvalPipe" not in made and made["binding"] == D["binding"]
+assert launch(use) == "opened"
+result = None`);
 });
 
 // A failed capture writes nothing and says so, and this command can't end a session.

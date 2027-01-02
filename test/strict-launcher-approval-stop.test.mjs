@@ -156,12 +156,13 @@ def authority(operation, **args):
         owned = c.own_stream(a["_Worker"], a["_Worker"].close)
         console, theirs = c.own_stream(socket.socketpair, lambda pair: all(end.close() is None for end in pair))
         updates, writer = c.own_stream(a["_open_pipe"], a["_close_both"])
-        fds = (theirs.fileno(), writer.fileno(), stage)
+        opening, sender = c.own_stream(a["_open_pipe"], a["_close_both"])  # The approval mode always hands one over.
+        fds = (theirs.fileno(), writer.fileno(), stage, sender.fileno())
         owned.process = c.own_child(lambda: subprocess.Popen([D["node"]["path"], D["worker"]], stdin=owned.theirs, pass_fds=fds),
                                     owned.stop, owned.exited)
         pids.append(owned.process.pid)
-        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1], "project": stage}, 10)
-        theirs.close(); writer.close(); owned.theirs.close()
+        opened = owned.open({"op": "open", "plan": D["plan"], "selection": FIRST, "control": fds[0], "updates": fds[1], "project": stage, "opening": fds[3]}, 10)
+        theirs.close(); writer.close(); sender.close(); owned.theirs.close()
         body = json.dumps({"version": 1, "sequence": 1, "operation": operation, "args": args}, separators=(",", ":")).encode()
         console.settimeout(10)
         console.sendall(struct.pack(">I", len(body)) + body)
