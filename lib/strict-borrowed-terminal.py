@@ -17,13 +17,18 @@ Provides:
   so questions run off the console phase deadline and remain interruptible.
 - ``prepare_borrowed_terminal()``: runs the clean-session check and preconsole
   attestations from ``select(context)`` (never inside ``open()``), then returns
-  a zero-argument terminal factory for ``make_console()``.
+  a zero-argument terminal factory for ``make_console()`` that registers
+  ``context.restores_terminal`` before entering raw mode.
+- ``make_borrowed_terminal()`` / ``terminal(context, phrase, capture)``: builds
+  the callable expected by ``make_approval_table(host=..., terminal=...)``
+  (returning ``None`` on refusal or invalid inputs, leaving nothing open).
 - ``BorrowedTerminal``: opens a dedicated ``/dev/pts/<N>`` descriptor, saves and
   verifies raw-mode transition, keeps a private ``O_CLOEXEC`` duplicate FD solely
   for flushing unread input and restoring/verifying full original ``termios``
   attributes on every exit path (even after ``closeAfterSpawn`` closes the
-  child-facing stream), and exposes the exact descriptor contract expected by
-  the console phase adapter.
+  child-facing stream), blocks ``SIGTTOU`` when changing mode, treats closed
+  tabs (``EIO`` / ``POLLHUP``) as released, and exposes the exact descriptor
+  contract expected by the console phase adapter.
 
 Strict status remains ``unverified``: operator attestations are the operator's
 word and do not rule out Windows-side capture, UI Automation, clipboard sync,
@@ -36,6 +41,7 @@ import os
 import re
 import secrets
 import select
+import signal
 import stat
 import termios
 import time
@@ -45,6 +51,7 @@ _PTS_RE = re.compile(r"^/dev/pts/[0-9]+$")
 _PHRASE_RE = re.compile(r"[a-z]{3,12}(?: [a-z]{3,12}){2,4}")
 _RAW_FORBIDDEN_LFLAG = termios.ECHO | termios.ICANON | termios.ISIG
 _MAX_YES_BYTES = len(b"yes\r\n") + 1
+DEFAULT_WINDOW_TITLE = "Skeleton decision (prototype)"
 
 ATTESTATIONS = (
     ("Did you personally start this command in a fresh dedicated terminal tab with no other jobs?",
@@ -274,6 +281,40 @@ def _flush_and_restore(fd, original):
     termios.tcsetattr(fd, termios.TCSAFLUSH, original)
 
 
+def _is_pty_gone(fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLHUP)
+    events = poller.poll(0)
+    return any((ev & select.POLLHUP) != 0 for _f, ev in events)
+
+
+def _is_eio(exc):
+    if isinstance(exc, OSError):
+        return exc.errno == errno.EIO
+    if isinstance(exc, termios.error):
+        return bool(exc.args) and exc.args[0] == errno.EIO
+    return False
+
+
+def _with_sigttou_blocked(fn, *args):
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+        return fn(*args)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+def _resolve_stdin_pts():
+    try:
+        if not os.isatty(0):
+            return None
+        pts_path = os.readlink("/proc/self/fd/0")
+    except OSError:
+        return None
+    return pts_path if _PTS_RE.fullmatch(pts_path) else None
+
+
 def run_preconsole_prompts(
     tty_fd,
     *,
@@ -404,14 +445,70 @@ def prepare_borrowed_terminal(
         clean_session=clean_session,
         proc_root=proc_root,
         require_foreground=require_foreground,
+        context=context,
     )
+
+
+def make_borrowed_terminal(
+    tty_path=None,
+    *,
+    window_title=DEFAULT_WINDOW_TITLE,
+    timeout_s=120.0,
+    clean_session=True,
+    proc_root="/proc",
+    require_foreground=True,
+    attestations=ATTESTATIONS,
+):
+    """Build ``terminal(context, phrase, capture)`` for ``make_approval_table``."""
+    if tty_path is not None and (type(tty_path) is not str or not _PTS_RE.fullmatch(tty_path)):
+        raise ValueError("tty_path must be None or a /dev/pts/<N> path")
+    if not _is_safe_single_line(window_title):
+        raise ValueError("invalid window_title")
+    if type(timeout_s) not in (int, float) or timeout_s <= 0:
+        raise ValueError("timeout_s must be positive")
+    if type(clean_session) is not bool or type(require_foreground) is not bool:
+        raise ValueError("clean_session and require_foreground must be bool")
+
+    def _terminal(context, phrase, capture):
+        if (
+            not callable(getattr(context, "wait_for_human", None))
+            or not callable(getattr(context, "restores_terminal", None))
+            or type(phrase) is not str
+            or not _PHRASE_RE.fullmatch(phrase)
+            or type(capture) is not str
+            or not _is_safe_single_line(capture)
+        ):
+            return None
+        resolved = _resolve_stdin_pts() if tty_path is None else tty_path
+        if resolved is None:
+            return None
+        try:
+            return prepare_borrowed_terminal(
+                resolved,
+                context=context,
+                preconsole={
+                    "phrase": phrase,
+                    "capture_prefix": capture,
+                    "window_title": window_title,
+                    "timeout_s": timeout_s,
+                    "attestations": attestations,
+                },
+                clean_session=clean_session,
+                proc_root=proc_root,
+                require_foreground=require_foreground,
+            )
+        except BorrowedTerminalError:
+            return None
+
+    return _terminal
 
 
 class BorrowedTerminal:
     """Borrowed control terminal wrapper with guaranteed termios restoration."""
 
-    def __init__(self, tty_file, restore_fd, original):
+    def __init__(self, tty_file, restore_fd, original, *, restore_state=None):
         self.tty = tty_file
+        self._restore_state = restore_state if restore_state is not None else [restore_fd]
         self._restore_fd = restore_fd
         self.original = original
         self._released = False
@@ -425,12 +522,16 @@ class BorrowedTerminal:
         clean_session=True,
         proc_root="/proc",
         require_foreground=True,
+        context=None,
     ):
         if type(tty_path) is not str or not _PTS_RE.fullmatch(tty_path):
             raise BorrowedTerminalError("real-desktop-invocation-invalid", "invalid-tty-path")
+        if context is not None and not callable(getattr(context, "restores_terminal", None)):
+            raise BorrowedTerminalError("evidence-invalid", "missing-restores-terminal")
 
         fd = None
         restore_fd = None
+        restore_state = [None]
         tty_file = None
         original = None
         entered_raw = False
@@ -453,6 +554,22 @@ class BorrowedTerminal:
 
             restore_fd = os.dup(fd)
             os.set_inheritable(restore_fd, False)
+            restore_state[0] = restore_fd
+
+            def restore_mode():
+                rfd = restore_state[0]
+                if rfd is None:
+                    return
+                try:
+                    if _is_pty_gone(rfd):
+                        return
+                    _with_sigttou_blocked(_flush_and_restore, rfd, original)
+                except (OSError, termios.error):
+                    pass
+
+            if context is not None:
+                context.restores_terminal(restore_mode)
+
             entered_raw = True
             try:
                 tty.setraw(fd, termios.TCSAFLUSH)
@@ -464,14 +581,15 @@ class BorrowedTerminal:
 
             tty_file = io.FileIO(fd, "r+b", closefd=True)
             fd = None
-            return cls(tty_file, restore_fd, original)
+            return cls(tty_file, restore_fd, original, restore_state=restore_state)
         except BaseException:
             target = restore_fd if restore_fd is not None else (fd if fd is not None else None)
             if entered_raw and original is not None and target is not None:
                 try:
-                    _flush_and_restore(target, original)
+                    _with_sigttou_blocked(_flush_and_restore, target, original)
                 except (OSError, termios.error):
                     pass
+            restore_state[0] = None
             if tty_file is not None:
                 try:
                     tty_file.close()
@@ -494,19 +612,25 @@ class BorrowedTerminal:
             return self._release_ok is True
         self._released = True
         ok = True
-        if self._restore_fd is not None:
+        rfd = self._restore_state[0]
+        if rfd is not None:
             try:
-                _flush_and_restore(self._restore_fd, self.original)
-                restored = termios.tcgetattr(self._restore_fd)
-                if restored != self.original:
+                if not _is_pty_gone(rfd):
+                    try:
+                        _with_sigttou_blocked(_flush_and_restore, rfd, self.original)
+                        restored = _with_sigttou_blocked(termios.tcgetattr, rfd)
+                        if restored != self.original and not _is_pty_gone(rfd):
+                            ok = False
+                    except (OSError, termios.error) as exc:
+                        if not _is_eio(exc) and not _is_pty_gone(rfd):
+                            ok = False
+            finally:
+                self._restore_state[0] = None
+                self._restore_fd = None
+                try:
+                    os.close(rfd)
+                except OSError:
                     ok = False
-            except (OSError, termios.error):
-                ok = False
-            try:
-                os.close(self._restore_fd)
-            except OSError:
-                ok = False
-            self._restore_fd = None
         else:
             ok = False
         if self.tty is not None and not self.tty.closed:
@@ -530,3 +654,6 @@ class BorrowedTerminal:
         def factory():
             return cls.open(tty_path, **kwargs).descriptor()
         return factory
+
+
+terminal = make_borrowed_terminal()

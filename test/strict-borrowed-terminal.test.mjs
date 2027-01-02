@@ -673,3 +673,523 @@ print("OK")
 `, { nodeBin: node.bin, nodeSha: node.sha, sp, pj, sc, pr });
   assert.equal(out.trim(), "OK");
 });
+
+test("BorrowedTerminal.release treats closed tabs (POLLHUP/EIO) as released while refusing other errors", linux, () => {
+  const out = runPy(String.raw`
+import errno, os, runpy, select, termios
+mod = runpy.run_path("lib/strict-borrowed-terminal.py")
+BT = mod["BorrowedTerminal"]
+
+def held_fds():
+    return {fd for fd in os.listdir("/proc/self/fd")}
+
+before = held_fds()
+
+# 1. Closing master PTY (POLLHUP) counts as released, idempotent, no leaked FDs.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+bt = BT.open(pts, clean_session=False)
+os.close(mfd)
+try:
+    assert bt.release() is True
+    assert bt.release() is True
+finally:
+    os.close(sfd)
+assert held_fds() == before, held_fds() ^ before
+
+# 2. EIO raised during restore on a live PTY counts as released.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+bt = BT.open(pts, clean_session=False)
+real_setattr = termios.tcsetattr
+def eio_setattr(_fd, _when, _attrs):
+    raise termios.error(errno.EIO, "Input/output error")
+termios.tcsetattr = eio_setattr
+try:
+    assert bt.release() is True
+finally:
+    termios.tcsetattr = real_setattr
+    os.close(sfd)
+    os.close(mfd)
+assert held_fds() == before, held_fds() ^ before
+
+# 3. Non-EIO termios error on a live PTY still returns False.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+bt = BT.open(pts, clean_session=False)
+def enotty_setattr(_fd, _when, _attrs):
+    raise termios.error(errno.ENOTTY, "Inappropriate ioctl")
+termios.tcsetattr = enotty_setattr
+try:
+    assert bt.release() is False
+finally:
+    termios.tcsetattr = real_setattr
+    os.close(sfd)
+    os.close(mfd)
+assert held_fds() == before, held_fds() ^ before
+
+# 4. POLLHUP short-circuits restore (so ENOTTY from tcsetattr is never hit).
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+bt = BT.open(pts, clean_session=False)
+g = BT.open.__globals__
+orig_gone = g["_is_pty_gone"]
+setattr_called = [False]
+def spy_enotty(_fd, _when, _attrs):
+    setattr_called[0] = True
+    raise termios.error(errno.ENOTTY, "Inappropriate ioctl")
+g["_is_pty_gone"] = lambda _fd: True
+termios.tcsetattr = spy_enotty
+try:
+    assert bt.release() is True
+    assert setattr_called[0] is False, "release() called tcsetattr despite POLLHUP"
+finally:
+    g["_is_pty_gone"] = orig_gone
+    termios.tcsetattr = real_setattr
+    os.close(sfd)
+    os.close(mfd)
+assert held_fds() == before, held_fds() ^ before
+print("OK")
+`);
+  assert.equal(out.trim(), "OK");
+});
+
+test("BorrowedTerminal.release blocks SIGTTOU when invoked from a background process group", linux, () => {
+  const out = runPy(String.raw`
+import fcntl, os, select, shlex, subprocess, termios
+
+CHILD = r"""
+import os, runpy, signal, subprocess, termios
+mod = runpy.run_path("lib/strict-borrowed-terminal.py")
+BT = mod["BorrowedTerminal"]
+pts = os.ttyname(0)
+orig = termios.tcgetattr(0)
+bt = BT.open(pts, clean_session=False)
+sleeper = subprocess.Popen(["/bin/sleep", "5"], start_new_session=False, preexec_fn=os.setpgrp)
+try:
+    # Hand foreground to sleeper so we are in a background process group with SIGTTOU unblocked.
+    prev = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+    try:
+        os.tcsetpgrp(0, sleeper.pid)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, prev)
+    assert signal.SIGTTOU not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    assert bt.release() is True
+    assert signal.SIGTTOU not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    assert termios.tcgetattr(0) == orig
+finally:
+    sleeper.kill()
+    sleeper.wait(timeout=2)
+print("BG_OK", flush=True)
+"""
+
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+def setup():
+    os.setsid()
+    fcntl.ioctl(sfd, termios.TIOCSCTTY, 0)
+    os.dup2(sfd, 0)
+    os.dup2(sfd, 1)
+    os.dup2(sfd, 2)
+    if sfd > 2:
+        os.close(sfd)
+    os.close(mfd)
+proc = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-B", "-c", CHILD], preexec_fn=setup, close_fds=True)
+os.close(sfd)
+buf = bytearray()
+try:
+    import time
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        left = deadline - time.monotonic()
+        r, _, _ = select.select([mfd], [], [], max(0.05, left))
+        if not r:
+            if proc.poll() is not None:
+                break
+            continue
+        try:
+            chunk = os.read(mfd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    rc = proc.wait(timeout=2)
+    text = buf.decode("utf-8", errors="replace")
+    assert rc == 0 and "BG_OK" in text, (rc, text)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(mfd)
+print("OK")
+`);
+  assert.equal(out.trim(), "OK");
+});
+
+storeTest("context.restores_terminal registers before setraw, ignores released/reused FDs, and restores on unproven teardown", linux, (t) => {
+  const node = resolveTestNode();
+  const base = fs.mkdtempSync(path.join(storeRoot(), "bt-rst-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const sp = path.join(base, "sp");
+  const pj = path.join(base, "pj");
+  const sc = path.join(base, "sc");
+  const pr = path.join(base, "pr");
+  for (const d of [sp, pj, sc, pr]) fs.mkdirSync(d, { mode: 0o700 });
+
+  const out = runPy(String.raw`
+import json, os, runpy, select, subprocess, sys, termios, threading, time, tty
+DATA = json.loads(sys.stdin.read())
+bt_mod = runpy.run_path("lib/strict-borrowed-terminal.py")
+launcher = runpy.run_path("lib/strict-launcher.py")
+console_mod = runpy.run_path("lib/strict-launcher-console.py")
+gen_mod = runpy.run_path("lib/strict-protected-generation.py")
+BT = bt_mod["BorrowedTerminal"]
+Err = bt_mod["BorrowedTerminalError"]
+RAW_MASK = termios.ECHO | termios.ICANON | termios.ISIG
+
+# 1. Context without restores_terminal refuses with evidence-invalid.
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+try:
+    try:
+        BT.open(pts, clean_session=False, context=object())
+    except Err as err:
+        assert err.code == "evidence-invalid", err.code
+    else:
+        raise AssertionError("expected evidence-invalid for context without restores_terminal")
+finally:
+    os.close(sfd)
+    os.close(mfd)
+
+# 2. Registered BEFORE tty.setraw; no-op after release() even when the FD number is reused.
+mfd1, sfd1 = os.openpty()
+os.fchmod(sfd1, 0o600)
+pts1 = os.ttyname(sfd1)
+mfd2, sfd2 = os.openpty()
+os.fchmod(sfd2, 0o600)
+tty.setraw(sfd2, termios.TCSAFLUSH)
+raw2 = termios.tcgetattr(sfd2)
+order = []
+registered = []
+class Ctx:
+    def restores_terminal(self, fn):
+        order.append("register")
+        registered.append(fn)
+real_setraw = tty.setraw
+def spy_setraw(fd, when=termios.TCSAFLUSH):
+    assert order == ["register"], f"setraw ran before restores_terminal: {order}"
+    order.append("setraw")
+    return real_setraw(fd, when)
+tty.setraw = spy_setraw
+reused = False
+try:
+    bt = BT.open(pts1, clean_session=False, context=Ctx())
+    old_rfd = bt._restore_fd
+    assert order == ["register", "setraw"], order
+    assert bt.release() is True
+    # Reuse old_rfd onto raw PTY 2; calling registered restore must be a complete no-op.
+    os.dup2(sfd2, old_rfd)
+    reused = True
+    registered[0]()
+    assert termios.tcgetattr(sfd2) == raw2, "restore modified a reused FD after release"
+    assert termios.tcgetattr(old_rfd) == raw2
+finally:
+    tty.setraw = real_setraw
+    if reused:
+        os.close(old_rfd)
+    os.close(sfd2); os.close(mfd2)
+    os.close(sfd1); os.close(mfd1)
+
+# 3. Registered restore is also a no-op after KeyboardInterrupt inside tty.setraw (with FD reuse).
+mfd1, sfd1 = os.openpty()
+os.fchmod(sfd1, 0o600)
+pts1 = os.ttyname(sfd1)
+mfd2, sfd2 = os.openpty()
+os.fchmod(sfd2, 0o600)
+tty.setraw(sfd2, termios.TCSAFLUSH)
+raw2 = termios.tcgetattr(sfd2)
+reg2 = []
+duped = []
+class Ctx2:
+    def restores_terminal(self, fn):
+        reg2.append(fn)
+real_dup = os.dup
+def spy_dup(fd):
+    new_fd = real_dup(fd)
+    duped.append(new_fd)
+    return new_fd
+def intr_setraw(fd, when=termios.TCSAFLUSH):
+    real_setraw(fd, when)
+    raise KeyboardInterrupt("boom")
+os.dup = spy_dup
+tty.setraw = intr_setraw
+reused2 = False
+try:
+    try:
+        BT.open(pts1, clean_session=False, context=Ctx2())
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("expected KeyboardInterrupt")
+    assert len(reg2) == 1 and len(duped) == 1
+    os.dup2(sfd2, duped[0])
+    reused2 = True
+    reg2[0]()
+    assert termios.tcgetattr(sfd2) == raw2, "restore modified a reused FD after open error"
+    assert termios.tcgetattr(duped[0]) == raw2
+finally:
+    os.dup = real_dup
+    tty.setraw = real_setraw
+    if reused2:
+        os.close(duped[0])
+    os.close(sfd2); os.close(mfd2)
+    os.close(sfd1); os.close(mfd1)
+
+# 4. End-to-end unproven teardown: release() is NOT called, yet launcher restores mode & flushes input.
+AUTH_JS = "import net from 'node:net'; const s = new net.Socket({fd:Number(process.argv[1]),readable:true,writable:true}); s.on('end',()=>process.exit(0));"
+PHRASE = "amber cedar harbor quartz"
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+orig = termios.tcgetattr(sfd)
+release_called = [False]
+stop_feeder = threading.Event()
+def feeder():
+    try:
+        pending = b""
+        for _ in range(len(bt_mod["ATTESTATIONS"])):
+            while b"Type yes to continue." not in pending:
+                if stop_feeder.is_set(): return
+                chunk = os.read(mfd, 4096)
+                if not chunk: return
+                pending += chunk
+            _, pending = pending.split(b"Type yes to continue.", 1)
+            os.write(mfd, b"yes\n")
+    except OSError:
+        pass
+ft = threading.Thread(target=feeder, daemon=True)
+held_auth = []
+try:
+    enr = object()
+    def ok(c): return {"phase": c.phase, "ok": True}
+    def preflight(c):
+        c.publish({"schema": "strict-launcher-preflight/v1", "node": {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}})
+        return ok(c)
+    def dirs(c):
+        c.own(lambda: "scratch", lambda _: True)
+        c.publish({"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent": DATA["sp"], "project": DATA["pj"], "scratch": DATA["sc"]}, "privatePath": DATA["pr"]})
+        return ok(c)
+    def auth(c):
+        s = gen_mod["stage_authority"](enr, lambda fd: subprocess.Popen([DATA["nodeBin"], "--input-type=module", "-e", AUTH_JS, str(fd)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(fd,), env={}, start_new_session=True), reconcile_history=lambda e: e is enr)
+        held_auth.append(s.authority)
+        c.publish({"schema": "strict-launcher-authority/v1", "process": s.authority, "stage": s})
+        return ok(c)
+    def select_console(c):
+        ft.start()
+        inner_factory = bt_mod["prepare_borrowed_terminal"](
+            pts, context=c, clean_session=False,
+            preconsole={"phrase": PHRASE, "capture_prefix": "deadbeef", "window_title": "Skeleton decision", "timeout_s": 5.0},
+        )
+        def tracked_factory():
+            d = inner_factory()
+            orig_rel = d["release"]
+            def spy_rel():
+                release_called[0] = True
+                return orig_rel()
+            d["release"] = spy_rel
+            return d
+        return {"stage": c.published("authority")["stage"], "terminal": tracked_factory}
+    def ready(c):
+        assert (termios.tcgetattr(sfd)[3] & RAW_MASK) == 0
+        os.write(mfd, b"SECRET-UNPROVEN\n")
+        select.select([sfd], [], [], 0.1)
+        return ok(c)
+    def agent(c):
+        c.own_child(lambda: subprocess.Popen(["/bin/true"]), lambda _p: None, lambda _p: False)
+        return {"phase": "agent", "ok": False, "code": "step-failed"}
+    ad = {p: ok for p in launcher["PHASES"]}
+    ad["preflight"] = preflight
+    ad["directories"] = dirs
+    ad["authority"] = auth
+    ad["console"] = console_mod["make_console"](select_console, stage_console=gen_mod["stage_console"])
+    ad["readiness"] = ready
+    ad["agent"] = agent
+    rep = launcher["rehearse_launcher"](ad, deadlines={"console": 5}, exit_seconds=0.3)
+    assert rep is not None and rep["cleanup"] == "unproven", rep
+    assert release_called[0] is False, "release() must not run on unproven teardown"
+    assert termios.tcgetattr(sfd) == orig, "terminal stayed raw after unproven teardown"
+    assert select.select([sfd], [], [], 0.05)[0] == [], "unread input leaked after unproven teardown"
+finally:
+    stop_feeder.set()
+    ft.join(timeout=2)
+    for proc in held_auth:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    os.close(sfd); os.close(mfd)
+print("OK")
+`, { nodeBin: node.bin, nodeSha: node.sha, sp, pj, sc, pr });
+  assert.equal(out.trim(), "OK");
+});
+
+storeTest("make_borrowed_terminal builds terminal(context, phrase, capture) compatible with make_approval_table", linux, (t) => {
+  const node = resolveTestNode();
+  const base = fs.mkdtempSync(path.join(storeRoot(), "bt-tbl-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const sp = path.join(base, "sp");
+  const pj = path.join(base, "pj");
+  const sc = path.join(base, "sc");
+  const pr = path.join(base, "pr");
+  for (const d of [sp, pj, sc, pr]) fs.mkdirSync(d, { mode: 0o700 });
+
+  const out = runPy(String.raw`
+from collections import namedtuple
+import json, os, runpy, subprocess, sys, termios, threading, time
+DATA = json.loads(sys.stdin.read())
+bt_mod = runpy.run_path("lib/strict-borrowed-terminal.py")
+table_mod = runpy.run_path("lib/strict-launcher-approval-table.py")
+launcher = runpy.run_path("lib/strict-launcher.py")
+console_mod = runpy.run_path("lib/strict-launcher-console.py")
+gen_mod = runpy.run_path("lib/strict-protected-generation.py")
+
+# 1. Default export is callable and rejects non-PTY stdin / bad args / bad context by returning None.
+default_term = bt_mod["terminal"]
+assert callable(default_term)
+class DummyCtx:
+    def wait_for_human(self, poll, seconds=1.0): return False
+    def restores_terminal(self, _fn): pass
+assert default_term(object(), "amber cedar harbor quartz", "deadbeef0123") is None
+assert default_term(DummyCtx(), "bad-phrase", "deadbeef0123") is None
+assert default_term(DummyCtx(), "amber cedar harbor quartz", "bad\ncapture") is None
+
+# Bad factory config raises ValueError.
+for kw in ({"tty_path": "/dev/null"}, {"window_title": "bad\ntitle"}, {"timeout_s": 0}, {"clean_session": "yes"}):
+    try:
+        bt_mod["make_borrowed_terminal"](**kw)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {kw!r}")
+
+# 2. Compatible with make_approval_table(host=..., terminal=...).
+Host = namedtuple("Host", "preflight directories pins")
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+try:
+    term_fn = bt_mod["make_borrowed_terminal"](tty_path=pts, clean_session=False, timeout_s=5.0)
+    tbl = table_mod["make_approval_table"](host=Host(lambda c: None, lambda c: None, lambda c: None), terminal=term_fn)
+    assert isinstance(tbl, dict) and set(tbl) == {"preflight", "directories", "history", "authority", "console", "readiness", "listener", "browser", "stop"}, tbl
+
+    # 3. Refusal inside terminal() returns None cleanly (never leaks BorrowedTerminalError).
+    def refuse_feeder():
+        try:
+            buf = b""
+            while b"Type yes to continue." not in buf:
+                chunk = os.read(mfd, 4096)
+                if not chunk: return
+                buf += chunk
+            os.write(mfd, b"no\n")
+        except OSError:
+            pass
+    rt = threading.Thread(target=refuse_feeder, daemon=True)
+    rt.start()
+    class RefCtx:
+        def wait_for_human(self, poll, seconds=1.0):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                ans = poll()
+                if ans is not None: return ans
+                time.sleep(0.01)
+            return False
+        def restores_terminal(self, _fn): pass
+    assert term_fn(RefCtx(), "amber cedar harbor quartz", "deadbeef0123") is None
+    rt.join(timeout=2)
+finally:
+    os.close(sfd); os.close(mfd)
+
+# 4. Full happy path: prints phrase/capture/title, leaves zero extra FDs, returns factory for make_console.
+AUTH_JS = "import net from 'node:net'; const s = new net.Socket({fd:Number(process.argv[1]),readable:true,writable:true}); s.on('end',()=>process.exit(0));"
+PHRASE = "amber cedar harbor quartz"
+CAPTURE = "deadbeef0123"
+mfd, sfd = os.openpty()
+os.fchmod(sfd, 0o600)
+pts = os.ttyname(sfd)
+orig = termios.tcgetattr(sfd)
+transcript = bytearray()
+stop_feeder = threading.Event()
+def ok_feeder():
+    try:
+        pending = b""
+        for _ in range(len(bt_mod["ATTESTATIONS"])):
+            while b"Type yes to continue." not in pending:
+                if stop_feeder.is_set(): return
+                chunk = os.read(mfd, 4096)
+                if not chunk: return
+                transcript.extend(chunk)
+                pending += chunk
+            _, pending = pending.split(b"Type yes to continue.", 1)
+            os.write(mfd, b"yes\n")
+        import select as _sel
+        while _sel.select([mfd], [], [], 0.05)[0]:
+            transcript.extend(os.read(mfd, 4096))
+    except OSError:
+        pass
+ft = threading.Thread(target=ok_feeder, daemon=True)
+held_auth = []
+try:
+    term_fn = bt_mod["make_borrowed_terminal"](tty_path=pts, clean_session=False, timeout_s=5.0)
+    enr = object()
+    def ok(c): return {"phase": c.phase, "ok": True}
+    def preflight(c):
+        c.publish({"schema": "strict-launcher-preflight/v1", "node": {"path": DATA["nodeBin"], "sha256": DATA["nodeSha"], "allowSelfOwned": True}})
+        return ok(c)
+    def dirs(c):
+        c.own(lambda: "scratch", lambda _: True)
+        c.publish({"schema": "strict-launcher-directories/v1", "storePlan": {"storeParent": DATA["sp"], "project": DATA["pj"], "scratch": DATA["sc"]}, "privatePath": DATA["pr"]})
+        return ok(c)
+    def auth(c):
+        s = gen_mod["stage_authority"](enr, lambda fd: subprocess.Popen([DATA["nodeBin"], "--input-type=module", "-e", AUTH_JS, str(fd)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(fd,), env={}, start_new_session=True), reconcile_history=lambda e: e is enr)
+        held_auth.append(s.authority)
+        c.publish({"schema": "strict-launcher-authority/v1", "process": s.authority, "stage": s})
+        return ok(c)
+    def select_console(c):
+        before_fds = set(os.listdir("/proc/self/fd"))
+        ft.start()
+        factory = term_fn(c, PHRASE, CAPTURE)
+        assert callable(factory), "expected factory"
+        after_fds = set(os.listdir("/proc/self/fd"))
+        assert after_fds == before_fds, ("terminal() left FD open", after_fds ^ before_fds)
+        return {"stage": c.published("authority")["stage"], "terminal": factory}
+    def agent(c):
+        c.own_child(lambda: subprocess.Popen(["/bin/true"]), subprocess.Popen.kill, lambda p: p.poll() is not None)
+        return ok(c)
+    ad = {p: ok for p in launcher["PHASES"]}
+    ad["preflight"] = preflight
+    ad["directories"] = dirs
+    ad["authority"] = auth
+    ad["console"] = console_mod["make_console"](select_console, stage_console=gen_mod["stage_console"])
+    ad["agent"] = agent
+    res = launcher["rehearse_launcher"](ad, deadlines={"console": 5})
+    assert res is None, res
+    text = transcript.decode("utf-8", errors="replace")
+    assert PHRASE in text and CAPTURE in text and bt_mod["DEFAULT_WINDOW_TITLE"] in text, text
+    assert termios.tcgetattr(sfd) == orig
+finally:
+    stop_feeder.set()
+    ft.join(timeout=2)
+    for proc in held_auth:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    os.close(sfd); os.close(mfd)
+print("OK")
+`, { nodeBin: node.bin, nodeSha: node.sha, sp, pj, sc, pr });
+  assert.equal(out.trim(), "OK");
+});
