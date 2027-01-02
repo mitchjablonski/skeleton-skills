@@ -479,8 +479,8 @@ a fixed number of wrong codes, commands and journal entries. At any of these lim
 gives no more codes, and only a new session can be approved. So this phase refuses with
 `prerequisite-unavailable` and says so in one fixed line, the same for every limit.
 - **The record is never opened,** and no authority starts.
-- **Any doubt that Inspect can see comes first.** A leftover lock, a failed read, another selection
-  or an `open` record refuses with its own code.
+- **Any doubt that Inspect can see comes first.** A leftover authority lock, a failed read, another
+  selection or an `open` record refuses with its own code.
 - **It is checked once, before the lease.** If another run used up the codes between this check and
   the lease, the authority refuses with `store-outcome-unknown` and the record stays `open`.
 
