@@ -1,4 +1,4 @@
-"""Production preflight observers for #75 (sts-21k3k PR 1).
+"""Production preflight observers for #75 (sts-21k3k PRs 1 & 2).
 
 Stdlib-only module designed to run under ``/usr/bin/python3 -I -S``.
 Unattached: no launcher slots are modified. Strict status remains ``unverified``.

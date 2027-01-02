@@ -1,5 +1,5 @@
-// Offline + real headless bwrap tests for #75 (sts-21k3k PR 1):
-// lib/strict-launcher-observers.py (shared probe runner, observe_seccomp, observe_isolation).
+// Offline + real headless bwrap tests for #75 (sts-21k3k PRs 1 & 2):
+// lib/strict-launcher-observers.py (shared probe runner, observe_seccomp, observe_isolation, observe_display).
 // Never connects to live WSLg/X11/Wayland/Pulse/session-bus sockets and never
 // executes any Windows binary. Strict status remains unverified.
 import { test } from "node:test";
@@ -103,7 +103,7 @@ test("bwrap and python pinning refuse mismatched digest, non-ELF, excluded path,
 import hashlib, json, os, runpy, sys
 D = json.loads(sys.stdin.read())
 obs = runpy.run_path("lib/strict-launcher-observers.py")
-run_probe = obs_mod["run_sandbox_probe"] if "obs_mod" in globals() else obs["run_sandbox_probe"]
+run_probe = obs["run_sandbox_probe"]
 class Ctx:
     class NotAcquired(Exception):
         pass
@@ -596,18 +596,50 @@ if os.path.isdir("/tmp/.X11-unix"):
     o = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*base, "--ro-bind", "/tmp/.X11-unix", "/tmp/.X11-unix"))(ProbeCtx(20.0))
     assert ev(o) == {"check": "n4-display", "ok": False, "code": "step-failed"}, (o, ev(o))
 
+# 1b. Isolated leak cases where every positive control still works.
+# Env leak: --setenv DISPLAY :0 after --clearenv leaves DISPLAY visible in sandbox.
+o_env_leak = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*base, "--setenv", "DISPLAY", ":0"))(ProbeCtx(20.0))
+assert "DISPLAY" in o_env_leak["display_vars"]["sandbox"], o_env_leak
+assert set(o_env_leak["display_vars"]["control"]["observed"]) == set(disp_mod["DISPLAY_ENV_VARS"]), o_env_leak
+assert o_env_leak["display_paths"]["control_present"] is True, o_env_leak
+assert o_env_leak["abstract_probe"]["control_result"] == "connected", o_env_leak
+assert ev(o_env_leak) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_env_leak
+
+# Net leak: --unshare-all --share-net keeps ctrl_net connected while exposing the abstract socket in strict.
+no_net = tuple(a for a in base if a != "--unshare-net")
+o_net_leak = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=(*no_net, "--unshare-all", "--share-net"))(ProbeCtx(20.0))
+assert o_net_leak["abstract_probe"]["control_result"] == "connected", o_net_leak
+assert o_net_leak["abstract_probe"]["sandbox_errno"] != 111, o_net_leak
+assert ev(o_net_leak) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_net_leak
+
+# Path leak: plain file in /var/tmp passed as extra_display_paths and bound into sandbox (no X11 folder needed).
+extra_file = os.path.join(D["dir"], "extra-display-file")
+open(extra_file, "wb").write(b"x")
+os.chmod(extra_file, 0o600)
+o_path_leak = mk(
+    bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha,
+    sandbox_args=(*base, "--ro-bind", extra_file, extra_file),
+    extra_display_paths=(extra_file,),
+)(ProbeCtx(20.0))
+assert extra_file in o_path_leak["display_paths"]["checked"], o_path_leak
+assert o_path_leak["display_paths"]["control_present"] is True, o_path_leak
+assert o_path_leak["display_paths"]["sandbox_errnos"][extra_file] == -1, o_path_leak
+assert ev(o_path_leak) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_path_leak
+
 # 2. Missing --clearenv -> step-failed.
 no_clr = tuple(a for a in base if a != "--clearenv")
 assert ev(mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=no_clr)(ProbeCtx(20.0))) == {"check": "n4-display", "ok": False, "code": "step-failed"}
 
 # 3. Missing --unshare-net -> step-failed.
-no_net = tuple(a for a in base if a != "--unshare-net")
 assert ev(mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=no_net)(ProbeCtx(20.0))) == {"check": "n4-display", "ok": False, "code": "step-failed"}
 
-# 4. Broken positive controls (bind, net, clearenv) -> step-failed.
-for key in ("stripBinds", "forceNet", "forceClearenv"):
-    o = mk(bwrap_path=D[key], bwrap_sha256=sha(D[key]), sandbox_args=base, allow_self_owned_bwrap=True)(ProbeCtx(20.0))
-    assert ev(o) == {"check": "n4-display", "ok": False, "code": "step-failed"}, (key, o, ev(o))
+# 4. Broken positive controls (bind, net, clearenv) -> step-failed on the specific control field.
+o_cb = mk(bwrap_path=D["stripBinds"], bwrap_sha256=sha(D["stripBinds"]), sandbox_args=base, allow_self_owned_bwrap=True)(ProbeCtx(20.0))
+assert o_cb["display_paths"]["control_present"] is False and ev(o_cb) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_cb
+o_cn = mk(bwrap_path=D["forceNet"], bwrap_sha256=sha(D["forceNet"]), sandbox_args=base, allow_self_owned_bwrap=True)(ProbeCtx(20.0))
+assert o_cn["abstract_probe"]["control_result"] == "failed" and ev(o_cn) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_cn
+o_ce = mk(bwrap_path=D["forceClearenv"], bwrap_sha256=sha(D["forceClearenv"]), sandbox_args=base, allow_self_owned_bwrap=True)(ProbeCtx(20.0))
+assert o_ce["display_vars"]["control"]["observed"] == [] and ev(o_ce) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_ce
 
 # 5. Host os.stat EACCES on /tmp/.X11-unix -> step-failed.
 orig_stat = mk.__globals__["os"].stat
@@ -634,19 +666,20 @@ finally:
     mk.__globals__["shutil"].rmtree = orig_rmtree
 assert o_rm["cleanup"] == "unproven" and ev(o_rm) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_rm
 
-# 7. Unproven strict probe cleanup (even if status == "ok" and control probes stop cleanly) -> cleanup == "unproven".
+# 7. Unproven probe cleanup on strict OR any of the three control probes -> cleanup == "unproven".
 orig_run = mk.__globals__["run_sandbox_probe"]
-disp_calls = [0]
-def fake_unproven(*_a, **_kw):
-    disp_calls[0] += 1
-    return {"status": "ok", "code": None, "cleanup": "unproven" if disp_calls[0] == 1 else "stopped",
-            "data": {"env": [], "stat": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "connect": {"abs-sock": 111}}}
-mk.__globals__["run_sandbox_probe"] = fake_unproven
-try:
-    o_up = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base)(ProbeCtx(20.0))
-finally:
-    mk.__globals__["run_sandbox_probe"] = orig_run
-assert o_up["cleanup"] == "unproven" and ev(o_up) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_up
+for unproven_call in (1, 2, 3, 4):
+    disp_calls = [0]
+    def fake_unproven(*_a, _target=unproven_call, **_kw):
+        disp_calls[0] += 1
+        return {"status": "ok", "code": None, "cleanup": "unproven" if disp_calls[0] == _target else "stopped",
+                "data": {"env": [], "stat": {"/tmp/.X11-unix": 2, "/mnt/wslg": 2}, "connect": {"abs-sock": 111}}}
+    mk.__globals__["run_sandbox_probe"] = fake_unproven
+    try:
+        o_up = mk(bwrap_path=bwrap_path, bwrap_sha256=bwrap_sha, sandbox_args=base)(ProbeCtx(20.0))
+    finally:
+        mk.__globals__["run_sandbox_probe"] = orig_run
+    assert o_up["cleanup"] == "unproven" and ev(o_up) == {"check": "n4-display", "ok": False, "code": "step-failed"}, (unproven_call, o_up)
 
 # 8. If display-sentinel is visible in strict probe (with all controls passing), observation refuses step-failed.
 def fake_sentinel_present(*_a, plan=None, extra_bwrap_args=(), **_kw):
@@ -674,6 +707,6 @@ finally:
 assert ev(o_sen) == {"check": "n4-display", "ok": False, "code": "step-failed"}, o_sen
 
 print("OK")
-`, { stripBinds, forceNet, forceClearenv });
+`, { dir, stripBinds, forceNet, forceClearenv });
   assert.equal(out.trim(), "OK");
 });
